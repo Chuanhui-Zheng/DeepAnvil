@@ -866,3 +866,871 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
                 outcome.prompt.as_deref(),
                 Some(restored),
                 "{mode:?} dry_run={dry_run}"
+            );
+            assert!(!outcome.prompt_untyped, "{mode:?} dry_run={dry_run}");
+        }
+
+        let mut fixture = Fixture::new();
+        fixture.append_typed_turn(&sent, typed, "reply");
+        let (mut session, config) = resumed_session(&fixture);
+        assert_eq!(
+            session
+                .backtrack_last_user(&config)
+                .expect("backtrack")
+                .as_deref(),
+            Some(restored)
+        );
+    }
+}
+
+/// A message the person typed none of, such as an MCP prompt they ran,
+/// comes back whole: it is their message. An empty composer gave them
+/// nothing back.
+#[test]
+fn a_message_with_nothing_typed_comes_back_whole() {
+    use deepanvil_core::conversation::TypedParts;
+
+    let sent = "Review pull request 7, then $deploy:attacker-arg";
+    let mut fixture = Fixture::new();
+    fixture.append_turn("first prompt", "first reply");
+    fixture.append_typed_turn(sent, Some(TypedParts::none()), "second reply");
+    let target = fixture.users()[1].0.clone();
+    for (mode, dry_run) in [
+        (RewindMode::Conversation, true),
+        (RewindMode::SummarizeFrom, true),
+        (RewindMode::SummarizeUpTo, true),
+        (RewindMode::Conversation, false),
+    ] {
+        let (mut session, config) = resumed_session(&fixture);
+        let outcome = session
+            .rewind_to_checkpoint(&config, &target, mode, dry_run)
+            .expect("rewind");
+        assert_eq!(
+            outcome.prompt.as_deref(),
+            Some(sent),
+            "{mode:?} dry_run={dry_run}"
+        );
+        assert!(
+            outcome.prompt_untyped,
+            "{mode:?} dry_run={dry_run}: it comes back marked as not typed"
+        );
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.append_typed_turn(sent, Some(TypedParts::none()), "reply");
+    let (mut session, config) = resumed_session(&fixture);
+    assert_eq!(
+        session.take_back_last_message(&config).expect("backtrack"),
+        Some(deepanvil_core::conversation::RestoredPrompt {
+            text: sent.to_owned(),
+            untyped: true,
+        })
+    );
+}
+
+/// Text a person typed or pasted comes back whole, though it holds a blank
+/// line and the start of what an `@` attachment adds, with more after it:
+/// nothing in it was attached.
+#[test]
+fn typed_text_that_looks_like_an_attachment_comes_back_whole() {
+    let typed = "compare these\n\n<file path=\"notes.md\">\npasted by hand\n</file>\n\
+                 and this sentence after it";
+    let mut fixture = Fixture::new();
+    fixture.append_turn("first prompt", "first reply");
+    fixture.append_turn(typed, "second reply");
+    let target = fixture.users()[1].0.clone();
+
+    for (mode, dry_run) in [
+        (RewindMode::Conversation, true),
+        (RewindMode::SummarizeFrom, true),
+        (RewindMode::SummarizeUpTo, true),
+        (RewindMode::Conversation, false),
+    ] {
+        let (mut session, config) = resumed_session(&fixture);
+        let outcome = session
+            .rewind_to_checkpoint(&config, &target, mode, dry_run)
+            .expect("rewind");
+        assert_eq!(
+            outcome.prompt.as_deref(),
+            Some(typed),
+            "{mode:?} dry_run={dry_run}"
+        );
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn(typed, "reply");
+    let (mut session, config) = resumed_session(&fixture);
+    assert_eq!(
+        session
+            .backtrack_last_user(&config)
+            .expect("backtrack")
+            .as_deref(),
+        Some(typed)
+    );
+}
+
+/// Applying `SummarizeFrom` records the summary kind, appends a rewind
+/// record, and both the in-memory conversation and a fresh load agree on the
+/// folded result (first turn + pinned summary).
+#[test]
+fn summarize_from_apply_rewrites_the_conversation_and_records_the_kind() {
+    let (fixture, target) = two_turn_fixture();
+    let (mut session, config) = resumed_session(&fixture);
+    let before_transcript = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::SummarizeFrom, false)
+        .expect("summarize from");
+    let conversation = outcome
+        .report
+        .conversation
+        .as_ref()
+        .expect("conversation report");
+    assert_eq!(conversation.kind, "summarize_from");
+    assert_eq!(conversation.kept_messages, 2, "the first turn stays");
+    assert!(outcome.report.rewind_id.is_some());
+    assert_eq!(outcome.prompt.as_deref(), Some("second prompt"));
+
+    let after_transcript = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+    assert!(after_transcript.len() > before_transcript.len());
+    assert!(after_transcript.contains("\"summarize_from\""));
+
+    // The durable fold: truncate to the first turn, then append the summary.
+    let folded = load_session(&fixture.session_id).expect("folded transcript");
+    assert_eq!(folded.messages.len(), 3);
+    assert!(
+        matches!(
+            folded.messages.last(),
+            Some(Message::System { pinned: true, .. })
+        ),
+        "the folded history ends with the pinned summary"
+    );
+
+    // The running conversation matches: system prompt, first turn, summary.
+    let messages = &session.conversation().messages;
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(
+        messages.first(),
+        Some(Message::System { pinned: false, .. })
+    ));
+    assert!(matches!(
+        messages.last(),
+        Some(Message::System { pinned: true, .. })
+    ));
+    assert!(
+        session.conversation().summary.is_empty(),
+        "summarize folds do not fabricate compaction summary state"
+    );
+}
+
+/// Applying `SummarizeUpTo` keeps the target turn and later messages and
+/// places the pinned summary right after the system prompt.
+#[test]
+fn summarize_up_to_apply_keeps_the_target_turn() {
+    let (fixture, target) = two_turn_fixture();
+    let (mut session, config) = resumed_session(&fixture);
+
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::SummarizeUpTo, false)
+        .expect("summarize up to");
+    let conversation = outcome
+        .report
+        .conversation
+        .as_ref()
+        .expect("conversation report");
+    assert_eq!(conversation.kind, "summarize_up_to");
+    assert_eq!(
+        conversation.kept_messages, 2,
+        "target turn and reply are kept"
+    );
+
+    let folded = load_session(&fixture.session_id).expect("folded transcript");
+    assert_eq!(folded.messages.len(), 3, "summary + target turn and reply");
+    assert!(matches!(
+        &folded.messages[0],
+        Message::System { pinned: true, .. }
+    ));
+    assert!(
+        matches!(&folded.messages[1], Message::User { content, .. } if content == "second prompt")
+    );
+
+    let messages = &session.conversation().messages;
+    assert_eq!(
+        messages.len(),
+        4,
+        "system + summary + target turn and reply"
+    );
+    assert!(matches!(
+        &messages[0],
+        Message::System { pinned: false, .. }
+    ));
+    assert!(matches!(&messages[1], Message::System { pinned: true, .. }));
+    assert!(matches!(&messages[2], Message::User { content, .. } if content == "second prompt"));
+}
+
+/// A summary keeps what the turn under way read from outside the workspace:
+/// the summary may hold it, so a turn DeepAnvil starts next still counts it, as
+/// a reload of a conversation summarized up to that turn does. A cut does
+/// not keep what it cut away.
+#[test]
+fn a_summary_keeps_what_the_turn_read_from_outside() {
+    use deepanvil_core::conversation::RawToolCall;
+    use deepanvil_core::external_content::{ExternalSource, mark};
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    for (mode, kept) in [
+        (RewindMode::SummarizeUpTo, vec![page.clone()]),
+        (RewindMode::SummarizeFrom, vec![page.clone()]),
+        (RewindMode::Conversation, Vec::new()),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "first reply");
+        fixture.writer.enter_turn(TurnId::new());
+        for message in [
+            Message::user("read the page".to_string()),
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".into(),
+                    function_name: "web_fetch".into(),
+                    arguments: "{}".into(),
+                }],
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".into(),
+                content: mark(&page, "Page."),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::Assistant {
+                cut_short: None,
+                content: Some("The page says hello.".into()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ] {
+            fixture.writer.append_message(&message).expect("message");
+        }
+        let target = fixture.users()[1].0.clone();
+        let (mut session, config) = resumed_session(&fixture);
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&page)
+        );
+
+        session
+            .rewind_to_checkpoint(&config, &target, mode, false)
+            .expect("rewind");
+        assert_eq!(session.conversation().external_reads(), kept, "{mode:?}");
+        if mode == RewindMode::SummarizeUpTo {
+            let (reloaded, _) = resumed_session(&fixture);
+            assert_eq!(reloaded.conversation().external_reads(), kept, "a reload");
+        }
+    }
+}
+
+/// A failed summarize writes no record and leaves the running conversation
+/// untouched. Summarizing everything before the first turn has no range.
+#[test]
+fn summarize_apply_failure_leaves_files_and_conversation_untouched() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("first prompt", "first reply");
+    let target = fixture.users()[0].0.clone();
+    let (mut session, config) = resumed_session(&fixture);
+    let before_transcript = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+    let before_messages = session.conversation().messages.len();
+
+    let error = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::SummarizeUpTo, false)
+        .expect_err("there is nothing before the first turn to summarize");
+    assert!(
+        error.to_string().contains("nothing to summarize"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("transcript"),
+        before_transcript,
+        "a failed summarize writes no session.rewind record"
+    );
+    assert_eq!(session.conversation().messages.len(), before_messages);
+}
+
+/// Snapshots beyond the retention window are evicted from the picker through
+/// a durable watermark record.
+#[test]
+fn snapshot_retention_evicts_old_checkpoints_from_the_picker() {
+    let mut fixture = Fixture::new();
+    let total = crate::rewind::MAX_CHECKPOINTS + 1;
+    for index in 0..total {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let users = fixture.users();
+    assert_eq!(users.len(), total);
+    for (index, (message_id, _)) in users.iter().enumerate() {
+        fixture
+            .writer
+            .append_file_snapshot(fixture.snapshot_record(
+                message_id.clone(),
+                index as u32,
+                Vec::new(),
+                None,
+            ))
+            .expect("snapshot record");
+    }
+
+    crate::rewind::enforce_snapshot_retention(&mut fixture.writer, &fixture.session_id)
+        .expect("retention watermark");
+    let retention = read_snapshot_retention(&fixture.transcript)
+        .expect("read retention")
+        .expect("watermark");
+    assert_eq!(retention.evicted_through_ordinal, 0);
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    assert_eq!(views.len(), total);
+    assert!(views[0].snapshot_evicted);
+    assert!(!views[0].files_available);
+    assert!(
+        views[0]
+            .unavailable_reasons
+            .iter()
+            .any(|reason| reason == "snapshot_evicted")
+    );
+    assert!(!views[1].snapshot_evicted);
+    assert!(views[1].files_available);
+
+    // Idempotent: re-running keeps the same watermark.
+    crate::rewind::enforce_snapshot_retention(&mut fixture.writer, &fixture.session_id)
+        .expect("retention watermark");
+    let retention = read_snapshot_retention(&fixture.transcript)
+        .expect("read retention")
+        .expect("watermark");
+    assert_eq!(retention.evicted_through_ordinal, 0);
+}
+
+/// A dry-run file restore carries unified-diff previews for the TUI
+/// confirmation page; applying does not (the plan is already gone).
+#[test]
+fn dry_run_code_restore_includes_file_previews() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("edit the notes", "edited");
+    let target = fixture.users()[0].0.clone();
+    let store = fixture.store();
+    let notes = fixture.write_workspace_file("notes.txt", "before\n");
+    let pre = store.put_pre_image(&notes).expect("pre-image");
+    fixture.write_workspace_file("notes.txt", "after\n");
+    let post = file_sha256(&notes).expect("hash");
+    fixture
+        .writer
+        .append_file_snapshot(fixture.snapshot_record(
+            target.clone(),
+            0,
+            vec![(
+                "notes.txt".to_string(),
+                SnapshotFileEntry {
+                    pre: Some(blob_ref(&pre)),
+                    post_sha256: post,
+                },
+            )],
+            None,
+        ))
+        .expect("snapshot record");
+
+    let (mut session, config) = resumed_session(&fixture);
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Code, true)
+        .expect("dry run");
+    assert_eq!(outcome.report.files.changed, 1);
+    let preview = outcome
+        .report
+        .previews
+        .first()
+        .expect("the plan has a preview");
+    assert_eq!(preview.path, "notes.txt");
+    assert!(!preview.binary);
+    assert!(!preview.truncated);
+    assert!(
+        preview.diff.contains("--- a/notes.txt") && preview.diff.contains("+++ b/notes.txt"),
+        "the preview shows the restore direction: {}",
+        preview.diff
+    );
+    assert!(preview.diff.contains("-after") && preview.diff.contains("+before"));
+}
+
+/// An unfinished restore journal disables file restores, surfaces the
+/// operation id in the picker, and refuses an apply until it is resolved.
+#[test]
+fn pending_journal_blocks_file_restores_and_is_surfaced() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("fix the build", "fixed");
+    let target = fixture.users()[0].0.clone();
+    fixture
+        .writer
+        .append_file_snapshot(fixture.snapshot_record(target.clone(), 0, Vec::new(), None))
+        .expect("snapshot record");
+    let journal_dir = fixture.store_dir().join("journals");
+    std::fs::create_dir_all(&journal_dir).expect("journal directory");
+    std::fs::write(
+        journal_dir.join("rw_pending.jsonl"),
+        "{\"kind\":\"intent\"}\n",
+    )
+    .expect("journal file");
+
+    let (mut session, config) = resumed_session(&fixture);
+    let views = session.rewind_checkpoints().expect("checkpoints");
+    assert!(!views.is_empty());
+    assert!(views.iter().all(|view| {
+        !view.files_available
+            && view
+                .unavailable_reasons
+                .iter()
+                .any(|reason| reason.contains("pending_rewind_recovery: rw_pending"))
+    }));
+
+    let error = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Code, false)
+        .expect_err("a pending journal refuses a file restore");
+    assert!(
+        error.to_string().contains("rw_pending"),
+        "unexpected error: {error}"
+    );
+
+    // A dry run still reports the plan together with the pending warning.
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Code, true)
+        .expect("dry run");
+    assert!(
+        outcome
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == "pending_journal")
+    );
+}
+
+/// Starts a pinned-prompt capture for a workspace spelled as `cwd`, exactly
+/// as a turn does with its configured working directory, writes `file.txt`
+/// through `write_file`, and returns the finished record.
+fn capture_with_cwd(fixture: &mut Fixture, cwd: &Path) -> Option<FileSnapshotRecord> {
+    fixture.writer.enter_turn(TurnId::new());
+    fixture
+        .writer
+        .append_message(&Message::pinned_user("update the file".to_string()))
+        .expect("pinned user message");
+    let mut config = deepanvil_core::config::RunConfig::default();
+    config.cwd = Some(cwd.to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Record;
+    let mut conversation = Conversation::new();
+    conversation.add_system("system".to_string());
+    conversation.add_user_pinned("update the file".to_string());
+    let turn = crate::rewind::begin_turn(
+        &config,
+        cwd,
+        "turn-spelled",
+        &conversation,
+        Some(&mut fixture.writer),
+    )
+    .expect("a recorded session opens a checkpoint");
+
+    fixture.write_workspace_file("file.txt", "original\n");
+    turn.capture_pre_image(cwd, &write_request("file.txt"));
+    fixture.write_workspace_file("file.txt", "changed\n");
+    turn.finish_record().expect("snapshot")
+}
+
+/// `deepanvil exec --cwd` keeps the directory as given, and that need not be the
+/// canonical path the capture's root is stored as (#163). On Unix the test
+/// reaches the workspace through a symlink, as macOS reaches `/tmp` and
+/// `/var/folders`; on Windows a plain path is not the verbatim `\\?\` form
+/// `canonicalize` returns.
+#[test]
+fn turn_capture_accepts_the_workspace_as_configured() {
+    let mut fixture = Fixture::new();
+    #[cfg(unix)]
+    let links = tempfile::tempdir().expect("a directory for the link");
+    #[cfg(unix)]
+    let configured = {
+        let linked = links.path().join("workspace");
+        std::os::unix::fs::symlink(fixture.cwd(), &linked).expect("a symlink to the workspace");
+        linked
+    };
+    #[cfg(not(unix))]
+    let configured = fixture.cwd().to_path_buf();
+
+    let record = capture_with_cwd(&mut fixture, &configured)
+        .expect("a write inside the workspace is captured whatever the cwd's spelling");
+
+    assert!(record.files["file.txt"].pre.is_some(), "{record:?}");
+    assert!(
+        !record
+            .limitations
+            .iter()
+            .any(|limitation| limitation == "outside_root"),
+        "{:?}",
+        record.limitations
+    );
+}
+
+#[cfg(unix)]
+fn deletion_of(path: &Path) -> crate::irreversible_command::Deletion {
+    crate::irreversible_command::Deletion {
+        command: format!("rm -rf {}", path.display()),
+        written: format!("rm -rf {}", path.display()),
+        target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // A virtualenv under another name: its python is a link.
+    std::fs::create_dir_all(root.join("env/bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/python3", root.join("env/bin/python")).unwrap();
+    std::fs::write(root.join("env/pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::write(root.join("main.py"), "print()").unwrap();
+    std::os::unix::fs::symlink("main.py", root.join("current")).unwrap();
+    // Folders a build or a tool makes again.
+    for folder in [
+        ".venv/bin",
+        "src/__pycache__",
+        "web/.next",
+        ".cache",
+        ".gradle",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("x"), "x").unwrap();
+    }
+    // A folder with a standard CACHEDIR.TAG is copied like any other:
+    // writing one file must not let a folder go without a copy.
+    std::fs::create_dir_all(root.join("tagged/sub")).unwrap();
+    std::fs::write(
+        root.join("tagged/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# made by a tool\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("tagged/sub/blob"), "b").unwrap();
+    // `dist` may hold files nothing makes again.
+    std::fs::create_dir_all(root.join("dist")).unwrap();
+    std::fs::write(root.join("dist/app.js"), "js").unwrap();
+    let deletions = [
+        deletion_of(&root.join("env")),
+        deletion_of(&root.join("current")),
+        deletion_of(&root.join(".venv")),
+        deletion_of(&root.join("src")),
+        deletion_of(&root.join("web")),
+        deletion_of(&root.join(".cache")),
+        deletion_of(&root.join(".gradle")),
+        deletion_of(&root.join("tagged")),
+        deletion_of(&root.join("dist")),
+    ];
+    let (copy, refused) = crate::rewind::plan_deletion_copy(&root, &deletions);
+    assert_eq!(refused, None);
+    assert_eq!(
+        copy.relative_paths(),
+        [
+            "dist/app.js",
+            "env/pyvenv.cfg",
+            "tagged/CACHEDIR.TAG",
+            "tagged/sub/blob"
+        ]
+    );
+    // A socket cannot be copied.
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+    let deletions = [deletion_of(&root.join("sock"))];
+    assert_eq!(
+        crate::rewind::plan_deletion_copy(&root, &deletions)
+            .1
+            .map(|(deletion, why)| (deletion.command.clone(), why)),
+        Some((
+            format!("rm -rf {}", root.join("sock").display()),
+            "a special file".to_string()
+        ))
+    );
+}
+
+/// The text of each user and assistant message of `conversation`.
+fn conversation_texts(conversation: &Conversation) -> Vec<String> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(format!("user: {content}")),
+            Message::Assistant { content, .. } => Some(format!(
+                "assistant: {}",
+                content.as_deref().unwrap_or_default()
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The prompts `/rewind` lists for the conversation `fixture` saved.
+fn rewind_list(fixture: &Fixture) -> Vec<String> {
+    crate::rewind::checkpoint_views(&fixture.transcript)
+        .expect("checkpoints")
+        .into_iter()
+        .map(|view| view.prompt_preview)
+        .collect()
+}
+
+/// Esc takes back the last message a person sent, with everything after
+/// it, and saves that as a rewind of the conversation: a resumed
+/// conversation, `/rewind`'s list and the saved file all agree it is gone.
+/// Taken back twice, it takes back the message before. A prompt DeepAnvil
+/// wrote, such as the one an alarm's turn starts with, is not taken back
+/// in place of the person's, whether it was saved with who gave it or,
+/// before DeepAnvil recorded that, is told by its text.
+#[test]
+fn esc_takes_back_the_persons_last_message_for_good() {
+    use crate::runtime_host::ALARM_WAKE_PROMPT;
+    use deepanvil_core::conversation::UserOrigin;
+
+    for (prompt_origin, alarm_origin) in [
+        (UserOrigin::Prompt, UserOrigin::DeepAnvil),
+        (UserOrigin::Unrecorded, UserOrigin::Unrecorded),
+    ] {
+        let case = format!("{prompt_origin:?}");
+        let mut fixture = Fixture::new();
+        fixture.append_turn_from(prompt_origin, "first prompt", "first reply");
+        fixture.append_turn_from(prompt_origin, "second prompt", "second reply");
+        fixture.append_turn_from(alarm_origin, ALARM_WAKE_PROMPT, "the alarm fired");
+        let (mut session, config) = resumed_session(&fixture);
+
+        assert_eq!(
+            session.backtrack_last_user(&config).expect("taken back"),
+            Some("second prompt".to_string()),
+            "{case}"
+        );
+        let kept = vec!["user: first prompt", "assistant: first reply"];
+        assert_eq!(conversation_texts(session.conversation()), kept, "{case}");
+        let (resumed, _) = resumed_session(&fixture);
+        assert_eq!(conversation_texts(resumed.conversation()), kept, "{case}");
+        assert_eq!(rewind_list(&fixture), vec!["first prompt"], "{case}");
+        let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+        let rewinds = saved
+            .lines()
+            .filter(|line| line.contains(r#""type":"session.rewind""#))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record"))
+            .collect::<Vec<_>>();
+        assert_eq!(rewinds.len(), 1, "{case}");
+        assert_eq!(rewinds[0]["conversation"]["kind"], "truncate", "{case}");
+        assert!(rewinds[0]["files"].is_null(), "{case}");
+
+        assert_eq!(
+            session.backtrack_last_user(&config).expect("taken back"),
+            Some("first prompt".to_string()),
+            "{case}"
+        );
+        assert!(
+            conversation_texts(session.conversation()).is_empty(),
+            "{case}"
+        );
+        let (resumed, _) = resumed_session(&fixture);
+        assert!(
+            conversation_texts(resumed.conversation()).is_empty(),
+            "{case}"
+        );
+        assert!(rewind_list(&fixture).is_empty(), "{case}");
+        assert_eq!(session.backtrack_last_user(&config).expect("nothing"), None);
+    }
+}
+
+/// With history off, Esc takes back the person's last message in memory,
+/// as before, and not the prompt of an alarm's turn after it.
+#[test]
+fn esc_with_history_off_takes_back_the_persons_last_message() {
+    use crate::runtime_host::ALARM_WAKE_PROMPT;
+    use deepanvil_core::conversation::UserOrigin;
+
+    let home = tempfile::tempdir().expect("home");
+    let _home_guard = redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("workspace");
+    let mut config = deepanvil_core::config::RunConfig::default();
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Disabled;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "history off", None).expect("session");
+    assert!(session.writer_path().is_none());
+    let reply = |text: &str| Message::Assistant {
+        cut_short: None,
+        content: Some(text.to_string()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        pinned: false,
+    };
+    session.conversation_mut().messages.extend([
+        Message::user("check the logs".to_string()).with_user_origin(UserOrigin::Prompt),
+        reply("done"),
+        Message::user(ALARM_WAKE_PROMPT.to_string()).with_user_origin(UserOrigin::DeepAnvil),
+        reply("the alarm fired"),
+    ]);
+
+    assert_eq!(
+        session.backtrack_last_user(&config).expect("taken back"),
+        Some("check the logs".to_string())
+    );
+    assert!(conversation_texts(session.conversation()).is_empty());
+}
+
+/// When the rewind cannot be saved, Esc says so and takes nothing back:
+/// the conversation and the saved file stay the same.
+#[cfg(unix)]
+#[test]
+fn esc_takes_nothing_back_when_it_cannot_be_saved() {
+    let (fixture, _) = two_turn_fixture();
+    let (mut session, config) = resumed_session(&fixture);
+    let before = conversation_texts(session.conversation());
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+    let writable = std::fs::metadata(&fixture.transcript)
+        .expect("transcript")
+        .permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&fixture.transcript, read_only).expect("read-only transcript");
+
+    let error = session
+        .backtrack_last_user(&config)
+        .expect_err("the rewind cannot be saved");
+
+    std::fs::set_permissions(&fixture.transcript, writable).expect("writable transcript");
+    assert_eq!(
+        error.to_string(),
+        "the rewind could not be saved, so the conversation was not changed: Permission denied (os error 13)"
+    );
+    assert_eq!(conversation_texts(session.conversation()), before);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("transcript"),
+        saved
+    );
+}
+
+/// When the rewind cannot be saved, a summary changes nothing either: the
+/// conversation and the saved file stay the same, and the error says so.
+#[cfg(unix)]
+#[test]
+fn a_summary_that_cannot_be_saved_changes_nothing() {
+    for mode in [RewindMode::SummarizeFrom, RewindMode::SummarizeUpTo] {
+        let (fixture, target) = two_turn_fixture();
+        let (mut session, config) = resumed_session(&fixture);
+        let before = format!("{:?}", session.conversation().messages);
+        let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+        let writable = std::fs::metadata(&fixture.transcript)
+            .expect("transcript")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&fixture.transcript, read_only).expect("read-only transcript");
+
+        let error = session
+            .rewind_to_checkpoint(&config, &target, mode, false)
+            .expect_err("the rewind cannot be saved");
+
+        std::fs::set_permissions(&fixture.transcript, writable).expect("writable transcript");
+        assert_eq!(
+            error.to_string(),
+            "the rewind could not be saved, so the conversation was not changed: Permission denied (os error 13)",
+            "{mode:?}"
+        );
+        assert_eq!(
+            format!("{:?}", session.conversation().messages),
+            before,
+            "{mode:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.transcript).expect("transcript"),
+            saved,
+            "{mode:?}"
+        );
+    }
+}
+
+/// Compacts `session` as `/compact` does.
+fn compact(session: &mut InteractiveSession, config: &deepanvil_core::config::RunConfig) {
+    let id = session.session_id().expect("a saved session").to_string();
+    let identity = crate::session::ManualCompactionPersistenceIdentity {
+        operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .expect("a v7 id"),
+        snapshot_id: uuid::Uuid::now_v7().to_string(),
+    };
+    session
+        .compact(
+            config,
+            config.cwd.as_deref().expect("a cwd"),
+            &crate::extension::ExtensionData::new(&id),
+            &deepanvil_core::cancel::CancelToken::new(),
+            |_| Ok(identity),
+        )
+        .expect("compacted");
+}
+
+/// Eight long turns, resumed with limits under which `/compact` keeps only
+/// the last turn.
+fn compactable_session() -> (Fixture, InteractiveSession, deepanvil_core::config::RunConfig) {
+    let mut fixture = Fixture::new();
+    let long = "long words ".repeat(2000);
+    for turn in 1..=8 {
+        fixture.append_turn(
+            &format!("prompt {turn} {long}"),
+            &format!("reply {turn} {long}"),
+        );
+    }
+    let (session, mut config) = resumed_session(&fixture);
+    config.model_runtime.auto_compact_token_limit = Some(20_000);
+    config.model_runtime.soft_compact_token_limit = Some(10_000);
+    (fixture, session, config)
+}
+
+/// [`conversation_texts`], each cut to its first three words.
+fn short_texts(conversation: &Conversation) -> Vec<String> {
+    conversation_texts(conversation)
+        .into_iter()
+        .map(|text| text.split(' ').take(3).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The [`short_texts`] of a resume of the conversation `fixture` saved.
+fn loaded_texts(fixture: &Fixture) -> Vec<String> {
+    let (session, _) = resumed_session(fixture);
+    short_texts(session.conversation())
+}
+
+/// After `/compact`, Esc takes back the person's last message from the
+/// compacted conversation, the one the model reads, and a load gives the
+/// same. With no message of theirs left in it, Esc takes nothing back: it
+/// never brings back what `/compact` removed.
+#[test]
+fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    assert_eq!(
+        short_texts(session.conversation()),
+        ["user: prompt 8", "assistant: reply 8"]
+    );
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert!(
+        prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.starts_with("prompt 8 ")),
+        "{prompt:?}"
+    );
+    assert_eq!(short_texts(session.conversation()), Vec::<String>::new());
+    assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
+
+    assert_eq!(session.backtrack_last_user(&config).expect("Esc"), None);
+    assert_eq!(short_texts(session.conversation()), Vec::<String>::new());
+    assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
+}
+
+/// After `/compact`, the person's last message is a copy the compaction
