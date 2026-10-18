@@ -23502,3 +23502,813 @@ fn acp_prompt_binding_cancel_does_not_cancel_newer_foreground_operation() {
             .admit_reserved(
                 surface_request_id(),
                 second.operation_id.clone(),
+                second.lease.lease_id,
+            )
+            .expect("admit second ACP prompt"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("second ACP prompt did not enter executor");
+
+    let cancelled = attachment
+        .client
+        .cancel_acp_prompt_binding(
+            surface_request_id(),
+            surface::NonEmptyText::try_new(session_id).unwrap(),
+            surface::SequenceNumber::new(1),
+        )
+        .expect("resolve exact first ACP prompt binding");
+    assert!(matches!(
+        cancelled,
+        surface::CancelSessionCurrentResult::Resolved {
+            mutation: surface::MutationReply::Committed {
+                value: surface::CancelOperationOutput::AlreadyTerminal { terminal },
+                ..
+            }
+        } if terminal.operation_id == first.operation_id
+    ));
+    assert!(
+        thread
+            .surface_actor_probe_for_test(second.operation_id.clone())
+            .expect("probe newer ACP prompt")
+            .legacy_completion
+            .expect("newer ACP prompt retains completion")
+            .try_terminal()
+            .is_none(),
+        "cancelling the old ACP binding cancelled the newer foreground operation"
+    );
+
+    release_tx.send(()).expect("release second ACP prompt");
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), second.operation_id)
+            .expect("wait second ACP prompt terminal"),
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    host.shutdown().expect("shutdown ACP prompt binding host");
+}
+
+#[test]
+fn read_capability_rail_rejects_wrong_kind_without_consuming_call() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(WrongKindCapabilityExecutor {
+        result: result_tx,
+    }))
+    .expect("start wrong-kind capability host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reject wrong-kind read capability settlement",
+        )
+        .expect("start recorded runtime thread");
+    let connection_id =
+        surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let surface = thread
+        .acp_surface_for_connection(connection_id)
+        .expect("bind ACP connection surface");
+    let attachment = match surface.attach_acp_fresh(
+        surface::FreshAttachRequest {
+            request_id: surface_request_id(),
+            role: surface::SurfaceAttachmentRole::Acp,
+            requested_capabilities: BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        },
+        surface::AcpAttachmentCapabilityProfile {
+            revision: surface::CapabilityRevision::try_new(1).unwrap(),
+            standard: surface::AcpStandardCapabilitySet {
+                file_read: true,
+                terminal: true,
+                ..surface::AcpStandardCapabilitySet::default()
+            },
+        },
+    ) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("attach wrong-kind capability client"),
+    };
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim wrong-kind capability subscription");
+    let terminal_dispatches = surface
+        .claim_acp_terminal_create_dispatch(&attachment.client)
+        .expect("claim terminal create dispatch lane");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_acp_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "wrong-kind-capability-session",
+                    "create a terminal",
+                ),
+            )
+            .expect("reserve wrong-kind capability operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit wrong-kind capability operation"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let dispatch = loop {
+        match terminal_dispatches.try_recv() {
+            Ok(dispatch) => break dispatch,
+            Err(surface::AcpCapabilityDispatchError::Empty) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            result => panic!("terminal create dispatch failed: {result:?}"),
+        }
+    };
+
+    assert!(matches!(
+        attachment.client.claim_acp_read_text_file_write(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+    assert!(matches!(
+        attachment.client.settle_acp_read_text_file(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+            surface::AcpReadTextFileSettlement::Completed {
+                content: "wrong rail".to_string(),
+            },
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+    attachment
+        .client
+        .settle_acp_terminal_create(
+            dispatch.call_id,
+            dispatch.capability_revision,
+            surface::AcpTerminalCreateSettlement::FailedBeforeWrite {
+                message: "test terminal create failed before write".to_string(),
+            },
+        )
+        .expect("proper terminal create rail remains usable");
+    assert_eq!(
+        result_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        io::ErrorKind::NotConnected
+    );
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait wrong-kind capability operation terminal");
+    host.shutdown()
+        .expect("shutdown wrong-kind capability host");
+}
+
+#[test]
+fn capability_mark_rails_reject_wrong_kind_before_retrying_pending_transition() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (result_tx, _result_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(RetainedCapabilityShutdownExecutor {
+        result: result_tx,
+    }))
+    .expect("start pending wrong-rail capability host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reject wrong mark rails before pending retry",
+        )
+        .expect("start pending wrong-rail runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load pending wrong-rail transcript")
+        .path;
+    let backup_path = transcript_path.with_extension("wrong-rail-backup");
+    let connection_id =
+        surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let surface = thread
+        .acp_surface_for_connection(connection_id)
+        .expect("bind pending wrong-rail ACP surface");
+    let attachment = match surface.attach_acp_fresh(
+        surface::FreshAttachRequest {
+            request_id: surface_request_id(),
+            role: surface::SurfaceAttachmentRole::Acp,
+            requested_capabilities: BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        },
+        surface::AcpAttachmentCapabilityProfile {
+            revision: surface::CapabilityRevision::try_new(1).unwrap(),
+            standard: surface::AcpStandardCapabilitySet {
+                file_read: true,
+                file_write: true,
+                terminal: true,
+                ..surface::AcpStandardCapabilitySet::default()
+            },
+        },
+    ) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("attach pending wrong-rail capability client"),
+    };
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim pending wrong-rail subscription");
+    let dispatches = surface
+        .claim_acp_read_text_file_dispatch(&attachment.client)
+        .expect("claim pending wrong-rail read lane");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_acp_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "pending-wrong-rail-session",
+                    "read before wrong rail retry",
+                ),
+            )
+            .expect("reserve pending wrong-rail operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit pending wrong-rail operation"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let dispatch = loop {
+        match dispatches.try_recv() {
+            Ok(dispatch) => break dispatch,
+            Err(surface::AcpCapabilityDispatchError::Empty) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            result => panic!("pending wrong-rail read dispatch failed: {result:?}"),
+        }
+    };
+
+    fs::rename(&transcript_path, &backup_path).unwrap();
+    fs::create_dir(&transcript_path).unwrap();
+    assert!(matches!(
+        attachment.client.claim_acp_read_text_file_write(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    for wrong_mark in [
+        attachment.client.mark_acp_write_text_file_written(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        attachment.client.mark_acp_terminal_create_written(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        attachment.client.mark_acp_terminal_observation_written(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        attachment.client.mark_acp_terminal_cleanup_written(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+    ] {
+        assert!(matches!(
+            wrong_mark,
+            Err(surface::SurfaceClientCommandError::Unauthorized)
+        ));
+    }
+    fs::remove_dir(&transcript_path).unwrap();
+    fs::rename(&backup_path, &transcript_path).unwrap();
+
+    attachment
+        .client
+        .mark_acp_read_text_file_written(dispatch.call_id.clone(), dispatch.capability_revision)
+        .expect("proper read rail retries retained transition");
+    attachment
+        .client
+        .settle_acp_read_text_file(
+            dispatch.call_id,
+            dispatch.capability_revision,
+            surface::AcpReadTextFileSettlement::Completed {
+                content: "owned by read rail".to_string(),
+            },
+        )
+        .expect("proper read rail settles retained call");
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait pending wrong-rail operation terminal"),
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown()
+        .expect("shutdown pending wrong-rail capability host");
+}
+
+#[test]
+fn host_shutdown_bounds_retained_capability_transition_without_resolving_waiter() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(RetainedCapabilityShutdownExecutor {
+        result: result_tx,
+    }))
+    .expect("start retained capability host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retain capability transition across host shutdown",
+        )
+        .expect("start retained capability thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load retained capability transcript")
+        .path;
+    let backup_path = transcript_path.with_extension("shutdown-backup");
+    let connection_id =
+        surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let surface = thread
+        .acp_surface_for_connection(connection_id)
+        .expect("bind ACP connection surface");
+    let attachment = match surface.attach_acp_fresh(
+        surface::FreshAttachRequest {
+            request_id: surface_request_id(),
+            role: surface::SurfaceAttachmentRole::Acp,
+            requested_capabilities: BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        },
+        surface::AcpAttachmentCapabilityProfile {
+            revision: surface::CapabilityRevision::try_new(1).unwrap(),
+            standard: surface::AcpStandardCapabilitySet {
+                file_read: true,
+                ..surface::AcpStandardCapabilitySet::default()
+            },
+        },
+    ) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("attach retained capability client"),
+    };
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim retained capability subscription");
+    let dispatches = surface
+        .claim_acp_read_text_file_dispatch(&attachment.client)
+        .expect("claim retained capability lane");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_acp_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "retained-capability-session",
+                    "read before shutdown",
+                ),
+            )
+            .expect("reserve retained capability operation"),
+    );
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit retained capability operation"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let dispatch = loop {
+        match dispatches.try_recv() {
+            Ok(dispatch) => break dispatch,
+            Err(surface::AcpCapabilityDispatchError::Empty) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            result => panic!("retained capability dispatch failed: {result:?}"),
+        }
+    };
+    std::fs::rename(&transcript_path, &backup_path).expect("hide capability ledger");
+    std::fs::create_dir(&transcript_path).expect("block capability ledger writes");
+    assert!(matches!(
+        attachment.client.claim_acp_read_text_file_write(
+            dispatch.call_id.clone(),
+            dispatch.capability_revision,
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(
+        result_rx.try_recv().is_err(),
+        "retained transition resolved the provider waiter before shutdown"
+    );
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let shutdown = shutdown_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("host shutdown retried a retained capability transition forever");
+    assert!(shutdown.is_err());
+    assert_eq!(
+        result_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        (true, io::ErrorKind::BrokenPipe),
+        "cold handoff may drop the live waiter only after generation cancellation"
+    );
+
+    std::fs::remove_dir(&transcript_path).expect("remove blocked capability ledger");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore capability ledger");
+}
+
+#[test]
+fn host_shutdown_retries_prepared_actor_without_blocking_later_actor_cleanup() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(2);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(2);
+    let host = RuntimeHost::start_with_executor(Arc::new(RoundRobinShutdownExecutor {
+        entered: entered_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let mut threads = vec![
+        host.start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "first shutdown actor",
+        )
+        .expect("start first runtime thread"),
+        host.start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "second shutdown actor",
+        )
+        .expect("start second runtime thread"),
+    ];
+    threads.sort_by_key(|thread| thread.thread_id().to_string());
+    let retrying = threads.remove(0);
+    let later = threads.remove(0);
+
+    for (thread, prompt) in [(&retrying, "retrying-actor"), (&later, "later-actor")] {
+        let attachment = fresh_surface_attachment(&thread.surface());
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+                )
+                .expect("reserve typed operation"),
+        );
+        let _ = committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    reserved.operation_id,
+                    reserved.lease.lease_id,
+                )
+                .expect("admit typed operation"),
+        );
+    }
+    let entered = [
+        entered_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("first executor did not start"),
+        entered_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("second executor did not start"),
+    ];
+    assert!(entered.contains(&"retrying-actor".to_string()));
+    assert!(entered.contains(&"later-actor".to_string()));
+
+    let transcript_path = SessionStore::new()
+        .load_session(retrying.thread_id())
+        .expect("load retrying runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.shutdown-fairness-backup");
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failure_once(
+        transcript_path.clone(),
+    );
+    let (initial_shutdown_tx, initial_shutdown_rx) = mpsc::sync_channel(1);
+    send_thread_shutdown(
+        &retrying.command_tx,
+        ThreadCommand::ShutdownThread {
+            reply: Some(initial_shutdown_tx),
+            reason: surface::SurfaceShutdownReason::HostShutdown,
+        },
+    )
+    .expect("request initial retrying shutdown");
+    assert!(matches!(
+        initial_shutdown_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("retrying actor did not acknowledge prepared failure"),
+        ThreadShutdownAck::Retry
+    ));
+    std::fs::rename(&transcript_path, &backup_path).expect("hide retrying ledger");
+    std::fs::create_dir(&transcript_path).expect("replace retrying ledger with directory");
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let later_completed_before_recovery = completed_rx.recv_timeout(Duration::from_millis(500));
+    let later_closed_deadline = Instant::now() + Duration::from_millis(500);
+    while later_completed_before_recovery.is_ok()
+        && !later.command_tx.is_closed()
+        && Instant::now() < later_closed_deadline
+    {
+        std::thread::yield_now();
+    }
+    let later_closed_before_recovery = later.command_tx.is_closed();
+
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore retrying ledger");
+    let shutdown = shutdown_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("host shutdown did not finish after retry recovery");
+    assert!(shutdown.is_ok(), "host shutdown returned {shutdown:?}");
+    assert_eq!(
+        later_completed_before_recovery.expect("later actor was starved by retrying actor"),
+        "later-actor"
+    );
+    assert!(
+        later_closed_before_recovery,
+        "later actor was not joined before retrying actor recovered"
+    );
+}
+
+#[test]
+fn background_shutdown_retries_duplicate_close_until_worker_cleanup_finishes() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    let host = RuntimeHost::start().expect("start fixture host");
+    let handle = host.start_thread(config.clone(), "fixture handle").unwrap();
+    let thread = RuntimeThread::start(&config, "background shutdown fixture").unwrap();
+    let mut actor = ThreadActor::new(
+        thread,
+        config,
+        handle.clone(),
+        Arc::new(LegacyThreadOperationExecutor),
+        1,
+        None,
+        Duration::from_secs(30),
+        0,
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cancel_observed_tx, cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(2);
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
+    let worker = runtime.spawn(async move {
+        while !worker_cancel.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cancel_observed_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        completed_tx.send(()).unwrap();
+    });
+    actor
+        .background_controller
+        .admit_task(
+            "closing-worker".to_string(),
+            HostBackgroundTask {
+                cancel,
+                join: worker,
+                typed_workflow: None,
+                typed_provider: None,
+            },
+        )
+        .expect("admit fixture background task");
+    let shutdown = runtime.spawn(async move {
+        actor
+            .shutdown_background_tasks(
+                surface::SurfaceShutdownReason::ThreadClose,
+                &mut command_rx,
+            )
+            .await
+    });
+    cancel_observed_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .unwrap();
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    command_tx
+        .blocking_send(ThreadCommand::ShutdownThread {
+            reply: Some(reply_tx),
+            reason: surface::SurfaceShutdownReason::HostShutdown,
+        })
+        .unwrap();
+    let ack = reply_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let mailbox_was_open = !command_tx.is_closed();
+    let waited_for_worker = completed_rx.try_recv().is_err();
+    release_tx.send(()).unwrap();
+    runtime.block_on(shutdown).unwrap().unwrap();
+    completed_rx.try_recv().unwrap();
+    handle.shutdown().unwrap();
+    host.shutdown().unwrap();
+    assert!(
+        mailbox_was_open,
+        "workflow progress ingress must remain open during cleanup"
+    );
+    assert!(waited_for_worker, "shutdown must wait for worker cleanup");
+    assert!(command_tx.is_closed());
+    assert!(
+        matches!(ack, ThreadShutdownAck::Retry),
+        "duplicate close must retry while cleanup is in progress"
+    );
+}
+
+#[test]
+fn host_shutdown_joins_actor_when_thread_close_drains_its_duplicate_request() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_observed_tx, cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareShutdownExecutor {
+        entered: entered_tx,
+        cancel_observed: cancel_observed_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "close thread concurrently with its host",
+        )
+        .expect("start recorded runtime thread");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "wait for shutdown"),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+
+    let (barrier_tx, barrier_rx) = mpsc::sync_channel(0);
+    thread
+        .command_tx
+        .try_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id,
+            reply: barrier_tx,
+        })
+        .expect("enqueue actor barrier");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.command_tx.capacity() != THREAD_COMMAND_CAPACITY {
+        assert!(Instant::now() < deadline, "actor did not enter barrier");
+        std::thread::yield_now();
+    }
+    let (thread_shutdown_tx, thread_shutdown_rx) = mpsc::sync_channel(1);
+    thread
+        .command_tx
+        .try_send(ThreadCommand::ShutdownThread {
+            reply: Some(thread_shutdown_tx),
+            reason: surface::SurfaceShutdownReason::ThreadClose,
+        })
+        .expect("queue thread close before host shutdown");
+    let (host_shutdown_tx, host_shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = host_shutdown_tx.send(host.shutdown());
+    });
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.command_tx.capacity() != THREAD_COMMAND_CAPACITY - 2 {
+        assert!(
+            Instant::now() < deadline,
+            "host shutdown was not queued after thread close"
+        );
+        std::thread::yield_now();
+    }
+    barrier_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("release actor barrier");
+    assert!(matches!(
+        thread_shutdown_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("thread close did not acknowledge shutdown"),
+        ThreadShutdownAck::Complete
+    ));
+    let shutdown = host_shutdown_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("host shutdown did not join the closing actor");
+    cancel_observed_rx
+        .try_recv()
+        .expect("shutdown returned before the generation observed cancellation");
+    completed_rx
+        .try_recv()
+        .expect("shutdown returned before the generation completed");
+    assert!(thread.command_tx.is_closed());
+    assert!(shutdown.is_ok(), "host shutdown returned {shutdown:?}");
+}
+
+/// A shutdown that closes the mailbox under a running generation excuses
+/// only the generation's own error, which the closed mailbox can cause.
+/// A failure the actor meets after the generation has returned, here the
+/// writer's finish of a turn that returned cancelled, is not the
+/// shutdown's doing: the turn ends failed, with that error.
+#[test]
+fn host_shutdown_keeps_a_failure_met_after_the_generation_returned() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_observed_tx, _cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, _completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareShutdownExecutor {
+        entered: entered_tx,
+        cancel_observed: cancel_observed_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "fail the writer's finish during a host shutdown",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "wait for shutdown"),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+    inject_passthrough_finish_failure_once(thread.thread_id());
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let _shutdown = shutdown_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("host shutdown hung");
+
+    let mut terminals = Vec::new();
+    while let Some(item) = subscription.try_recv() {
+        let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+            continue;
+        };
+        for envelope in batch.events.as_slice() {
+            if let surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                record,
+            }) = &envelope.event
+                && record.operation_id == operation_id
+            {
