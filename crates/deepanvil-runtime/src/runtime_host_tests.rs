@@ -10541,3 +10541,814 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                                 .any(|turn| turn.turn_id == tool.request.turn_id)
                     }),
                     "the recovered reply keeps its second call"
+                );
+            }
+            let interaction = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| {
+                    interaction.fence.operation_id == operation_id
+                        && interaction.kind
+                            == surface::SurfaceInteractionKind::BackgroundApproval
+                })
+                .expect("approval recovery keeps its typed background interaction");
+            assert!(matches!(
+                interaction.lifecycle,
+                surface::SurfaceInteractionLifecycle::Requested
+            ));
+            assert!(matches!(
+                interaction.route,
+                surface::SurfaceInteractionRoute::Unassigned { .. }
+            ));
+        }
+        "approval-refused" | "approval-invalid" => {
+            // A saved reply whose call the runtime refuses to park, as a
+            // rule that never changes its mind would, or takes for an
+            // invalid one: the turn ends as failed and says why, without
+            // the reply, which could not be recorded either, and the
+            // conversation opens.
+            assert!(snapshot.background_operations.is_empty());
+            assert!(
+                snapshot.tools.iter().all(|tool| operation
+                    .agent_loop_turns
+                    .iter()
+                    .all(|turn| turn.turn_id != tool.request.turn_id)),
+                "the reply is left out"
+            );
+            assert!(matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(surface::OperationTerminal::Failed { message, .. })
+                    if message.as_str() == TURN_THAT_CANNOT_PARK
+            ));
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+            assert!(snapshot.interactions.iter().all(|interaction| {
+                interaction.fence.operation_id != operation_id
+                    || !matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+            }));
+        }
+        "approval-resolved" => {
+            let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+            let snapshot = loop {
+                let snapshot = fresh_surface_attachment_with_capabilities(
+                    &thread.surface(),
+                    BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+                )
+                .baseline
+                .snapshot;
+                if snapshot.operation_history.iter().any(|operation| {
+                    operation.operation_id == operation_id
+                        && matches!(
+                            operation.terminal.as_ref().map(|record| &record.terminal),
+                            Some(surface::OperationTerminal::Succeeded { .. })
+                        )
+                }) {
+                    break snapshot;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "resolved approval did not resume after restart: foreground={:?} background={:?} history={:?} interactions={:?}",
+                    snapshot.foreground_operation.as_ref().map(|operation| {
+                        (
+                            &operation.phase,
+                            operation
+                                .generations
+                                .iter()
+                                .map(|generation| {
+                                    (
+                                        generation.fence.generation_id,
+                                        &generation.phase,
+                                        generation
+                                            .predecessor
+                                            .as_ref()
+                                            .map(|fence| fence.generation_id),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    }),
+                    snapshot
+                        .background_operations
+                        .iter()
+                        .map(|background| &background.operation_id)
+                        .collect::<Vec<_>>(),
+                    snapshot
+                        .operation_history
+                        .iter()
+                        .map(|operation| (&operation.operation_id, &operation.phase))
+                        .collect::<Vec<_>>(),
+                    snapshot
+                        .interactions
+                        .iter()
+                        .map(|interaction| {
+                            (
+                                &interaction.interaction_id,
+                                match interaction.lifecycle {
+                                    surface::SurfaceInteractionLifecycle::Requested => {
+                                        "requested"
+                                    }
+                                    surface::SurfaceInteractionLifecycle::Resolved {
+                                        ..
+                                    } => "resolved",
+                                    surface::SurfaceInteractionLifecycle::Cancelled {
+                                        ..
+                                    } => "cancelled",
+                                    surface::SurfaceInteractionLifecycle::Expired {
+                                        ..
+                                    } => "expired",
+                                    surface::SurfaceInteractionLifecycle::Transferred {
+                                        ..
+                                    } => "transferred",
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                std::thread::yield_now();
+            };
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == task_id)
+                .expect("resolved approval recovery task remains projected");
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Completed);
+            let interaction_id = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| {
+                    interaction.fence.operation_id == operation_id
+                        && matches!(
+                            interaction.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Resolved { .. }
+                        )
+                })
+                .expect("resolved approval remains replayable after recovery")
+                .interaction_id
+                .clone();
+            let responder = fresh_background_approval_attachment(&thread.surface());
+            let replay = committed_surface_value(
+                responder
+                    .client
+                    .respond_interaction_by_id(
+                        surface_request_id(),
+                        interaction_id,
+                        surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                            decision: surface::SurfaceAllowDeny::Allow,
+                            confirmed_mcp_definition_digest: None,
+                        },
+                    )
+                    .expect("replay resolved approval after restart"),
+            );
+            assert!(matches!(
+                replay.disposition,
+                surface::RespondInteractionDisposition::AlreadyResolved { .. }
+            ));
+        }
+        "approval-reused-id" => {
+            assert!(matches!(
+                operation.phase,
+                surface::OperationPhase::Suspended {
+                    cause: surface::SuspensionCause::ProviderSuspended { .. }
+                }
+            ));
+            let interaction = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| {
+                    interaction.fence.operation_id == operation_id
+                        && interaction.kind
+                            == surface::SurfaceInteractionKind::BackgroundApproval
+                })
+                .expect("recovery parks the reused-id response for approval");
+            let surface::SurfaceInteractionRequest::BackgroundApproval { tool, .. } =
+                &interaction.request
+            else {
+                panic!("recovered interaction is not a background approval");
+            };
+            assert!(
+                tool.tool_call_id.as_str().starts_with("mock-tool-1@"),
+                "recovery renames the reused id: {}",
+                tool.tool_call_id.as_str()
+            );
+            let responder = fresh_background_approval_attachment(&thread.surface());
+            foreground_background_approval_task(&responder, &interaction.interaction_id);
+            let _ = committed_surface_value(
+                responder
+                    .client
+                    .respond_interaction_by_id(
+                        surface_request_id(),
+                        interaction.interaction_id.clone(),
+                        surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                            decision: surface::SurfaceAllowDeny::Allow,
+                            confirmed_mcp_definition_digest: None,
+                        },
+                    )
+                    .expect("approve the recovered tool call"),
+            );
+            assert!(matches!(
+                responder
+                    .client
+                    .wait_operation_terminal(surface_request_id(), operation_id.clone())
+                    .expect("wait recovered turn"),
+                surface::WaitOperationTerminalResult::Terminal { value }
+                    if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+            ));
+        }
+        "approval-denied" => {
+            let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+            let snapshot = loop {
+                let snapshot = fresh_surface_attachment_with_capabilities(
+                    &thread.surface(),
+                    BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+                )
+                .baseline
+                .snapshot;
+                if snapshot.operation_history.iter().any(|operation| {
+                    operation.operation_id == operation_id
+                        && matches!(
+                            operation.terminal.as_ref().map(|record| &record.terminal),
+                            Some(surface::OperationTerminal::Cancelled {
+                                reason: surface::CancelReason::User,
+                            })
+                        )
+                }) {
+                    break snapshot;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "denied approval did not terminalize after restart"
+                );
+                std::thread::yield_now();
+            };
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == task_id)
+                .expect("denied approval recovery task remains projected");
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+        }
+        _ => panic!("unknown durable provider outcome mode: {mode}"),
+    }
+    host.shutdown()
+        .expect("shutdown durable provider outcome recovery host");
+    std::process::exit(0)
+}
+
+#[test]
+fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
+    if let Some(phase) = std::env::var_os(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV) {
+        let phase = phase.to_string_lossy();
+        if let Some(mode) = phase.strip_prefix("seed-") {
+            run_durable_provider_outcome_seed_child(mode);
+        }
+        if let Some(mode) = phase.strip_prefix("recover-") {
+            run_durable_provider_outcome_recovery_child(mode);
+        }
+        panic!("unknown durable provider outcome recovery phase: {phase}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    for mode in [
+        "completed",
+        "completed-projected",
+        "completed-terminal",
+        "cancelled-ready",
+        "approval",
+        "approval-finalizing",
+        "approval-resolved",
+        "approval-denied",
+        "approval-reused-id",
+        #[cfg(unix)]
+        "approval-mcp",
+        "approval-two-calls",
+        "approval-refused",
+        "approval-invalid",
+    ] {
+        let phases: &[_] = if matches!(mode, "completed" | "completed-projected" | "completed-terminal") {
+            &["seed", "recover", "recover"]
+        } else {
+            &["seed", "recover"]
+        };
+        for phase in phases {
+            let phase = format!("{phase}-{mode}");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "runtime_host::tests::cold_restart_preserves_durable_provider_completed_and_approval_outcomes",
+                )
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .env(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV, &phase)
+                .env("DEEPANVIL_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("DEEPANVIL_INVOKED_AS")
+                .env_remove("DEEPANVIL_NPM_BRIDGE")
+                .status()
+                .expect("start durable provider outcome recovery child");
+            assert!(
+                status.success(),
+                "durable provider outcome child failed during {phase}"
+            );
+        }
+    }
+}
+
+#[test]
+fn background_approval_resolution_failure_retries_with_background_authority() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start approval retry host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry typed provider approval",
+        )
+        .expect("start approval retry thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load approval retry transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_tool_delay_ms 500 task_list",
+                ),
+            )
+            .expect("reserve approval retry operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit approval retry operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("approval retry operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer approval retry operation"),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_provider_completion_checkpoint_failures(
+        transcript_path,
+        1,
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let snapshot = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let suspended = snapshot.operation_history.iter().any(|operation| {
+            operation.operation_id == reserved.operation_id
+                && operation.terminal.is_none()
+                && matches!(
+                    operation.phase,
+                    surface::OperationPhase::Suspended {
+                        cause: surface::SuspensionCause::ProviderSuspended { .. }
+                    }
+                )
+        });
+        let requested = snapshot.interactions.iter().any(|interaction| {
+            interaction.fence.operation_id == reserved.operation_id
+                && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+                && matches!(
+                    interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Requested
+                )
+        });
+        if suspended && requested {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background approval did not reach exact durable suspension"
+        );
+        std::thread::yield_now();
+    };
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
+        .expect("approval retry keeps its main-session task");
+    assert_eq!(task.status, surface::SurfaceTaskStatus::ApprovalRequired);
+    assert!(
+        snapshot
+            .background_operations
+            .iter()
+            .any(|background| background.operation_id == reserved.operation_id)
+    );
+    let interaction_id = snapshot
+        .interactions
+        .iter()
+        .find(|interaction| {
+            interaction.fence.operation_id == reserved.operation_id
+                && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+        })
+        .expect("approval retry keeps its background interaction")
+        .interaction_id
+        .clone();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("reload approval retry transcript")
+        .path;
+    surface::JsonlSurfaceCommitLedger::inject_background_approval_resume_checkpoint_failures(
+        transcript_path.clone(),
+        1,
+    );
+    detach_surface_attachment(&surface, &attachment);
+    let responder = fresh_background_approval_attachment(&surface);
+    let route_only = responder
+        .client
+        .respond_interaction_by_id(
+            surface_request_id(),
+            interaction_id.clone(),
+            surface::SurfaceClientInteractionAnswer::UserInput {
+                decision: surface::SurfaceUserInputDecision::Cancel,
+            },
+        )
+        .expect("assign background approval route before validating answer kind");
+    assert!(
+        matches!(route_only, surface::MutationReply::Uncommitted { .. }),
+        "wrong-kind response must only commit the route"
+    );
+    foreground_background_approval_task(&responder, &interaction_id);
+    let backup_path = transcript_path.with_extension("jsonl.background-resolution-backup");
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace surface ledger with directory");
+    assert_eq!(
+        responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction_id.clone(),
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
+                },
+            )
+            .err(),
+        Some(surface::SurfaceClientCommandError::RuntimeUnavailable),
+        "resolution append failure must retain the exact private winner and batch"
+    );
+    assert_eq!(
+        thread
+            .surface_actor_probe_for_test(reserved.operation_id.clone())
+            .expect("probe retained background approval winner")
+            .secret_bearing_interaction_count,
+        1,
+        "failed background resolution did not retain its private winner"
+    );
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if thread
+            .surface_actor_probe_for_test(reserved.operation_id.clone())
+            .expect("probe background approval retry")
+            .secret_bearing_interaction_count
+            == 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background approval resolution did not retry automatically"
+        );
+        std::thread::yield_now();
+    }
+    let terminal = responder
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
+        .expect("wait automatically retried background continuation");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    let replay = committed_surface_value(
+        responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction_id,
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
+                },
+            )
+            .expect("replay committed background interaction"),
+    );
+    assert!(matches!(
+        replay.disposition,
+        surface::RespondInteractionDisposition::AlreadyResolved { .. }
+    ));
+    host.shutdown().expect("shutdown approval retry host");
+}
+
+#[test]
+fn a_cancelled_reply_with_text_is_kept() {
+    assert_kept_reply(
+        KeptReplyFixture::Mock("mock_stream_delay_ms 30000"),
+        1,
+        Some(("Mock slow stream started.", None, "interrupted")),
+    );
+}
+
+#[test]
+fn kept_a_cancel_mid_tool_call_keeps_only_the_text() {
+    assert_kept_reply(
+        KeptReplyFixture::DeepSeek {
+            partial_tool: true,
+            length: false,
+        },
+        1,
+        Some(("First point.", Some("Thinking"), "interrupted")),
+    );
+}
+
+#[test]
+fn kept_a_cancel_with_reasoning_only_is_discarded() {
+    assert_kept_reply(
+        KeptReplyFixture::Mock("mock_stream_usage_delay_ms 30000"),
+        1,
+        None,
+    );
+}
+
+#[test]
+fn kept_a_double_cancel_keeps_the_reply_once() {
+    assert_cancel_while_second_delta_is_pending(true);
+}
+
+#[test]
+fn a_reply_at_the_output_limit_is_kept_and_the_turn_still_fails() {
+    assert_kept_reply(
+        KeptReplyFixture::DeepSeek {
+            partial_tool: true,
+            length: true,
+        },
+        0,
+        Some(("First point", Some("Thinking"), "output_limit")),
+    );
+}
+
+#[test]
+fn a_background_turn_cancelled_after_text_keeps_it() {
+    assert_kept_reply(
+        KeptReplyFixture::BackgroundCancelled,
+        1,
+        Some(("First point.", Some("Thinking"), "interrupted")),
+    );
+}
+
+#[test]
+fn a_foregrounded_background_turn_keeps_text_published_after_handoff() {
+    assert_kept_reply(
+        KeptReplyFixture::ForegroundedBackgroundCancelled,
+        1,
+        Some((
+            "First point. Second point.",
+            Some("Thinking"),
+            "interrupted",
+        )),
+    );
+}
+
+#[test]
+fn a_cancel_between_delta_batches_keeps_the_published_prefix() {
+    assert_cancel_while_second_delta_is_pending(false);
+}
+
+fn assert_cancel_while_second_delta_is_pending(cancel_twice: bool) {
+    #[derive(Debug)]
+    struct HoldSecondBatch {
+        reached: mpsc::SyncSender<bool>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl surface::RuntimeProviderResponseIngress for HoldSecondBatch {
+        fn commit_response(&self, _: &mut RuntimeModelResponse) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn commit_provider_step(
+            &self,
+            _: &ModelResponseIdentity,
+            step: &ProviderStep,
+        ) -> io::Result<()> {
+            if let ProviderStep::MessageDelta(text) = step {
+                let second = text.ends_with("completed.");
+                self.reached.send(second).unwrap();
+                if second {
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(SURFACE_TEST_TIMEOUT)
+                        .unwrap();
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "turn was cancelled",
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn commit_tool_results(&self, _: &[ToolResult]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = cwd.path().join("send-second-delta");
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cancel between batches",
+        )
+        .unwrap();
+    let (reached, batches) = mpsc::sync_channel(1);
+    let (resume, release) = mpsc::channel();
+    let ingress = Arc::new(HoldSecondBatch {
+        reached,
+        release: Mutex::new(release),
+    });
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!("mock_stream_release_marker {}", marker.display()))
+                .with_generation_handlers(move |_, _| {
+                    HostedGenerationHandlers::default()
+                        .with_provider_response_ingress(ingress.clone())
+                }),
+            io::sink(),
+        )
+        .unwrap();
+    assert!(!batches.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap());
+    std::fs::write(&marker, "").unwrap();
+    assert!(batches.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap());
+    assert!(matches!(
+        operation.interrupt().unwrap(),
+        InterruptOperationResult::Requested { .. }
+    ));
+    if cancel_twice {
+        assert!(matches!(
+            operation.interrupt().unwrap(),
+            InterruptOperationResult::AlreadyRequested { .. }
+        ));
+    }
+    resume.send(()).unwrap();
+    let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    let transcript = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap();
+    let replies: Vec<_> = transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant {
+                content, cut_short, ..
+            } => Some((content.as_deref(), *cut_short)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [(
+            Some("Mock release-marker stream started."),
+            Some(deepanvil_core::conversation::CutShort::Interrupted)
+        )]
+    );
+    assert_eq!(
+        transcript
+            .semantic_events
+            .iter()
+            .filter(|event| event.payload.get("cut_short").is_some())
+            .count(),
+        1
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_background_reply_at_the_output_limit_is_kept() {
+    assert_kept_reply(
+        KeptReplyFixture::BackgroundAtLimit,
+        0,
+        Some(("First point", Some("Thinking"), "output_limit")),
+    );
+}
+
+#[test]
+fn kept_reply_records_are_readable_by_the_v0_5_23_schema() {
+    assert_kept_reply_with_transcript(
+        KeptReplyFixture::Mock("mock_stream_delay_ms 30000"),
+        1,
+        Some(("Mock slow stream started.", None, "interrupted")),
+        |path| assert_v0_5_23_can_read_kept_reply(path, "Mock slow stream started.", None),
+    );
+    assert_kept_reply_with_transcript(
+        KeptReplyFixture::DeepSeek {
+            partial_tool: true,
+            length: true,
+        },
+        0,
+        Some(("First point", Some("Thinking"), "output_limit")),
+        |path| assert_v0_5_23_can_read_kept_reply(path, "First point", Some("Thinking")),
+    );
+}
+
+fn assert_v0_5_23_can_read_kept_reply(
+    path: &std::path::Path,
+    expected_text: &str,
+    expected_reasoning: Option<&str>,
+) {
+    use serde::{Deserialize, Serialize};
+    use surface::Sha256Digest;
+
+    // v0.5.23 (11d90cee) wire and canonical digest schemas for the
+    // foreground completion records exercised by these fixtures.
+    #[derive(Deserialize, Serialize)]
+    struct PreviousSurfaceCompletedModelResponse {
+        response_id: surface::UuidV7,
+        turn_id: surface::SurfaceTurnId,
+        message_item: Option<surface::SurfaceAssistantMessageItem>,
+        reasoning_item: Option<surface::SurfaceAssistantReasoningItem>,
+        plan_item: Option<surface::SurfaceAssistantPlanItem>,
+        tool_calls: Vec<surface::SurfaceRawToolCall>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    enum PreviousAssistantPatch {
+        StreamOpened {
+            stream: surface::SurfaceAssistantStream,
+        },
+        Delta {
+            stream_id: surface::SurfaceStreamId,
+            offset: surface::ByteOffset,
+            text: surface::DisplayText,
+        },
+        ResponseCompleted {
+            response: PreviousSurfaceCompletedModelResponse,
+        },
+        StreamDiscarded {
+            stream_id: surface::SurfaceStreamId,
+            reason: surface::AssistantDiscardReason,
+        },
+    }
+
+    #[derive(Deserialize)]
+    struct PreviousCompletedModelResponse {
+        identity: deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        assistant_content: Option<String>,
+        assistant_reasoning: Option<String>,
+        tool_calls: Vec<deepanvil_core::conversation::RawToolCall>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    enum PreviousSurfaceEvent {
+        Assistant(PreviousAssistantPatch),
+        Context(surface::SurfaceContextSnapshot),
+    }
+
+    #[derive(Deserialize, Serialize)]
+    enum PreviousScope {
+        Generation {
+            fence: surface::SurfaceOperationFence,
+        },
+    }
+
+    #[derive(Deserialize)]
+    struct PreviousEnvelope {
+        scope: PreviousScope,
+        event: PreviousSurfaceEvent,
+    }
+
