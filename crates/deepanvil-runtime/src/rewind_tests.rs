@@ -1734,3 +1734,870 @@ fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
 }
 
 /// After `/compact`, the person's last message is a copy the compaction
+/// kept, without an id. Esc is refused for a turn that runs in the
+/// background only when that turn saved a message at or after the message
+/// the copy is of, as without the compaction.
+#[test]
+fn esc_after_compact_is_refused_only_for_a_background_turn_it_would_cut() {
+    use crate::rewind_background::{RewindTarget, cuts_saved};
+    use std::collections::HashSet;
+
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let saved = crate::saved_view::read_saved_messages(&fixture.transcript).expect("saved");
+    let turn_of = |prompt: &str| {
+        saved
+            .iter()
+            .find(|saved| {
+                matches!(&saved.message, Message::User { content, .. } if content.starts_with(prompt))
+            })
+            .and_then(|saved| saved.turn_id.clone())
+            .expect("a turn")
+    };
+    let cuts = |prompt: &str| {
+        cuts_saved(
+            &fixture.transcript,
+            &[HashSet::from([turn_of(prompt)])],
+            RewindTarget::LastSentByPerson,
+            RewindMode::Conversation,
+        )
+        .expect("the saved conversation")
+    };
+    assert!(!cuts("prompt 1 "), "a turn wholly before the message");
+    assert!(cuts("prompt 8 "), "the turn of the message");
+}
+
+/// `/compact` keeps the last message without its id; `/rewind` lists it
+/// once, by the id it was saved with, as the message its numbers count.
+/// After Esc takes it back, `/rewind` no longer lists it and history search
+/// no longer finds it, as without the compaction. Before, both still had it
+/// as it was before the compaction.
+#[test]
+fn rewind_no_longer_lists_a_message_esc_took_back_after_compact() {
+    use crate::thread_store::message_scan::{ReadBudget, SavedConversationReader, SavedRole};
+
+    let (fixture, mut session, config) = compactable_session();
+    let short = |prompts: Vec<String>| {
+        prompts
+            .iter()
+            .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let searched = || {
+        let mut budget = ReadBudget::new(u64::MAX);
+        let said = SavedConversationReader::open(&fixture.transcript, &mut budget)
+            .expect("the file")
+            .messages(|message| (message.role == SavedRole::User).then(|| message.text.to_string()))
+            .expect("the messages");
+        short(said)
+    };
+    let prompts = |count: usize| {
+        (1..=count)
+            .map(|turn| format!("prompt {turn}"))
+            .collect::<Vec<_>>()
+    };
+    compact(&mut session, &config);
+    assert_eq!(short(rewind_list(&fixture)), prompts(8));
+    let listed =
+        crate::thread_store::read_effective_user_messages(&fixture.transcript).expect("the list");
+    for message in &listed {
+        let outcome = session
+            .rewind_to_checkpoint(&config, &message.message_id, RewindMode::Conversation, true)
+            .expect("dry run");
+        assert_eq!(outcome.user_ordinal, message.ordinal, "{message:?}");
+    }
+
+    session.backtrack_last_user(&config).expect("Esc");
+
+    assert_eq!(short(rewind_list(&fixture)), prompts(7));
+    assert_eq!(searched(), prompts(7));
+    let seventh = fixture.users()[6].0.clone();
+    session
+        .rewind_to_checkpoint(&config, &seventh, RewindMode::Conversation, false)
+        .expect("rewind");
+    let six_turns = (1..=6)
+        .flat_map(|turn| {
+            [
+                format!("user: prompt {turn}"),
+                format!("assistant: reply {turn}"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(short_texts(session.conversation()), six_turns);
+    assert_eq!(loaded_texts(&fixture), six_turns);
+}
+
+/// `/rewind` to a message from before `/compact` brings back the
+/// conversation as it stood before the compaction, cut at that message, and
+/// a load gives the same; so do the next Esc and `/rewind`'s list.
+#[test]
+fn rewind_to_a_message_from_before_compact_brings_that_conversation_back() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let third = fixture.users()[2].0.clone();
+
+    session
+        .rewind_to_checkpoint(&config, &third, RewindMode::Conversation, false)
+        .expect("rewind");
+    let two_turns = [
+        "user: prompt 1",
+        "assistant: reply 1",
+        "user: prompt 2",
+        "assistant: reply 2",
+    ];
+    assert_eq!(short_texts(session.conversation()), two_turns);
+    assert_eq!(loaded_texts(&fixture), two_turns);
+    assert_eq!(
+        rewind_list(&fixture)
+            .iter()
+            .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2"]
+    );
+
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        short_texts(session.conversation()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(
+        loaded_texts(&fixture),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+}
+
+/// A summary at a message from before `/compact` is refused, with a line
+/// that says why and what to do instead: live, in a dry run and by
+/// `deepanvil rewind`. It would have lost the turns sent after the compaction,
+/// as they are in neither what it keeps nor what it summarizes. The list
+/// does not offer it for such a message, the one `/compact` kept included;
+/// a message sent after the compaction can still be summarized.
+#[test]
+fn a_summary_at_a_message_from_before_compact_is_refused() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    for turn in 9..=10 {
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let users = fixture.users();
+    assert_eq!(users.len(), 10, "{users:?}");
+    let third = users[2].0.clone();
+    let held = texts_and_summaries(session.conversation());
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("the saved file");
+
+    for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+        for dry_run in [true, false] {
+            match session.rewind_to_checkpoint(&config, &third, mode, dry_run) {
+                Ok(_) => panic!(
+                    "{mode:?} at prompt 3 (dry run: {dry_run}) left {:?}",
+                    texts_and_summaries(session.conversation())
+                ),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+                    assert_eq!(error.to_string(), SUMMARY_BEFORE_COMPACTION, "{mode:?}");
+                }
+            }
+        }
+        let code = crate::command::rewind::run(crate::command::rewind::RewindCommandRequest {
+            session: Some(fixture.session_id.clone()),
+            last: false,
+            at: Some(third.clone()),
+            mode,
+            dry_run: false,
+            json: false,
+            force: false,
+            rollback: None,
+            prune: false,
+        });
+        assert_eq!(code, 2, "deepanvil rewind refuses {mode:?} at prompt 3");
+    }
+    assert_eq!(texts_and_summaries(session.conversation()), held);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("the saved file"),
+        saved,
+        "nothing was saved"
+    );
+
+    let offered = crate::rewind::checkpoint_views(&fixture.transcript)
+        .expect("checkpoints")
+        .into_iter()
+        .map(|view| !view.before_compaction)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        offered,
+        [
+            false, false, false, false, false, false, false, false, true, true
+        ],
+        "summaries are offered at prompts 9 and 10 only"
+    );
+    for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+        session
+            .rewind_to_checkpoint(&config, &users[8].0, mode, true)
+            .expect("a summary at a message sent after the compaction");
+    }
+}
+
+/// What a summary at a message from before a compaction is refused with.
+const SUMMARY_BEFORE_COMPACTION: &str = "This message is from before the conversation was \
+    compacted. A summary here would lose what came after the compaction. Rewind the \
+    conversation to this message instead, or summarize at a message sent after the compaction.";
+
+/// The prompts, replies and summaries of `conversation`, each prompt and
+/// reply cut to its first three words.
+fn texts_and_summaries(conversation: &Conversation) -> Vec<String> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System { pinned: true, .. } => Some("summary".to_string()),
+            Message::User { content, .. } => Some(format!("user: {content}")),
+            Message::Assistant { content, .. } => Some(format!(
+                "assistant: {}",
+                content.as_deref().unwrap_or_default()
+            )),
+            _ => None,
+        })
+        .map(|text| text.split(' ').take(3).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// After `/rewind` summarizes part of the conversation, `Esc` and
+/// `/rewind` cut it where the live conversation has the message, and a load
+/// gives the same, summary included: for both summaries, step after step,
+/// and after `/compact`, at a message sent after it.
+#[test]
+fn a_cut_after_a_summary_keeps_what_the_live_conversation_keeps() {
+    for compacted in [false, true] {
+        for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+            let case = format!("{mode:?}, after /compact: {compacted}");
+            // The conversation, and its first turn the model still reads:
+            // the summary is made at the third.
+            let (fixture, mut session, config, first) = if compacted {
+                let (fixture, mut session, config) = compactable_session();
+                compact(&mut session, &config);
+                for turn in 9..=12 {
+                    live_turn(
+                        &mut session,
+                        vec![
+                            Message::user(format!("prompt {turn}")),
+                            reply(&format!("reply {turn}")),
+                        ],
+                    );
+                }
+                (fixture, session, config, 8)
+            } else {
+                let mut fixture = Fixture::new();
+                for turn in 1..=4 {
+                    fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+                }
+                let (session, config) = resumed_session(&fixture);
+                (fixture, session, config, 1)
+            };
+            let agree = |session: &InteractiveSession, step: &str| {
+                let live = texts_and_summaries(session.conversation());
+                let (loaded, _) = resumed_session(&fixture);
+                assert_eq!(
+                    live,
+                    texts_and_summaries(loaded.conversation()),
+                    "{case}, after {step}: live, then loaded"
+                );
+                live
+            };
+            let turns = |range: std::ops::RangeInclusive<usize>| {
+                range
+                    .flat_map(|turn| {
+                        [
+                            format!("user: prompt {turn}"),
+                            format!("assistant: reply {turn}"),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let third = fixture
+                .users()
+                .into_iter()
+                .find(|(_, prompt)| *prompt == format!("prompt {}", first + 2))
+                .expect("the third message")
+                .0;
+            session
+                .rewind_to_checkpoint(&config, &third, mode, false)
+                .expect("summary");
+            let summarized = agree(&session, "the summary");
+            let tail = turns(first + 2..=first + 3 + usize::from(compacted));
+            let head = turns(first..=first + 1);
+            match mode {
+                RewindMode::SummarizeUpTo => {
+                    assert_eq!(summarized[0], "summary", "{case}");
+                    assert_eq!(summarized[1..], tail, "{case}");
+                }
+                _ => {
+                    assert_eq!(summarized[..4], head, "{case}");
+                    assert_eq!(summarized[4..], ["summary"], "{case}");
+                }
+            }
+
+            session.backtrack_last_user(&config).expect("Esc");
+            let after_esc = agree(&session, "Esc");
+            match mode {
+                RewindMode::SummarizeUpTo => {
+                    assert_eq!(after_esc[0], "summary", "{case}");
+                    assert_eq!(after_esc[1..], tail[..tail.len() - 2], "{case}");
+                }
+                _ => assert_eq!(after_esc, head[..2], "{case}"),
+            }
+            session.backtrack_last_user(&config).expect("Esc");
+            agree(&session, "a second Esc");
+
+            let mut step = 0;
+            while let Some(message_id) = fixture.users().last().map(|user| user.0.clone()) {
+                step += 1;
+                session
+                    .rewind_to_checkpoint(&config, &message_id, RewindMode::Conversation, false)
+                    .expect("rewind");
+                agree(&session, &format!("/rewind {step}"));
+                assert!(step < 10, "{case}: /rewind keeps listing messages");
+            }
+        }
+    }
+}
+
+/// A fork of the conversation `fixture` saved, and the run config it was
+/// made with.
+fn forked_session(fixture: &Fixture) -> (InteractiveSession, deepanvil_core::config::RunConfig) {
+    let transcript = load_session(&fixture.session_id).expect("transcript");
+    let mut config = deepanvil_core::config::RunConfig::default();
+    config.cwd = Some(fixture.cwd().to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Fork(fixture.session_id.clone());
+    let session = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("forked session");
+    (session, config)
+}
+
+/// The rolling summary the conversation `session` holds.
+fn held_summary(session: &InteractiveSession) -> Option<String> {
+    session
+        .conversation()
+        .summary
+        .latest_rolling()
+        .map(str::to_owned)
+}
+
+/// The saved conversation `session_id` resumed, or resumed at the message
+/// `at`, with its run config.
+fn resumed_at(
+    session_id: &str,
+    cwd: &Path,
+    at: Option<&str>,
+) -> (InteractiveSession, deepanvil_core::config::RunConfig) {
+    use deepanvil_core::config::HistoryMode;
+    let transcript = load_session(session_id).expect("transcript");
+    let config = deepanvil_core::config::RunConfig {
+        cwd: Some(cwd.to_path_buf()),
+        history_mode: match at {
+            Some(at) => HistoryMode::ResumeAt {
+                selector: session_id.to_string(),
+                resume_at: at.to_string(),
+            },
+            None => HistoryMode::Resume(session_id.to_string()),
+        },
+        ..Default::default()
+    };
+    let session = InteractiveSession::new_with_preloaded(&config, "resumed", Some(transcript))
+        .expect("resumed session");
+    (session, config)
+}
+
+/// A fork of the conversation `fixture` saved, as earlier versions saved
+/// it: the inherited summary after the copied messages, with counts that
+/// count them.
+fn fork_saved_earlier(fixture: &Fixture) -> (String, PathBuf) {
+    let (fork, _) = forked_session(fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let path = fork.writer_path().expect("a saved fork").to_path_buf();
+    drop(fork);
+    let mut records = std::fs::read_to_string(&path)
+        .expect("the fork")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a record"))
+        .collect::<Vec<_>>();
+    let at = records
+        .iter()
+        .position(|record| record["type"] == "context.summary")
+        .expect("the inherited summary");
+    let mut summary = records.remove(at);
+    let is_message = |record: &serde_json::Value| record["type"] == "conversation.message";
+    let copied = records.iter().filter(|record| is_message(record)).count();
+    summary["before_messages"] = copied.into();
+    summary["after_messages"] = copied.into();
+    let last = records
+        .iter()
+        .rposition(is_message)
+        .expect("copied messages");
+    records.insert(last + 1, summary);
+    let text = records
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect::<String>();
+    std::fs::write(&path, text).expect("the fork saved as before");
+    (fork_id, path)
+}
+
+/// A fork of a compacted conversation keeps the compaction's summary when
+/// `Esc` or `/rewind` takes back a message it copied, live and loaded, as
+/// the conversation it was forked from does; so does a resume at a copied
+/// message. For a fork made now, and for one an earlier version saved.
+#[test]
+fn a_fork_of_a_compacted_conversation_keeps_its_summary() {
+    let (fixture, mut parent, config) = compactable_session();
+    compact(&mut parent, &config);
+    let summary = held_summary(&parent).expect("/compact summarized");
+
+    for earlier in [false, true] {
+        for esc in [true, false] {
+            let case = format!(
+                "{}, {}",
+                if earlier {
+                    "a fork saved earlier"
+                } else {
+                    "a fork made now"
+                },
+                if esc { "Esc" } else { "/rewind" }
+            );
+            let (fork_id, fork_path, mut fork, fork_config) = if earlier {
+                let (fork_id, fork_path) = fork_saved_earlier(&fixture);
+                let (fork, fork_config) = resumed_at(&fork_id, fixture.cwd(), None);
+                (fork_id, fork_path, fork, fork_config)
+            } else {
+                let (fork, fork_config) = forked_session(&fixture);
+                let fork_id = fork.session_id().expect("a saved fork").to_string();
+                let path = fork.writer_path().expect("a saved fork").to_path_buf();
+                (fork_id, path, fork, fork_config)
+            };
+            let copied = read_effective_user_messages(&fork_path).expect("listed");
+            let last = copied.last().expect("a copied message").message_id.clone();
+            assert_eq!(held_summary(&fork), Some(summary.clone()), "{case}: opened");
+            let (at_copied, _) = resumed_at(&fork_id, fixture.cwd(), Some(&last));
+            assert_eq!(
+                held_summary(&at_copied),
+                Some(summary.clone()),
+                "{case}: a resume at a copied message"
+            );
+            drop(at_copied);
+
+            if esc {
+                fork.backtrack_last_user(&fork_config).expect("Esc");
+            } else {
+                fork.rewind_to_checkpoint(&fork_config, &last, RewindMode::Conversation, false)
+                    .expect("rewind");
+            }
+            assert_eq!(held_summary(&fork), Some(summary.clone()), "{case}: live");
+            drop(fork);
+            let (loaded, _) = resumed_at(&fork_id, fixture.cwd(), None);
+            assert_eq!(
+                held_summary(&loaded),
+                Some(summary.clone()),
+                "{case}: loaded"
+            );
+        }
+    }
+
+    parent
+        .backtrack_last_user(&config)
+        .expect("Esc in the parent");
+    assert_eq!(
+        held_summary(&parent),
+        Some(summary.clone()),
+        "the parent, live"
+    );
+    drop(parent);
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(held_summary(&loaded), Some(summary), "the parent, loaded");
+}
+
+/// A fork's first turn in plan mode saves the note of the switch before its
+/// prompt. After `/compact`, a reopened fork still finds where its own turns
+/// begin, so what it took over comes before them.
+#[test]
+fn a_reopened_fork_finds_its_first_turn_after_plan_mode_and_compact() {
+    use deepanvil_core::approval_types::ApprovalMode;
+
+    let (fixture, parent, _) = compactable_session();
+    drop(parent);
+    let (mut fork, mut fork_config) = forked_session(&fixture);
+    fork_config.model_runtime.auto_compact_token_limit = Some(20_000);
+    fork_config.model_runtime.soft_compact_token_limit = Some(10_000);
+    let note = crate::agent_common::plan_mode_switch_note(fork.conversation(), ApprovalMode::Plan)
+        .expect("a switch into plan mode");
+    live_turn(
+        &mut fork,
+        vec![
+            Message::pinned_system(note),
+            Message::user("prompt 9".to_string()),
+            reply("reply 9"),
+        ],
+    );
+    let path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let own_turn = crate::saved_view::read_saved_messages(&path)
+        .expect("the saved messages")
+        .last()
+        .and_then(|message| message.turn_id.clone())
+        .expect("the fork's turn");
+    compact(&mut fork, &fork_config);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    drop(fork);
+
+    let transcript = load_session(&fork_id).expect("the fork reopened");
+    let earlier =
+        crate::saved_view::read_conversation_before_turns(&transcript, |turn| *turn == own_turn)
+            .expect("the saved conversation")
+            .expect("what the fork took over");
+    let words = |text: &str| text.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    let drawn = earlier
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(words(content)),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => Some(words(content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let took_over = (1..=8)
+        .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+        .collect::<Vec<_>>();
+    assert_eq!(drawn, took_over);
+}
+
+/// The [`short_texts`] of a resume of the saved conversation `session_id`.
+fn loaded_texts_of(session_id: &str, cwd: &Path) -> Vec<String> {
+    let transcript = load_session(session_id).expect("transcript");
+    let mut config = deepanvil_core::config::RunConfig::default();
+    config.cwd = Some(cwd.to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session_id.to_string());
+    let session = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("resumed session");
+    short_texts(session.conversation())
+}
+
+/// A fork's messages can be taken back at once, before a new message is
+/// sent: `/rewind` lists them, and `Esc` and `/rewind` cut the fork, live
+/// and when it is loaded. The conversation it was forked from stays whole.
+#[test]
+fn esc_and_rewind_work_in_a_fork_at_once() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=3 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut fork, config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let listed = || {
+        read_effective_user_messages(&fork_path)
+            .expect("listed messages")
+            .into_iter()
+            .map(|message| (message.message_id, message.prompt))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listed()
+            .into_iter()
+            .map(|(_, prompt)| prompt)
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2", "prompt 3"]
+    );
+
+    let prompt = fork.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    let two_turns = [
+        "user: prompt 1",
+        "assistant: reply 1",
+        "user: prompt 2",
+        "assistant: reply 2",
+    ];
+    assert_eq!(short_texts(fork.conversation()), two_turns);
+    assert_eq!(loaded_texts_of(&fork_id, fixture.cwd()), two_turns);
+
+    let second = listed()[1].0.clone();
+    fork.rewind_to_checkpoint(&config, &second, RewindMode::Conversation, false)
+        .expect("rewind");
+    assert_eq!(
+        short_texts(fork.conversation()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(
+        loaded_texts_of(&fork_id, fixture.cwd()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(loaded_texts(&fixture).len(), 6);
+}
+
+/// The turn the saved conversation at `path` saved the message `text` in.
+fn saved_turn_of(path: &Path, text: &str) -> TurnId {
+    std::fs::read_to_string(path)
+        .expect("the saved conversation")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| {
+            record["type"] == "conversation.message" && record["message"]["content"] == text
+        })
+        .and_then(|record| serde_json::from_value(record["turn_id"].clone()).ok())
+        .unwrap_or_else(|| panic!("no turn saved for {text:?}"))
+}
+
+/// In a fork, the rule a rewind leaves numbers the message as `/rewind`
+/// lists it, and Esc and `/rewind` name the turns of the copied messages
+/// they remove, as the fork saved them, so that their rows go too.
+#[test]
+fn a_rewind_in_a_fork_names_the_turns_of_the_copied_messages_it_removes() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=2 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut fork, _) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let writer = fork.writer_mut().expect("a saved fork");
+    for turn in 3..=4 {
+        writer.enter_turn(TurnId::new());
+        for message in [
+            Message::user(format!("prompt {turn}")),
+            Message::Assistant {
+                cut_short: None,
+                content: Some(format!("reply {turn}")),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ] {
+            writer.append_message(&message).expect("saved");
+        }
+    }
+    drop(fork);
+    let transcript = load_session(&fork_id).expect("the fork");
+    let mut config = deepanvil_core::config::RunConfig::default();
+    config.cwd = Some(fixture.cwd().to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(fork_id.clone());
+    let mut fork = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("the fork resumed");
+
+    let listed = read_effective_user_messages(&fork_path).expect("listed messages");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|message| message.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2", "prompt 3", "prompt 4"]
+    );
+    for message in &listed {
+        let outcome = fork
+            .rewind_to_checkpoint(&config, &message.message_id, RewindMode::Conversation, true)
+            .expect("a dry run");
+        assert_eq!(
+            outcome.user_ordinal, message.ordinal,
+            "the rule numbers {:?} as /rewind lists it",
+            message.prompt
+        );
+    }
+
+    assert_eq!(
+        fork.backtrack_last_user(&config).expect("Esc").as_deref(),
+        Some("prompt 4")
+    );
+    let rewound = crate::thread_store::read_rewound_turns(&fork_path).expect("rewound turns");
+    assert_eq!(
+        rewound.removed,
+        [saved_turn_of(&fork_path, "prompt 4")].into()
+    );
+
+    let outcome = fork
+        .rewind_to_checkpoint(
+            &config,
+            &listed[1].message_id,
+            RewindMode::Conversation,
+            false,
+        )
+        .expect("rewind to the second message, which the fork copied");
+    assert_eq!(outcome.user_ordinal, 1, "the rule says #2");
+    let rewound = crate::thread_store::read_rewound_turns(&fork_path).expect("rewound turns");
+    assert_eq!(
+        rewound.removed,
+        ["prompt 2", "prompt 3", "prompt 4"]
+            .map(|text| saved_turn_of(&fork_path, text))
+            .into(),
+        "the copied second message's turn goes, the first one's stays"
+    );
+    assert!(rewound.cut_inside.is_empty(), "{rewound:?}");
+}
+
+/// The turns a reopened conversation shows for the saved conversation
+/// `session_id`: each turn's item types, in order.
+fn shown_turns(session_id: &str) -> Vec<Vec<String>> {
+    use crate::thread_store::{JsonlThreadStore, SortDirection, ThreadStore, TurnItemsView};
+
+    JsonlThreadStore::new()
+        .list_thread_turns(
+            session_id,
+            None,
+            usize::MAX,
+            SortDirection::Asc,
+            TurnItemsView::Full,
+        )
+        .expect("turns")
+        .data
+        .into_iter()
+        .map(|turn| {
+            turn.items
+                .iter()
+                .map(|item| {
+                    let kind = item.get("role").unwrap_or(&item["type"]);
+                    kind.as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A fork's copied messages keep their turns: a message sent while a tool
+/// ran stays in the turn of its tool call, and the result with its call, so
+/// the fork shows the turns its parent shows and lists the same messages.
+#[test]
+fn a_fork_keeps_the_turns_of_its_parent() {
+    use deepanvil_core::conversation::{RawToolCall, UserOrigin};
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 2".to_string()),
+        Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "read".into(),
+                function_name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+            pinned: false,
+        },
+        Message::user("also this".to_string()).with_user_origin(UserOrigin::Steer),
+        Message::Tool {
+            tool_call_id: "read".into(),
+            content: "contents".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        },
+        Message::Assistant {
+            cut_short: None,
+            content: Some("reply 2".into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            pinned: false,
+        },
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.append_turn("prompt 3", "reply 3");
+
+    let (fork, _config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let parent_turns = shown_turns(&fixture.session_id);
+    assert_eq!(parent_turns.len(), 3);
+    assert_eq!(shown_turns(&fork_id), parent_turns);
+    let prompts = |path: &Path| {
+        read_effective_user_messages(path)
+            .expect("listed messages")
+            .into_iter()
+            .map(|message| message.prompt)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prompts(&fork_path), prompts(&fixture.transcript));
+}
+
+/// A turn this session runs: saved as the runtime saves it, and held in
+/// memory as it ran, with what saving leaves out.
+fn live_turn(session: &mut InteractiveSession, messages: Vec<Message>) {
+    let writer = session.writer_mut().expect("a saved session");
+    writer.enter_turn(TurnId::new());
+    for message in &messages {
+        writer.append_message(message).expect("saved");
+    }
+    session.conversation_mut().messages.extend(messages);
+}
+
+/// A reply that calls the tool `name` once, as `id`.
+fn calling(id: &str, name: &str, arguments: &str) -> Message {
+    Message::Assistant {
+        cut_short: None,
+        content: None,
+        reasoning_content: None,
+        tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+            id: id.into(),
+            function_name: name.into(),
+            arguments: arguments.into(),
+        }],
+        pinned: false,
+    }
+}
+
+/// The result of the tool call `id`.
+fn result_of(id: &str, content: &str) -> Message {
+    Message::Tool {
+        tool_call_id: id.into(),
+        content: content.into(),
+        images: Vec::new(),
+        terminal: None,
+        pinned: false,
+    }
+}
+
+/// A reply with `text` and no tool call.
+fn reply(text: &str) -> Message {
+    Message::Assistant {
+        cut_short: None,
+        content: Some(text.into()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        pinned: false,
+    }
+}
+
+/// An `update_plan` call with one step in progress, its result, and the
+/// plan context it gives the model.
+fn plan_update(id: &str, step: &str) -> (Message, Message, String) {
+    let arguments = format!(r#"{{"plan":[{{"step":"{step}","status":"in_progress"}}]}}"#);
+    let update = deepanvil_tools::update_plan::parse_args(&ToolRequest {
+        id: id.into(),
+        name: ToolName::UpdatePlan,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(arguments.clone()),
+    })
+    .expect("a plan");
+    (
+        calling(id, "update_plan", &arguments),
+        result_of(id, "Plan updated."),
+        deepanvil_tools::update_plan::format_context_message(&update),
+    )
+}
+
+/// The plan context the model reads.
+fn plan_context(conversation: &Conversation) -> Option<String> {
+    conversation
+        .internal_context
+        .get(deepanvil_core::conversation::PLAN_CONTEXT_FRAGMENT_ID)
+        .map(|fragment| fragment.content.clone())
+}
+
+/// `Esc` and `/rewind` cut the conversation in memory where the file cuts
+/// it, so what only memory holds stays with the kept turns: a prompt with
