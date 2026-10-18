@@ -8919,3 +8919,814 @@ fn a_resumed_turn_offers_ask_user_question_only_when_a_client_can_answer() {
             .expect("wait resumed operation terminal");
         assert!(matches!(
             terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+        host.shutdown().expect("shutdown runtime host");
+    }
+}
+
+#[test]
+fn suspended_surface_operation_resumes_same_identity_after_durable_barriers() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(2);
+    let host = RuntimeHost::start_with_executor(Arc::new(SuspendThenResumeExecutor {
+        calls: AtomicUsize::new(0),
+        entered: entered_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "resume suspended typed operation",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded suspended operation")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "resume the same operation",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let surface::AdmissionOutput::Admitted { .. } = admitted else {
+        panic!("operation was queued instead of admitted");
+    };
+    assert_eq!(entered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), 0);
+    thread
+        .suspend_surface_operation_for_test(operation_id.clone())
+        .expect("suspend typed operation");
+
+    let suspended_snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let recovery = suspended_snapshot
+        .recoverable_user_operation()
+        .expect("suspended operation is publicly recoverable");
+    assert_eq!(recovery.operation_id(), &operation_id);
+    surface::JsonlSurfaceCommitLedger::inject_generation_append_failure_once(transcript_path);
+    let retry_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let rebased = loop {
+        let current = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let recovery = current
+            .recoverable_user_operation()
+            .expect("suspended operation remains publicly recoverable");
+        assert_eq!(
+            attachment
+                .client
+                .resume_recoverable(surface_request_id(), recovery)
+                .err(),
+            Some(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        );
+        let rebased = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let rebased_operation = rebased
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == operation_id)
+            .expect("failed resume remains a recoverable foreground operation");
+        if matches!(
+            rebased_operation.phase,
+            surface::OperationPhase::Suspended {
+                cause: surface::SuspensionCause::RecoveryRequired { .. }
+            }
+        ) {
+            break rebased;
+        }
+        assert!(
+            matches!(
+                rebased_operation.phase,
+                surface::OperationPhase::Suspended {
+                    cause: surface::SuspensionCause::Interrupted { .. }
+                }
+            ),
+            "resume before generation join changed durable state: {rebased_operation:#?}"
+        );
+        assert!(
+            Instant::now() < retry_deadline,
+            "generation did not settle before resume retry deadline"
+        );
+        std::thread::yield_now();
+    };
+    let rebased_operation = rebased
+        .foreground_operation
+        .as_ref()
+        .filter(|operation| operation.operation_id == operation_id)
+        .expect("failed resume remains a recoverable foreground operation");
+    assert!(
+        matches!(
+            rebased_operation.phase,
+            surface::OperationPhase::Suspended {
+                cause: surface::SuspensionCause::RecoveryRequired { .. }
+            }
+        ),
+        "failed resume state: {rebased_operation:#?}"
+    );
+    assert!(rebased_operation.pending_control.is_none());
+    assert_eq!(rebased_operation.generations.len(), 2);
+    assert!(matches!(
+        rebased_operation.generations[1].stop_reason,
+        Some(surface::GenerationStopReason::NotStarted {
+            reason: surface::NotStartedReason::RuntimeRestart,
+        })
+    ));
+    let recovery = rebased
+        .recoverable_user_operation()
+        .expect("failed resume is publicly recoverable again");
+    let resumed = committed_surface_value(
+        attachment
+            .client
+            .resume_recoverable(surface_request_id(), recovery)
+            .expect("retry rebased typed operation"),
+    );
+    assert_eq!(resumed.operation_id, operation_id);
+    assert_eq!(resumed.generation.generation_id.get(), 2);
+    assert_eq!(
+        resumed.resume_starting.role,
+        surface::ResumeTransitionRole::ResumeStarting
+    );
+    assert_eq!(
+        resumed.generation_reserved.role,
+        surface::ResumeTransitionRole::GenerationReserved
+    );
+    assert_eq!(
+        resumed.generation_started.role,
+        surface::ResumeTransitionRole::GenerationStarted
+    );
+    assert_eq!(entered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), 1);
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait resumed operation terminal");
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if value.operation_id == operation_id
+                && matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    let operation = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("resumed operation reached history");
+    assert_eq!(operation.generations.len(), 3);
+    assert!(matches!(
+        operation.generations[2].attempt,
+        surface::GenerationAttempt::RecoveryReplacement
+    ));
+}
+
+type SuspendedOperationFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceGenerationId,
+    surface::Sha256Digest,
+);
+
+fn suspended_operation_fixture_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("DEEPANVIL_HOME for recovery child"))
+        .join("suspended-operation-recovery.json")
+}
+
+fn run_suspended_operation_seed_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(SuspendThenResumeExecutor {
+        calls: AtomicUsize::new(0),
+        entered: entered_tx,
+    }))
+    .expect("start suspended-operation seed host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "seed suspended operation",
+        )
+        .expect("start suspended-operation seed thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "recover this operation after restart",
+                ),
+            )
+            .expect("reserve suspended-operation fixture"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit suspended-operation fixture"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("fixture operation was queued");
+    };
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("fixture executor did not start");
+    thread
+        .suspend_surface_operation_for_test(operation_id.clone())
+        .expect("durably suspend fixture operation");
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let operation = snapshot
+        .foreground_operation
+        .as_ref()
+        .filter(|operation| operation.operation_id == operation_id)
+        .expect("fixture operation remains suspended");
+    let fixture: SuspendedOperationFixture = (
+        thread.thread_id().to_string(),
+        operation_id,
+        first_generation.generation_id,
+        surface::canonical_replayability_digest(&operation.intent.initial_replayability),
+    );
+    std::fs::write(
+        suspended_operation_fixture_path(),
+        serde_json::to_vec(&fixture).unwrap(),
+    )
+    .expect("write suspended operation fixture");
+    std::mem::forget(host);
+    std::process::exit(0)
+}
+
+fn run_suspended_operation_recovery_child(resume: bool) -> ! {
+    let (thread_id, operation_id, _generation_id, _replayability_digest):
+        SuspendedOperationFixture = serde_json::from_slice(
+        &std::fs::read(suspended_operation_fixture_path())
+            .expect("read suspended operation fixture"),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let executor = SuspendThenResumeExecutor {
+        calls: AtomicUsize::new(1),
+        entered: entered_tx,
+    };
+    let host = RuntimeHost::start_with_executor(Arc::new(executor))
+        .expect("start suspended-operation recovery host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "recover suspended operation",
+        )
+        .expect("resume suspended-operation thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let operation = attachment
+        .baseline
+        .snapshot
+        .foreground_operation
+        .as_ref()
+        .filter(|operation| operation.operation_id == operation_id)
+        .expect("cold-recovered operation remains visible");
+    assert!(matches!(
+        operation.phase,
+        surface::OperationPhase::Suspended { .. }
+    ));
+
+    if resume {
+        let recovery = attachment
+            .baseline
+            .snapshot
+            .recoverable_user_operation()
+            .expect("cold-recovered operation is publicly recoverable");
+        assert_eq!(recovery.operation_id(), &operation_id);
+        let resumed = committed_surface_value(
+            attachment
+                .client
+                .resume_recoverable(surface_request_id(), recovery)
+                .expect("resume cold-recovered operation"),
+        );
+        assert_eq!(resumed.operation_id, operation_id);
+        assert_eq!(entered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), 1);
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait resumed cold-recovered operation");
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+    } else {
+        let cancelled = committed_surface_value(
+            attachment
+                .client
+                .cancel_operation(surface_request_id(), operation_id.clone())
+                .expect("cancel cold-recovered operation"),
+        );
+        assert!(matches!(
+            cancelled,
+            surface::CancelOperationOutput::Accepted { .. }
+        ));
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait cancelled cold-recovered operation");
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(
+                    value.terminal,
+                    surface::OperationTerminal::Cancelled {
+                        reason: surface::CancelReason::User,
+                    }
+                )
+        ));
+        assert!(entered_rx.try_recv().is_err());
+    }
+    host.shutdown().expect("shutdown recovery host");
+    std::process::exit(0)
+}
+
+#[test]
+fn cold_restart_exposes_exact_resume_and_cancel_for_suspended_operation() {
+    if let Some(phase) = std::env::var_os(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "seed" => run_suspended_operation_seed_child(),
+            "resume" => run_suspended_operation_recovery_child(true),
+            "cancel" => run_suspended_operation_recovery_child(false),
+            phase => panic!("unknown suspended-operation recovery phase: {phase}"),
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for recovery in ["resume", "cancel"] {
+        for phase in ["seed", recovery] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "runtime_host::tests::cold_restart_exposes_exact_resume_and_cancel_for_suspended_operation",
+                )
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .env(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV, phase)
+                .env("DEEPANVIL_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("DEEPANVIL_INVOKED_AS")
+                .env_remove("DEEPANVIL_NPM_BRIDGE")
+                .status()
+                .expect("start suspended-operation recovery child");
+            assert!(
+                status.success(),
+                "suspended-operation recovery child failed during {phase}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_admission_with_output_routes_writer_through_runtime_operation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let host = RuntimeHost::start_with_executor(Arc::new(OutputWriterExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "typed output writer",
+        )
+        .expect("start recorded runtime thread");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "writer turn"),
+            )
+            .expect("reserve typed operation"),
+    );
+    let writer = PassthroughHostedOperationWriter::new(SharedOutputWriter(Arc::clone(&output)));
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved_with_output(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+                writer,
+            )
+            .expect("admit typed operation with output"),
+    );
+    assert!(matches!(
+        admitted,
+        surface::AdmissionOutput::Admitted { .. }
+    ));
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+        .expect("wait typed output operation");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    assert_eq!(
+        output.lock().unwrap().as_slice(),
+        b"typed output\n",
+        "the supplied writer must be owned by the admitted runtime operation"
+    );
+    host.shutdown().expect("shutdown typed output host");
+}
+
+#[test]
+fn admitted_batch_checkpoint_failure_retries_exact_batch_before_terminal_repair() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, _entered_rx) = mpsc::sync_channel(1);
+    let (_release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry admitted batch",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "checkpoint retry"),
+            )
+            .expect("reserve typed operation"),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_admission_checkpoint_failures(
+        transcript_path,
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    assert!(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .is_err(),
+        "checkpoint failure must return a recoverable admission error"
+    );
+
+    let wait_client = attachment.client.clone();
+    let wait_operation_id = reserved.operation_id.clone();
+    let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = wait_tx
+            .send(wait_client.wait_operation_terminal(surface_request_id(), wait_operation_id));
+    });
+    let terminal = wait_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("admission repair did not settle after checkpoint retries")
+        .expect("terminal wait failed");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Failed {
+                class: surface::FailureClass::Persistence,
+                ..
+            })
+    ));
+    host.shutdown().expect("shutdown retry runtime host");
+}
+
+#[test]
+fn background_transfer_checkpoint_failure_keeps_live_owner_until_exact_retry() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry typed provider transfer",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 1000",
+                ),
+            )
+            .expect("reserve typed provider operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed provider operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("typed provider operation was queued");
+    };
+    surface::JsonlSurfaceCommitLedger::inject_background_transfer_checkpoint_failures(
+        transcript_path,
+        1,
+    );
+    let transferred = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation.clone(),
+                },
+            )
+            .expect("exact transfer retry must keep the client request alive"),
+    );
+    let surface::TransferBackgroundOutput::HandedOff {
+        background_fence, ..
+    } = transferred
+    else {
+        panic!("active provider transfer returned a queued intent");
+    };
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let background = snapshot
+        .background_operations
+        .iter()
+        .find(|background| background.operation_id == reserved.operation_id)
+        .expect("retried transfer materialized the background owner");
+    assert!(background.fence == background_fence);
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == background.task_id.clone().unwrap())
+        .expect("retried transfer materialized its task");
+    assert!(task.background_fence.as_ref() == Some(&background_fence));
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id.clone())
+        .expect("cancel retried provider background");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+        .expect("wait retried provider background terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Cancelled { .. })
+    ));
+    host.shutdown().expect("shutdown retry runtime host");
+}
+
+type BackgroundProviderRecoveryFixture =
+    (String, surface::SurfaceOperationId, surface::SurfaceTaskId);
+
+fn background_provider_recovery_fixture_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("DEEPANVIL_HOME for provider recovery child"))
+        .join("background-provider-recovery.json")
+}
+
+fn run_background_provider_recovery_seed_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider recovery seed host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "seed typed provider background",
+        )
+        .expect("start provider recovery seed thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve provider recovery operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit provider recovery operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("provider recovery operation was queued");
+    };
+    let transferred = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer provider recovery operation"),
+    );
+    let surface::TransferBackgroundOutput::HandedOff { .. } = transferred else {
+        panic!("provider recovery operation did not hand off");
+    };
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let background = snapshot
+        .background_operations
+        .iter()
+        .find(|background| background.operation_id == reserved.operation_id)
+        .expect("seed background owner is durable");
+    let task_id = background
+        .task_id
+        .clone()
+        .expect("seed background owns a main-session task");
+    let fixture: BackgroundProviderRecoveryFixture = (
+        thread.thread_id().to_string(),
+        reserved.operation_id,
+        task_id,
+    );
+    std::fs::write(
+        background_provider_recovery_fixture_path(),
+        serde_json::to_vec(&fixture).unwrap(),
+    )
+    .expect("write provider recovery fixture");
+    std::mem::forget(host);
+    std::process::exit(0)
+}
+
+fn run_background_provider_recovery_child() -> ! {
+    let (thread_id, operation_id, task_id): BackgroundProviderRecoveryFixture =
+        serde_json::from_slice(
+            &std::fs::read(background_provider_recovery_fixture_path())
+                .expect("read provider recovery fixture"),
+        )
+        .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider recovery host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "recover typed provider background",
+        )
+        .expect("resume provider recovery thread");
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("cold recovery keeps provider operation history");
+    assert!(operation.terminal.is_some());
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .expect("cold recovery keeps provider task");
+    assert!(matches!(
+        task.status,
+        surface::SurfaceTaskStatus::Stopped
+            | surface::SurfaceTaskStatus::Cancelled
+            | surface::SurfaceTaskStatus::Failed
+    ));
+    assert!(!task.backgrounded || task.background_fence.is_some());
+    host.shutdown().expect("shutdown provider recovery host");
+    std::process::exit(0)
+}
+
+#[test]
+fn cold_restart_terminalizes_transferred_provider_and_main_session_task() {
+    if let Some(phase) = std::env::var_os(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "seed" => run_background_provider_recovery_seed_child(),
+            "recover" => run_background_provider_recovery_child(),
+            phase => panic!("unknown provider recovery phase: {phase}"),
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    for phase in ["seed", "recover"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "runtime_host::tests::cold_restart_terminalizes_transferred_provider_and_main_session_task",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV, phase)
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start provider recovery child");
+        assert!(
+            status.success(),
+            "provider recovery child failed during {phase}"
+        );
+    }
+}
+
+type DurableProviderOutcomeRecoveryFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceTaskId,
+    String,
