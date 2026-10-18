@@ -21882,3 +21882,813 @@ fn terminal_interactions_scrub_private_resident_state_before_waiter_wake() {
         .wait_operation_terminal(surface_request_id(), operation_id)
         .expect("wait terminal operation");
     host.shutdown().expect("shutdown runtime host");
+    assert_eq!(
+        after_first, 0,
+        "first terminal answer remained resident after waiter wake"
+    );
+    assert_eq!(
+        after_second, 0,
+        "sequential terminal answers accumulated resident secrets"
+    );
+}
+
+#[test]
+fn failed_private_winner_append_retries_before_capability_reroute() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry retained private winner before reroute",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.private-winner-backup");
+    let surface = thread.surface();
+    let origin = fresh_surface_interaction_attachment(&surface);
+    let fallback = fresh_surface_interaction_attachment(&surface);
+    let mut origin_subscription = surface
+        .claim_subscription(&origin.subscription)
+        .expect("claim origin subscription");
+    let mut fallback_subscription = surface
+        .claim_subscription(&fallback.subscription)
+        .expect("claim fallback subscription");
+    let reserved = committed_surface_value(
+        origin
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &origin.baseline.snapshot,
+                    "retain first private winner",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        origin
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut origin_subscription);
+
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace ledger with directory");
+    let failed = origin.client.respond_interaction_by_id(
+        surface_request_id(),
+        interaction.interaction_id.clone(),
+        surface::SurfaceClientInteractionAnswer::UserInput {
+            decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                "winner",
+            )),
+        },
+    );
+    assert!(matches!(
+        failed,
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(answer_rx.try_recv().is_err());
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+
+    drop(origin_subscription);
+    let fallback_response = fallback.client.respond_interaction_by_id(
+        surface_request_id(),
+        interaction.interaction_id.clone(),
+        surface::SurfaceClientInteractionAnswer::UserInput {
+            decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                "fallback",
+            )),
+        },
+    );
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let mut answer = None;
+    let mut resolved_count = 0;
+    let mut route_count = 0;
+    let mut cancelled_count = 0;
+    while Instant::now() < deadline && answer.is_none() {
+        while let Some(item) = fallback_subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            for event in batch.events.as_slice() {
+                match &event.event {
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Resolved { interaction_id, .. },
+                    ) if interaction_id == &interaction.interaction_id => resolved_count += 1,
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::RouteChanged { interaction_id, .. },
+                    ) if interaction_id == &interaction.interaction_id => route_count += 1,
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled { interaction_id, .. },
+                    ) if interaction_id == &interaction.interaction_id => cancelled_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        answer = answer_rx.try_recv().ok();
+        std::thread::yield_now();
+    }
+    let secret_count_before_cleanup = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe retained private winner")
+        .secret_bearing_interaction_count;
+    if answer.is_none() {
+        let _ = fallback
+            .client
+            .cancel_operation(surface_request_id(), operation_id.clone());
+    }
+    let terminal = fallback
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(answer, Some(Some("winner".to_string())));
+    assert!(matches!(
+        fallback_response,
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+    assert_eq!(resolved_count, 1);
+    assert_eq!(route_count, 0);
+    assert_eq!(cancelled_count, 0);
+    assert_eq!(secret_count_before_cleanup, 0);
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+}
+
+#[test]
+fn cancel_running_drains_failed_private_winner_before_cancel_intent() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(2);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "drain retained private winner before cancellation",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.private-winner-cancel-backup");
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "retain winner before cancellation",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace ledger with directory");
+    let failed = attachment.client.respond_interaction_by_id(
+        surface_request_id(),
+        interaction.interaction_id.clone(),
+        surface::SurfaceClientInteractionAnswer::UserInput {
+            decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                "winner",
+            )),
+        },
+    );
+    assert!(matches!(
+        failed,
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(answer_rx.try_recv().is_err());
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+
+    let cancel = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone())
+        .expect("cancel running operation after retained winner");
+    assert!(matches!(
+        cancel,
+        surface::MutationReply::Committed {
+            value: surface::CancelOperationOutput::Accepted { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("winner".to_string())
+    );
+    assert!(answer_rx.try_recv().is_err(), "winner waiter woke twice");
+
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let mut resolved_count = 0;
+    let mut cancelled_count = 0;
+    while Instant::now() < deadline && resolved_count == 0 {
+        while let Some(item) = subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            for event in batch.events.as_slice() {
+                match &event.event {
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Resolved { interaction_id, .. },
+                    ) if interaction_id == &interaction.interaction_id => resolved_count += 1,
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled { interaction_id, .. },
+                    ) if interaction_id == &interaction.interaction_id => cancelled_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+    let secret_count = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe cancelled operation")
+        .secret_bearing_interaction_count;
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait cancelled operation terminal");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(resolved_count, 1);
+    assert_eq!(cancelled_count, 0);
+    assert_eq!(secret_count, 0);
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+}
+
+#[test]
+fn cancel_running_commits_control_intent_and_interaction_cancel_atomically() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "atomically cancel pending interaction",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.atomic-cancel-backup");
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "atomically cancel this interaction",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace ledger with directory");
+    let failed_cancel = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    assert!(matches!(
+        failed_cancel,
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(answer_rx.try_recv().is_err());
+    assert_eq!(
+        thread
+            .surface_actor_probe_for_test(operation_id.clone())
+            .expect("probe retained interaction")
+            .resident_interaction_count,
+        1
+    );
+    assert!(subscription.try_recv().is_none());
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+
+    let cancel = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone())
+        .expect("retry running cancellation");
+    assert!(matches!(
+        cancel,
+        surface::MutationReply::Committed {
+            value: surface::CancelOperationOutput::Accepted { .. },
+            ..
+        }
+    ));
+    assert_eq!(answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), None);
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let mut control_count = 0;
+    let mut cancelled_count = 0;
+    let mut atomic_batch = false;
+    while Instant::now() < deadline && (control_count == 0 || cancelled_count == 0) {
+        while let Some(item) = subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            let has_control = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::ControlIntentCommitted {
+                            operation_id: candidate,
+                            intent: surface::PendingControlIntent::Terminalize { .. },
+                            ..
+                        }
+                    ) if candidate == &operation_id
+                )
+            });
+            let has_cancelled = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled { interaction_id, .. }
+                    ) if interaction_id == &interaction.interaction_id
+                )
+            });
+            control_count += usize::from(has_control);
+            cancelled_count += usize::from(has_cancelled);
+            atomic_batch |= has_control && has_cancelled;
+        }
+        std::thread::yield_now();
+    }
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait cancelled operation terminal");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(control_count, 1);
+    assert_eq!(cancelled_count, 1);
+    assert!(
+        atomic_batch,
+        "cancel intent and interaction settlement split"
+    );
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+}
+
+#[test]
+fn cancel_checkpoint_failure_retries_exact_prepared_terminalization() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry exact prepared cancellation",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "cancel through prepared checkpoint failure",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+
+    // The fault must outlive observation of the pending batch; otherwise
+    // the automatic retry can finish before this test thread is scheduled.
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failures(
+        transcript_path.clone(),
+        usize::MAX,
+    );
+    let cancelled = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    let waiter_woke = answer_rx.try_recv().is_ok();
+    let retained = thread.surface_actor_probe_for_test(operation_id.clone());
+    // Release the fault before assertions so a failing test can still
+    // shut down the host instead of leaving it retrying forever.
+    surface::JsonlSurfaceCommitLedger::clear_terminal_checkpoint_failures(transcript_path);
+    assert!(matches!(
+        cancelled,
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(!waiter_woke);
+    let retained = retained.expect("probe retained terminalization");
+    assert!(retained.interaction_admission_closed);
+    assert_eq!(retained.resident_interaction_count, 1);
+    let retained = retained
+        .pending_terminalization
+        .expect("checkpoint failure discarded prepared terminalization");
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let mut control_count = 0;
+    let mut cancelled_count = 0;
+    let mut exact_batch = false;
+    while Instant::now() < deadline && (control_count == 0 || cancelled_count == 0) {
+        while let Some(item) = subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            let has_control = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::ControlIntentCommitted {
+                            operation_id: candidate,
+                            intent: surface::PendingControlIntent::Terminalize {
+                                cause: surface::TerminalizationCause::UserCancel,
+                                ..
+                            },
+                            ..
+                        }
+                    ) if candidate == &operation_id
+                )
+            });
+            let has_cancelled = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled { interaction_id, .. }
+                    ) if interaction_id == &interaction.interaction_id
+                )
+            });
+            if has_control || has_cancelled {
+                let surface::CommitClass::Recorded { commit_id, .. } = &batch.commit_class
+                else {
+                    unreachable!("recorded runtime surface used ephemeral commit class")
+                };
+                exact_batch |= has_control
+                    && has_cancelled
+                    && commit_id == &retained.commit_id
+                    && batch.cursor_after == retained.cursor_after
+                    && batch.batch_digest == retained.batch_digest;
+            }
+            control_count += usize::from(has_control);
+            cancelled_count += usize::from(has_cancelled);
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), None);
+    assert!(
+        answer_rx.try_recv().is_err(),
+        "terminalization waiter woke twice"
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait cancelled operation terminal");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(control_count, 1);
+    assert_eq!(cancelled_count, 1);
+    assert!(exact_batch, "retry replaced the retained prepared batch");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+}
+
+type PreparedTerminalizationRestartFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceInteractionId,
+    surface::SurfaceCommitId,
+    surface::SurfaceCursor,
+    surface::SurfaceCursor,
+    surface::Sha256Digest,
+);
+
+fn prepared_terminalization_restart_fixture_path() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("DEEPANVIL_HOME").expect("prepared terminalization restart DEEPANVIL_HOME"),
+    )
+    .join("runtime-host-prepared-terminalization-restart.json")
+}
+
+#[test]
+fn prepared_combined_terminalization_recovers_with_exact_authority_after_restart() {
+    if let Some(phase) = std::env::var_os(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "failure" => run_prepared_terminalization_restart_failure_child(),
+            "recovery" => run_prepared_terminalization_restart_recovery_child(),
+            phase => panic!("unknown prepared terminalization restart phase: {phase}"),
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for phase in ["failure", "recovery"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "runtime_host::tests::prepared_combined_terminalization_recovers_with_exact_authority_after_restart",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV, phase)
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start prepared terminalization restart child");
+        assert!(
+            status.success(),
+            "prepared terminalization restart child failed during {phase}"
+        );
+    }
+}
+
+fn run_prepared_terminalization_restart_failure_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, _answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "leave prepared terminalization for restart",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "restart prepared cancellation",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+
+    // Keep the checkpoint unavailable until this process exits. A one-shot
+    // failure lets the actor's automatic retry win before the test thread
+    // can inspect the prepared batch, especially on a busy CI runner.
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failures(
+        transcript_path.clone(),
+        usize::MAX,
+    );
+    if !matches!(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), operation_id.clone()),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ) {
+        std::process::exit(101);
+    }
+    for _ in 0..2 {
+        assert!(
+            surface::JsonlSurfaceCommitLedger::wait_for_terminal_checkpoint_failure(
+                transcript_path.clone(),
+                SURFACE_TEST_TIMEOUT,
+            ),
+            "checkpoint fault did not remain active through the actor's automatic retry"
+        );
+    }
+    let pending = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe prepared terminalization")
+        .pending_terminalization
+        .expect("checkpoint failure retained prepared terminalization");
+    std::fs::write(
+        prepared_terminalization_restart_fixture_path(),
+        serde_json::to_vec(&(
+            thread.thread_id().to_string(),
+            operation_id,
+            interaction.interaction_id,
+            pending.commit_id,
+            pending.cursor_before,
+            pending.cursor_after,
+            pending.batch_digest,
+        ))
+        .unwrap(),
+    )
+    .expect("write prepared terminalization restart fixture");
+    std::process::exit(0)
+}
+
+fn run_prepared_terminalization_restart_recovery_child() -> ! {
+    let (
+        thread_id,
+        operation_id,
+        interaction_id,
+        commit_id,
+        cursor_before,
+        cursor_after,
+        batch_digest,
+    ): PreparedTerminalizationRestartFixture = serde_json::from_slice(
+        &std::fs::read(prepared_terminalization_restart_fixture_path())
+            .expect("read prepared terminalization restart fixture"),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start recovery runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(thread_id.clone()),
+            ),
+            "recover prepared terminalization",
+        )
+        .expect("resume prepared terminalization");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let operation = attachment
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(attachment.baseline.snapshot.queued_operations.iter())
+        .chain(attachment.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("recovered operation remains visible");
+    let interaction = attachment
+        .baseline
+        .snapshot
+        .interactions
+        .iter()
+        .find(|interaction| interaction.interaction_id == interaction_id)
+        .expect("recovered interaction remains visible");
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    assert!(matches!(
+        interaction.lifecycle,
+        surface::SurfaceInteractionLifecycle::Cancelled {
+            reason: surface::InteractionCancelReason::OperationCancelled {
+                reason: surface::CancelReason::User,
+            },
+        }
+    ));
+
+    let transcript_path = SessionStore::new()
+        .load_session(&thread_id)
+        .expect("load recovered runtime thread")
+        .path;
+    let ledger = surface::JsonlSurfaceCommitLedger::new(transcript_path, cursor_before.clone());
+    let recovered = ledger
+        .recover_batches()
+        .expect("read recovered surface batches");
+    assert!(recovered.prepared.is_none());
+    let exact = recovered
+        .committed
+        .iter()
+        .filter(|batch| {
+            matches!(
+                &batch.commit_class,
+                surface::CommitClass::Recorded { commit_id: candidate, .. }
+                    if candidate == &commit_id
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].cursor_before, cursor_before);
+    assert_eq!(exact[0].cursor_after, cursor_after);
+    assert_eq!(exact[0].batch_digest, batch_digest);
+    let terminalization_count = recovered
+        .committed
+        .iter()
+        .flat_map(|batch| batch.events.as_slice())
+        .filter(|event| {
+            matches!(
+                &event.event,
+                surface::SurfaceEvent::Operation(
+                    surface::OperationPatch::ControlIntentCommitted {
+                        operation_id: candidate,
+                        intent: surface::PendingControlIntent::Terminalize { .. },
+                        ..
+                    }
+                ) if candidate == &operation_id
+            )
+        })
+        .count();
+    assert_eq!(terminalization_count, 1);
+    host.shutdown().expect("shutdown recovered runtime host");
+    std::process::exit(0)
+}
+
+#[test]
+fn unavailable_responder_is_one_atomic_batch_and_append_failure_is_invisible() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor {
+        response_tx: answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "atomically settle unavailable responder",
+        )
+        .expect("start recorded runtime thread");
