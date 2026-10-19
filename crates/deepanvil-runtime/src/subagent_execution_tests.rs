@@ -857,3 +857,862 @@ fn subagent_batch_cancellation_stops_blocked_hook_and_unstarted_sibling() {
 #[test]
 fn subagent_batch_joins_started_worker_before_event_io_error_returns() {
     let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config(subagents);
+    let mut events = EventFactory::new("subagent-batch-event-error".to_string());
+    let mut sink = EventSink::new(FailThirdFlush::default(), OutputFormat::Text);
+    let requests = vec![subagent_request("first"), subagent_request("second")];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-batch-event-error".to_string());
+    let mut conversation = deepanvil_core::conversation::Conversation::new();
+    let started = Instant::now();
+
+    let (batch_result, _receipts) =
+        super::run_subagent_batch_tool_turn(super::RuntimeSubagentBatchToolTurnContext {
+            request: super::RuntimeSubagentBatchToolTurnRequest {
+                config: &config,
+                cwd: cwd.path(),
+                tool_requests: &requests,
+                subagent_depth: 0,
+                child_budgets: Vec::new(),
+                emit_deltas: true,
+            },
+            io: super::RuntimeSubagentBatchToolTurnIo {
+                events: &mut events,
+                sink: &mut sink,
+                conversation: &mut conversation,
+                history_writer: None,
+                cost_tracker: &mut cost_tracker,
+            },
+            services: super::RuntimeSubagentBatchToolTurnServices {
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &mcp_registry,
+                hooks: &hooks,
+            },
+            runtime: super::RuntimeSubagentBatchToolTurnRuntime {
+                agent_catalog: None,
+                cancel: &cancel,
+                task_registry: &task_registry,
+                root_task_id: None,
+                parent_task_id: None,
+                workflow_ipc: None,
+                activity_ingress: None,
+                permission_handler: None,
+                agent_controller: None,
+            },
+            child_executor: delayed_child_executor::<std::io::Sink>,
+        });
+    let error = match batch_result {
+        Err(error) => error,
+        Ok(_) => panic!("third event flush should fail after recording terminals"),
+    };
+
+    assert!(error.to_string().contains("event consumer disconnected"));
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(cwd.path().join("delayed-child-finished").exists());
+    assert_eq!(conversation.messages.len(), 2);
+    assert!(matches!(
+        &conversation.messages[0],
+        deepanvil_core::conversation::Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == tool_types::ToolStatus::Completed
+    ));
+    assert!(matches!(
+        &conversation.messages[1],
+        deepanvil_core::conversation::Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == tool_types::ToolStatus::Failed
+            && terminal.started == tool_types::ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn subagent_batch_panic_is_indeterminate_and_closes_lifecycle_event() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config(subagents);
+    let mut events = EventFactory::new("subagent-batch-panic".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let requests = vec![subagent_request("panic")];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-batch-panic".to_string());
+    let mut conversation = deepanvil_core::conversation::Conversation::new();
+
+    let (batch_result, _receipts) =
+        super::run_subagent_batch_tool_turn(super::RuntimeSubagentBatchToolTurnContext {
+            request: super::RuntimeSubagentBatchToolTurnRequest {
+                config: &config,
+                cwd: cwd.path(),
+                tool_requests: &requests,
+                subagent_depth: 0,
+                child_budgets: Vec::new(),
+                emit_deltas: true,
+            },
+            io: super::RuntimeSubagentBatchToolTurnIo {
+                events: &mut events,
+                sink: &mut sink,
+                conversation: &mut conversation,
+                history_writer: None,
+                cost_tracker: &mut cost_tracker,
+            },
+            services: super::RuntimeSubagentBatchToolTurnServices {
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &mcp_registry,
+                hooks: &hooks,
+            },
+            runtime: super::RuntimeSubagentBatchToolTurnRuntime {
+                agent_catalog: None,
+                cancel: &cancel,
+                task_registry: &task_registry,
+                root_task_id: None,
+                parent_task_id: None,
+                workflow_ipc: None,
+                activity_ingress: None,
+                permission_handler: None,
+                agent_controller: None,
+            },
+            child_executor: panic_child_executor::<std::io::Sink>,
+        });
+    let outcome = batch_result.expect("panic must become a terminal result");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Failed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &conversation.messages[0],
+        deepanvil_core::conversation::Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == tool_types::ToolStatus::Indeterminate
+            && terminal.started == tool_types::ToolInvocationStarted::Yes
+    ));
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    let parsed = emitted
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(parsed.iter().any(|event| {
+        event["type"] == "subagent.completed"
+            && event["payload"]["status"] == "failed"
+            && event["payload"]["task"]["status"] == "failed"
+    }));
+    assert!(parsed.iter().any(|event| {
+        event["type"] == "tool.call.completed" && event["payload"]["status"] == "indeterminate"
+    }));
+}
+
+fn remove_worktree_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    _request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    std::fs::remove_dir_all(runtime.cwd).expect("remove child worktree");
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some("child completed before cleanup".to_string()),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+fn run_git(cwd: &std::path::Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn isolated_subagent_cleanup_failure_returns_started_terminal() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["config", "user.email", "deepanvil@example.test"]);
+    run_git(repo.path(), &["config", "user.name", "DeepAnvil Test"]);
+    std::fs::write(repo.path().join("tracked.txt"), "tracked\n").expect("write fixture");
+    run_git(repo.path(), &["add", "tracked.txt"]);
+    run_git(repo.path(), &["commit", "-m", "seed"]);
+
+    let config = config(SubagentConfig::default());
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "cleanup failure",
+                "prompt": "cleanup failure",
+                "isolation": "worktree"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("cleanup-failure")
+    };
+    let mut events = EventFactory::new("subagent-cleanup-failure".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-cleanup-failure".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        repo.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        remove_worktree_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("cleanup failure must return a tool terminal");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::Yes
+    );
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("failed to finish subagent worktree"))
+    );
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    assert!(emitted.lines().any(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["type"] == "subagent.completed" && event["payload"]["status"] == "failed"
+    }));
+}
+
+#[test]
+fn isolated_subagent_panic_cleans_registered_worktree_before_returning() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["config", "user.email", "deepanvil@example.test"]);
+    run_git(repo.path(), &["config", "user.name", "DeepAnvil Test"]);
+    std::fs::write(repo.path().join("tracked.txt"), "tracked\n").expect("write fixture");
+    run_git(repo.path(), &["add", "tracked.txt"]);
+    run_git(repo.path(), &["commit", "-m", "seed"]);
+
+    let config = config(SubagentConfig::default());
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "panic cleanup",
+                "prompt": "panic cleanup",
+                "isolation": "worktree"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("panic-cleanup")
+    };
+    let mut events = EventFactory::new("subagent-panic-cleanup".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-panic-cleanup".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        repo.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        panic_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("panic must become a terminal after worktree cleanup");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Indeterminate);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Worktree cleaned:"))
+    );
+    let listed = Command::new("git")
+        .current_dir(repo.path())
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("list worktrees");
+    assert!(listed.status.success());
+    let registered = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(registered, 1, "clean panic worktree must be removed");
+}
+
+#[test]
+fn subagent_batch_preserves_cancelled_child_terminals() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config(subagents);
+    let mut events = EventFactory::new("subagent-batch-cancelled".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let requests = vec![
+        subagent_request("cancelled-1"),
+        subagent_request("cancelled-2"),
+    ];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-batch-cancelled".to_string());
+    let mut conversation = deepanvil_core::conversation::Conversation::new();
+
+    let (batch_result, _receipts) =
+        super::run_subagent_batch_tool_turn(super::RuntimeSubagentBatchToolTurnContext {
+            request: super::RuntimeSubagentBatchToolTurnRequest {
+                config: &config,
+                cwd: cwd.path(),
+                tool_requests: &requests,
+                subagent_depth: 0,
+                child_budgets: Vec::new(),
+                emit_deltas: true,
+            },
+            io: super::RuntimeSubagentBatchToolTurnIo {
+                events: &mut events,
+                sink: &mut sink,
+                conversation: &mut conversation,
+                history_writer: None,
+                cost_tracker: &mut cost_tracker,
+            },
+            services: super::RuntimeSubagentBatchToolTurnServices {
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &mcp_registry,
+                hooks: &hooks,
+            },
+            runtime: super::RuntimeSubagentBatchToolTurnRuntime {
+                agent_catalog: None,
+                cancel: &cancel,
+                task_registry: &task_registry,
+                root_task_id: None,
+                parent_task_id: None,
+                workflow_ipc: None,
+                activity_ingress: None,
+                permission_handler: None,
+                agent_controller: None,
+            },
+            child_executor: cancelled_child_executor::<std::io::Sink>,
+        });
+    let outcome = batch_result.expect("run cancelled subagent batch");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(conversation.messages.len(), 2);
+    for message in &conversation.messages {
+        assert!(matches!(
+            message,
+            deepanvil_core::conversation::Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == tool_types::ToolStatus::Cancelled
+                && terminal.started == tool_types::ToolInvocationStarted::Yes
+        ));
+    }
+}
+
+#[test]
+fn sync_subagent_uses_injected_child_executor() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("subagent-injected".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "inspect injected",
+                "prompt": "inspect injected"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("injected")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-injected".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        fake_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("subagent tool");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    assert!(
+        result
+            .output
+            .as_deref()
+            .unwrap_or_default()
+            .contains("injected child result")
+    );
+}
+
+fn effort_reporting_child_executor<W: io::Write>(
+    config: &RunConfig,
+    _request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some(format!("effort={}", config.reasoning_effort.as_str())),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+#[test]
+fn sync_subagent_runs_at_the_reasoning_effort_the_call_names() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let run = |arguments: serde_json::Value| {
+        let mut events = EventFactory::new("subagent-effort".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = tool_types::ToolRequest {
+            raw_arguments: Some(arguments.to_string()),
+            ..subagent_request("effort")
+        };
+        let mut cost_tracker = CostTracker::new(None);
+        let task_registry = TaskRegistry::new("subagent-effort".to_string());
+        let mut event_error = None;
+        let (result, _receipt) = super::execute_subagent_tool(
+            &config,
+            cwd.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            0,
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            false,
+            &mut cost_tracker,
+            &CancelToken::new(),
+            &task_registry,
+            None,
+            None,
+            effort_reporting_child_executor::<io::Sink>,
+            &mut event_error,
+            None,
+        )
+        .expect("subagent tool");
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        result.output.unwrap_or_default()
+    };
+
+    let low = run(serde_json::json!({"mode": "sync",
+        "description": "scan", "prompt": "scan", "reasoning_effort": "low"
+    }));
+    assert!(low.contains("effort=low"), "{low}");
+    // The parent in `config` runs at max; omitting the effort keeps it.
+    let inherited = run(serde_json::json!({"mode": "sync",
+        "description": "scan", "prompt": "scan"
+    }));
+    assert!(inherited.contains("effort=max"), "{inherited}");
+}
+
+#[test]
+fn sync_subagent_child_executor_receives_scoped_permission_handler() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("subagent-permission-bridge".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "inspect bridge",
+                "prompt": "child-permission-request"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("permission-bridge")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-permission-bridge".to_string());
+    let mut event_error = None;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let permission_handler: Arc<dyn RuntimePermissionRequestHandler + Send + Sync> =
+        Arc::new(CapturingPermissionHandler {
+            requests: Arc::clone(&captured),
+        });
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        child_executor_observes_permission_handler::<io::Sink>,
+        Some(permission_handler),
+        Some(activity_ingress.clone()),
+        None,
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("subagent permission bridge");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        requests[0].context,
+        RuntimePermissionContext::Child { .. }
+    ));
+    assert!(!activity_ingress.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn threaded_sync_subagent_without_surface_ingress_uses_legacy_observer_path() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("threaded-sync-missing-ingress".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = subagent_request("threaded-sync-missing-ingress");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("threaded-sync-missing-ingress".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "threaded-sync-missing-ingress".to_string(),
+        "threaded-sync-missing-ingress".to_string(),
+        0,
+    ));
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        fake_child_executor::<io::Sink>,
+        None,
+        None,
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("threaded sync launch result");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    assert!(result.error.is_none());
+    // Every launch is a task in the tree even on the legacy observer path:
+    // the submitted record is adopted, marked running, and settled, so it
+    // neither leaks a queue position nor hides its execution lease.
+    let tasks = task_registry.list();
+    assert_eq!(tasks.len(), 1, "one child, one task record");
+    assert_eq!(
+        tasks[0].status,
+        deepanvil_core::task_types::TaskStatus::Completed
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn hosted_async_subagent_uses_the_controller_when_no_parent_fence_exists() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-async-durable-route".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": "inspect later",
+                "prompt": "inspect later",
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("hosted-async-durable-route")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-async-durable-route".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-async-durable-route".to_string(),
+        "hosted-async-durable-route".to_string(),
+        0,
+    ));
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        fake_child_executor::<io::Sink>,
+        None,
+        None,
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted async route result");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Running);
+    let handle: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    let id = handle["task_id"].as_str().expect("submission handle");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let task = task_registry.get(id).expect("accepted task");
+        if !matches!(
+            task.status,
+            deepanvil_core::task_types::TaskStatus::Queued
+                | deepanvil_core::task_types::TaskStatus::Running
+        ) {
+            assert_eq!(
+                task.status,
+                deepanvil_core::task_types::TaskStatus::Completed,
+                "{:?}",
+                task.error
+            );
+            assert!(task.subagent_child_thread_id.is_some());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background child did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn threaded_sync_launch_failure_finishes_the_canonical_registry_task() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.max_depth = 1;
+    let config = config_in(cwd.path(), subagents);
+    let mut events = EventFactory::new("threaded-sync-launch-failure".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = subagent_request("threaded-sync-launch-failure");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("threaded-sync-launch-failure".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "threaded-sync-launch-failure".to_string(),
+        "threaded-sync-launch-failure".to_string(),
+        1,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        fake_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("threaded sync launch failure result");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    let tasks = task_registry.list();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, deepanvil_core::task_types::TaskStatus::Failed);
+    let activity = activity_ingress.events.lock().expect("surface activity");
+    assert!(matches!(
+        activity.first().map(|event| &event.payload),
+        Some(crate::child_agent_types::SubagentActivityPayload::Started { .. })
+    ));
+    assert!(matches!(
+        activity.last().map(|event| &event.payload),
+        Some(
+            crate::child_agent_types::SubagentActivityPayload::Completed {
+                status: crate::runtime_surface::SurfaceSubagentTerminalStatus::Failed,
+                ..
+            }
+        )
+    ));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn threaded_sync_registry_stop_interrupts_the_hosted_child() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let cwd_path = cwd.path().to_path_buf();
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "wait until stopped",
