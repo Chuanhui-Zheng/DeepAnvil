@@ -1632,3 +1632,819 @@ fn command_exec_pathless_sandbox_denial_requests_unsandboxed_permission_and_retr
             &server_config,
             &mut state,
             r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let command = format!(
+            "touch {} 2>/dev/null || {{ printf %s\\\\n \"fatal: could not read Username for 'https://github.com': Operation not permitted\" >&2; exit 128; }}",
+            marker.display()
+        );
+        let request = test_command_exec_request(
+            "cmd-unsandboxed",
+            &command,
+            json!({"threadId": thread_id, "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+        let events = drain_until_command_exec_permission_request(
+            &mut state,
+            &writer,
+            Duration::from_secs(6),
+        );
+        let permission_request = events
+            .iter()
+            .find(|event| event["event"] == "permission_request")
+            .unwrap_or_else(|| panic!("permission request; events: {events:?}"));
+        let request_id = permission_request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(permission_request["threadId"], thread_id);
+        assert_eq!(
+            permission_request["permissions"]["shell"]["unsandboxed"],
+            true
+        );
+        assert!(
+            permission_request["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("without the filesystem sandbox")),
+            "permission request should explain unsandboxed retry: {permission_request:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "command_exec_completed"),
+            "command should wait for permission before completing: {events:?}"
+        );
+
+        let response = format!(
+            r#"{{"id":"perm-allow","method":"permission/respond","params":{{"requestId":"{request_id}","decision":"allow","scope":"session","permissions":{{"shell":{{"unsandboxed":true}}}}}}}}"#
+        );
+        handle_line(&server_config, &mut state, &response, Arc::clone(&writer))
+            .expect("permission response");
+        drain_command_exec_processes_with_timeout(
+            &mut state,
+            &mut *writer.lock().expect("writer"),
+            Duration::from_secs(2),
+        )
+        .expect("drain retried process");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let completed = events
+            .iter()
+            .find(|event| event["event"] == "command_exec_completed")
+            .expect("command completed");
+        assert_eq!(completed["exitCode"], 0);
+        assert!(marker.exists());
+
+        let second_marker = outside.join("credential-helper-output-second");
+        let second_request = test_command_exec_request(
+            "cmd-unsandboxed-second",
+            &format!("touch {}", second_marker.display()),
+            json!({"threadId": thread_id, "timeoutMs": 5000}),
+        );
+        handle_line(
+            &server_config,
+            &mut state,
+            &second_request,
+            Arc::clone(&writer),
+        )
+        .expect("second command exec");
+        drain_command_exec_processes_with_timeout(
+            &mut state,
+            &mut *writer.lock().expect("writer"),
+            Duration::from_secs(2),
+        )
+        .expect("drain second retried process");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_completed"
+                    && event["id"] == "cmd-unsandboxed-second"
+                    && event["exitCode"] == 0
+            }),
+            "session shell grant should suppress a second approval: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| {
+                !(event["event"] == "permission_request"
+                    && event["requestId"] == "permission-command-cmd-unsandboxed-second")
+            }),
+            "second command unexpectedly requested approval: {events:?}"
+        );
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "legacy permission retries require a structured backend denial receipt"]
+#[test]
+fn command_exec_streaming_pathless_sandbox_denial_requests_unsandboxed_permission_and_retries()
+{
+    assert!(
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg("(version 1) (allow default)")
+            .arg("true")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false),
+        "macOS Seatbelt is required for command/exec sandbox tests"
+    );
+
+    with_deepanvil_home(|home| {
+        let parent = sandbox_test_parent("server-unsandboxed-stream-");
+        let workspace = parent.path().join("workspace-unsandboxed-stream");
+        let outside = parent.path().join("outside-unsandboxed-stream");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        trust_test_folder(home, &workspace);
+        let marker = outside.join("credential-helper-output");
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.cwd = Some(workspace.clone());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let command = format!(
+            "touch {} 2>/dev/null || {{ printf %s\\\\n \"fatal: could not read Username for 'https://github.com': Operation not permitted\" >&2; exit 128; }}",
+            marker.display()
+        );
+        let request = test_command_exec_request(
+            "cmd-unsandboxed-stream",
+            &command,
+            json!({"threadId": thread_id, "processId": "unsandboxed-stream-1", "streamStdoutStderr": true, "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+        let events = drain_until_command_exec_permission_request(
+            &mut state,
+            &writer,
+            Duration::from_secs(6),
+        );
+        let permission_request = events
+            .iter()
+            .find(|event| event["event"] == "permission_request")
+            .unwrap_or_else(|| panic!("permission request; events: {events:?}"));
+        let request_id = permission_request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(
+            permission_request["permissions"]["shell"]["unsandboxed"],
+            true
+        );
+
+        let response = format!(
+            r#"{{"id":"perm-allow","method":"permission/respond","params":{{"requestId":"{request_id}","decision":"allow","scope":"turn","permissions":{{"shell":{{"unsandboxed":true}}}}}}}}"#
+        );
+        handle_line(&server_config, &mut state, &response, Arc::clone(&writer))
+            .expect("permission response");
+        drain_command_exec_processes_with_timeout(
+            &mut state,
+            &mut *writer.lock().expect("writer"),
+            Duration::from_secs(2),
+        )
+        .expect("drain retried process");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let completed = events
+            .iter()
+            .find(|event| event["event"] == "command_exec_completed")
+            .expect("command completed");
+        assert_eq!(completed["exitCode"], 0);
+        assert!(marker.exists());
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "legacy permission retries require a structured backend denial receipt"]
+#[test]
+fn command_exec_streaming_filesystem_sandbox_denial_requests_permission_and_retries() {
+    assert!(
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg("(version 1) (allow default)")
+            .arg("true")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false),
+        "macOS Seatbelt is required for command/exec sandbox tests"
+    );
+
+    with_deepanvil_home(|home| {
+        let repo = home.join("repo-stream");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(&git_dir).expect("git dir");
+        trust_test_folder(home, &repo);
+        let index_lock = git_dir.join("index.lock");
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.cwd = Some(repo.clone());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let request = test_command_exec_request(
+            "cmd-fs-stream",
+            &format!("printf locked > {}", index_lock.display()),
+            json!({"threadId": thread_id, "processId": "fs-stream-1", "streamStdoutStderr": true, "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+        let events = drain_until_command_exec_permission_request(
+            &mut state,
+            &writer,
+            Duration::from_secs(2),
+        );
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_started" && event["processId"] == "fs-stream-1"
+            }),
+            "streaming command should initially start: {events:?}"
+        );
+        let permission_request = events
+            .iter()
+            .find(|event| event["event"] == "permission_request")
+            .expect("permission request");
+        let request_id = permission_request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(
+            permission_request["permissions"]["fileSystem"]["write"][0],
+            git_dir.display().to_string()
+        );
+
+        let response = format!(
+            r#"{{"id":"perm-allow","method":"permission/respond","params":{{"requestId":"{request_id}","decision":"allow","scope":"session","permissions":{{"fileSystem":{{"write":["{}"],"read":null}},"network":null}}}}}}"#,
+            git_dir.display()
+        );
+        handle_line(&server_config, &mut state, &response, Arc::clone(&writer))
+            .expect("permission response");
+        drain_command_exec_processes_with_timeout(
+            &mut state,
+            &mut *writer.lock().expect("writer"),
+            Duration::from_secs(2),
+        )
+        .expect("drain retried process");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let starts = events
+            .iter()
+            .filter(|event| {
+                event["event"] == "command_exec_started" && event["processId"] == "fs-stream-1"
+            })
+            .count();
+        assert_eq!(
+            starts, 2,
+            "same process id should restart after grant: {events:?}"
+        );
+        let completed = events
+            .iter()
+            .find(|event| {
+                event["event"] == "command_exec_completed"
+                    && event["processId"] == "fs-stream-1"
+            })
+            .expect("command completed");
+        assert_eq!(completed["exitCode"], 0);
+        assert_eq!(std::fs::read_to_string(&index_lock).unwrap(), "locked");
+    });
+}
+
+#[cfg(not(windows))]
+#[ignore = "legacy permission retries require a structured backend denial receipt"]
+#[test]
+fn command_exec_streaming_permission_profile_block_requests_permission_and_retries_process() {
+    with_deepanvil_home(|home| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
+        let port = listener.local_addr().expect("server addr").port();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_within(&listener, ACCEPT_TIMEOUT);
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("read request") != 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 14\r\n\r\nstream-granted")
+                .expect("write response");
+        });
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"api.deepanvil.invalid" = "allow"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let request = test_command_exec_request(
+            "cmd-stream",
+            &format!("curl --noproxy '' -sS http://127.0.0.1:{port}/"),
+            json!({"threadId": thread_id, "processId": "net-stream-1", "streamStdoutStderr": true, "permissionProfile": "limited-network", "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+        let events = drain_until_command_exec_permission_request(
+            &mut state,
+            &writer,
+            Duration::from_secs(2),
+        );
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_started" && event["processId"] == "net-stream-1"
+            }),
+            "streaming command should initially start: {events:?}"
+        );
+        let permission_request = events
+            .iter()
+            .find(|event| event["event"] == "permission_request")
+            .expect("permission request");
+        let request_id = permission_request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(
+            permission_request["permissions"]["network"]["domains"]["127.0.0.1"],
+            "allow"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "command_exec_completed"),
+            "streaming command should wait for permission before completion: {events:?}"
+        );
+
+        let response = format!(
+            r#"{{"id":"perm-allow","method":"permission/respond","params":{{"requestId":"{request_id}","decision":"allow","scope":"session","permissions":{{"network":{{"domains":{{"127.0.0.1":"allow"}}}}}}}}}}"#
+        );
+        handle_line(&server_config, &mut state, &response, Arc::clone(&writer))
+            .expect("permission response");
+        drain_command_exec_processes_with_timeout(
+            &mut state,
+            &mut *writer.lock().expect("writer"),
+            Duration::from_secs(2),
+        )
+        .expect("drain retried process");
+        server.join().expect("server joined");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let starts = events
+            .iter()
+            .filter(|event| {
+                event["event"] == "command_exec_started" && event["processId"] == "net-stream-1"
+            })
+            .count();
+        assert_eq!(
+            starts, 2,
+            "same process id should restart after grant: {events:?}"
+        );
+        assert!(events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["processId"] == "net-stream-1"
+                && event["stream"] == "stdout"
+                && event["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains("stream-granted"))
+        }));
+        let completed = events
+            .iter()
+            .find(|event| {
+                event["event"] == "command_exec_completed"
+                    && event["processId"] == "net-stream-1"
+            })
+            .expect("command completed");
+        assert_eq!(completed["exitCode"], 0);
+    });
+}
+
+#[cfg(not(windows))]
+#[ignore = "legacy permission retries require a structured backend denial receipt"]
+#[test]
+fn command_exec_streaming_permission_profile_delayed_block_requests_permission_on_next_drain() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"api.deepanvil.invalid" = "allow"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let request = test_command_exec_request(
+            "cmd-stream",
+            "sleep 1.2; curl --noproxy '' -sS http://127.0.0.1:9/",
+            json!({"threadId": thread_id, "processId": "net-stream-delayed", "streamStdoutStderr": true, "permissionProfile": "limited-network", "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "permission_request"),
+            "delayed block should not be observed during initial drain: {events:?}"
+        );
+
+        let events = handle_thread_list_until_event(
+            &server_config,
+            &mut state,
+            &writer,
+            Duration::from_secs(3),
+            |event| event["event"] == "permission_request",
+        );
+        let permission_request = events
+            .iter()
+            .find(|event| event["event"] == "permission_request")
+            .unwrap_or_else(|| {
+                panic!("permission request after delayed process drain: {events:?}")
+            });
+        assert_eq!(
+            permission_request["permissions"]["network"]["domains"]["127.0.0.1"],
+            "allow"
+        );
+        assert!(
+            events.iter().all(|event| {
+                !(event["event"] == "command_exec_completed"
+                    && event["processId"] == "net-stream-delayed")
+            }),
+            "delayed block should request permission before completion: {events:?}"
+        );
+    });
+}
+
+#[cfg(not(windows))]
+#[test]
+fn command_exec_permission_profile_denylist_block_reports_policy_denial() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"blocked.deepanvil.invalid" = "deny"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let request = test_command_exec_request(
+            "cmd-deny",
+            "curl --noproxy '' -sS -D - -o /dev/null http://blocked.deepanvil.invalid/ || true",
+            json!({"threadId": thread_id, "permissionProfile": "limited-network", "timeoutMs": 5000}),
+        );
+        handle_line(&server_config, &mut state, &request, Arc::clone(&writer))
+            .expect("command exec");
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "permission_request"),
+            "denylist should not be escalated into a permission request: {events:?}"
+        );
+        let error = events
+            .iter()
+            .find(|event| event["event"] == "error")
+            .expect("policy denial error");
+        assert_eq!(
+            error["message"],
+            "command/exec network access to blocked.deepanvil.invalid was denied by configured network policy"
+        );
+    });
+}
+
+#[cfg(not(windows))]
+#[test]
+fn command_exec_permission_profile_domain_policy_allows_http_request() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    // A home of its own (see shell_list_does_not_reap_command_exec_owned_shells).
+    with_deepanvil_home(|_home| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
+        let port = listener.local_addr().expect("server addr").port();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_within(&listener, ACCEPT_TIMEOUT);
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("read request") != 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nallowed")
+                .expect("write response");
+        });
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"127.0.0.1" = "allow"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        let cwd = tempdir().expect("cwd");
+        config.cwd = Some(cwd.path().to_path_buf());
+        let request = test_command_exec_request(
+            "cmd-allow",
+            &format!("curl --noproxy '' -sS http://127.0.0.1:{port}/"),
+            // The timeout is a liveness guard, not the behavior under test:
+            // a kill removes the completed event these tests assert. The 5s
+            // kills once seen under full-suite load came from the fixture's
+            // login shell reading the host's profile (see
+            // `test_command_argv`), not from the policy proxy, which serves
+            // this curl in about 0.4s; a CPU-saturated machine can still
+            // push the whole command past 5s.
+            json!({"permissionProfile": "limited-network", "timeoutMs": 60000}),
+        );
+        let input = Cursor::new(request.into_bytes());
+        let output = SharedVecWriter::default();
+
+        run_with_io(ServerConfig { run_config: config }, input, output.clone())
+            .expect("server run");
+
+        server.join().expect("server joined");
+        let events = parse_jsonl(&output.bytes());
+        let completed = events
+            .iter()
+            .find(|event| event["event"] == "command_exec_completed")
+            .expect("command completed");
+        assert_eq!(completed["stdout"], "allowed");
+        assert_eq!(completed["exitCode"], 0);
+    });
+}
+
+#[cfg(not(windows))]
+#[test]
+fn command_exec_permission_profile_domain_policy_blocks_unallowlisted_local_request() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    // A home of its own (see shell_list_does_not_reap_command_exec_owned_shells).
+    with_deepanvil_home(|_home| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
+        let port = listener.local_addr().expect("server addr").port();
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"blocked.deepanvil.invalid" = "deny"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        let cwd = tempdir().expect("cwd");
+        config.cwd = Some(cwd.path().to_path_buf());
+        let request = test_command_exec_request(
+            "cmd-local-deny",
+            &format!(
+                "curl --noproxy '' -sS -D - -o /dev/null http://127.0.0.1:{port}/ || true"
+            ),
+            // Liveness guard only (see the allow test above): the asserted
+            // behavior is the policy block header, not the timeout.
+            json!({"permissionProfile": "limited-network", "timeoutMs": 60000}),
+        );
+        let input = Cursor::new(request.into_bytes());
+        let output = SharedVecWriter::default();
+
+        run_with_io(ServerConfig { run_config: config }, input, output.clone())
+            .expect("server run");
+
+        drop(listener);
+        let events = parse_jsonl(&output.bytes());
+        let completed = events
+            .iter()
+            .find(|event| event["event"] == "command_exec_completed")
+            .expect("command completed");
+        assert!(
+            completed["stdout"]
+                .as_str()
+                .expect("stdout")
+                .contains("x-proxy-error: blocked-by-policy"),
+            "stdout should include local-network policy block: {completed:?}"
+        );
+        assert_eq!(completed["exitCode"], 0);
+    });
+}
+
+#[cfg(not(windows))]
+#[test]
+fn command_exec_permission_profile_domain_policy_blocks_localhost_resolution() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    // A home of its own (see shell_list_does_not_reap_command_exec_owned_shells).
+    with_deepanvil_home(|_home| {
+        let mut config = test_run_config();
+        let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+            r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"blocked.deepanvil.invalid" = "deny"
+"#,
+        )
+        .expect("domain policy config");
+        config.permission_profiles = file_config.permission_profiles;
+        let cwd = tempdir().expect("cwd");
+        config.cwd = Some(cwd.path().to_path_buf());
+        let request = test_command_exec_request(
+            "cmd-localhost-deny",
+            "curl --noproxy '' -sS -D - -o /dev/null http://localhost/ || true",
+            // Liveness guard only (see the allow test above): the asserted
+            // behavior is the resolved-localhost policy block, not the timeout.
+            json!({"permissionProfile": "limited-network", "timeoutMs": 60000}),
+        );
+        let input = Cursor::new(request.into_bytes());
+        let output = SharedVecWriter::default();
+
+        run_with_io(ServerConfig { run_config: config }, input, output.clone())
+            .expect("server run");
+
+        let events = parse_jsonl(&output.bytes());
+        let completed = events
+            .iter()
+            .find(|event| event["event"] == "command_exec_completed")
+            .expect("command completed");
+        assert!(
+            completed["stdout"]
+                .as_str()
+                .expect("stdout")
+                .contains("x-proxy-error: blocked-by-policy"),
+            "stdout should include resolved localhost policy block: {completed:?}"
+        );
+        assert_eq!(completed["exitCode"], 0);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn command_exec_permission_profile_domain_policy_fails_closed() {
+    let mut config = test_run_config();
+    let file_config: deepanvil_core::config::file::FileConfig = toml::from_str(
+        r#"
+[permission_profiles.limited-network]
+extends = ":workspace"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"127.0.0.1" = "allow"
+"blocked.deepanvil.invalid" = "deny"
+"#,
+    )
+    .expect("domain policy config");
+    config.permission_profiles = file_config.permission_profiles;
+    let cwd = tempdir().expect("cwd");
+    config.cwd = Some(cwd.path().to_path_buf());
+    let input = Cursor::new(
+        br#"{"id":"cmd-domain-policy","method":"command/exec","params":{"command":["powershell.exe","-NoProfile","-Command","exit 0"],"permissionProfile":"limited-network","timeoutMs":5000}}"#
+            .to_vec(),
+    );
+    let output = SharedVecWriter::default();
+
+    run_with_io(ServerConfig { run_config: config }, input, output.clone())
+        .expect("server run");
+
+    let events = parse_jsonl(&output.bytes());
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one fail-closed event: {events:?}"
+    );
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(
+        events[0]["message"],
+        "Windows domain-restricted network sandbox is unavailable; refusing to run without an OS-enforced network boundary"
+    );
+}
+
