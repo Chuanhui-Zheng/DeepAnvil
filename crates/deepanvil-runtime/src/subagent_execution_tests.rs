@@ -4291,3 +4291,861 @@ fn sync_subagent_worker_panic_becomes_indeterminate_terminal() {
         &hooks,
         true,
         &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        panic_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("panicking subagent must return a terminal");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Indeterminate);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::Yes
+    );
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Inspect external state before retrying"))
+    );
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    assert_eq!(
+        emitted
+            .lines()
+            .filter(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                event["type"] == "subagent.completed"
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn finite_async_budget_requires_durable_parent_reservation() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut config = config(SubagentConfig::default());
+    config.budget.max_cost_usd_micros = Some(1_000_000);
+    let mut events = EventFactory::new("subagent-budget-async".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": "inspect later",
+                "prompt": "inspect later",
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("budget-async")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-budget-async".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("budget-rejected subagent tool");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("durable parent reservation"))
+    );
+    assert!(task_registry.list().is_empty());
+    assert_eq!(cost_tracker.totals(), Default::default());
+}
+
+#[test]
+fn finite_async_child_settles_durable_budget_before_publishing_completion() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut config = config(SubagentConfig::default());
+    config.budget.max_cost_usd_micros = Some(1_000_000);
+    let mut events = EventFactory::new("subagent-budget-async".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": "inspect later",
+                "prompt": "inspect later",
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("budget-async")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-budget-async".to_string());
+    let mut operation = crate::operation_context::OperationContext::for_tests(
+        config.budget.to_spec(),
+        "async-budget-receipt",
+    );
+    let lease = operation
+        .background_child_lease(Default::default(), 1, &request.id)
+        .unwrap()
+        .unwrap();
+    task_registry.set_child_budget(
+        None,
+        &request.id,
+        lease.durable_reservation().unwrap().clone(),
+    );
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        receipt_child_executor::<io::Sink>,
+        &mut event_error,
+        Some(lease.spec()),
+    )
+    .expect("budget-rejected subagent tool");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Running);
+    assert!(_receipt.is_none(), "submission is not a completed bill");
+    let payload: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    let id = payload["task_id"].as_str().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let record = task_registry.get(id).unwrap();
+        if !record.status.is_active() {
+            assert_eq!(
+                record.status,
+                deepanvil_core::task_types::TaskStatus::Completed,
+                "{:?}",
+                record.error
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "child did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    operation.refresh_child_budgets().unwrap();
+    assert_eq!(operation.controller.usage().cost_usd_micros, 700);
+    assert_eq!(operation.controller.usage().tool_calls, 3);
+    assert_eq!(operation.controller.usage().turns, 2);
+    operation.refresh_child_budgets().unwrap();
+    assert_eq!(operation.controller.usage().cost_usd_micros, 700);
+    task_registry.set_child_budget(
+        None,
+        &request.id,
+        lease.durable_reservation().unwrap().clone(),
+    );
+    let (replayed, _) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        &mut event_error,
+        Some(lease.spec()),
+    )
+    .expect("replayed accepted child");
+    assert_eq!(replayed.status, tool_types::ToolStatus::Completed);
+    let replayed: serde_json::Value =
+        serde_json::from_str(replayed.output.as_deref().unwrap()).unwrap();
+    assert_eq!(replayed["task_id"], id);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(task_registry.list().len(), 1);
+}
+
+#[test]
+fn sync_subagent_preserves_cancelled_child_terminal() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("subagent-cancelled".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = subagent_request("cancelled");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-cancelled".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        cancelled_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("cancelled subagent tool");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Cancelled);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::Yes
+    );
+    let error = result.error.as_deref().expect("cancelled child error");
+    assert!(error.starts_with("Subagent status: Cancelled\n\nchild turn cancelled"));
+    assert!(error.contains("[agent_continuation]"));
+    assert!(error.contains("resume_from="));
+}
+
+fn frozen_custom_child_executor<W: io::Write>(
+    config: &RunConfig,
+    request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    _cost: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    let definition = config
+        .subagents
+        .effective_definition
+        .as_ref()
+        .expect("frozen definition");
+    assert_eq!(definition.name, "audit");
+    assert_eq!(definition.allowed_tools, vec!["read_file"]);
+    assert_eq!(
+        request.allowed_tools.as_ref().unwrap(),
+        &vec!["read_file".to_string()]
+    );
+    assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+    assert!(
+        definition
+            .system_prompt
+            .ends_with("Original immutable instructions.")
+    );
+    let setup = crate::child_agent_loop_setup::try_prepare_child_agent_loop(
+        config,
+        request,
+        runtime.cwd,
+        runtime.instructions,
+        runtime.memory,
+    )
+    .expect("child setup");
+    let mut conversation = setup.conversation;
+    assert!(matches!(&conversation.messages[0],
+        deepanvil_core::conversation::Message::System { content, .. }
+            if content.contains("Original immutable instructions.")));
+    if request.continuation.is_some() {
+        assert!(conversation.messages.iter().any(|message| matches!(message,
+            deepanvil_core::conversation::Message::Assistant { content: Some(text), .. }
+                if text == "checkpoint response")));
+    }
+    conversation.add_assistant(Some("checkpoint response".into()), None, Vec::new());
+    runtime
+        .checkpoint_observer
+        .expect("durable checkpoint sink")
+        .checkpoint(crate::child_agent_types::ChildAgentCheckpointObservation {
+            conversation: &conversation,
+            turn: 1,
+            usage: Default::default(),
+            last_tool_boundary: None,
+        })
+        .expect("commit checkpoint");
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some("checkpoint response".into()),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+fn execute_custom_fixture(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    registry: &TaskRegistry,
+    arguments: serde_json::Value,
+) -> tool_types::ToolResult {
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(arguments.to_string()),
+        ..subagent_request("custom-fixture")
+    };
+    let mut events = EventFactory::new("custom-fixture".into());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut cost = CostTracker::new(None);
+    let mut error = None;
+    super::execute_subagent_tool(
+        config,
+        cwd,
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &ProjectInstructions::default(),
+        &MemoryBlock::default(),
+        &McpRegistry::default(),
+        &HookRunner::default(),
+        false,
+        &mut cost,
+        &CancelToken::new(),
+        registry,
+        None,
+        None,
+        frozen_custom_child_executor::<io::Sink>,
+        &mut error,
+        None,
+    )
+    .expect("custom fixture call")
+    .0
+}
+
+#[test]
+fn custom_agent_discovery_launch_and_restart_resume_freeze_changed_and_deleted_files() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let agents = home.path().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let path = agents.join("audit.md");
+    std::fs::write(&path, "---\nname: audit\ndescription: Inspect source\nextends: code_reviewer\ntools: [read_file, grep, bash]\nmodel: deepseek-flash\n---\nOriginal immutable instructions.\n").unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.subagents.inherited_tools = Some(vec!["read_file".into(), "subagent".into()]);
+    let registry =
+        TaskRegistry::new_persistent("custom-resume".into(), storage.path().to_path_buf())
+            .unwrap();
+    let result = execute_custom_fixture(
+        &config,
+        cwd.path(),
+        &registry,
+        serde_json::json!({"mode": "sync",
+            "description": "inspect", "prompt": "First request", "subagent_type": "audit"
+        }),
+    );
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    let task_id = registry.list()[0].id.clone();
+    let coordinator =
+        crate::agent_continuation::ChildAgentCoordinator::new(registry.clone()).unwrap();
+    let frozen = coordinator.prepared(&task_id).unwrap();
+    assert!(frozen.compatibility.frozen_agent.is_some());
+    assert_eq!(
+        frozen.compatibility.isolation,
+        crate::subagent::SubagentIsolation::None
+    );
+    let selector = frozen.continuation_id.to_string();
+    drop(coordinator);
+    drop(registry);
+
+    for delete in [false, true] {
+        if delete {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, "---\nname: audit\ndescription: Changed\ntools: [bash]\nmodel: deepseek-v4-pro\n---\nChanged instructions.\n").unwrap();
+        }
+        let registry =
+            TaskRegistry::new_persistent("custom-resume".into(), storage.path().to_path_buf())
+                .unwrap();
+        let result = execute_custom_fixture(
+            &config,
+            cwd.path(),
+            &registry,
+            serde_json::json!({"mode": "sync",
+                "description": "continue", "prompt": "Continue the same conversation", "resume_from": selector
+            }),
+        );
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        let coordinator =
+            crate::agent_continuation::ChildAgentCoordinator::new(registry).unwrap();
+        assert_eq!(
+            coordinator.prepared(&selector).unwrap().compatibility,
+            frozen.compatibility
+        );
+    }
+
+    let registry =
+        TaskRegistry::new_persistent("custom-resume".into(), storage.path().to_path_buf())
+            .unwrap();
+    let result = execute_custom_fixture(
+        &config,
+        cwd.path(),
+        &registry,
+        serde_json::json!({"mode": "sync",
+            "description": "conflict", "prompt": "Continue", "resume_from": selector,
+            "model": "deepseek-v4-pro"
+        }),
+    );
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("explicit model conflicts")
+    );
+    config.subagents.inherited_tools = Some(Vec::new());
+    let result = execute_custom_fixture(
+        &config,
+        cwd.path(),
+        &registry,
+        serde_json::json!({"mode": "sync",
+            "description": "narrowed", "prompt": "Continue", "resume_from": selector
+        }),
+    );
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("parent tool policy narrowed")
+    );
+}
+
+fn frozen_custom_effort_executor<W: io::Write>(
+    config: &RunConfig,
+    request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    cost: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    let mut result = frozen_custom_child_executor(config, request, runtime, cost)?;
+    result.final_message = Some(format!("effort={}", config.reasoning_effort.as_str()));
+    Ok(result)
+}
+
+fn execute_custom_effort_fixture(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    registry: &TaskRegistry,
+    arguments: serde_json::Value,
+) -> tool_types::ToolResult {
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(arguments.to_string()),
+        ..subagent_request("custom-effort")
+    };
+    let mut events = EventFactory::new("custom-effort".into());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut cost = CostTracker::new(None);
+    let mut error = None;
+    super::execute_subagent_tool(
+        config,
+        cwd,
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &ProjectInstructions::default(),
+        &MemoryBlock::default(),
+        &McpRegistry::default(),
+        &HookRunner::default(),
+        false,
+        &mut cost,
+        &CancelToken::new(),
+        registry,
+        None,
+        None,
+        frozen_custom_effort_executor::<io::Sink>,
+        &mut error,
+        None,
+    )
+    .expect("custom effort call")
+    .0
+}
+
+/// Every saved JSON file under `root` that holds a frozen agent.
+fn files_with_a_frozen_agent(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+    fn frozen_in(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("frozen_agent") || map.values().any(frozen_in)
+            }
+            serde_json::Value::Array(items) => items.iter().any(frozen_in),
+            _ => false,
+        }
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Ok(value) =
+                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
+                && frozen_in(&value)
+            {
+                found.push((path, value));
+            }
+        }
+    }
+    found
+}
+
+/// Each frozen definition in `value`, read as v0.6.5 reads one: with
+/// `deny_unknown_fields`.
+fn read_frozen_definitions_as_v065(value: &serde_json::Value) -> usize {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct EarlierDefinition {
+        name: String,
+        description: String,
+        system_prompt: String,
+        allowed_tools: Vec<String>,
+        model: Option<String>,
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let own = map.get("frozen_agent").map_or(0, |frozen| {
+                serde_json::from_value::<EarlierDefinition>(frozen["definition"].clone())
+                    .unwrap_or_else(|error| panic!("v0.6.5 refuses {frozen}: {error}"));
+                1
+            });
+            own + map
+                .values()
+                .map(read_frozen_definitions_as_v065)
+                .sum::<usize>()
+        }
+        serde_json::Value::Array(items) => items.iter().map(read_frozen_definitions_as_v065).sum(),
+        _ => 0,
+    }
+}
+
+/// v0.6.5 reads a frozen agent definition with `deny_unknown_fields`, and
+/// refused a whole conversation over an effort saved inside one. The effort
+/// is saved beside it, with the task and with the continuation, and a
+/// resume still runs at it; a continuation a build of this branch saved
+/// with the effort inside, and hashed with it there, resumes too.
+#[test]
+fn a_custom_agents_effort_is_saved_beside_its_frozen_definition_and_kept_on_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let agents = home.path().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("audit.md"),
+        "---\nname: audit\ndescription: Inspect source\nextends: code_reviewer\ntools: [read_file, grep, bash]\nmodel: deepseek-flash\nreasoning_effort: low\n---\nOriginal immutable instructions.\n",
+    )
+    .unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.subagents.inherited_tools = Some(vec!["read_file".into(), "subagent".into()]);
+    let open = || {
+        TaskRegistry::new_persistent("custom-effort".into(), storage.path().to_path_buf()).unwrap()
+    };
+    let run = |arguments: serde_json::Value| {
+        let registry = open();
+        let result = execute_custom_effort_fixture(&config, cwd.path(), &registry, arguments);
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        result.output.unwrap_or_default()
+    };
+
+    let first = run(serde_json::json!({"mode": "sync",
+        "description": "inspect", "prompt": "First request", "subagent_type": "audit"
+    }));
+    assert!(first.contains("effort=low"), "{first}");
+
+    let saved = files_with_a_frozen_agent(storage.path());
+    assert!(!saved.is_empty(), "nothing saved a frozen agent");
+    let continuation = saved
+        .iter()
+        .find(|(_, value)| value.get("continuation_id").is_some())
+        .map(|(path, value)| (path.clone(), value.clone()))
+        .expect("a continuation record");
+    for (path, value) in &saved {
+        assert!(
+            read_frozen_definitions_as_v065(value) > 0,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        continuation.1["reasoning_effort"], "low",
+        "{}",
+        continuation.1
+    );
+
+    let selector = continuation.1["continuation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The frozen effort is the agent's: a later call cannot change it.
+    let resumed = run(serde_json::json!({"mode": "sync",
+        "description": "continue", "prompt": "Continue", "resume_from": selector,
+        "reasoning_effort": "high"
+    }));
+    assert!(resumed.contains("effort=low"), "{resumed}");
+
+    // A build of this branch saved the effort inside the definition and
+    // hashed it there.
+    let (path, mut record) = files_with_a_frozen_agent(storage.path())
+        .into_iter()
+        .find(|(_, value)| value["continuation_id"] == selector.as_str())
+        .unwrap();
+    let payload = |frozen: &serde_json::Value| {
+        let digest = crate::runtime_surface::Sha256Digest::digest(
+            crate::agent_continuation::canonical_json_bytes(&serde_json::json!({
+                "schema_version": 1,
+                "subagent_type": deepanvil_core::subagent_types::SubagentType::from_str(
+                    record["subagent_type"].as_str().unwrap()
+                ),
+                "model": record["model"],
+                "isolation": record["isolation"],
+                "effective_cwd": record["effective_cwd"],
+                "worktree": serde_json::Value::Null,
+                "delegation": frozen["delegation"],
+                "mcp_tools": [],
+                "external_tools": [],
+                "frozen_agent": frozen,
+            }))
+            .unwrap(),
+        );
+        serde_json::to_value(digest).unwrap()
+    };
+    assert_eq!(
+        payload(&record["frozen_agent"]),
+        record["compatibility_hash"]
+    );
+    let mut frozen = record["frozen_agent"].clone();
+    frozen["definition"]["reasoning_effort"] = "low".into();
+    record["compatibility_hash"] = payload(&frozen);
+    record["frozen_agent"] = frozen;
+    record.as_object_mut().unwrap().remove("reasoning_effort");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+
+    let resumed = run(serde_json::json!({"mode": "sync",
+        "description": "continue", "prompt": "Continue again", "resume_from": selector
+    }));
+    assert!(resumed.contains("effort=low"), "{resumed}");
+    for (path, value) in files_with_a_frozen_agent(storage.path()) {
+        read_frozen_definitions_as_v065(&value);
+        if value["continuation_id"] == selector.as_str() {
+            assert_eq!(value["reasoning_effort"], "low", "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn custom_agent_unknown_or_untrusted_is_rejected_before_execution() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let directory = cwd.path().join(".deepanvil/agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("audit.md"),
+        "---\nname: audit\ndescription: Inspect\n---\nUntrusted.",
+    )
+    .unwrap();
+    let config = config(SubagentConfig::default());
+    let registry = TaskRegistry::new("custom-untrusted".into());
+    for name in ["audit", "unknown", "../escape"] {
+        let result = execute_custom_fixture(
+            &config,
+            cwd.path(),
+            &registry,
+            serde_json::json!({"mode": "sync",
+                "description": "inspect", "prompt": "Inspect", "subagent_type": name
+            }),
+        );
+        assert_eq!(result.status, tool_types::ToolStatus::Failed);
+        assert_eq!(
+            result.terminal().started,
+            tool_types::ToolInvocationStarted::No
+        );
+    }
+    assert!(registry.list().is_empty());
+}
+
+fn receipt_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    _request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some("finished".to_string()),
+        error: None,
+        budget_usage: Some(deepanvil_core::budget::BudgetUsage {
+            turns: 2,
+            tool_calls: 3,
+            cost_usd_micros: 700,
+            wall_time_ms: 0,
+        }),
+    })
+}
+
+#[test]
+fn batch_persistence_failure_preserves_completed_child_receipts() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config(subagents);
+    let mut events = EventFactory::new("subagent-batch-receipt-survival".to_string());
+    let mut sink = EventSink::new(FailThirdFlush::default(), OutputFormat::Text);
+    let requests = vec![subagent_request("first"), subagent_request("second")];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-batch-receipt-survival".to_string());
+    let mut conversation = deepanvil_core::conversation::Conversation::new();
+
+    let (batch_result, receipts) =
+        super::run_subagent_batch_tool_turn(super::RuntimeSubagentBatchToolTurnContext {
+            request: super::RuntimeSubagentBatchToolTurnRequest {
+                config: &config,
+                cwd: cwd.path(),
+                tool_requests: &requests,
+                subagent_depth: 0,
+                child_budgets: Vec::new(),
+                emit_deltas: true,
+            },
+            io: super::RuntimeSubagentBatchToolTurnIo {
+                events: &mut events,
+                sink: &mut sink,
+                conversation: &mut conversation,
+                history_writer: None,
+                cost_tracker: &mut cost_tracker,
+            },
+            services: super::RuntimeSubagentBatchToolTurnServices {
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &mcp_registry,
+                hooks: &hooks,
+            },
+            runtime: super::RuntimeSubagentBatchToolTurnRuntime {
+                agent_catalog: None,
+                cancel: &cancel,
+                task_registry: &task_registry,
+                root_task_id: None,
+                parent_task_id: None,
+                workflow_ipc: None,
+                activity_ingress: None,
+                permission_handler: None,
+                agent_controller: None,
+            },
+            child_executor: receipt_child_executor::<std::io::Sink>,
+        });
+    let error = match batch_result {
+        Err(error) => error,
+        Ok(_) => panic!("third event flush should fail after recording terminals"),
+    };
+    assert!(error.to_string().contains("event consumer disconnected"));
+    assert_eq!(
+        receipts.len(),
+        2,
+        "the receipt vector survives the persistence failure"
+    );
+    assert_eq!(
+        receipts[0],
+        Some(deepanvil_core::budget::BudgetUsage {
+            turns: 2,
+            tool_calls: 3,
+            cost_usd_micros: 700,
+            wall_time_ms: 0,
+        }),
+        "the completed child's consumed usage reaches the parent even when persistence fails"
+    );
+    assert_eq!(
+        receipts[1], None,
+        "a child that never started has no receipt"
+    );
+    assert!(matches!(
+        &conversation.messages[0],
+        deepanvil_core::conversation::Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == tool_types::ToolStatus::Completed
+    ));
+    assert!(matches!(
+        &conversation.messages[1],
+        deepanvil_core::conversation::Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == tool_types::ToolStatus::Failed
+            && terminal.started == tool_types::ToolInvocationStarted::No
+    ));
+}
