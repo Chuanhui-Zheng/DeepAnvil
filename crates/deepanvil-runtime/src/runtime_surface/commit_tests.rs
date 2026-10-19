@@ -864,3 +864,868 @@ fn active_task_receipt_rejects_substitution_omission_and_fence_mismatch() {
             replace_batch_events(&mut substituted, events);
             variants.push(substituted);
 
+            variants.push(active_task_adoption_batch(&state, &receipt.records()[..1]));
+
+            let mut mismatched_fence = exact.clone();
+            let mut events = mismatched_fence.events.as_slice().to_vec();
+            let super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::GenerationTransferred { task_id, .. },
+            ) = &mut events[4].event
+            else {
+                unreachable!();
+            };
+            *task_id = None;
+            replace_batch_events(&mut mismatched_fence, events);
+            variants.push(mismatched_fence);
+
+            let mut replayability = exact.clone();
+            let mut events = replayability.events.as_slice().to_vec();
+            let super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::Requested { operation },
+            ) = &mut events[0].event
+            else {
+                unreachable!();
+            };
+            operation.intent.initial_replayability =
+                super::super::Replayability::NonReplayable {
+                    reason: super::super::NonReplayableReason::Redacted,
+                    live_capsule: super::super::LiveOperationCapsule::Unavailable,
+                };
+            replace_batch_events(&mut replayability, events);
+            variants.push(replayability);
+
+            let mut settings = exact.clone();
+            let mut events = settings.events.as_slice().to_vec();
+            let super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::Requested { operation },
+            ) = &mut events[0].event
+            else {
+                unreachable!();
+            };
+            operation.intent.settings_revision =
+                super::super::SettingsRevision::try_new(99).unwrap();
+            replace_batch_events(&mut settings, events);
+            variants.push(settings);
+
+            let mut fingerprint = exact.clone();
+            let mut events = fingerprint.events.as_slice().to_vec();
+            let super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::GenerationStarted { witness, .. },
+            ) = &mut events[2].event
+            else {
+                unreachable!();
+            };
+            witness.capability_fingerprint = digest(222);
+            replace_batch_events(&mut fingerprint, events);
+            variants.push(fingerprint);
+
+            let mut extra_event = exact.clone();
+            let mut events = extra_event.events.as_slice().to_vec();
+            events.push(events[0].clone());
+            replace_batch_events(&mut extra_event, events);
+            variants.push(extra_event);
+
+            for (index, batch) in variants.iter().enumerate() {
+                let owner_dir = tempfile::tempdir().unwrap();
+                let owner = ExclusiveOwnerLease::acquire_thread(
+                    owner_dir.path().join("thread.lock"),
+                    owner_dir.path().join("thread.epoch"),
+                    thread_id(),
+                    &TestClock,
+                )
+                .unwrap();
+                let mut coordinator = RuntimeCommitCoordinator::new_with_owned_lease(
+                    TestLedger::default(),
+                    SurfaceReducerState::new(reducer_snapshot()),
+                    owner,
+                )
+                .unwrap();
+                assert_eq!(
+                    coordinator.commit_active_task_adoption_batch(receipt, batch),
+                    Err(SurfaceCommitError::StalePublisherPermit),
+                    "variant {index} unexpectedly committed"
+                );
+            }
+        })
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn actor_permit_cannot_commit_active_task_adoption_batch() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let dir = tempfile::tempdir().unwrap();
+    let registry = TaskRegistry::new_persistent(
+        uuid::Uuid::from_bytes(*thread_id().as_bytes()).to_string(),
+        dir.path().join("tasks"),
+    )
+    .unwrap();
+    let legacy = registry.create_main_session("legacy active".to_string());
+    registry.mark_running(&legacy.id).unwrap();
+    let batch = registry
+        .with_active_main_session_adoption(|receipt| {
+            active_task_adoption_batch(&state, receipt.records())
+        })
+        .unwrap()
+        .unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+
+    assert_eq!(
+        coordinator.commit_actor_batch(&batch),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    );
+}
+
+#[test]
+fn actor_permit_cannot_commit_task_reconciliation() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let task = terminal_history_task(
+        super::super::SurfaceTaskId::try_new("legacy-terminal").unwrap(),
+        super::super::SurfaceTaskStatus::Completed,
+    );
+    let batch = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                source_revision: super::super::TaskRevision::try_new(1).unwrap(),
+                tasks: vec![task],
+            }),
+        )],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+
+    assert!(matches!(
+        coordinator.commit_actor_batch(&batch),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    ));
+}
+
+#[test]
+fn terminal_task_receipt_authorizes_exact_append_only_batch() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+    let registry = TaskRegistry::new_persistent(
+        uuid::Uuid::from_bytes(*thread_id().as_bytes()).to_string(),
+        dir.path().join("tasks"),
+    )
+    .unwrap();
+    let legacy = registry.create_main_session("legacy terminal history".to_string());
+    registry.mark_running(&legacy.id).unwrap();
+    registry.complete(&legacy.id, "done".to_string()).unwrap();
+
+    let committed = registry
+        .with_terminal_main_session_reconciliation(|receipt| {
+            let batch = test_batch_with_events(
+                coordinator.state(),
+                vec![(
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                        source_revision: super::super::TaskRevision::try_new(
+                            receipt.publication_horizon(),
+                        )
+                        .unwrap(),
+                        tasks: receipt.reconciled_surface_tasks(),
+                    }),
+                )],
+            );
+            coordinator.commit_terminal_task_reconciliation_batch(receipt, &batch)
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(committed.is_ok());
+    assert_eq!(coordinator.state().snapshot().tasks.len(), 1);
+    assert_eq!(
+        coordinator.state().snapshot().tasks[0].task_id.as_str(),
+        legacy.id
+    );
+}
+
+#[test]
+fn terminal_task_receipt_rejects_substitution_omission_and_active_rows() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+    let registry = TaskRegistry::new_persistent(
+        uuid::Uuid::from_bytes(*thread_id().as_bytes()).to_string(),
+        dir.path().join("tasks"),
+    )
+    .unwrap();
+    let legacy = registry.create_main_session("legacy terminal history".to_string());
+    registry.mark_running(&legacy.id).unwrap();
+    registry.complete(&legacy.id, "done".to_string()).unwrap();
+
+    registry
+        .with_terminal_main_session_reconciliation(|receipt| {
+            let mut substituted = receipt.reconciled_surface_tasks();
+            substituted[0].description = super::super::DisplayText::new("substituted");
+            let substituted = test_batch_with_events(
+                coordinator.state(),
+                vec![(
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                        source_revision: super::super::TaskRevision::try_new(
+                            receipt.publication_horizon(),
+                        )
+                        .unwrap(),
+                        tasks: substituted,
+                    }),
+                )],
+            );
+            assert!(matches!(
+                coordinator.commit_terminal_task_reconciliation_batch(receipt, &substituted),
+                Err(SurfaceCommitError::StalePublisherPermit)
+            ));
+
+            let omitted = test_batch_with_events(
+                coordinator.state(),
+                vec![(
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                        source_revision: super::super::TaskRevision::try_new(
+                            receipt.publication_horizon(),
+                        )
+                        .unwrap(),
+                        tasks: Vec::new(),
+                    }),
+                )],
+            );
+            assert!(matches!(
+                coordinator.commit_terminal_task_reconciliation_batch(receipt, &omitted),
+                Err(SurfaceCommitError::StalePublisherPermit)
+            ));
+
+            let mut active = receipt.reconciled_surface_tasks();
+            active[0].status = super::super::SurfaceTaskStatus::Running;
+            active[0].completed_at = None;
+            let active = test_batch_with_events(
+                coordinator.state(),
+                vec![(
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                        source_revision: super::super::TaskRevision::try_new(
+                            receipt.publication_horizon(),
+                        )
+                        .unwrap(),
+                        tasks: active,
+                    }),
+                )],
+            );
+            assert!(matches!(
+                coordinator.commit_terminal_task_reconciliation_batch(receipt, &active),
+                Err(SurfaceCommitError::StalePublisherPermit)
+            ));
+        })
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn prepared_terminal_task_reconciliation_recovers_only_safe_shape() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let terminal = terminal_history_task(
+        super::super::SurfaceTaskId::try_new("prepared-terminal").unwrap(),
+        super::super::SurfaceTaskStatus::Stopped,
+    );
+    let safe = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                source_revision: super::super::TaskRevision::try_new(1).unwrap(),
+                tasks: vec![terminal.clone()],
+            }),
+        )],
+    );
+    let mut active = terminal;
+    active.status = super::super::SurfaceTaskStatus::Running;
+    active.completed_at = None;
+    let active = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::Reconciled {
+                source_revision: super::super::TaskRevision::try_new(1).unwrap(),
+                tasks: vec![active],
+            }),
+        )],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&safe),
+        Ok(RecoveredBatchAuthority::RecoveredTaskReconciliation { .. })
+    ));
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&active),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    ));
+}
+
+#[test]
+fn prepared_active_task_adoption_recovers_only_canonical_shape() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let dir = tempfile::tempdir().unwrap();
+    let registry = TaskRegistry::new_persistent(
+        uuid::Uuid::from_bytes(*thread_id().as_bytes()).to_string(),
+        dir.path().join("tasks"),
+    )
+    .unwrap();
+    let legacy = registry.create_main_session("prepared active".to_string());
+    registry.mark_running(&legacy.id).unwrap();
+    let canonical = registry
+        .with_active_main_session_adoption(|receipt| {
+            active_task_adoption_batch(&state, receipt.records())
+        })
+        .unwrap()
+        .unwrap();
+
+    let mut replayability = canonical.clone();
+    let mut events = replayability.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Operation(super::super::OperationPatch::Requested {
+        operation,
+    }) = &mut events[0].event
+    else {
+        unreachable!();
+    };
+    operation.intent.initial_replayability = super::super::Replayability::NonReplayable {
+        reason: super::super::NonReplayableReason::SecretInput,
+        live_capsule: super::super::LiveOperationCapsule::Unavailable,
+    };
+    replace_batch_events(&mut replayability, events);
+
+    let mut missing_task = canonical.clone();
+    let mut events = missing_task.events.as_slice().to_vec();
+    events.remove(3);
+    replace_batch_events(&mut missing_task, events);
+
+    let mut wrong_fence = canonical.clone();
+    let mut events = wrong_fence.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Operation(
+        super::super::OperationPatch::GenerationTransferred {
+            background_fence, ..
+        },
+    ) = &mut events[4].event
+    else {
+        unreachable!();
+    };
+    background_fence.background_owner_token =
+        super::super::SurfaceBackgroundOwnerToken::new([201; 32]);
+    replace_batch_events(&mut wrong_fence, events);
+
+    let mut non_main = canonical.clone();
+    let mut events = non_main.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Task(super::super::TaskPatch::Upserted { task, .. }) =
+        &mut events[3].event
+    else {
+        unreachable!();
+    };
+    task.task_type = super::super::SurfaceTaskType::Workflow;
+    replace_batch_events(&mut non_main, events);
+
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&canonical),
+        Ok(RecoveredBatchAuthority::RecoveredActiveTaskAdoption { .. })
+    ));
+    for batch in [replayability, missing_task, wrong_fence, non_main] {
+        assert!(matches!(
+            coordinator.issue_exact_recovered_authority(&batch),
+            Err(SurfaceCommitError::StalePublisherPermit)
+        ));
+    }
+}
+
+/// A command that outlived its call, published as the actor does when
+/// it ends: its task created running, then settled as `status`.
+fn shell_task_settled_events(
+    task_id: &str,
+    status: super::super::SurfaceTaskStatus,
+    error: Option<&str>,
+) -> Vec<(SurfaceScope, super::super::SurfaceEvent)> {
+    let task_id = super::super::SurfaceTaskId::try_new(task_id).unwrap();
+    vec![
+        (
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::Upserted {
+                expected_revision: None,
+                task: super::super::SurfaceTask {
+                    task_id: task_id.clone(),
+                    revision: super::super::TaskRevision::try_new(1).unwrap(),
+                    task_type: super::super::SurfaceTaskType::Shell,
+                    status: super::super::SurfaceTaskStatus::Running,
+                    backgrounded: false,
+                    description: super::super::DisplayText::new("sleep 1; exit 3"),
+                    created_at: super::super::UnixMillis::new(10),
+                    started_at: Some(super::super::UnixMillis::new(10)),
+                    completed_at: None,
+                    parent_operation: None,
+                    parent_task_id: None,
+                    background_fence: None,
+                    workflow_run_id: None,
+                    subagent_id: None,
+                    pending_interaction_id: None,
+                    usage: None,
+                    result: None,
+                    error: None,
+                    retry_count: 0,
+                    output_truncated: false,
+                },
+            }),
+        ),
+        (
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::StatusChanged {
+                task_id,
+                expected_revision: super::super::TaskRevision::try_new(1).unwrap(),
+                next_revision: super::super::TaskRevision::try_new(2).unwrap(),
+                status,
+                completed_at: Some(super::super::UnixMillis::new(20)),
+                result: None,
+                error: error.map(super::super::DisplayText::new),
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn actor_permit_publishes_a_settled_shell_task_only_in_its_exact_shape() {
+    use super::super::SurfaceTaskStatus::{Cancelled, Completed, Failed, Running, Stopped};
+    use super::super::{SurfaceEvent, SurfaceTask, TaskPatch, TaskRevision, UnixMillis};
+
+    /// A change to the batch the actor publishes.
+    type Change<T> = fn(&mut T);
+
+    fn created(events: &mut [(SurfaceScope, SurfaceEvent)]) -> &mut SurfaceTask {
+        let SurfaceEvent::Task(TaskPatch::Upserted { task, .. }) = &mut events[0].1 else {
+            unreachable!()
+        };
+        task
+    }
+    fn settled(events: &mut [(SurfaceScope, SurfaceEvent)]) -> &mut TaskPatch {
+        let SurfaceEvent::Task(patch) = &mut events[1].1 else {
+            unreachable!()
+        };
+        patch
+    }
+
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let permit = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([4; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let authorizes = |state: &SurfaceReducerState, events| {
+        permit_authorizes(
+            state,
+            std::slice::from_ref(&permit),
+            &permit,
+            &test_batch_with_events(state, events),
+            ThreadOwnerEpoch::new(1),
+        )
+    };
+    for (status, error) in [
+        (Completed, None),
+        (Failed, Some("exit code 3")),
+        (Failed, Some("exit code -1")),
+        (Failed, Some("timed out")),
+        (Failed, None),
+        (Stopped, None),
+        (Cancelled, None),
+    ] {
+        assert!(
+            authorizes(
+                &state,
+                shell_task_settled_events("task-shell", status, error)
+            ),
+            "{status:?} {error:?}"
+        );
+    }
+
+    let exact = || shell_task_settled_events("task-shell", Failed, Some("exit code 3"));
+    let mut rejected = Vec::new();
+    rejected.push(("the creation alone", exact()[..1].to_vec()));
+    rejected.push(("the two swapped", exact().into_iter().rev().collect()));
+    let mut extra = exact();
+    extra.push((
+        SurfaceScope::Thread,
+        SurfaceEvent::Session(super::super::SessionPatch::RuntimeFault {
+            class: super::super::FailureClass::Persistence,
+            message: super::super::DisplayText::new("rides along"),
+            causative_generation: None,
+        }),
+    ));
+    rejected.push(("an extra event", extra));
+    for task_type in [
+        super::super::SurfaceTaskType::MainSession,
+        super::super::SurfaceTaskType::Workflow,
+        super::super::SurfaceTaskType::Subagent,
+        super::super::SurfaceTaskType::Monitor,
+    ] {
+        let mut events = exact();
+        created(&mut events).task_type = task_type;
+        rejected.push(("another task type", events));
+    }
+    let mut events = exact();
+    created(&mut events).revision = TaskRevision::try_new(2).unwrap();
+    let TaskPatch::StatusChanged {
+        expected_revision,
+        next_revision,
+        ..
+    } = settled(&mut events)
+    else {
+        unreachable!()
+    };
+    *expected_revision = TaskRevision::try_new(2).unwrap();
+    *next_revision = TaskRevision::try_new(3).unwrap();
+    rejected.push(("created at revision 2", events));
+    let settlements: Vec<(&str, Change<TaskPatch>)> = vec![
+        ("settled at revision 3", |patch| {
+            let TaskPatch::StatusChanged { next_revision, .. } = patch else {
+                unreachable!()
+            };
+            *next_revision = TaskRevision::try_new(3).unwrap();
+        }),
+        ("another task settled", |patch| {
+            let TaskPatch::StatusChanged { task_id, .. } = patch else {
+                unreachable!()
+            };
+            *task_id = super::super::SurfaceTaskId::try_new("task-other").unwrap();
+        }),
+        ("settled queued", |patch| {
+            let TaskPatch::StatusChanged { status, error, .. } = patch else {
+                unreachable!()
+            };
+            *status = super::super::SurfaceTaskStatus::Queued;
+            *error = None;
+        }),
+        ("settled running", |patch| {
+            let TaskPatch::StatusChanged { status, error, .. } = patch else {
+                unreachable!()
+            };
+            *status = Running;
+            *error = None;
+        }),
+        ("settled without an end time", |patch| {
+            let TaskPatch::StatusChanged { completed_at, .. } = patch else {
+                unreachable!()
+            };
+            *completed_at = None;
+        }),
+        ("settled with a result", |patch| {
+            let TaskPatch::StatusChanged { result, .. } = patch else {
+                unreachable!()
+            };
+            *result = Some(super::super::DisplayText::new("done"));
+        }),
+        ("failed with an error the end does not write", |patch| {
+            let TaskPatch::StatusChanged { error, .. } = patch else {
+                unreachable!()
+            };
+            *error = Some(super::super::DisplayText::new("failed"));
+        }),
+        ("failed with an exit code written another way", |patch| {
+            let TaskPatch::StatusChanged { error, .. } = patch else {
+                unreachable!()
+            };
+            *error = Some(super::super::DisplayText::new("exit code 03"));
+        }),
+        ("completed with an error", |patch| {
+            let TaskPatch::StatusChanged { status, error, .. } = patch else {
+                unreachable!()
+            };
+            *status = Completed;
+            *error = Some(super::super::DisplayText::new("exit code 0"));
+        }),
+        ("stopped with an error", |patch| {
+            let TaskPatch::StatusChanged { status, error, .. } = patch else {
+                unreachable!()
+            };
+            *status = Stopped;
+            *error = Some(super::super::DisplayText::new("timed out"));
+        }),
+        ("cancelled with an error", |patch| {
+            let TaskPatch::StatusChanged { status, error, .. } = patch else {
+                unreachable!()
+            };
+            *status = Cancelled;
+            *error = Some(super::super::DisplayText::new("exit code 1"));
+        }),
+    ];
+    for (case, change) in settlements {
+        let mut events = exact();
+        change(settled(&mut events));
+        rejected.push((case, events));
+    }
+    let operation_fence = test_operation_fence(150);
+    for scope in [
+        SurfaceScope::Operation {
+            operation_id: operation_fence.operation_id.clone(),
+        },
+        SurfaceScope::Generation {
+            fence: operation_fence.clone(),
+        },
+    ] {
+        for index in 0..2 {
+            let mut events = exact();
+            events[index].0 = scope.clone();
+            rejected.push(("an event outside the thread scope", events));
+        }
+    }
+    let creations: Vec<(&str, Change<SurfaceTask>)> = vec![
+        ("created queued", |task| {
+            task.status = super::super::SurfaceTaskStatus::Queued
+        }),
+        ("created backgrounded", |task| task.backgrounded = true),
+        ("created without a start", |task| task.started_at = None),
+        ("created ended", |task| {
+            task.completed_at = Some(UnixMillis::new(20))
+        }),
+        ("created under an operation", |task| {
+            task.parent_operation = Some(test_operation_fence(151).operation_id)
+        }),
+        ("created under a task", |task| {
+            task.parent_task_id =
+                Some(super::super::SurfaceTaskId::try_new("task-parent").unwrap())
+        }),
+        ("created with a background fence", |task| {
+            task.background_fence = Some(super::super::SurfaceBackgroundFence {
+                operation_fence: test_operation_fence(152),
+                background_owner_token: super::super::SurfaceBackgroundOwnerToken::new(
+                    [153; 32],
+                ),
+            })
+        }),
+        ("created for a workflow run", |task| {
+            task.workflow_run_id =
+                Some(super::super::SurfaceWorkflowRunId::try_new("run-1").unwrap())
+        }),
+        ("created for a subagent", |task| {
+            task.subagent_id =
+                Some(super::super::SurfaceSubagentId::try_new("agent-1").unwrap())
+        }),
+        ("created awaiting an interaction", |task| {
+            task.pending_interaction_id = Some(
+                super::super::SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(154)).unwrap(),
+            )
+        }),
+        ("created with usage", |task| task.usage = Some(zero_usage())),
+        ("created with a result", |task| {
+            task.result = Some(super::super::DisplayText::new("done"))
+        }),
+        ("created with an error", |task| {
+            task.error = Some(super::super::DisplayText::new("exit code 3"))
+        }),
+        ("created retried", |task| task.retry_count = 1),
+        ("created with truncated output", |task| {
+            task.output_truncated = true
+        }),
+    ];
+    for (case, change) in creations {
+        let mut events = exact();
+        change(created(&mut events));
+        rejected.push((case, events));
+    }
+    for (case, events) in rejected {
+        assert!(!authorizes(&state, events), "{case}");
+    }
+
+    // The exact shape commits, and a task that exists is not created again.
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+    let batch = test_batch_with_events(coordinator.state(), exact());
+    coordinator.commit_actor_batch(&batch).unwrap();
+    let task = &coordinator.state().snapshot().tasks[0];
+    assert_eq!(task.task_type, super::super::SurfaceTaskType::Shell);
+    assert_eq!(task.revision.get(), 2);
+    assert_eq!(task.status, Failed);
+    assert_eq!(task.completed_at, Some(UnixMillis::new(20)));
+    assert_eq!(
+        task.error.as_ref().map(super::super::DisplayText::as_str),
+        Some("exit code 3")
+    );
+    assert!(!authorizes(coordinator.state(), exact()));
+    let again = test_batch_with_events(coordinator.state(), exact());
+    assert_eq!(
+        coordinator.commit_actor_batch(&again),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    );
+}
+
+#[test]
+fn prepared_shell_task_settlement_recovers_as_an_actor_batch() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let settled = test_batch_with_events(
+        &state,
+        shell_task_settled_events(
+            "task-prepared-shell",
+            super::super::SurfaceTaskStatus::Failed,
+            Some("timed out"),
+        ),
+    );
+    let mut workflow = settled.clone();
+    let mut events = workflow.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Task(super::super::TaskPatch::Upserted { task, .. }) =
+        &mut events[0].event
+    else {
+        unreachable!();
+    };
+    task.task_type = super::super::SurfaceTaskType::Workflow;
+    replace_batch_events(&mut workflow, events);
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owned_lease(TestLedger::default(), state, owner)
+            .unwrap();
+
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&settled),
+        Ok(RecoveredBatchAuthority::Single(
+            SurfacePublisherPermit::ActorControl { .. }
+        ))
+    ));
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&workflow),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    ));
+}
+
+#[test]
+fn a_failed_prepare_rollback_fences_the_writer_until_the_next_open() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let path = tempfile::tempdir().unwrap();
+    let transcript = path.path().join("thread.jsonl");
+    let meta = crate::history::create_meta(path.path(), "mock", None, "prepare rollback");
+    crate::thread_store::write_durable_record(&transcript, &crate::thread_store::SessionRecord::Meta(meta)).unwrap();
+    let mut ledger = super::super::JsonlSurfaceCommitLedger::new(&transcript, state.snapshot().cursor.clone());
+    let batch = test_batch(&state);
+    crate::thread_store::fail_prepare_sync_and_rollback(transcript.clone());
+    assert!(matches!(ledger.append_complete_batch(&batch), Err(SurfaceLedgerError::AppendFailed)));
+    let failed_prepare = std::fs::read(&transcript).unwrap();
+    assert!(matches!(ledger.append_complete_batch(&batch), Err(SurfaceLedgerError::AppendFailed)));
+    assert_eq!(std::fs::read(&transcript).unwrap(), failed_prepare);
+    drop(ledger);
+
+    let mut ledger = super::super::JsonlSurfaceCommitLedger::new(&transcript, state.snapshot().cursor.clone());
+    assert!(ledger.recover_batches().unwrap().prepared == Some(batch.clone()));
+    let receipt = ledger.append_complete_batch(&batch).unwrap();
+    ledger.checkpoint(&receipt).unwrap();
+    assert!(ledger.recover_batches().unwrap().committed == [batch]);
+}
+
+/// The stored form of a settled shell task, as DeepAnvil writes it to a
+/// session and as v0.5.7, whose stored forms and digests are the same,
+/// reads it back.
+#[test]
+fn a_settled_shell_task_keeps_its_stored_form() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let batch = test_batch_with_events(
+        &state,
+        shell_task_settled_events(
+            "task-stored-shell",
+            super::super::SurfaceTaskStatus::Failed,
+            Some("exit code 3"),
+        ),
+    );
+    let stored = serde_json::to_value(
+        super::super::StoredSurfaceCommitBatchV1::from_live(&batch).unwrap(),
+    )
+    .unwrap();
+    let read: super::super::StoredSurfaceCommitBatchV1 =
+        serde_json::from_value(stored.clone()).unwrap();
+    assert!(read.into_live().unwrap() == batch);
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "batch_digest": [106, 159, 2, 168, 60, 163, 145, 134, 211, 37, 88, 25, 202, 54, 207, 94, 90, 186, 137, 141, 23, 80, 245, 106, 208, 213, 93, 108, 186, 101, 51, 159],
+            "commit_class": {
+                "Recorded": {
+                    "commit_id": "5b5b5b5b-5b5b-7b5b-9b5b-5b5b5b5b5b5b",
+                    "durable_revision": 2,
+                    "thread_owner_epoch": 1,
+                },
+            },
+            "cursor_after": {
+                "incarnation": "05050505-0505-7505-8505-050505050505",
+                "next_seq": 2,
+                "source_revision": {
+                    "Recorded": {
+                        "durable_revision": 2,
+                    },
+                },
+                "thread_id": "01010101-0101-0101-0101-010101010101",
+            },
+            "cursor_before": {
