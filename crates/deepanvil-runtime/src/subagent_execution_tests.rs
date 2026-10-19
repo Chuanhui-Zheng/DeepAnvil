@@ -3433,3 +3433,861 @@ impl RuntimeSubagentActivityIngress for KeptChildActivity {
     fn owner(&self) -> SubagentActivityOwner {
         SubagentActivityOwner::DetachedTask {
             task_id: SurfaceTaskId::try_new("kept-child-owner").unwrap(),
+            task_revision: TaskRevision::try_new(1).unwrap(),
+            authority_digest: Sha256Digest::new([5; 32]),
+        }
+    }
+
+    fn commit_activity(
+        &self,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        if self.refuses_the_end
+            && matches!(event.payload, SubagentActivityPayload::Completed { .. })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "runtime generation is not active",
+            ));
+        }
+        self.events.lock().unwrap().push(event);
+        Ok(SubagentActivityReceipt::Committed)
+    }
+}
+
+#[derive(Debug)]
+struct ForkPlacementIngress {
+    fence: crate::runtime_surface::SurfaceOperationFence,
+    started: std::sync::mpsc::Sender<SubagentActivityEvent>,
+}
+
+impl RuntimeSubagentActivityIngress for ForkPlacementIngress {
+    fn owner(&self) -> SubagentActivityOwner {
+        SubagentActivityOwner::Generation {
+            operation_id: self.fence.operation_id.clone(),
+        }
+    }
+
+    fn parent_fence(&self) -> Option<crate::runtime_surface::SurfaceOperationFence> {
+        Some(self.fence.clone())
+    }
+
+    fn commit_activity(
+        &self,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        assert!(matches!(
+            event.payload,
+            SubagentActivityPayload::Started { .. }
+        ));
+        self.started.send(event).unwrap();
+        Err(io::Error::other("fixture stops before starting a worker"))
+    }
+}
+
+#[test]
+fn accepted_async_fork_uses_the_detached_launcher_under_a_keeping_host() {
+    use crate::runtime_surface::{
+        SurfaceGenerationId, SurfaceOperationFence, SurfaceOperationId, SurfaceThreadId,
+        ThreadOwnerEpoch,
+    };
+    use deepanvil_core::conversation::{
+        CapturedProviderMessage, CapturedProviderRequest, Conversation,
+    };
+
+    let cwd = tempfile::tempdir().unwrap();
+    let registry_dir = tempfile::tempdir().unwrap();
+    let host = crate::runtime_host::RuntimeHost::start().unwrap();
+    let controller = Arc::new(parent_controller(&host.handle(), "fork-placement", true));
+    let mut config = config_in(cwd.path(), SubagentConfig::default());
+    config.provider = ProviderKind::DeepSeek;
+    let endpoint = "https://fixture.invalid";
+    config.base_url = Some(endpoint.into());
+    let parent = Conversation::new();
+    let inherited = r#"{"role":"user","content":"completed parent history"}"#;
+    parent.record_provider_request(CapturedProviderRequest {
+        source_messages: vec![],
+        summary: Default::default(),
+        model: deepanvil_core::model::PRO_MODEL.into(),
+        endpoint: endpoint.into(),
+        reasoning_effort: config.reasoning_effort,
+        messages: vec![CapturedProviderMessage {
+            json: serde_json::value::RawValue::from_string(inherited.into()).unwrap(),
+            estimated_tokens: 5,
+            has_images: false,
+            has_tool_images: false,
+        }],
+        tools: vec![],
+        fork_cut: Ok(1),
+        fork_turn_id: None,
+        fork_system_messages: vec![],
+    });
+
+    for (scenario, context, conversation) in [
+        ("accepted", "fork", Some(&parent)),
+        ("plain", "fresh", Some(&parent)),
+        ("fallback", "fork", None),
+    ] {
+        let registry =
+            TaskRegistry::new_persistent(scenario.into(), registry_dir.path().to_owned())
+                .unwrap();
+        let request = tool_types::ToolRequest {
+            raw_arguments: Some(
+                serde_json::json!({"description":scenario,"prompt":"do the task","mode":"async","context":context})
+                    .to_string(),
+            ),
+            ..subagent_request(scenario)
+        };
+        let (started, events) = std::sync::mpsc::channel();
+        let ingress = Arc::new(ForkPlacementIngress {
+            fence: SurfaceOperationFence {
+                thread_id: SurfaceThreadId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .unwrap(),
+                thread_owner_epoch: ThreadOwnerEpoch::new(1),
+                operation_id: SurfaceOperationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+                generation_id: SurfaceGenerationId::new(1),
+            },
+            started,
+        });
+        let (result, _) = super::execute_subagent_tool_with_activity_ingress(
+            None,
+            &config,
+            cwd.path(),
+            &mut EventFactory::new(scenario.into()),
+            &mut EventSink::new(Vec::new(), OutputFormat::Jsonl),
+            &request,
+            0,
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            false,
+            &mut CostTracker::new(None),
+            &CancelToken::new(),
+            &registry,
+            None,
+            None,
+            silent_child_executor::<io::Sink>,
+            None,
+            Some(ingress),
+            Some(controller.clone()),
+            &mut None,
+            None,
+            conversation,
+        )
+        .unwrap();
+        let event = events
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| {
+                panic!("no Started for {scenario}: {error}; {:?}", result.error)
+            });
+        let task = settled_task(&registry, event.task_id.as_str());
+        assert_eq!(
+            matches!(event.owner, SubagentActivityOwner::DetachedTask { .. }),
+            scenario == "accepted",
+            "{scenario}: {:?}",
+            event.owner,
+        );
+        if scenario == "accepted" {
+            let store = registry.continuation_store().unwrap();
+            let records = store.list_parent_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].latest_task_id, task.id);
+            let prefix = store
+                .load_fork_prefix(records[0].fork_prefix_ref.unwrap())
+                .unwrap();
+            assert_eq!(prefix.messages, [inherited]);
+        } else if scenario == "fallback" {
+            assert!(result.output.as_deref().unwrap().contains("Started fresh."));
+        }
+    }
+    host.shutdown().unwrap();
+}
+
+/// Submits an async child of `controller`'s parent as the model's
+/// `subagent` call does, and gives back its task id.
+fn submit_async_child(
+    controller: crate::agent_controller::AgentController,
+    cwd: &std::path::Path,
+    task_registry: &TaskRegistry,
+    label: &str,
+    prompt: &str,
+    activity: Arc<KeptChildActivity>,
+) -> String {
+    let config = config_in(cwd, SubagentConfig::default());
+    let mut events = EventFactory::new(label.to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": label,
+                "prompt": prompt,
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+        ..subagent_request(label)
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd,
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        task_registry,
+        None,
+        None,
+        fake_child_executor::<io::Sink>,
+        None,
+        Some(activity),
+        Some(Arc::new(controller)),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("async child accepted");
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Running,
+        "{:?}",
+        result.error
+    );
+    let handle: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().expect("the child's handle"))
+            .expect("a JSON handle");
+    handle["task_id"]
+        .as_str()
+        .expect("the child's task id")
+        .to_string()
+}
+
+/// Starts an async child of `controller`'s parent as the model's
+/// `subagent` call does, with a task the mock keeps streaming for 30 s
+/// unless it is stopped. Gives back the child's task id and its thread
+/// id once that thread is up.
+fn start_streaming_async_child(
+    controller: crate::agent_controller::AgentController,
+    cwd: &std::path::Path,
+    task_registry: &TaskRegistry,
+    label: &str,
+) -> (String, String) {
+    start_streaming_async_child_reporting_to(
+        controller,
+        cwd,
+        task_registry,
+        label,
+        Arc::new(KeptChildActivity::default()),
+    )
+}
+
+/// `start_streaming_async_child`, with the child reporting to `activity`.
+fn start_streaming_async_child_reporting_to(
+    controller: crate::agent_controller::AgentController,
+    cwd: &std::path::Path,
+    task_registry: &TaskRegistry,
+    label: &str,
+    activity: Arc<KeptChildActivity>,
+) -> (String, String) {
+    let task_id = submit_async_child(
+        controller,
+        cwd,
+        task_registry,
+        label,
+        "mock_stream_delay_ms 30000",
+        activity.clone(),
+    );
+    // The child's turn is under way once it reports a phase: a stop that
+    // came before would end a turn that never ran.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (bound, thinking) = {
+            let events = activity.events.lock().expect("surface activity");
+            let bound = events.iter().find_map(|event| match &event.payload {
+                SubagentActivityPayload::ChildThreadBound { thread_id } => {
+                    Some(uuid::Uuid::from_bytes(*thread_id.as_bytes()).to_string())
+                }
+                _ => None,
+            });
+            let thinking = events.iter().any(|event| {
+                matches!(event.payload, SubagentActivityPayload::PhaseChanged { .. })
+            });
+            (bound, thinking)
+        };
+        if let Some(thread_id) = bound
+            && thinking
+            && task_registry
+                .get(&task_id)
+                .is_some_and(|task| task.status == deepanvil_core::task_types::TaskStatus::Running)
+        {
+            return (task_id, thread_id);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child's turn never got under way: {:?}",
+            task_registry.get(&task_id)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The child's task once it has ended.
+fn settled_task(task_registry: &TaskRegistry, task_id: &str) -> crate::tasks::TaskRecord {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = task_registry.get(task_id).expect("the child's task");
+        if !task.status.is_active() {
+            return task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child's task never ended: {:?}",
+            task.status
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An async child in this process stopped through the registry call a
+/// person's stop of an agent ends in is recorded as stopped, with what
+/// it used, not as failed.
+#[test]
+fn a_stopped_async_child_is_recorded_as_stopped() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "async-child-stopped";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let (task_id, _) = start_streaming_async_child(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+    );
+
+    // The registry call a person's stop of an agent (`StopTask`) ends in.
+    task_registry
+        .request_stop_detached(&task_id)
+        .expect("stop the child");
+
+    let task = settled_task(&task_registry, &task_id);
+    assert_eq!(
+        task.status,
+        deepanvil_core::task_types::TaskStatus::Stopped,
+        "{:?}",
+        task.error
+    );
+    assert!(task.stop_requested);
+    assert_eq!(task.error, None);
+    assert!(task.usage.is_some(), "the child's usage is kept");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// When the turn that started a kept child is over, its parent refuses
+/// the child's end. The child stopped at quit is still recorded as
+/// stopped: the parent not hearing of it does not make the stop fail.
+#[test]
+fn a_stopped_async_child_whose_parent_turn_is_over_is_recorded_as_stopped() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "async-child-parent-over";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let activity = Arc::new(KeptChildActivity {
+        refuses_the_end: true,
+        ..KeptChildActivity::default()
+    });
+    let (task_id, _) = start_streaming_async_child_reporting_to(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+        activity.clone(),
+    );
+
+    let left = host_handle.stop_kept_subagents(Duration::from_secs(5));
+
+    assert_eq!(left, 0, "no kept child is still running");
+    let task = task_registry.get(&task_id).expect("the child's task");
+    assert_eq!(
+        task.status,
+        deepanvil_core::task_types::TaskStatus::Stopped,
+        "{:?}",
+        task.error
+    );
+    assert_eq!(task.error, None);
+    // A quit is not a person's stop of this one child.
+    assert_eq!(
+        task.result.as_deref(),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    assert!(task.usage.is_some(), "the child's usage is kept");
+    assert!(
+        !activity
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.payload, SubagentActivityPayload::Completed { .. })),
+        "the parent refused the child's end"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// An async child whose run fails is still recorded as failed.
+#[test]
+fn a_failed_async_child_is_still_recorded_failed() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "async-child-failed";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let task_id = submit_async_child(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+        "mock_fail",
+        Arc::new(KeptChildActivity::default()),
+    );
+
+    let task = settled_task(&task_registry, &task_id);
+    assert_eq!(
+        task.status,
+        deepanvil_core::task_types::TaskStatus::Failed,
+        "{:?}",
+        task.result
+    );
+    assert!(!task.stop_requested);
+    assert!(
+        task.error
+            .as_deref()
+            .is_some_and(|error| error.contains("mock child failure requested")),
+        "{:?}",
+        task.error
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// The agents a TUI keeps end with it. Asked to stop, a kept child's
+/// turn is interrupted, as an interrupted parent turn interrupts it, and
+/// its task is recorded as stopped, not left running.
+#[test]
+fn stopping_kept_subagents_leaves_none_running() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-children-stopped";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let (task_id, child_thread_id) = start_streaming_async_child(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+    );
+
+    let left = host_handle.stop_kept_subagents(Duration::from_secs(5));
+
+    assert_eq!(left, 0, "no kept child is still running");
+    let task = task_registry.get(&task_id).expect("the child's task");
+    // What `request_stop` leaves for a child in this process, the stop
+    // an interrupted parent turn and `task_stop` ask for: stopped, with
+    // nothing left to reconcile.
+    assert_eq!(
+        task.status,
+        deepanvil_core::task_types::TaskStatus::Stopped,
+        "{:?}",
+        task.error
+    );
+    assert!(task.stop_requested);
+    assert!(task.completed_at_ms.is_some());
+    assert_eq!(task.error, None);
+    // The child's own conversation records its turn as cancelled: it
+    // was ended, not cut off where it stood.
+    let snapshot = child_surface_snapshot(&host_handle, &child_thread_id);
+    let operations = surface_operations(&snapshot);
+    assert_eq!(operations.len(), 1, "{operations:?}");
+    assert!(
+        matches!(
+            operations[0]
+                .terminal
+                .as_ref()
+                .map(|record| &record.terminal),
+            Some(crate::surface::OperationTerminal::Cancelled { .. })
+        ),
+        "the child's turn ended cancelled: {:?}",
+        operations[0].terminal
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A kept child that does not stop within the wait is left to end with
+/// the process: the call returns when the wait is over and counts it.
+#[test]
+fn stopping_kept_subagents_gives_up_when_the_wait_is_over() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    host_handle.keep_subagents_in_process();
+    let label = "kept-child-never-settles";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let task = task_registry.create_subagent("never settles".to_string(), None);
+    task_registry
+        .mark_running(&task.id)
+        .expect("the child's task is running");
+    // A kept child's thread on which nothing runs: nothing settles its
+    // task once it is asked to stop.
+    let child = host_handle
+        .start_agent_thread(
+            label,
+            label,
+            1,
+            deepanvil_core::subagent_types::SubagentType::General,
+            task.id.clone(),
+            task_registry.clone(),
+            config_in(cwd.path(), SubagentConfig::default()),
+            "never settles",
+            None,
+        )
+        .expect("start the child's thread");
+    let wait = Duration::from_millis(300);
+
+    let started = Instant::now();
+    let left = host_handle.stop_kept_subagents(wait);
+    let elapsed = started.elapsed();
+
+    assert_eq!(left, 1, "the child is still running when the wait is over");
+    assert!(
+        elapsed >= wait,
+        "it waited as long as it was given: {elapsed:?}"
+    );
+    assert!(
+        elapsed < wait + Duration::from_secs(2),
+        "it gave up when the wait was over: {elapsed:?}"
+    );
+    let record = task_registry.get(&task.id).expect("the child's task");
+    assert!(record.stop_requested, "the child was asked to stop");
+    assert_eq!(record.status, deepanvil_core::task_types::TaskStatus::Stopping);
+    task_registry
+        .stop(&task.id, "test cleanup".to_string())
+        .expect("settle the child's task");
+    let _ = child.shutdown();
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// An agent continued after its first task ended runs its later turn
+/// as a task bound to the same thread: that task is asked to stop too.
+#[test]
+fn stopping_kept_subagents_asks_a_continued_agents_task_too() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    host_handle.keep_subagents_in_process();
+    let label = "kept-child-continued";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let first = task_registry.create_subagent("first turn".to_string(), None);
+    task_registry
+        .mark_running(&first.id)
+        .expect("the first task is running");
+    let child = host_handle
+        .start_agent_thread(
+            label,
+            label,
+            1,
+            deepanvil_core::subagent_types::SubagentType::General,
+            first.id.clone(),
+            task_registry.clone(),
+            config_in(cwd.path(), SubagentConfig::default()),
+            "continued",
+            None,
+        )
+        .expect("start the child's thread");
+    task_registry
+        .complete(&first.id, "first turn done".to_string())
+        .expect("the first task ends");
+    let later = task_registry.create_subagent("later turn".to_string(), None);
+    task_registry
+        .mark_running(&later.id)
+        .expect("the later task is running");
+    task_registry
+        .bind_subagent_thread(&later.id, child.thread_id())
+        .expect("the later task runs on the same thread");
+
+    let left = host_handle.stop_kept_subagents(Duration::from_millis(200));
+
+    assert_eq!(left, 1, "nothing settles the later task here");
+    let later_record = task_registry.get(&later.id).expect("the later task");
+    assert!(
+        later_record.stop_requested,
+        "the later task was asked to stop"
+    );
+    assert_eq!(
+        later_record.status,
+        deepanvil_core::task_types::TaskStatus::Stopping
+    );
+    let first_record = task_registry.get(&first.id).expect("the first task");
+    assert_eq!(
+        first_record.status,
+        deepanvil_core::task_types::TaskStatus::Completed,
+        "an ended task is left as it ended"
+    );
+    assert!(!first_record.stop_requested);
+    task_registry
+        .stop(&later.id, "test cleanup".to_string())
+        .expect("settle the later task");
+    let _ = child.shutdown();
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Only subagents are stopped: a workflow's task and a command's task
+/// in the same registry as a kept child go on.
+#[test]
+fn stopping_kept_subagents_leaves_workflow_and_shell_tasks_alone() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-child-beside-other-tasks";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let (task_id, _) = start_streaming_async_child(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+    );
+    let workflow = task_registry.create_workflow(
+        "workflow-run".to_string(),
+        "workflow".to_string(),
+        "a workflow".to_string(),
+        1,
+    );
+    let shell = task_registry.create_shell("a command".to_string(), "sleep 30".to_string());
+    for id in [&workflow.id, &shell.id] {
+        if task_registry
+            .get(id)
+            .is_some_and(|task| task.status != deepanvil_core::task_types::TaskStatus::Running)
+        {
+            task_registry.mark_running(id).expect("the task is running");
+        }
+    }
+
+    let left = host_handle.stop_kept_subagents(Duration::from_secs(5));
+
+    assert_eq!(left, 0);
+    assert_eq!(
+        task_registry
+            .get(&task_id)
+            .expect("the child's task")
+            .status,
+        deepanvil_core::task_types::TaskStatus::Stopped
+    );
+    for id in [&workflow.id, &shell.id] {
+        let task = task_registry.get(id).expect("the task");
+        assert_eq!(task.status, deepanvil_core::task_types::TaskStatus::Running);
+        assert!(
+            !task.stop_requested,
+            "{:?} was asked to stop",
+            task.task_type
+        );
+        assert!(!task.control.cancel.is_cancelled());
+        task_registry
+            .stop(id, "test cleanup".to_string())
+            .expect("settle the task");
+    }
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A detached worker is meant to outlive the TUI: one in the same
+/// registry as a kept child is not asked to stop, and its process is
+/// left to it.
+#[cfg(unix)]
+#[test]
+fn stopping_kept_subagents_leaves_a_detached_worker_alone() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-child-beside-a-worker";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let (task_id, _) = start_streaming_async_child(
+        parent_controller(&host_handle, label, true),
+        cwd.path(),
+        &task_registry,
+        label,
+    );
+    let detached = task_registry.create_subagent("detached worker".to_string(), None);
+    let worker = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 30")
+        .spawn()
+        .expect("spawn the worker's process");
+    let worker_pid = worker.id();
+    task_registry
+        .adopt_subagent_worker(&detached.id, worker)
+        .expect("the task owns its worker");
+
+    let left = host_handle.stop_kept_subagents(Duration::from_secs(5));
+
+    assert_eq!(left, 0);
+    assert_eq!(
+        task_registry
+            .get(&task_id)
+            .expect("the child's task")
+            .status,
+        deepanvil_core::task_types::TaskStatus::Stopped
+    );
+    let worker_task = task_registry.get(&detached.id).expect("the worker's task");
+    assert_eq!(
+        worker_task.status,
+        deepanvil_core::task_types::TaskStatus::Running
+    );
+    assert!(!worker_task.stop_requested);
+    assert!(!worker_task.control.cancel.is_cancelled());
+    assert_eq!(worker_task.worker_pid, Some(worker_pid));
+    task_registry
+        .request_stop_detached(&detached.id)
+        .expect("stop the worker");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A host that was not asked to keep its subagents stops none of them,
+/// not even a child that runs on one of its threads.
+#[test]
+fn a_host_that_does_not_keep_its_subagents_stops_none() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "unkept-child-goes-on";
+    let task_registry = TaskRegistry::new(label.to_string());
+    let (task_id, _) = start_streaming_async_child(
+        parent_controller(&host_handle, label, false),
+        cwd.path(),
+        &task_registry,
+        label,
+    );
+    assert!(!host_handle.keeps_subagents_in_process());
+
+    let left = host_handle.stop_kept_subagents(Duration::from_secs(5));
+
+    assert_eq!(left, 0);
+    let task = task_registry.get(&task_id).expect("the child's task");
+    assert_eq!(task.status, deepanvil_core::task_types::TaskStatus::Running);
+    assert!(!task.stop_requested);
+    task_registry
+        .request_stop(&task_id)
+        .expect("stop the child");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while task_registry
+        .get(&task_id)
+        .is_some_and(|task| task.status.is_active())
+    {
+        assert!(Instant::now() < deadline, "the child never settled");
+        thread::sleep(Duration::from_millis(10));
+    }
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn sync_subagent_cancelled_before_admission_never_starts_child_or_lifecycle() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("subagent-pre-cancelled".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = subagent_request("pre-cancelled");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let task_registry = TaskRegistry::new("subagent-pre-cancelled".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        &mut event_error,
+        None,
+    )
+    .expect("pre-cancelled subagent tool");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Cancelled);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::No
+    );
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    assert!(
+        !emitted.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            matches!(
+                event["type"].as_str(),
+                Some("subagent.started" | "subagent.completed")
+            )
+        }),
+        "a child cancelled before admission must not publish a subagent lifecycle"
+    );
+}
+
+#[test]
+fn sync_subagent_worker_panic_becomes_indeterminate_terminal() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("subagent-single-panic".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = subagent_request("panic");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("subagent-single-panic".to_string());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool(
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        true,
+        &mut cost_tracker,
