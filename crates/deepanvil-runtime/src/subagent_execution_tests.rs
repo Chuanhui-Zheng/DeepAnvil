@@ -1716,3 +1716,862 @@ fn threaded_sync_registry_stop_interrupts_the_hosted_child() {
         raw_arguments: Some(
             serde_json::json!({"mode": "sync",
                 "description": "wait until stopped",
+                "prompt": "mock_stream_delay_ms 30000"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("threaded-sync-registry-stop")
+    };
+    let task_registry = TaskRegistry::new("threaded-sync-registry-stop".to_string());
+    let worker_registry = task_registry.clone();
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "threaded-sync-registry-stop".to_string(),
+        "threaded-sync-registry-stop".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let observed_activity = activity_ingress.clone();
+    let parent_cancel = CancelToken::new();
+    let cleanup_cancel = parent_cancel.clone();
+    let (result_tx, result_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let mut events = EventFactory::new("threaded-sync-registry-stop".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let mut event_error = None;
+        let result = super::execute_subagent_tool_with_activity_ingress(
+            None,
+            &config,
+            &cwd_path,
+            &mut events,
+            &mut sink,
+            &request,
+            0,
+            &instructions,
+            &memory,
+            &mcp_registry,
+            &hooks,
+            false,
+            &mut cost_tracker,
+            &parent_cancel,
+            &worker_registry,
+            None,
+            None,
+            fake_child_executor::<io::Sink>,
+            None,
+            Some(activity_ingress),
+            Some(controller),
+            &mut event_error,
+            None,
+            None,
+        )
+        .expect("threaded sync stop result")
+        .0;
+        let _ = result_tx.send(result);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let task_id = loop {
+        if let Some(task) = task_registry.list().into_iter().next()
+            && task.status == deepanvil_core::task_types::TaskStatus::Running
+            && observed_activity
+                .events
+                .lock()
+                .expect("surface activity")
+                .iter()
+                .any(|event| {
+                    matches!(
+                        event.payload,
+                        crate::child_agent_types::SubagentActivityPayload::ChildThreadBound { .. }
+                    )
+                })
+        {
+            break task.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "threaded child never reached running"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    task_registry
+        .request_stop(&task_id)
+        .expect("request registry stop");
+
+    let (stopped_by_registry, result) = match result_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => (true, result),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cleanup_cancel.cancel();
+            (
+                false,
+                result_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("parent cancellation must clean up delayed child"),
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("threaded child result channel disconnected")
+        }
+    };
+    worker.join().expect("join threaded child caller");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(
+        stopped_by_registry,
+        "request_stop(task_id) did not interrupt the hosted child"
+    );
+    assert_eq!(result.status, tool_types::ToolStatus::Cancelled);
+    assert_eq!(
+        task_registry.get(&task_id).expect("registry task").status,
+        deepanvil_core::task_types::TaskStatus::Stopped
+    );
+}
+
+#[test]
+fn stopping_one_hosted_sibling_does_not_cancel_the_other_or_the_parent() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let release_marker = cwd.path().join("release-sibling");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config_in(cwd.path(), subagents);
+    let requests = vec![
+        hosted_request(
+            "stop-one",
+            "stop only this child",
+            "mock_stream_delay_ms 10000",
+        ),
+        hosted_request(
+            "finish-one",
+            "finish sibling",
+            &format!("mock_stream_release_marker {}", release_marker.display()),
+        ),
+    ];
+    let task_registry = TaskRegistry::new("hosted-independent-cancel".to_string());
+    let worker_registry = task_registry.clone();
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-independent-cancel".to_string(),
+        "hosted-independent-cancel".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let parent_cancel = CancelToken::new();
+    let worker_cancel = parent_cancel.clone();
+    let cwd_path = cwd.path().to_path_buf();
+    let (result_tx, result_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let result = execute_hosted_batch_for_test(
+            config,
+            cwd_path,
+            requests,
+            worker_cancel,
+            worker_registry,
+            activity_ingress,
+            controller,
+        );
+        let _ = result_tx.send(result);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stopped_task_id = loop {
+        let tasks = task_registry.list();
+        if tasks.len() == 2
+            && tasks
+                .iter()
+                .all(|task| task.status == deepanvil_core::task_types::TaskStatus::Running)
+        {
+            break tasks
+                .iter()
+                .find(|task| task.description == "stop only this child")
+                .expect("stopped sibling task")
+                .id
+                .clone();
+        }
+        assert!(Instant::now() < deadline, "siblings never reached running");
+        thread::sleep(Duration::from_millis(10));
+    };
+    task_registry
+        .request_stop(&stopped_task_id)
+        .expect("stop one sibling");
+    thread::sleep(Duration::from_millis(100));
+    std::fs::write(&release_marker, "release\n").expect("release sibling");
+
+    let execution = match result_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(execution) => execution,
+        Err(error) => {
+            parent_cancel.cancel();
+            panic!("hosted sibling batch did not finish: {error}");
+        }
+    };
+    worker.join().expect("join hosted batch");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(!parent_cancel.is_cancelled());
+    assert_eq!(execution.results[0].0, RunStatus::Cancelled);
+    assert_eq!(
+        execution.results[0].1.status,
+        tool_types::ToolStatus::Cancelled
+    );
+    assert_eq!(execution.results[1].0, RunStatus::Success);
+    assert_eq!(
+        execution.results[1].1.status,
+        tool_types::ToolStatus::Completed
+    );
+}
+
+/// A cancelled batch still answers for every child it accepted.
+///
+/// The children that never got a lease must come back as not started, not
+/// as a missing result, and their records must be closed instead of
+/// keeping a queue position after the turn is gone.
+#[test]
+fn a_cancelled_batch_reports_queued_children_as_not_started() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 1;
+    subagents.limits.max_queued = 8;
+    let config = config_in(cwd.path(), subagents);
+    let requests = (0..3)
+        .map(|index| {
+            hosted_request(
+                &format!("blocked-{index}"),
+                &format!("blocked child {index}"),
+                "mock_stream_delay_ms 10000",
+            )
+        })
+        .collect::<Vec<_>>();
+    let task_registry = TaskRegistry::new("hosted-batch-cancel".to_string());
+    let worker_registry = task_registry.clone();
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-batch-cancel".to_string(),
+        "hosted-batch-cancel".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let parent_cancel = CancelToken::new();
+    let worker_cancel = parent_cancel.clone();
+    let cwd_path = cwd.path().to_path_buf();
+    let (result_tx, result_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let result = execute_hosted_batch_for_test(
+            config,
+            cwd_path,
+            requests,
+            worker_cancel,
+            worker_registry,
+            activity_ingress,
+            controller,
+        );
+        let _ = result_tx.send(result);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while task_registry.list().len() < 3 || task_registry.active_subagent_lease_count() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the batch never reached one running child: {:?}",
+            task_registry.list()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    parent_cancel.cancel();
+
+    let execution = match result_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(execution) => execution,
+        Err(error) => panic!("cancelled batch did not finish: {error}"),
+    };
+    worker.join().expect("join hosted batch");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(execution.results.len(), 3, "every child answers");
+    assert!(
+        execution
+            .results
+            .iter()
+            .all(|(status, _)| *status == RunStatus::Cancelled),
+        "a cancelled turn cancels the children it accepted: {:?}",
+        execution
+            .results
+            .iter()
+            .map(|(status, result)| (status.clone(), result.status.clone()))
+            .collect::<Vec<_>>()
+    );
+    let statuses = task_registry
+        .list()
+        .into_iter()
+        .map(|task| task.status)
+        .collect::<Vec<_>>();
+    assert!(
+        statuses
+            .iter()
+            .all(|status| !deepanvil_core::task_types::TaskStatus::is_active(*status)),
+        "no child is left live after the batch: {statuses:?}"
+    );
+    assert_eq!(task_registry.active_subagent_lease_count(), 0);
+}
+
+/// A synchronous batch is one caller, not one pool.
+///
+/// The children compete for the same leases as everything else: past the
+/// limit they are accepted and recorded as waiting, no worker is spawned
+/// for them, and each freed lease admits exactly one more.
+#[test]
+fn a_sync_batch_beyond_the_running_limit_queues_children_until_a_lease_frees() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    subagents.limits.max_queued = 16;
+    let config = config_in(cwd.path(), subagents);
+    let markers = (0..4)
+        .map(|index| cwd.path().join(format!("release-{index}")))
+        .collect::<Vec<_>>();
+    let requests = (0..4)
+        .map(|index| {
+            hosted_request(
+                &format!("queued-{index}"),
+                &format!("queued child {index}"),
+                &format!("mock_stream_release_marker {}", markers[index].display()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let task_registry = TaskRegistry::new("hosted-batch-queue".to_string());
+    let worker_registry = task_registry.clone();
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-batch-queue".to_string(),
+        "hosted-batch-queue".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let parent_cancel = CancelToken::new();
+    let worker_cancel = parent_cancel.clone();
+    let cwd_path = cwd.path().to_path_buf();
+    let (result_tx, result_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let result = execute_hosted_batch_for_test(
+            config,
+            cwd_path,
+            requests,
+            worker_cancel,
+            worker_registry,
+            activity_ingress,
+            controller,
+        );
+        let _ = result_tx.send(result);
+    });
+
+    let statuses = |registry: &TaskRegistry| {
+        registry
+            .list()
+            .into_iter()
+            .map(|task| task.status)
+            .collect::<Vec<_>>()
+    };
+    let running = |registry: &TaskRegistry| {
+        statuses(registry)
+            .into_iter()
+            .filter(|status| *status == deepanvil_core::task_types::TaskStatus::Running)
+            .count()
+    };
+    let completed = |registry: &TaskRegistry| {
+        statuses(registry)
+            .into_iter()
+            .filter(|status| *status == deepanvil_core::task_types::TaskStatus::Completed)
+            .count()
+    };
+    let wait_until = |condition: &dyn Fn() -> bool, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Two children hold the two leases; the other two are accepted and
+    // waiting, with nothing started for them.
+    wait_until(
+        &|| running(&task_registry) == 2 && task_registry.list().len() == 4,
+        "two running children and two accepted ones",
+    );
+    // The in-memory registry publishes insertion before the arbiter records
+    // its decision. Take the same lock used by submit_subagent_with_intent.
+    let queued = task_registry.scope_arbiter().serialize(|| {
+        task_registry
+            .list()
+            .into_iter()
+            .filter(|task| task.status == deepanvil_core::task_types::TaskStatus::Queued)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(queued.len(), 2, "the rest wait instead of failing");
+    for task in &queued {
+        let record = task_registry.get(&task.id).expect("record");
+        assert_eq!(
+            record.wait_reason,
+            Some(crate::task_view::WaitReason::ExecutionCapacity),
+            "a queued child says why it waits"
+        );
+        assert!(
+            record.started_at_ms.is_none(),
+            "queued work must not have started: {record:?}"
+        );
+    }
+    assert_eq!(
+        task_registry.active_subagent_lease_count(),
+        2,
+        "accepted work that has not started holds no lease"
+    );
+
+    // Each released child returns exactly one lease to the queue.
+    for (index, marker) in markers.iter().enumerate() {
+        std::fs::write(marker, "release\n").expect("release child");
+        let settled = index + 1;
+        wait_until(
+            &|| completed(&task_registry) >= settled,
+            "a released child to finish",
+        );
+        assert!(
+            task_registry.active_subagent_lease_count() <= 2,
+            "the batch never exceeds the scope's running limit"
+        );
+    }
+
+    let execution = match result_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(execution) => execution,
+        Err(error) => {
+            parent_cancel.cancel();
+            panic!("queued batch did not finish: {error}");
+        }
+    };
+    worker.join().expect("join hosted batch");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(
+        execution
+            .results
+            .iter()
+            .all(|(status, _)| *status == RunStatus::Success),
+        "every accepted child eventually ran: {:?}",
+        execution
+            .results
+            .iter()
+            .map(|(status, result)| (status.clone(), result.status.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(completed(&task_registry), 4);
+    assert_eq!(task_registry.active_subagent_lease_count(), 0);
+}
+
+#[test]
+fn parent_cancellation_propagates_to_every_hosted_child() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let mut subagents = SubagentConfig::default();
+    subagents.limits.max_running = 2;
+    let config = config_in(cwd.path(), subagents);
+    let requests = vec![
+        hosted_request("cancel-a", "cancel child a", "mock_stream_delay_ms 10000"),
+        hosted_request("cancel-b", "cancel child b", "mock_stream_delay_ms 10000"),
+    ];
+    let task_registry = TaskRegistry::new("hosted-parent-cancel".to_string());
+    let worker_registry = task_registry.clone();
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-parent-cancel".to_string(),
+        "hosted-parent-cancel".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let parent_cancel = CancelToken::new();
+    let worker_cancel = parent_cancel.clone();
+    let cwd_path = cwd.path().to_path_buf();
+    let (result_tx, result_rx) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let result = execute_hosted_batch_for_test(
+            config,
+            cwd_path,
+            requests,
+            worker_cancel,
+            worker_registry,
+            activity_ingress,
+            controller,
+        );
+        let _ = result_tx.send(result);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tasks = task_registry.list();
+        if tasks.len() == 2
+            && tasks
+                .iter()
+                .all(|task| task.status == deepanvil_core::task_types::TaskStatus::Running)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "children never reached running");
+        thread::sleep(Duration::from_millis(10));
+    }
+    parent_cancel.cancel();
+
+    let execution = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("parent cancellation must settle every child");
+    worker.join().expect("join hosted batch");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(execution.results.iter().all(|(status, result)| {
+        *status == RunStatus::Cancelled && result.status == tool_types::ToolStatus::Cancelled
+    }));
+}
+
+#[test]
+fn hosted_sync_schema_request_uses_the_observable_runtime_route() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-schema-route".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "schema child",
+                "prompt": "mock_silent_final",
+                "schema": { "type": "number" }
+            })
+            .to_string(),
+        ),
+        ..subagent_request("hosted-schema-route")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-schema-route".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-schema-route".to_string(),
+        "hosted-schema-route".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted schema result");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::Yes
+    );
+    let activity = activity_ingress.events.lock().unwrap();
+    assert!(activity.iter().any(|event| {
+        matches!(
+            event.payload,
+            SubagentActivityPayload::ChildThreadBound { .. }
+        )
+    }));
+    assert_eq!(
+        activity
+            .iter()
+            .filter_map(|event| match event.payload {
+                SubagentActivityPayload::Completed { ref status, .. } => Some(status),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![&crate::runtime_surface::SurfaceSubagentTerminalStatus::Failed]
+    );
+    assert_eq!(
+        task_registry.list()[0].status,
+        deepanvil_core::task_types::TaskStatus::Failed
+    );
+}
+
+#[test]
+fn invalid_hosted_resume_is_rejected_before_admission() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-resume-rejection".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(
+            serde_json::json!({"mode": "sync",
+                "description": "resume child",
+                "prompt": "mock_silent_final",
+                "resume_from": "missing-continuation"
+            })
+            .to_string(),
+        ),
+        ..subagent_request("hosted-resume-rejection")
+    };
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-resume-rejection".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-resume-rejection".to_string(),
+        "hosted-resume-rejection".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted resume rejection");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.terminal().started,
+        tool_types::ToolInvocationStarted::No
+    );
+    assert!(result.error.as_deref().is_some_and(|error| {
+        error.contains("failed to validate child continuation before admission")
+    }));
+    let tasks = task_registry.list();
+    assert!(
+        tasks.is_empty(),
+        "invalid continuation must never be accepted: {tasks:?}"
+    );
+    assert!(task_registry.active_subagent_lease_count() == 0);
+    assert!(activity_ingress.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn hosted_surface_terminal_observes_committed_continuation_terminal() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-terminal-order".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = hosted_request(
+        "hosted-terminal-order",
+        "ordered terminal child",
+        "mock_silent_final",
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-terminal-order".to_string());
+    let activity_ingress = Arc::new(ContinuationCheckingActivityIngress::new(
+        task_registry.clone(),
+    ));
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        silent_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        None,
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("ordered terminal result");
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    assert_eq!(
+        activity_ingress
+            .terminal_continuation_statuses
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[Some(ContinuationStatus::Completed)]
+    );
+    assert_eq!(
+        activity_ingress
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(event.payload, SubagentActivityPayload::Completed { .. })
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn hosted_terminal_commit_failure_returns_indeterminate_result() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-terminal-failure".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = hosted_request(
+        "hosted-terminal-failure",
+        "terminal failure child",
+        "mock_silent_final",
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-terminal-failure".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host.handle(),
+        "hosted-terminal-failure".to_string(),
+        "hosted-terminal-failure".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(FailingTerminalActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted terminal failure result");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Indeterminate);
+    assert!(result.error.as_deref().is_some_and(|error| {
+        error.contains("surface terminal commit failed")
+            && error.contains("Inspect external state before retrying")
+    }));
+    assert_eq!(
+        activity_ingress
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event.payload, SubagentActivityPayload::Completed { .. }))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn hosted_child_thread_binding_uses_the_canonical_task_identity() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config_in(cwd.path(), SubagentConfig::default());
+    let mut events = EventFactory::new("hosted-canonical-binding".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = hosted_request(
+        "tool-call-is-not-task-id",
+        "canonical binding child",
+        "mock_silent_final",
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("hosted-canonical-binding".to_string());
