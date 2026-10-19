@@ -3459,3 +3459,868 @@ fn finalizer_permit_binds_operation_and_finalize_intent() {
         &state,
         std::slice::from_ref(&permit),
         &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&wrong_intent),
+        &wrong_intent,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &test_batch(&state),
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn recovery_permit_binds_exact_historical_fence_and_disposition() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let historical_fence = test_operation_fence(116);
+    let batch = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: historical_fence.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::GenerationStopped {
+                        fence: historical_fence.clone(),
+                        reason: super::super::GenerationStopReason::RuntimeRestart,
+                        usage_delta: zero_usage(),
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Operation {
+                    operation_id: historical_fence.operation_id.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::Suspended {
+                        operation_id: historical_fence.operation_id.clone(),
+                        cause: super::super::SuspensionCause::RecoveryRequired {
+                            generation_id: historical_fence.generation_id,
+                        },
+                    },
+                ),
+            ),
+        ],
+    );
+    let permit = SurfacePublisherPermit::Recovery {
+        permit_id: super::super::SurfacePublisherPermitId::new([6; 32]),
+        current_owner_epoch: ThreadOwnerEpoch::new(1),
+        historical_fence: historical_fence.clone(),
+    };
+    let wrong_fence = SurfacePublisherPermit::Recovery {
+        permit_id: super::super::SurfacePublisherPermitId::new([7; 32]),
+        current_owner_epoch: ThreadOwnerEpoch::new(1),
+        historical_fence: test_operation_fence(117),
+    };
+
+    assert!(permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&wrong_fence),
+        &wrong_fence,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    let stop_only = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Generation {
+                fence: historical_fence.clone(),
+            },
+            super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::GenerationStopped {
+                    fence: historical_fence.clone(),
+                    reason: super::super::GenerationStopReason::RuntimeRestart,
+                    usage_delta: zero_usage(),
+                },
+            ),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &stop_only,
+        ThreadOwnerEpoch::new(1),
+    ));
+    let two_dispositions = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: historical_fence.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::GenerationStopped {
+                        fence: historical_fence.clone(),
+                        reason: super::super::GenerationStopReason::RuntimeRestart,
+                        usage_delta: zero_usage(),
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Operation {
+                    operation_id: historical_fence.operation_id.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::Suspended {
+                        operation_id: historical_fence.operation_id.clone(),
+                        cause: super::super::SuspensionCause::RecoveryRequired {
+                            generation_id: historical_fence.generation_id,
+                        },
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Operation {
+                    operation_id: historical_fence.operation_id.clone(),
+                },
+                super::super::SurfaceEvent::Operation(finalization_started(
+                    historical_fence.operation_id.clone(),
+                    super::super::SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(118))
+                        .unwrap(),
+                )),
+            ),
+        ],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &two_dispositions,
+        ThreadOwnerEpoch::new(1),
+    ));
+    let arbitrary = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: historical_fence.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::GenerationStopped {
+                        fence: historical_fence,
+                        reason: super::super::GenerationStopReason::RuntimeRestart,
+                        usage_delta: zero_usage(),
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Thread,
+                super::super::SurfaceEvent::Session(super::super::SessionPatch::RuntimeFault {
+                    class: super::super::FailureClass::Persistence,
+                    message: super::super::DisplayText::new("arbitrary recovery write"),
+                    causative_generation: None,
+                }),
+            ),
+        ],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &arbitrary,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn goal_permit_binds_exact_fence_and_receipt_digest() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let goal_id = super::super::SurfaceGoalId::try_new("goal-permit").unwrap();
+    let goal_fence = super::super::SurfaceGoalFence {
+        goal_id: goal_id.clone(),
+        goal_revision: super::super::GoalRevision::try_new(2).unwrap(),
+        goal_owner_epoch: super::super::GoalOwnerEpoch::try_new(3).unwrap(),
+    };
+    let receipt_digest = digest(118);
+    let batch = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Goal {
+                goal_id: goal_id.clone(),
+                causative_generation: None,
+            },
+            super::super::SurfaceEvent::Goal(super::super::GoalPatchEnvelope {
+                receipt: super::super::SurfaceGoalStoreReceipt {
+                    goal_id: goal_id.clone(),
+                    goal_revision: goal_fence.goal_revision,
+                    objective_revision: super::super::GoalObjectiveRevision::new(1),
+                    catalog_revision: super::super::GoalCatalogRevision::try_new(1).unwrap(),
+                    goal_owner_epoch: goal_fence.goal_owner_epoch,
+                    row_state: super::super::SurfaceGoalReceiptState::Removed {
+                        tombstone_revision: goal_fence.goal_revision,
+                    },
+                    store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(119))
+                        .unwrap(),
+                    receipt_digest: receipt_digest.clone(),
+                },
+                patch: super::super::GoalPatch::Removed {
+                    goal_id,
+                    previous_revision: super::super::GoalRevision::try_new(1).unwrap(),
+                    tombstone_revision: goal_fence.goal_revision,
+                },
+            }),
+        )],
+    );
+    let permit = SurfacePublisherPermit::Goal {
+        permit_id: super::super::SurfacePublisherPermitId::new([8; 32]),
+        goal_fence: goal_fence.clone(),
+        receipt_digest,
+    };
+    let wrong_digest = SurfacePublisherPermit::Goal {
+        permit_id: super::super::SurfacePublisherPermitId::new([9; 32]),
+        goal_fence,
+        receipt_digest: digest(120),
+    };
+
+    assert!(permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&wrong_digest),
+        &wrong_digest,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn recovery_permit_requires_exact_generation_stop_in_same_batch() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let mut batch = test_batch(&state);
+    let operation_id =
+        super::super::SurfaceOperationId::try_from_bytes(uuid_v7_bytes(94)).unwrap();
+    let historical_fence = super::super::SurfaceOperationFence {
+        thread_id: thread_id(),
+        thread_owner_epoch: ThreadOwnerEpoch::new(1),
+        operation_id: operation_id.clone(),
+        generation_id: super::super::SurfaceGenerationId::new(0),
+    };
+    let permit = SurfacePublisherPermit::Recovery {
+        permit_id: super::super::SurfacePublisherPermitId::new([2; 32]),
+        current_owner_epoch: ThreadOwnerEpoch::new(1),
+        historical_fence,
+    };
+    batch.events =
+        super::super::NonEmptyVec::try_new(vec![super::super::SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: super::super::SurfaceEventId::try_from_bytes(uuid_v7_bytes(95)).unwrap(),
+            commit_class: batch.commit_class.clone(),
+            scope: SurfaceScope::Operation {
+                operation_id: operation_id.clone(),
+            },
+            event: super::super::SurfaceEvent::Operation(
+                super::super::OperationPatch::FinalizationStarted {
+                    operation_id,
+                    finalize_intent_id: super::super::SurfaceFinalizeIntentId::try_from_bytes(
+                        uuid_v7_bytes(96),
+                    )
+                    .unwrap(),
+                    terminal_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(97))
+                        .unwrap(),
+                    selected_cause: super::super::OperationFinalizationCause::Reservation(
+                        super::super::ReservationFinalizerReason::RuntimeRestart,
+                    ),
+                    suspended_cause: None,
+                    expected_settlements: Vec::new(),
+                },
+            ),
+        }])
+        .unwrap();
+    batch.batch_digest = super::super::canonical_batch_digest(&batch);
+
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn completion_only_recovery_requires_persisted_external_effect_ambiguity() {
+    let fence = test_operation_fence(121);
+    let tool_call_id = super::super::SurfaceToolCallId::try_new("recovery-tool").unwrap();
+    let turn_id = super::super::SurfaceTurnId::new();
+    let mut snapshot = reducer_snapshot();
+    snapshot.tools.push(super::super::SurfaceToolView {
+        request: super::super::SurfaceToolRequest {
+            tool_call_id: tool_call_id.clone(),
+            source_response_id: Some(
+                super::super::UuidV7::try_from_bytes(uuid_v7_bytes(122)).unwrap(),
+            ),
+            turn_id: turn_id.clone(),
+            name: super::super::NonEmptyText::try_new("read_file").unwrap(),
+            action: super::super::SurfaceToolAction::Read,
+            target: Some(super::super::DisplayText::new("/tmp/input")),
+            raw_arguments: super::super::DisplayText::new(r#"{"path":"/tmp/input"}"#),
+            arguments_digest: digest(123),
+        },
+        state: super::super::SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: super::super::ByteCount::new(21),
+        output_bytes: super::super::ByteCount::new(0),
+        streamed_output: super::super::DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: vec![super::super::SurfaceCapabilityCall {
+            call_id: super::super::SurfaceCapabilityCallId::try_from_bytes(uuid_v7_bytes(124))
+                .unwrap(),
+            acp_session_id: super::super::NonEmptyText::try_new("session").unwrap(),
+            fence: fence.clone(),
+            capability_revision: super::super::CapabilityRevision::try_new(1).unwrap(),
+            policy_epoch: super::super::PolicyEpoch::try_new(1).unwrap(),
+            kind: super::super::SurfaceCapabilityCallKind::ReadTextFile,
+            arguments_digest: digest(125),
+            owning_tool_call_id: tool_call_id.clone(),
+            state: super::super::SurfaceCapabilityCallState::FailedBeforeWrite {
+                error: super::super::SafeDiagnosticText::try_new("request was never written")
+                    .unwrap(),
+            },
+        }],
+        terminal_leases: Vec::new(),
+    });
+    let state = SurfaceReducerState::new(snapshot);
+    let terminal = super::super::SurfaceToolTerminal {
+        kind: super::super::SurfaceToolResultKind::ExternalEffectAmbiguous,
+        source: super::super::ToolTerminalSource::Observed,
+        invocation_started: super::super::ToolInvocationStarted::Yes,
+    };
+    let content = super::super::DisplayText::new("forged ambiguity");
+    let scope = SurfaceScope::Generation {
+        fence: fence.clone(),
+    };
+    let batch = test_batch_with_events(
+        &state,
+        vec![
+            (
+                scope.clone(),
+                super::super::SurfaceEvent::Tool(super::super::ToolPatch::Completed {
+                    result: super::super::SurfaceToolResult {
+                        tool_call_id: tool_call_id.clone(),
+                        name: super::super::NonEmptyText::try_new("read_file").unwrap(),
+                        terminal: terminal.clone(),
+                        output: None,
+                        error: Some(content.clone()),
+                        exit_code: None,
+                        truncated: false,
+                        file_change: None,
+                    },
+                }),
+            ),
+            (
+                scope,
+                super::super::SurfaceEvent::Item(super::super::ItemPatch::Added {
+                    item: super::super::SurfaceItem::ToolResultMessage {
+                        id: super::super::SurfaceItemId::new(),
+                        turn_id,
+                        tool_call_id,
+                        content,
+                        terminal,
+                        pinned: false,
+                    },
+                }),
+            ),
+        ],
+    );
+    let permit = SurfacePublisherPermit::Recovery {
+        permit_id: super::super::SurfacePublisherPermitId::new([12; 32]),
+        current_owner_epoch: ThreadOwnerEpoch::new(1),
+        historical_fence: fence,
+    };
+
+    assert!(permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!recovery_capability_completion_matches_state(
+        &state, &permit, &batch,
+    ));
+}
+
+#[test]
+fn terminal_stream_disposition_requires_exact_open_stream_coverage() {
+    let fence = test_operation_fence(130);
+    let mut snapshot = reducer_snapshot();
+    let first = super::super::SurfaceAssistantStream {
+        stream_id: super::super::SurfaceStreamId::try_from_bytes(uuid_v7_bytes(131)).unwrap(),
+        fence: fence.clone(),
+        turn_id: deepanvil_core::thread_identity::TurnId::new(),
+        item_id: deepanvil_core::thread_identity::ConversationItemId::new(),
+        channel: super::super::AssistantChannel::Message,
+        next_offset: super::super::ByteOffset::new(5),
+        text: super::super::DisplayText::new("first"),
+        state: super::super::SurfaceAssistantStreamState::Open,
+    };
+    let second = super::super::SurfaceAssistantStream {
+        stream_id: super::super::SurfaceStreamId::try_from_bytes(uuid_v7_bytes(132)).unwrap(),
+        fence: fence.clone(),
+        turn_id: first.turn_id.clone(),
+        item_id: deepanvil_core::thread_identity::ConversationItemId::new(),
+        channel: super::super::AssistantChannel::Reasoning,
+        next_offset: super::super::ByteOffset::new(6),
+        text: super::super::DisplayText::new("second"),
+        state: super::super::SurfaceAssistantStreamState::Open,
+    };
+    snapshot.assistant_streams = vec![first.clone(), second.clone()];
+    let state = SurfaceReducerState::new(snapshot);
+    let scope = SurfaceScope::Generation {
+        fence: fence.clone(),
+    };
+    let discard = |stream_id| {
+        (
+            scope.clone(),
+            super::super::SurfaceEvent::Assistant(
+                super::super::AssistantPatch::StreamDiscarded {
+                    stream_id,
+                    reason: super::super::AssistantDiscardReason::ProviderFailed,
+                },
+            ),
+        )
+    };
+    let exact = test_batch_with_events(
+        &state,
+        vec![
+            discard(first.stream_id.clone()),
+            discard(second.stream_id.clone()),
+        ],
+    );
+    let missing = test_batch_with_events(&state, vec![discard(first.stream_id.clone())]);
+    let reversed = test_batch_with_events(
+        &state,
+        vec![discard(second.stream_id), discard(first.stream_id)],
+    );
+
+    assert!(stream_discards_cover_open_streams(
+        &state,
+        &fence,
+        &scope,
+        super::super::AssistantDiscardReason::ProviderFailed,
+        exact.events.as_slice(),
+    ));
+    assert!(!stream_discards_cover_open_streams(
+        &state,
+        &fence,
+        &scope,
+        super::super::AssistantDiscardReason::ProviderFailed,
+        missing.events.as_slice(),
+    ));
+    assert!(!stream_discards_cover_open_streams(
+        &state,
+        &fence,
+        &scope,
+        super::super::AssistantDiscardReason::ProviderFailed,
+        reversed.events.as_slice(),
+    ));
+}
+
+#[test]
+fn recovery_permit_rejects_live_completed_stop_and_finalizer() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let fence = test_operation_fence(121);
+    let finalize_intent_id =
+        super::super::SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(122)).unwrap();
+    let batch = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::GenerationStopped {
+                        fence: fence.clone(),
+                        reason: super::super::GenerationStopReason::Completed {
+                            status: super::super::GenerationCompletionStatus::Success,
+                        },
+                        usage_delta: zero_usage(),
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Operation {
+                    operation_id: fence.operation_id.clone(),
+                },
+                super::super::SurfaceEvent::Operation(finalization_started(
+                    fence.operation_id.clone(),
+                    finalize_intent_id,
+                )),
+            ),
+        ],
+    );
+    let permit = SurfacePublisherPermit::Recovery {
+        permit_id: super::super::SurfacePublisherPermitId::new([10; 32]),
+        current_owner_epoch: ThreadOwnerEpoch::new(1),
+        historical_fence: fence,
+    };
+
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn projection_pending_requires_exact_retry_without_second_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let batch = test_batch(&state);
+    let context = SurfaceProjectionContext {
+        request_id: super::super::SurfaceRequestId::try_from_bytes(uuid_v7_bytes(93)).unwrap(),
+        target: super::super::MutationTarget::Thread {
+            thread_id: thread_id(),
+        },
+        fact_family: SurfaceFactFamily::Session,
+    };
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owner_lease(TestLedger::default(), state, &owner)
+            .unwrap();
+    coordinator.inject_projection_failure(true);
+
+    let error = coordinator
+        .commit_actor_batch_for_projection(&context, &batch)
+        .unwrap_err();
+    let SurfaceCommitError::ProjectionPending { token } = error else {
+        panic!("expected projection retry token");
+    };
+    assert_eq!(coordinator.ledger().writes, 2);
+    assert!(matches!(
+        coordinator.commit_actor_batch(&batch),
+        Err(SurfaceCommitError::ProjectionPending { token: pending }) if pending == token
+    ));
+    assert_eq!(coordinator.ledger().writes, 2);
+
+    coordinator.inject_projection_failure(false);
+    coordinator.retry_projection(&token).unwrap();
+    assert_eq!(coordinator.ledger().writes, 2);
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 1);
+}
+
+#[test]
+fn interrupted_manual_compaction_context_is_reset_before_operation_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let operation_id = test_operation_fence(132).operation_id;
+    let mut snapshot = reducer_snapshot();
+    snapshot.context.compaction = super::super::CompactionState::Running {
+        operation_id: operation_id.clone(),
+        reason: super::super::CompactionReason::Manual,
+        before_messages: 4,
+    };
+    let state = SurfaceReducerState::new(snapshot);
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owner_lease(TestLedger::default(), state, &owner)
+            .unwrap();
+    assert!(
+        coordinator
+            .recover_interrupted_manual_compaction(&operation_id, None)
+            .unwrap()
+    );
+    assert!(matches!(
+        coordinator.state().snapshot().context.compaction,
+        super::super::CompactionState::Idle
+    ));
+    assert_eq!(
+        coordinator.state().snapshot().context.revision,
+        super::super::ContextRevision::try_new(2).unwrap()
+    );
+    assert_eq!(coordinator.ledger().writes, 2);
+    assert!(
+        !coordinator
+            .recover_interrupted_manual_compaction(&operation_id, None)
+            .unwrap()
+    );
+    assert_eq!(coordinator.ledger().writes, 2);
+}
+
+#[test]
+fn s80_interrupted_manual_compaction_preserves_kept_result_and_settles_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let fence = test_operation_fence(133);
+    let operation_id = fence.operation_id.clone();
+    let mut snapshot = reducer_snapshot();
+    let replayability = super::super::Replayability::NonReplayable {
+        reason: super::super::NonReplayableReason::Missing,
+        live_capsule: super::super::LiveOperationCapsule::Available {
+            incarnation: snapshot.cursor.incarnation.clone(),
+        },
+    };
+    let capability_fingerprint = digest(133);
+    let logical_turn_id = super::super::SurfaceTurnId::new();
+    snapshot.foreground_operation = Some(super::super::OperationRecord {
+        operation_id: operation_id.clone(),
+        request_id: super::super::SurfaceRequestId::try_from_bytes(uuid_v7_bytes(135)).unwrap(),
+        intent: super::super::OperationIntent {
+            origin: super::super::OperationOrigin::TuiUser,
+            kind: super::super::OperationKind::ManualCompaction {
+                reason: super::super::ManualCompactionReason::Manual,
+            },
+            initial_replayability: replayability.clone(),
+            busy_disposition: super::super::BusyDisposition::Queue,
+            interrupt_settlement:
+                super::super::InterruptSettlement::SuspendUntilExplicitControl,
+            legacy_visibility: super::super::LegacyVisibility::PublishAfterAdmitted,
+            settings_revision: snapshot.settings.thread_revision,
+            policy_epoch: snapshot.settings.effective.policy_epoch,
+            required_capabilities: Default::default(),
+            capability_fingerprint: capability_fingerprint.clone(),
+            settings_receipt: super::super::OperationSettingsPreparationReceipt::Current {
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+            },
+        },
+        phase: super::super::OperationPhase::Admitted,
+        reservation: super::super::ReservationLease::new(
+            super::super::SurfaceAdmissionLeaseId::try_from_bytes(uuid_v7_bytes(136)).unwrap(),
+            operation_id.clone(),
+            super::super::SequenceNumber::new(1),
+            super::super::HostIncarnation::try_from_bytes(uuid_v7_bytes(137)).unwrap(),
+            super::super::MonotonicInstant {
+                clock_id: super::super::HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(
+                    138,
+                ))
+                .unwrap(),
+                tick: super::super::MonotonicTick::new(0),
+            },
+        ),
+        ready_for_admission: false,
+        initial_logical_turn_id: Some(logical_turn_id.clone()),
+        initial_input_item_id: None,
+        generations: vec![super::super::GenerationRecord {
+            fence: fence.clone(),
+            logical_turn_id,
+            input: super::super::GenerationInputState::NotApplicable,
+            predecessor: None,
+            attempt: super::super::GenerationAttempt::Initial,
+            goal_identity: None,
+            replayability: replayability.clone(),
+            required_capabilities: Default::default(),
+            capability_fingerprint: capability_fingerprint.clone(),
+            phase: super::super::GenerationPhase::Started,
+            started_witness: Some(super::super::GenerationStartedWitness {
+                started_commit_id: super::super::SurfaceCommitId::try_from_bytes(
+                    uuid_v7_bytes(139),
+                )
+                .unwrap(),
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+                durable_replayability_digest: super::super::canonical_replayability_digest(
+                    &replayability,
+                ),
+                capability_fingerprint,
+            }),
+            stop_reason: None,
+        }],
+        agent_loop_turns: Vec::new(),
+        pending_control: None,
+        finalization: None,
+        terminal: None,
+    });
+    let compacted_item_id = super::super::SurfaceItemId::new();
+    let retained_user_id = super::super::SurfaceItemId::new();
+    let retained_message_id = super::super::SurfaceItemId::new();
+    let retained_reasoning_id = super::super::SurfaceItemId::new();
+    let retained_plan_id = super::super::SurfaceItemId::new();
+    let retained_turn_id = super::super::SurfaceTurnId::new();
+    snapshot.items.extend([
+        super::super::SurfaceItem::SystemMessage {
+            id: compacted_item_id.clone(),
+            content: super::super::DisplayText::new("old context"),
+            pinned: false,
+            origin: super::super::SurfaceItemOrigin::HistoryMaterialization,
+        },
+        super::super::SurfaceItem::UserMessage {
+            id: retained_user_id.clone(),
+            turn_id: retained_turn_id.clone(),
+            input: super::super::SurfaceUserInputState::Resolved {
+                fact: super::super::SurfaceResolvedInputFact::NonReplayable {
+                    presentation: super::super::SurfaceInputPresentation::Visible {
+                        text: super::super::DisplayText::new("retained user"),
+                    },
+                    live_capsule_incarnation: snapshot.cursor.incarnation.clone(),
+                },
+            },
+            pinned: false,
+            origin: super::super::SurfaceItemOrigin::UserInput,
+        },
+        super::super::SurfaceItem::AssistantMessage {
+            cut_short: None,
+            id: retained_message_id.clone(),
+            turn_id: retained_turn_id.clone(),
+            text: super::super::DisplayText::new("retained assistant"),
+            pinned: false,
+        },
+        super::super::SurfaceItem::AssistantReasoning {
+            id: retained_reasoning_id.clone(),
+            turn_id: retained_turn_id.clone(),
+            summary: super::super::DisplayText::new("reasoning summary"),
+            content: super::super::DisplayText::new("retained reasoning"),
+            pinned: false,
+        },
+        super::super::SurfaceItem::AssistantPlan {
+            id: retained_plan_id.clone(),
+            turn_id: retained_turn_id,
+            text: super::super::DisplayText::new("retained plan"),
+            message_offset: None,
+            cut_short: None,
+            pinned: false,
+        },
+    ]);
+    let tool_call_id = super::super::SurfaceToolCallId::try_new("kept-read").unwrap();
+    snapshot
+        .items
+        .push(super::super::SurfaceItem::ToolResultMessage {
+            id: super::super::SurfaceItemId::new(),
+            turn_id: super::super::SurfaceTurnId::new(),
+            tool_call_id: tool_call_id.clone(),
+            content: super::super::DisplayText::new("read result"),
+            terminal: super::super::SurfaceToolTerminal {
+                kind: super::super::SurfaceToolResultKind::Success,
+                source: super::super::ToolTerminalSource::Observed,
+                invocation_started: super::super::ToolInvocationStarted::Yes,
+            },
+            pinned: false,
+        });
+    let items = snapshot.items.clone();
+    let window = snapshot.context.window_id.clone();
+    let revision = snapshot.context.revision.get();
+    snapshot.context.compaction = super::super::CompactionState::Running {
+        operation_id: operation_id.clone(),
+        reason: super::super::CompactionReason::Manual,
+        before_messages: 6,
+    };
+    let state = SurfaceReducerState::new(snapshot);
+    let mut coordinator =
+        RuntimeCommitCoordinator::new_with_owner_lease(TestLedger::default(), state, &owner)
+            .unwrap();
+    let mut observed = deepanvil_core::conversation::Conversation::new();
+    observed.add_system(
+        "[Earlier conversation history was truncated to fit context window]".to_string(),
+    );
+    observed.add_user("retained user".to_string());
+    observed.add_assistant(
+        Some("retained assistant".to_string()),
+        Some("retained reasoning".to_string()),
+        Vec::new(),
+    );
+    observed.add_assistant(Some("retained plan".to_string()), None, Vec::new());
+    observed.add_tool_result(tool_call_id.as_str().to_string(), "read result".to_string());
+    let durable_snapshot = crate::thread_store::ManualCompactionDurableSnapshot {
+        operation_id: operation_id.clone(),
+        strategy: "local_truncation".to_string(),
+        before_messages: 6,
+        conversation: observed,
+    };
+
+    assert!(
+        coordinator
+            .recover_interrupted_manual_compaction(&operation_id, Some(&durable_snapshot),)
+            .unwrap()
+    );
+    let recovered = coordinator.state().snapshot();
+    assert_eq!(
+        recovered.context.compaction,
+        super::super::CompactionState::Idle
+    );
+    assert_eq!(recovered.context.revision.get(), revision + 2);
+    assert_ne!(recovered.context.window_id, window);
+    assert_eq!(recovered.items, items);
+    assert_eq!(coordinator.ledger().writes, 4);
+}
+
+#[test]
+fn unbound_publication_suffix_is_latest_contiguous_and_budget_bounded() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let template = test_batch(&state);
+    let mut committed = Vec::new();
+    let mut cursor = template.cursor_before.clone();
+    for index in 0..10_u64 {
+        let mut batch = template.clone();
+        batch.cursor_before = cursor.clone();
+        batch.cursor_after = super::super::SurfaceCursor {
+            next_seq: super::super::SequenceNumber::new(
+                cursor.next_seq.get() + super::super::SURFACE_COMMIT_BATCH_EVENT_LIMIT,
+            ),
+            ..cursor.clone()
+        };
+        batch.event_count = super::super::SURFACE_COMMIT_BATCH_EVENT_LIMIT as u32;
+        batch.batch_digest = digest(index as u8);
+        cursor = batch.cursor_after.clone();
+        committed.push(batch);
+    }
+    let expected_first = committed[2].batch_digest.clone();
+
+    let suffix = BoundedPublicationSuffix::from_committed(committed);
+
+    assert_eq!(suffix.batches.len(), 8);
+    assert_eq!(suffix.events, super::super::SURFACE_RETAINED_EVENT_LIMIT);
+    assert!(suffix.bytes <= super::super::SURFACE_RETAINED_BYTE_LIMIT);
+    assert_eq!(suffix.batches.front().unwrap().batch_digest, expected_first);
+
+    let mut disconnected = Vec::new();
+    let mut first = template.clone();
+    first.cursor_after.next_seq = super::super::SequenceNumber::new(1);
+    let mut tail_first = template.clone();
+    tail_first.cursor_before.next_seq = super::super::SequenceNumber::new(5);
+    tail_first.cursor_after.next_seq = super::super::SequenceNumber::new(6);
+    let mut tail_second = template;
+    tail_second.cursor_before = tail_first.cursor_after.clone();
+    tail_second.cursor_after.next_seq = super::super::SequenceNumber::new(7);
+    disconnected.extend([first, tail_first, tail_second]);
+
+    let suffix = BoundedPublicationSuffix::from_committed(disconnected);
+    assert_eq!(suffix.batches.len(), 2);
+    assert_eq!(
+        suffix.batches.front().unwrap().cursor_before.next_seq.get(),
+        5
+    );
+}
