@@ -4896,3 +4896,819 @@ fn thread_projections_prefer_the_live_owner_over_persisted_records() {
         let mut persisted = std::fs::OpenOptions::new()
             .append(true)
             .open(&transcript.path)
+            .expect("open persisted transcript");
+        writeln!(
+            persisted,
+            "{}",
+            serde_json::json!({
+                "type": "conversation.message",
+                "message": {
+                    "role": "user",
+                    "content": "disk-only stale message",
+                    "pinned": false
+                }
+            })
+        )
+        .expect("append stale user record");
+        writeln!(
+            persisted,
+            "{}",
+            serde_json::json!({
+                "type": "conversation.message",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": null,
+                    "tool_calls": [{
+                        "id": "disk-only-call",
+                        "function_name": "bash",
+                        "arguments": "{\"command\":\"printf stale\"}"
+                    }],
+                    "pinned": false
+                }
+            })
+        )
+        .expect("append stale assistant record");
+        persisted.flush().expect("flush stale records");
+
+        let requests = [
+            format!(
+                r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{thread_id}","includeMessages":true}}}}"#
+            ),
+            format!(
+                r#"{{"id":"turns","method":"thread/turns/list","params":{{"threadId":"{thread_id}","limit":10}}}}"#
+            ),
+            format!(
+                r#"{{"id":"items","method":"thread/items/list","params":{{"threadId":"{thread_id}","limit":10}}}}"#
+            ),
+        ];
+        let mut projection_output = Vec::new();
+        for request in requests {
+            handle_line_for_test(&server_config, &mut state, &request, &mut projection_output)
+                .expect("project live thread");
+        }
+
+        let events = parse_jsonl(&projection_output);
+        let read = events
+            .iter()
+            .find(|event| event["event"] == "thread_read")
+            .expect("thread_read event");
+        assert_eq!(read["messageCount"], expected_read.message_count);
+        assert_eq!(read["messages"], serde_json::json!(expected_read.messages));
+        let turns = events
+            .iter()
+            .find(|event| event["event"] == "thread_turns_list")
+            .expect("thread_turns_list event");
+        assert_eq!(
+            turns["data"],
+            serde_json::json!(
+                expected_turns
+                    .data
+                    .into_iter()
+                    .map(thread_turn_to_json)
+                    .collect::<Vec<_>>()
+            )
+        );
+        let items = events
+            .iter()
+            .find(|event| event["event"] == "thread_items_list")
+            .expect("thread_items_list event");
+        assert_eq!(
+            items["data"],
+            serde_json::json!(
+                expected_items
+                    .data
+                    .into_iter()
+                    .map(thread_item_to_json)
+                    .collect::<Vec<_>>()
+            )
+        );
+    });
+}
+
+#[test]
+fn thread_read_returns_in_memory_thread_projection() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Disabled;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&output)
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"readable memory thread"}}]}}}}"#
+            ),
+            &mut output,
+        )
+        .expect("thread turn");
+
+        let mut read_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{thread_id}","includeMessages":true}}}}"#
+            ),
+            &mut read_output,
+        )
+        .expect("thread read");
+
+        let events = parse_jsonl(&read_output);
+        assert_eq!(events.len(), 1);
+        let read = &events[0];
+        assert_eq!(read["event"], "thread_read");
+        assert_eq!(read["threadId"], thread_id);
+        let messages = read["messages"].as_array().expect("messages");
+        assert!(messages.iter().any(|message| {
+            message["role"] == "user" && message["content"] == "readable memory thread"
+        }));
+    });
+}
+
+#[test]
+fn concurrent_threads_receive_distinct_active_turn_routes() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Disabled;
+        let run_config = thread_run_config(&config);
+        let mut state = ServerState::default();
+        let first_thread = state
+            .threads
+            .start_thread(&config)
+            .expect("start first thread");
+        let second_thread = state
+            .threads
+            .start_thread(&config)
+            .expect("start second thread");
+
+        let first = state
+            .threads
+            .prepare_turn(
+                &run_config,
+                &first_thread,
+                "mock_stream_delay_ms 500",
+                PermissionProfileOverride::default(),
+                &serde_json::json!("first-turn"),
+            )
+            .expect("prepare first thread turn");
+        let second = state
+            .threads
+            .prepare_turn(
+                &run_config,
+                &second_thread,
+                "mock_stream_delay_ms 500",
+                PermissionProfileOverride::default(),
+                &serde_json::json!("second-turn"),
+            )
+            .expect("prepare second thread turn");
+        let first_turn_id = first.turn_id().clone();
+        let second_turn_id = second.turn_id().clone();
+
+        assert_ne!(
+            first_turn_id, second_turn_id,
+            "process-level active-turn routing must not reuse a per-thread message index"
+        );
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let first_operation = first
+            .start_with_output(ServerTurnOutput::new(
+                serde_json::json!("first-turn"),
+                Arc::clone(&writer),
+            ))
+            .expect("start first thread turn");
+        let second_operation = second
+            .start_with_output(ServerTurnOutput::new(
+                serde_json::json!("second-turn"),
+                Arc::clone(&writer),
+            ))
+            .expect("start second thread turn");
+        state.threads.register_transport_turn(first_operation);
+        state.threads.register_transport_turn(second_operation);
+
+        assert_eq!(
+            state
+                .threads
+                .resolve_turn_thread_id(first_turn_id.as_str())
+                .as_deref(),
+            Some(first_thread.as_str())
+        );
+        assert_eq!(
+            state
+                .threads
+                .resolve_turn_thread_id(second_turn_id.as_str())
+                .as_deref(),
+            Some(second_thread.as_str())
+        );
+        state.join_active_turns();
+    });
+}
+
+#[test]
+fn completed_hosted_turn_allows_next_thread_turn() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Disabled;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&output)
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let first = format!(
+            r#"{{"id":"turn-1","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"first prompt"}}]}}}}"#
+        );
+        handle_line(&server_config, &mut state, &first, Arc::clone(&writer))
+            .expect("first turn");
+        let first_turn_id = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["id"] == "turn-1" && event["event"] == "turn_started"
+        })
+        .and_then(|event| event["turnId"].as_str().map(ToString::to_string))
+        .expect("first logical turn id");
+        let completion = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["id"] == "turn-1" && event["event"] == "turn_completed"
+        });
+        if completion.is_none() {
+            panic!(
+                "timed out waiting for first turn completion; route={:?}, events={:?}",
+                state.threads.resolve_turn_thread_id(&first_turn_id),
+                parse_complete_jsonl(&writer.lock().expect("writer").clone()),
+            );
+        }
+
+        let second = format!(
+            r#"{{"id":"turn-2","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"mock_history_echo"}}]}}}}"#
+        );
+        handle_line(&server_config, &mut state, &second, Arc::clone(&writer))
+            .expect("second turn");
+        state.join_active_turns();
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let echoed = events
+            .iter()
+            .filter(|event| event["id"] == "turn-2" && event["event"] == "message_delta")
+            .filter_map(|event| event["text"].as_str())
+            .collect::<String>();
+
+        assert!(
+            echoed.contains("first prompt | mock_history_echo"),
+            "expected second turn to see prior thread history, got: {echoed}"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                event["id"] == "turn-2"
+                    && event["event"] == "error"
+                    && event["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("unknown thread"))
+            }),
+            "second turn must not race with thread reclamation"
+        );
+    });
+}
+
+#[test]
+fn thread_metadata_update_changes_read_title() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&output)
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let mut metadata_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"rename","method":"thread/metadata/update","params":{{"threadId":"{thread_id}","title":"renamed from server"}}}}"#
+            ),
+            &mut metadata_output,
+        )
+        .expect("metadata update");
+        let metadata_events = parse_jsonl(&metadata_output);
+        assert_eq!(metadata_events.len(), 1);
+        assert_eq!(metadata_events[0]["event"], "thread_metadata_updated");
+        assert_eq!(metadata_events[0]["threadId"], thread_id);
+        assert_eq!(metadata_events[0]["title"], "renamed from server");
+
+        let mut read_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{thread_id}"}}}}"#
+            ),
+            &mut read_output,
+        )
+        .expect("thread read");
+
+        let read_events = parse_jsonl(&read_output);
+        assert_eq!(read_events.len(), 1);
+        assert_eq!(read_events[0]["event"], "thread_read");
+        assert_eq!(read_events[0]["title"], "renamed from server");
+    });
+}
+
+#[test]
+fn thread_list_returns_persisted_thread_summaries() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut first = store
+            .create_live_thread(home, "mock", None, "first listed thread")
+            .expect("create first thread");
+        first.complete("success").expect("complete first");
+        let mut second = store
+            .create_live_thread(home, "mock", None, "second listed thread")
+            .expect("create second thread");
+        second.complete("success").expect("complete second");
+
+        let server_config = ServerConfig {
+            run_config: test_run_config(),
+        };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"list","method":"thread/list","params":{"limit":1}}"#,
+            &mut output,
+        )
+        .expect("thread list");
+
+        let events = parse_jsonl(&output);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "thread_list");
+        let data = events[0]["data"].as_array().expect("thread list data");
+        assert_eq!(data.len(), 1);
+        let first_page_title = data[0]["title"].as_str().expect("thread title");
+        assert!(matches!(
+            first_page_title,
+            "first listed thread" | "second listed thread"
+        ));
+        assert_eq!(data[0]["cwd"], home.display().to_string());
+        assert_eq!(events[0]["nextCursor"], "1");
+        assert_eq!(events[0]["backwardsCursor"], "0");
+
+        let mut page_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"list-page","method":"thread/list","params":{"cursor":"1","limit":1}}"#,
+            &mut page_output,
+        )
+        .expect("thread list page");
+
+        let page_events = parse_jsonl(&page_output);
+        assert_eq!(page_events.len(), 1);
+        assert_eq!(page_events[0]["event"], "thread_list");
+        let page_data = page_events[0]["data"]
+            .as_array()
+            .expect("thread list page data");
+        assert_eq!(page_data.len(), 1);
+        let second_page_title = page_data[0]["title"].as_str().expect("thread title");
+        assert!(matches!(
+            second_page_title,
+            "first listed thread" | "second listed thread"
+        ));
+        assert_ne!(first_page_title, second_page_title);
+        assert_eq!(page_events[0]["nextCursor"], Value::Null);
+        assert_eq!(page_events[0]["backwardsCursor"], "1");
+
+        let mut filtered_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"list-filtered","method":"thread/list","params":{"searchTerm":"second listed","limit":10}}"#,
+            &mut filtered_output,
+        )
+        .expect("filtered thread list");
+
+        let filtered_events = parse_jsonl(&filtered_output);
+        assert_eq!(filtered_events.len(), 1);
+        assert_eq!(filtered_events[0]["event"], "thread_list");
+        let filtered_data = filtered_events[0]["data"]
+            .as_array()
+            .expect("filtered thread list data");
+        assert_eq!(filtered_data.len(), 1);
+        assert_eq!(filtered_data[0]["title"], "second listed thread");
+        assert_eq!(filtered_events[0]["nextCursor"], Value::Null);
+    });
+}
+
+#[test]
+fn thread_search_returns_persisted_hits() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "searchable thread")
+            .expect("create thread");
+        let thread_id = thread.thread_id().to_string();
+        thread
+            .writer_mut()
+            .enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        thread
+            .append_items(&[Message::User {
+                content: "needle appears in this transcript".to_string(),
+                images: Vec::new(),
+                pinned: false,
+                origin: Default::default(),
+                typed: None,
+            }])
+            .expect("append search message");
+        thread.complete("success").expect("complete thread");
+        let mut second = store
+            .create_live_thread(home, "mock", None, "searchable thread second")
+            .expect("create second thread");
+        let second_id = second.thread_id().to_string();
+        second
+            .writer_mut()
+            .enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        second
+            .append_items(&[Message::User {
+                content: "needle appears again".to_string(),
+                images: Vec::new(),
+                pinned: false,
+                origin: Default::default(),
+                typed: None,
+            }])
+            .expect("append second search message");
+        second.complete("success").expect("complete second thread");
+
+        let server_config = ServerConfig {
+            run_config: test_run_config(),
+        };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"search","method":"thread/search","params":{"searchTerm":"needle","limit":1}}"#,
+            &mut output,
+        )
+        .expect("thread search");
+
+        let events = parse_jsonl(&output);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "thread_search");
+        let data = events[0]["data"].as_array().expect("thread search data");
+        assert_eq!(data.len(), 1);
+        let first_hit_id = data[0]["thread"]["threadId"]
+            .as_str()
+            .expect("thread id")
+            .to_string();
+        assert!(first_hit_id == thread_id || first_hit_id == second_id);
+        assert!(
+            data[0]["snippet"]
+                .as_str()
+                .is_some_and(|snippet| snippet.contains("needle"))
+        );
+        assert_eq!(data[0]["thread"]["storageHealth"], "healthy");
+        assert!(events[0]["diagnostics"].is_array());
+        assert_eq!(events[0]["nextCursor"], "1");
+
+        let mut page_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"search-page","method":"thread/search","params":{"searchTerm":"needle","cursor":"1","limit":1}}"#,
+            &mut page_output,
+        )
+        .expect("thread search page");
+
+        let page_events = parse_jsonl(&page_output);
+        assert_eq!(page_events.len(), 1);
+        assert_eq!(page_events[0]["event"], "thread_search");
+        let page_data = page_events[0]["data"]
+            .as_array()
+            .expect("thread search page data");
+        assert_eq!(page_data.len(), 1);
+        let second_hit_id = page_data[0]["thread"]["threadId"]
+            .as_str()
+            .expect("thread id")
+            .to_string();
+        assert!(second_hit_id == thread_id || second_hit_id == second_id);
+        assert_ne!(first_hit_id, second_hit_id);
+        assert_eq!(page_events[0]["nextCursor"], Value::Null);
+        assert_eq!(page_events[0]["backwardsCursor"], "1");
+    });
+}
+
+#[test]
+fn thread_turns_and_items_list_return_persisted_projection() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "projected server thread")
+            .expect("create thread");
+        let thread_id = thread.thread_id().to_string();
+        let first_turn_id = deepanvil_core::thread_identity::TurnId::new();
+        let second_turn_id = deepanvil_core::thread_identity::TurnId::new();
+        thread.writer_mut().enter_turn(first_turn_id.clone());
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "server projected user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("server projected assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append first turn projection messages");
+        thread.writer_mut().enter_turn(second_turn_id.clone());
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "server projected second user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("server projected second assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append second turn projection messages");
+        thread.complete("success").expect("complete thread");
+
+        let server_config = ServerConfig {
+            run_config: test_run_config(),
+        };
+        let mut state = ServerState::default();
+        let mut turns_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turns","method":"thread/turns/list","params":{{"threadId":"{thread_id}","limit":10}}}}"#
+            ),
+            &mut turns_output,
+        )
+        .expect("thread turns list");
+
+        let turn_events = parse_jsonl(&turns_output);
+        assert_eq!(turn_events.len(), 1);
+        assert_eq!(turn_events[0]["event"], "thread_turns_list");
+        let turns = turn_events[0]["data"].as_array().expect("turn data");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["turnId"], first_turn_id.as_str());
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["itemsView"], "full");
+        assert_eq!(turns[0]["items"][0]["content"], "server projected user");
+        assert_eq!(
+            turns[0]["items"][1]["content"],
+            "server projected assistant"
+        );
+        assert_eq!(turn_events[0]["nextCursor"], Value::Null);
+        assert_eq!(turn_events[0]["backwardsCursor"], "0");
+
+        let mut second_turn_page_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn-page","method":"thread/turns/list","params":{{"threadId":"{thread_id}","cursor":"1","limit":1}}}}"#
+            ),
+            &mut second_turn_page_output,
+        )
+        .expect("second thread turns page");
+
+        let second_turn_page_events = parse_jsonl(&second_turn_page_output);
+        assert_eq!(second_turn_page_events.len(), 1);
+        assert_eq!(second_turn_page_events[0]["event"], "thread_turns_list");
+        let page_turns = second_turn_page_events[0]["data"]
+            .as_array()
+            .expect("paged turn data");
+        assert_eq!(page_turns.len(), 1);
+        assert_eq!(page_turns[0]["turnId"], second_turn_id.as_str());
+        assert_eq!(
+            page_turns[0]["items"][0]["content"],
+            "server projected second user"
+        );
+        assert_eq!(second_turn_page_events[0]["nextCursor"], Value::Null);
+        assert_eq!(second_turn_page_events[0]["backwardsCursor"], "1");
+
+        let mut latest_turn_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn-desc","method":"thread/turns/list","params":{{"threadId":"{thread_id}","limit":1,"sortDirection":"desc"}}}}"#
+            ),
+            &mut latest_turn_output,
+        )
+        .expect("latest thread turns page");
+
+        let latest_turn_events = parse_jsonl(&latest_turn_output);
+        assert_eq!(latest_turn_events.len(), 1);
+        assert_eq!(latest_turn_events[0]["event"], "thread_turns_list");
+        let latest_turns = latest_turn_events[0]["data"]
+            .as_array()
+            .expect("latest turn data");
+        assert_eq!(latest_turns.len(), 1);
+        assert_eq!(latest_turns[0]["turnId"], second_turn_id.as_str());
+        assert_eq!(
+            latest_turns[0]["items"][1]["content"],
+            "server projected second assistant"
+        );
+        assert_eq!(latest_turn_events[0]["nextCursor"], "1");
+
+        let mut unloaded_turn_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn-unloaded","method":"thread/turns/list","params":{{"threadId":"{thread_id}","limit":1,"itemsView":"notLoaded"}}}}"#
+            ),
+            &mut unloaded_turn_output,
+        )
+        .expect("unloaded thread turns page");
+
+        let unloaded_turn_events = parse_jsonl(&unloaded_turn_output);
+        assert_eq!(unloaded_turn_events.len(), 1);
+        assert_eq!(unloaded_turn_events[0]["event"], "thread_turns_list");
+        let unloaded_turns = unloaded_turn_events[0]["data"]
+            .as_array()
+            .expect("unloaded turn data");
+        assert_eq!(unloaded_turns.len(), 1);
+        assert_eq!(unloaded_turns[0]["turnId"], first_turn_id.as_str());
+        assert_eq!(unloaded_turns[0]["itemsView"], "notLoaded");
+        assert_eq!(
+            unloaded_turns[0]["items"].as_array().expect("items").len(),
+            0
+        );
+
+        let mut items_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"items","method":"thread/items/list","params":{{"threadId":"{thread_id}","turnId":"{first_turn_id}","limit":10}}}}"#
+            ),
+            &mut items_output,
+        )
+        .expect("thread items list");
+
+        let item_events = parse_jsonl(&items_output);
+        assert_eq!(item_events.len(), 1);
+        assert_eq!(item_events[0]["event"], "thread_items_list");
+        let items = item_events[0]["data"].as_array().expect("item data");
+        assert_eq!(items.len(), 2);
+        assert!(
+            items[1]["itemId"]
+                .as_str()
+                .is_some_and(|item_id| item_id.starts_with("item_"))
+        );
+        assert_ne!(items[0]["itemId"], items[1]["itemId"]);
+        assert_eq!(items[1]["turnId"], first_turn_id.as_str());
+        assert_eq!(items[1]["item"]["content"], "server projected assistant");
+        assert_eq!(item_events[0]["nextCursor"], Value::Null);
+        assert_eq!(item_events[0]["backwardsCursor"], "0");
+
+        let mut second_items_page_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"items-page","method":"thread/items/list","params":{{"threadId":"{thread_id}","cursor":"2","limit":2}}}}"#
+            ),
+            &mut second_items_page_output,
+        )
+        .expect("second thread items page");
+
+        let second_items_page_events = parse_jsonl(&second_items_page_output);
+        assert_eq!(second_items_page_events.len(), 1);
+        assert_eq!(second_items_page_events[0]["event"], "thread_items_list");
+        let page_items = second_items_page_events[0]["data"]
+            .as_array()
+            .expect("paged item data");
+        assert_eq!(page_items.len(), 2);
+        assert!(
+            page_items[0]["itemId"]
+                .as_str()
+                .is_some_and(|item_id| item_id.starts_with("item_"))
+        );
+        assert_eq!(page_items[0]["turnId"], second_turn_id.as_str());
+        assert_eq!(
+            page_items[0]["item"]["content"],
+            "server projected second user"
+        );
+        assert_eq!(second_items_page_events[0]["nextCursor"], Value::Null);
+        assert_eq!(second_items_page_events[0]["backwardsCursor"], "2");
+
+        let mut latest_item_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"item-desc","method":"thread/items/list","params":{{"threadId":"{thread_id}","limit":1,"sortDirection":"desc"}}}}"#
+            ),
+            &mut latest_item_output,
+        )
+        .expect("latest thread items page");
+
+        let latest_item_events = parse_jsonl(&latest_item_output);
+        assert_eq!(latest_item_events.len(), 1);
+        assert_eq!(latest_item_events[0]["event"], "thread_items_list");
+        let latest_items = latest_item_events[0]["data"]
+            .as_array()
+            .expect("latest item data");
+        assert_eq!(latest_items.len(), 1);
+        assert!(
+            latest_items[0]["itemId"]
+                .as_str()
+                .is_some_and(|item_id| item_id.starts_with("item_"))
+        );
+        assert_eq!(
+            latest_items[0]["item"]["content"],
+            "server projected second assistant"
+        );
+        assert_eq!(latest_item_events[0]["nextCursor"], "1");
+    });
+}
+
+#[test]
+fn user_input_response_with_unknown_request_id_reports_error() {
+    let server_config = ServerConfig {
+        run_config: test_run_config(),
+    };
+    let mut state = ServerState::default();
+    let mut output = Vec::new();
+
+    handle_line_for_test(
+        &server_config,
+        &mut state,
+        r#"{"id":"input-response","method":"user_input/respond","params":{"requestId":"missing-input","answer":"ship it"}}"#,
+        &mut output,
+    )
+    .expect("user input response");
+
+    let events = parse_jsonl(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "input-response");
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(
+        events[0]["message"],
+        "unknown user input request: missing-input"
+    );
+}
+
+#[test]
+fn mcp_elicitation_response_with_unknown_request_id_reports_error() {
