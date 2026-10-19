@@ -1729,3 +1729,868 @@ fn a_settled_shell_task_keeps_its_stored_form() {
                 "thread_id": "01010101-0101-0101-0101-010101010101",
             },
             "cursor_before": {
+                "incarnation": "05050505-0505-7505-8505-050505050505",
+                "next_seq": 0,
+                "source_revision": {
+                    "Recorded": {
+                        "durable_revision": 1,
+                    },
+                },
+                "thread_id": "01010101-0101-0101-0101-010101010101",
+            },
+            "event_count": 2,
+            "events": [
+                {
+                    "commit_class": {
+                        "Recorded": {
+                            "commit_id": "5b5b5b5b-5b5b-7b5b-9b5b-5b5b5b5b5b5b",
+                            "durable_revision": 2,
+                            "thread_owner_epoch": 1,
+                        },
+                    },
+                    "event": {
+                        "Task": {
+                            "Upserted": {
+                                "expected_revision": null,
+                                "task": {
+                                    "background_fence": null,
+                                    "backgrounded": false,
+                                    "completed_at": null,
+                                    "created_at": 10,
+                                    "description": "sleep 1; exit 3",
+                                    "error": null,
+                                    "output_truncated": false,
+                                    "parent_operation": null,
+                                    "parent_task_id": null,
+                                    "pending_interaction_id": null,
+                                    "result": null,
+                                    "retry_count": 0,
+                                    "revision": 1,
+                                    "started_at": 10,
+                                    "status": "Running",
+                                    "subagent_id": null,
+                                    "task_id": "task-stored-shell",
+                                    "task_type": "Shell",
+                                    "usage": null,
+                                    "workflow_run_id": null,
+                                },
+                            },
+                        },
+                    },
+                    "event_id": "64646464-6464-7464-a464-646464646464",
+                    "ordinal": 0,
+                    "scope": "Thread",
+                },
+                {
+                    "commit_class": {
+                        "Recorded": {
+                            "commit_id": "5b5b5b5b-5b5b-7b5b-9b5b-5b5b5b5b5b5b",
+                            "durable_revision": 2,
+                            "thread_owner_epoch": 1,
+                        },
+                    },
+                    "event": {
+                        "Task": {
+                            "StatusChanged": {
+                                "completed_at": 20,
+                                "error": "exit code 3",
+                                "expected_revision": 1,
+                                "next_revision": 2,
+                                "result": null,
+                                "status": "Failed",
+                                "task_id": "task-stored-shell",
+                            },
+                        },
+                    },
+                    "event_id": "65656565-6565-7565-a565-656565656565",
+                    "ordinal": 1,
+                    "scope": "Thread",
+                },
+            ],
+            "version": 1,
+        })
+    );
+}
+
+#[test]
+fn actor_control_permit_cannot_publish_terminal() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let operation_id = test_operation_fence(111).operation_id;
+    let finalize_intent_id =
+        super::super::SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(112)).unwrap();
+    let batch = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Operation {
+                operation_id: operation_id.clone(),
+            },
+            super::super::SurfaceEvent::Operation(super::super::OperationPatch::Terminal {
+                record: super::super::OperationTerminalRecord {
+                    operation_id,
+                    finalize_intent_id,
+                    terminal: super::super::OperationTerminal::NotAdmitted {
+                        reason: super::super::NotAdmittedReason::RuntimeRestart,
+                    },
+                    usage: zero_usage(),
+                    source_diagnostic_digest: None,
+                    settlement_receipts: Vec::new(),
+                    completion_proof: super::super::SurfaceOperationCompletionProof::unverified(
+                        "test terminal has no verifier proof",
+                    ),
+                    committed_at: super::super::UnixMillis::new(0),
+                },
+            }),
+        )],
+    );
+    let permit = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([3; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn actor_generation_interrupt_authority_is_exact_and_recoverable() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let fence = test_operation_fence(111);
+    let interaction_id =
+        super::super::SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(112)).unwrap();
+    let batch = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Operation {
+                    operation_id: fence.operation_id.clone(),
+                },
+                super::super::SurfaceEvent::Operation(
+                    super::super::OperationPatch::ControlIntentCommitted {
+                        operation_id: fence.operation_id.clone(),
+                        request_id: super::super::SurfaceRequestId::try_from_bytes(
+                            uuid_v7_bytes(113),
+                        )
+                        .unwrap(),
+                        intent: super::super::PendingControlIntent::Interrupt {
+                            generation_fence: fence.clone(),
+                        },
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                super::super::SurfaceEvent::Interaction(
+                    super::super::InteractionPatch::Cancelled {
+                        interaction_id,
+                        expected_revision: super::super::InteractionRevision::try_new(1)
+                            .unwrap(),
+                        next_revision: super::super::InteractionRevision::try_new(2).unwrap(),
+                        reason: super::super::InteractionCancelReason::OperationCancelled {
+                            reason: super::super::CancelReason::User,
+                        },
+                    },
+                ),
+            ),
+        ],
+    );
+    let actor = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([14; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let generation = SurfacePublisherPermit::Generation {
+        permit_id: super::super::SurfacePublisherPermitId::new([15; 32]),
+        fence: fence.clone(),
+    };
+    assert!(actor_generation_interrupt_authorized(
+        &state,
+        &[actor.clone(), generation.clone()],
+        &actor,
+        &generation,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        thread_id(),
+        &TestClock,
+    )
+    .unwrap();
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        TestLedger::default(),
+        state.clone(),
+        &owner,
+    )
+    .unwrap();
+    assert!(matches!(
+        coordinator.issue_exact_recovered_authority(&batch).unwrap(),
+        RecoveredBatchAuthority::ActorGenerationInterrupt { .. }
+    ));
+
+    let other_generation = SurfacePublisherPermit::Generation {
+        permit_id: super::super::SurfacePublisherPermitId::new([16; 32]),
+        fence: test_operation_fence(114),
+    };
+    assert!(!actor_generation_interrupt_authorized(
+        &state,
+        &[actor.clone(), other_generation.clone()],
+        &actor,
+        &other_generation,
+        &batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn detached_permission_owner_accepts_a_later_activity_revision() {
+    let mut snapshot = reducer_snapshot();
+    let operation = started_operation();
+    let fence = operation.generations[0].fence.clone();
+    let turn_id = operation.generations[0].logical_turn_id.clone();
+    let task_id = super::super::SurfaceTaskId::try_new("detached-task").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("detached-agent").unwrap();
+    snapshot.tasks.push(super::super::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: super::super::TaskRevision::try_new(1).unwrap(),
+        task_type: super::super::SurfaceTaskType::Subagent,
+        status: super::super::SurfaceTaskStatus::Running,
+        backgrounded: false,
+        description: super::super::DisplayText::new("detached task"),
+        created_at: super::super::UnixMillis::new(1),
+        started_at: Some(super::super::UnixMillis::new(1)),
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: Some(agent_id.clone()),
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    });
+    snapshot.subagents.push(super::super::SurfaceSubagent {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        revision: super::super::SubagentRevision::try_new(2).unwrap(),
+        description: super::super::DisplayText::new("detached agent"),
+        child_thread_id: None,
+        batch_id: super::super::NonEmptyText::try_new("batch-detached").unwrap(),
+        batch_size: 1,
+        status: super::super::SurfaceSubagentStatus::Running,
+        activity: Some(super::super::DisplayText::new("tool")),
+        subagent_activity_history: Vec::new(),
+        turn: Some(1),
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: super::super::SurfaceSubagentOwner::DetachedTask {
+            owner: super::super::SurfaceTaskOwnerRef::new(
+                task_id.clone(),
+                super::super::TaskRevision::try_new(1).unwrap(),
+                super::super::SurfaceTaskAttemptId::try_new("attempt-1").unwrap(),
+                super::super::Sha256Digest::new([9; 32]),
+            ),
+        },
+        source: super::super::SurfaceSubagentSource::new(
+            super::super::SurfaceTaskAttemptId::try_new("attempt-1").unwrap(),
+            turn_id,
+            2,
+            super::super::UnixMillis::new(2),
+            super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(175)).unwrap(),
+            super::super::Sha256Digest::new([8; 32]),
+        ),
+    });
+    let state = SurfaceReducerState::new(snapshot);
+    let subagent = &state.snapshot().subagents[0];
+    assert!(child_permission_subagent_revision_matches(
+        subagent,
+        super::super::SubagentRevision::try_new(1).unwrap(),
+    ));
+
+    let mut generation = subagent.clone();
+    generation.owner = super::super::SurfaceSubagentOwner::Generation { fence };
+    assert!(!child_permission_subagent_revision_matches(
+        &generation,
+        super::super::SubagentRevision::try_new(1).unwrap(),
+    ));
+}
+
+#[test]
+fn actor_permit_settles_a_detached_subagent_only_with_the_matching_task_outcome() {
+    let mut snapshot = reducer_snapshot();
+    let operation = started_operation();
+    let fence = operation.generations[0].fence.clone();
+    let turn_id = operation.generations[0].logical_turn_id.clone();
+    snapshot.operation_history.push(operation);
+    let task_id = super::super::SurfaceTaskId::try_new("settled-task").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("settled-agent").unwrap();
+    let owner = super::super::SurfaceSubagentOwner::DetachedTask {
+        owner: super::super::SurfaceTaskOwnerRef::new(
+            task_id.clone(),
+            super::super::TaskRevision::try_new(1).unwrap(),
+            super::super::SurfaceTaskAttemptId::try_new("attempt-settled").unwrap(),
+            super::super::Sha256Digest::new([9; 32]),
+        ),
+    };
+    snapshot.tasks.push(super::super::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: super::super::TaskRevision::try_new(3).unwrap(),
+        task_type: super::super::SurfaceTaskType::Subagent,
+        status: super::super::SurfaceTaskStatus::Running,
+        backgrounded: false,
+        description: super::super::DisplayText::new("detached task"),
+        created_at: super::super::UnixMillis::new(1),
+        started_at: Some(super::super::UnixMillis::new(1)),
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: Some(agent_id.clone()),
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    });
+    snapshot.subagents.push(super::super::SurfaceSubagent {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        revision: super::super::SubagentRevision::try_new(3).unwrap(),
+        description: super::super::DisplayText::new("detached agent"),
+        child_thread_id: None,
+        batch_id: super::super::NonEmptyText::try_new("batch-settled").unwrap(),
+        batch_size: 1,
+        status: super::super::SurfaceSubagentStatus::Running,
+        activity: Some(super::super::DisplayText::new("phase: Thinking")),
+        subagent_activity_history: Vec::new(),
+        turn: Some(1),
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: owner.clone(),
+        source: super::super::SurfaceSubagentSource::new(
+            super::super::SurfaceTaskAttemptId::try_new("attempt-settled").unwrap(),
+            turn_id,
+            3,
+            super::super::UnixMillis::new(3),
+            super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(176)).unwrap(),
+            super::super::Sha256Digest::new([8; 32]),
+        ),
+    });
+    let state = SurfaceReducerState::new(snapshot);
+    let settle = |task_status, subagent_status| {
+        test_batch_with_events(
+            &state,
+            vec![
+                (
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::StatusChanged {
+                        task_id: task_id.clone(),
+                        expected_revision: super::super::TaskRevision::try_new(3).unwrap(),
+                        next_revision: super::super::TaskRevision::try_new(4).unwrap(),
+                        status: task_status,
+                        completed_at: Some(super::super::UnixMillis::new(9)),
+                        result: Some(super::super::DisplayText::new("report")),
+                        error: None,
+                    }),
+                ),
+                (
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Subagent(
+                        super::super::SubagentPatch::Settled {
+                            subagent_id: agent_id.clone(),
+                            expected_revision: super::super::SubagentRevision::try_new(3)
+                                .unwrap(),
+                            next_revision: super::super::SubagentRevision::try_new(4).unwrap(),
+                            owner: owner.clone(),
+                            status: subagent_status,
+                            output: Some(super::super::DisplayText::new("report")),
+                            error: None,
+                            usage: None,
+                            subagent_activity_history: Vec::new(),
+                            continuation: None,
+                        },
+                    ),
+                ),
+            ],
+        )
+    };
+
+    for (task_status, subagent_status) in [
+        (
+            super::super::SurfaceTaskStatus::Completed,
+            super::super::SurfaceSubagentTerminalStatus::Completed,
+        ),
+        (
+            super::super::SurfaceTaskStatus::Failed,
+            super::super::SurfaceSubagentTerminalStatus::Failed,
+        ),
+        (
+            super::super::SurfaceTaskStatus::Stopped,
+            super::super::SurfaceSubagentTerminalStatus::Cancelled,
+        ),
+    ] {
+        assert!(
+            actor_control_subagent_activity_authorized(
+                &state,
+                &settle(task_status, subagent_status.clone())
+            ),
+            "{task_status:?} settles a {subagent_status:?} child"
+        );
+    }
+    assert!(
+        !actor_control_subagent_activity_authorized(
+            &state,
+            &settle(
+                super::super::SurfaceTaskStatus::Failed,
+                super::super::SurfaceSubagentTerminalStatus::Completed,
+            ),
+        ),
+        "the task and its subagent must end the same way"
+    );
+    assert!(
+        !actor_control_subagent_activity_authorized(
+            &state,
+            &settle(
+                super::super::SurfaceTaskStatus::Running,
+                super::super::SurfaceSubagentTerminalStatus::Completed,
+            ),
+        ),
+        "a settled subagent needs a finished task"
+    );
+}
+
+/// A child kept in the process that a person stopped ends cancelled from
+/// inside its own turn; its task may then show the stop. Any other end
+/// still has to match its task's, and a detached child's cancelled end
+/// never shows as a stop: its stop is written by the actor instead.
+#[test]
+fn actor_permit_lets_a_cancelled_kept_subagent_end_its_task_as_stopped() {
+    let operation = started_operation();
+    let fence = operation.generations[0].fence.clone();
+    let turn_id = operation.generations[0].logical_turn_id.clone();
+    let task_id = super::super::SurfaceTaskId::try_new("kept-task").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("kept-agent").unwrap();
+    let attempt_id = super::super::SurfaceTaskAttemptId::try_new("attempt-kept").unwrap();
+    let kept = super::super::SurfaceSubagentOwner::Generation {
+        fence: fence.clone(),
+    };
+    let detached = super::super::SurfaceSubagentOwner::DetachedTask {
+        owner: super::super::SurfaceTaskOwnerRef::new(
+            task_id.clone(),
+            super::super::TaskRevision::try_new(3).unwrap(),
+            attempt_id.clone(),
+            super::super::Sha256Digest::new([9; 32]),
+        ),
+    };
+    let state_owned_by = |owner: &super::super::SurfaceSubagentOwner| {
+        let mut snapshot = reducer_snapshot();
+        snapshot.operation_history.push(operation.clone());
+        snapshot.tasks.push(super::super::SurfaceTask {
+            task_id: task_id.clone(),
+            revision: super::super::TaskRevision::try_new(3).unwrap(),
+            task_type: super::super::SurfaceTaskType::Subagent,
+            status: super::super::SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: super::super::DisplayText::new("kept task"),
+            created_at: super::super::UnixMillis::new(1),
+            started_at: Some(super::super::UnixMillis::new(1)),
+            completed_at: None,
+            parent_operation: Some(fence.operation_id.clone()),
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: Some(agent_id.clone()),
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        });
+        snapshot.subagents.push(super::super::SurfaceSubagent {
+            subagent_id: agent_id.clone(),
+            task_id: task_id.clone(),
+            revision: super::super::SubagentRevision::try_new(3).unwrap(),
+            description: super::super::DisplayText::new("kept agent"),
+            child_thread_id: None,
+            batch_id: super::super::NonEmptyText::try_new("batch-kept").unwrap(),
+            batch_size: 1,
+            status: super::super::SurfaceSubagentStatus::Running,
+            activity: Some(super::super::DisplayText::new("phase: Thinking")),
+            subagent_activity_history: Vec::new(),
+            turn: Some(1),
+            usage: None,
+            output: None,
+            error: None,
+            continuation: None,
+            owner: owner.clone(),
+            source: super::super::SurfaceSubagentSource::new(
+                attempt_id.clone(),
+                turn_id.clone(),
+                3,
+                super::super::UnixMillis::new(3),
+                super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(177)).unwrap(),
+                super::super::Sha256Digest::new([8; 32]),
+            ),
+        });
+        SurfaceReducerState::new(snapshot)
+    };
+    let end = |state: &SurfaceReducerState,
+               owner: &super::super::SurfaceSubagentOwner,
+               task_status,
+               subagent_status| {
+        let scope = match owner {
+            super::super::SurfaceSubagentOwner::Generation { fence } => {
+                SurfaceScope::Generation {
+                    fence: fence.clone(),
+                }
+            }
+            super::super::SurfaceSubagentOwner::DetachedTask { .. } => SurfaceScope::Thread,
+        };
+        test_batch_with_events(
+            state,
+            vec![
+                (
+                    SurfaceScope::Thread,
+                    super::super::SurfaceEvent::Task(super::super::TaskPatch::StatusChanged {
+                        task_id: task_id.clone(),
+                        expected_revision: super::super::TaskRevision::try_new(3).unwrap(),
+                        next_revision: super::super::TaskRevision::try_new(4).unwrap(),
+                        status: task_status,
+                        completed_at: Some(super::super::UnixMillis::new(9)),
+                        result: None,
+                        error: None,
+                    }),
+                ),
+                (
+                    scope,
+                    super::super::SurfaceEvent::Subagent(
+                        super::super::SubagentPatch::Completed {
+                            subagent_id: agent_id.clone(),
+                            expected_revision: super::super::SubagentRevision::try_new(3)
+                                .unwrap(),
+                            next_revision: super::super::SubagentRevision::try_new(4).unwrap(),
+                            owner: owner.clone(),
+                            source: super::super::SurfaceSubagentSource::new(
+                                attempt_id.clone(),
+                                turn_id.clone(),
+                                4,
+                                super::super::UnixMillis::new(9),
+                                super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(
+                                    178,
+                                ))
+                                .unwrap(),
+                                super::super::Sha256Digest::new([7; 32]),
+                            ),
+                            status: subagent_status,
+                            output: None,
+                            error: None,
+                            usage: None,
+                            subagent_activity_history: Vec::new(),
+                            continuation: None,
+                        },
+                    ),
+                ),
+            ],
+        )
+    };
+
+    let state = state_owned_by(&kept);
+    for task_status in [
+        super::super::SurfaceTaskStatus::Cancelled,
+        super::super::SurfaceTaskStatus::Stopped,
+    ] {
+        assert!(
+            actor_control_subagent_activity_authorized(
+                &state,
+                &end(
+                    &state,
+                    &kept,
+                    task_status,
+                    super::super::SurfaceSubagentTerminalStatus::Cancelled
+                )
+            ),
+            "a cancelled child ends a {task_status:?} task"
+        );
+    }
+    for subagent_status in [
+        super::super::SurfaceSubagentTerminalStatus::Completed,
+        super::super::SurfaceSubagentTerminalStatus::Failed,
+    ] {
+        assert!(
+            !actor_control_subagent_activity_authorized(
+                &state,
+                &end(
+                    &state,
+                    &kept,
+                    super::super::SurfaceTaskStatus::Stopped,
+                    subagent_status.clone()
+                )
+            ),
+            "a {subagent_status:?} child does not end a stopped task"
+        );
+    }
+
+    let state = state_owned_by(&detached);
+    assert!(
+        actor_control_subagent_activity_authorized(
+            &state,
+            &end(
+                &state,
+                &detached,
+                super::super::SurfaceTaskStatus::Cancelled,
+                super::super::SurfaceSubagentTerminalStatus::Cancelled
+            )
+        ),
+        "a detached child's cancelled end ends a cancelled task"
+    );
+    assert!(
+        !actor_control_subagent_activity_authorized(
+            &state,
+            &end(
+                &state,
+                &detached,
+                super::super::SurfaceTaskStatus::Stopped,
+                super::super::SurfaceSubagentTerminalStatus::Cancelled
+            )
+        ),
+        "a detached child's cancelled end does not end a stopped task"
+    );
+}
+
+/// One parent's turn with its generation at `phase`, and one running
+/// agent row of `owner` under it, for the late-end permit tests.
+fn kept_agent_under_generation(
+    phase: super::super::GenerationPhase,
+    owner: &super::super::SurfaceSubagentOwner,
+) -> SurfaceReducerState {
+    let mut operation = started_operation();
+    operation.generations[0].phase = phase;
+    let fence = operation.generations[0].fence.clone();
+    let turn_id = operation.generations[0].logical_turn_id.clone();
+    let mut snapshot = reducer_snapshot();
+    snapshot.operation_history.push(operation);
+    let task_id = super::super::SurfaceTaskId::try_new("late-task").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("late-agent").unwrap();
+    snapshot.tasks.push(super::super::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: super::super::TaskRevision::try_new(3).unwrap(),
+        task_type: super::super::SurfaceTaskType::Subagent,
+        status: super::super::SurfaceTaskStatus::Running,
+        backgrounded: false,
+        description: super::super::DisplayText::new("late task"),
+        created_at: super::super::UnixMillis::new(1),
+        started_at: Some(super::super::UnixMillis::new(1)),
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: Some(agent_id.clone()),
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    });
+    snapshot.subagents.push(super::super::SurfaceSubagent {
+        subagent_id: agent_id,
+        task_id,
+        revision: super::super::SubagentRevision::try_new(3).unwrap(),
+        description: super::super::DisplayText::new("late agent"),
+        child_thread_id: None,
+        batch_id: super::super::NonEmptyText::try_new("batch-late").unwrap(),
+        batch_size: 1,
+        status: super::super::SurfaceSubagentStatus::Running,
+        activity: Some(super::super::DisplayText::new("thinking")),
+        subagent_activity_history: Vec::new(),
+        turn: Some(1),
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: owner.clone(),
+        source: super::super::SurfaceSubagentSource::new(
+            super::super::SurfaceTaskAttemptId::try_new("attempt-late").unwrap(),
+            turn_id,
+            3,
+            super::super::UnixMillis::new(3),
+            super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(181)).unwrap(),
+            super::super::Sha256Digest::new([8; 32]),
+        ),
+    });
+    SurfaceReducerState::new(snapshot)
+}
+
+/// The batch a report of the late agent commits: its task patch, and its
+/// subagent patch at `scope` claiming `owner`. An end sets the task to
+/// `task_status` and the agent to `subagent_status`; a progress report
+/// keeps both running.
+fn late_agent_report(
+    state: &SurfaceReducerState,
+    scope: SurfaceScope,
+    owner: &super::super::SurfaceSubagentOwner,
+    end: Option<(
+        super::super::SurfaceTaskStatus,
+        super::super::SurfaceSubagentTerminalStatus,
+    )>,
+) -> SurfaceCommitBatch {
+    let task_id = super::super::SurfaceTaskId::try_new("late-task").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("late-agent").unwrap();
+    let turn_id = state.snapshot().subagents[0].source.turn_id.clone();
+    let source = super::super::SurfaceSubagentSource::new(
+        super::super::SurfaceTaskAttemptId::try_new("attempt-late").unwrap(),
+        turn_id,
+        4,
+        super::super::UnixMillis::new(9),
+        super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(182)).unwrap(),
+        super::super::Sha256Digest::new([7; 32]),
+    );
+    let expected_revision = super::super::SubagentRevision::try_new(3).unwrap();
+    let next_revision = super::super::SubagentRevision::try_new(4).unwrap();
+    let (task_status, completed_at, subagent_event) = match end {
+        Some((task_status, subagent_status)) => (
+            task_status,
+            Some(super::super::UnixMillis::new(9)),
+            super::super::SubagentPatch::Completed {
+                subagent_id: agent_id,
+                expected_revision,
+                next_revision,
+                owner: owner.clone(),
+                source,
+                status: subagent_status,
+                output: None,
+                error: None,
+                usage: None,
+                subagent_activity_history: Vec::new(),
+                continuation: None,
+            },
+        ),
+        None => (
+            super::super::SurfaceTaskStatus::Running,
+            None,
+            super::super::SubagentPatch::Progress {
+                subagent_id: agent_id,
+                expected_revision,
+                next_revision,
+                owner: owner.clone(),
+                source,
+                activity: super::super::DisplayText::new("thinking"),
+                turn: Some(1),
+                usage: None,
+                subagent_activity_history: Vec::new(),
+                continuation: None,
+            },
+        ),
+    };
+    test_batch_with_events(
+        state,
+        vec![
+            (
+                SurfaceScope::Thread,
+                super::super::SurfaceEvent::Task(super::super::TaskPatch::StatusChanged {
+                    task_id,
+                    expected_revision: super::super::TaskRevision::try_new(3).unwrap(),
+                    next_revision: super::super::TaskRevision::try_new(4).unwrap(),
+                    status: task_status,
+                    completed_at,
+                    result: None,
+                    error: None,
+                }),
+            ),
+            (scope, super::super::SurfaceEvent::Subagent(subagent_event)),
+        ],
+    )
+}
+
+#[test]
+fn actor_permit_settles_only_a_running_agent_of_its_stopped_generation_once() {
+    use super::super::{
+        GenerationPhase, SubagentPatch, SurfaceEvent, SurfaceSubagentOwner,
+        SurfaceSubagentStatus, SurfaceSubagentTerminalStatus, SurfaceTaskStatus, TaskPatch,
+    };
+    let fence = started_operation().generations[0].fence.clone();
+    let owner = SurfaceSubagentOwner::Generation {
+        fence: fence.clone(),
+    };
+    let state = kept_agent_under_generation(GenerationPhase::Stopped, &owner);
+    let settle = |state: &SurfaceReducerState, owner: &SurfaceSubagentOwner, upsert: bool| {
+        let task = state.snapshot().tasks[0].clone();
+        let row = &state.snapshot().subagents[0];
+        let next_revision =
+            super::super::TaskRevision::try_new(task.revision.get() + 1).unwrap();
+        let completed_at = Some(super::super::UnixMillis::new(9));
+        let task_patch = if upsert {
+            TaskPatch::Upserted {
+                expected_revision: Some(task.revision),
+                task: super::super::SurfaceTask {
+                    revision: next_revision,
+                    status: SurfaceTaskStatus::Failed,
+                    completed_at,
+                    ..task
+                },
+            }
+        } else {
+            TaskPatch::StatusChanged {
+                task_id: task.task_id,
+                expected_revision: task.revision,
+                next_revision,
+                status: SurfaceTaskStatus::Failed,
+                completed_at,
+                result: None,
+                error: None,
+            }
+        };
+        test_batch_with_events(
+            state,
+            vec![
+                (SurfaceScope::Thread, SurfaceEvent::Task(task_patch)),
+                (
+                    SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    SurfaceEvent::Subagent(SubagentPatch::Settled {
+                        subagent_id: row.subagent_id.clone(),
+                        expected_revision: row.revision,
+                        next_revision: super::super::SubagentRevision::try_new(
+                            row.revision.get() + 1,
+                        )
+                        .unwrap(),
+                        owner: owner.clone(),
+                        status: SurfaceSubagentTerminalStatus::Failed,
+                        output: None,
+                        error: None,
+                        usage: None,
+                        subagent_activity_history: Vec::new(),
+                        continuation: None,
+                    }),
+                ),
+            ],
+        )
+    };
+    let first = settle(&state, &owner, false);
+    assert!(actor_control_subagent_activity_authorized(&state, &first));
+    for phase in [GenerationPhase::Started, GenerationPhase::Transferred] {
+        let live = kept_agent_under_generation(phase, &owner);
+        assert!(!actor_control_subagent_activity_authorized(
+            &live,
