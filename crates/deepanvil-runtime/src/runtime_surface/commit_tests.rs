@@ -2594,3 +2594,868 @@ fn actor_permit_settles_only_a_running_agent_of_its_stopped_generation_once() {
         let live = kept_agent_under_generation(phase, &owner);
         assert!(!actor_control_subagent_activity_authorized(
             &live,
+            &settle(&live, &owner, false)
+        ));
+    }
+    let mut ended = state.snapshot().clone();
+    ended.subagents[0].status = SurfaceSubagentStatus::Cancelled;
+    assert!(!actor_control_subagent_activity_authorized(
+        &SurfaceReducerState::new(ended),
+        &first
+    ));
+    assert!(!actor_control_subagent_activity_authorized(
+        &state,
+        &settle(&state, &owner, true)
+    ));
+    let other = SurfaceSubagentOwner::Generation {
+        fence: super::super::SurfaceOperationFence {
+            generation_id: super::super::SurfaceGenerationId::new(77),
+            ..fence.clone()
+        },
+    };
+    assert!(!actor_control_subagent_activity_authorized(
+        &state,
+        &settle(&state, &other, false)
+    ));
+    let SurfaceReduceResult::Applied { state: after } =
+        reduce_batch(SurfaceReduceMode::Live, &state, &first)
+    else {
+        panic!("first settlement must commit")
+    };
+    assert!(!actor_control_subagent_activity_authorized(
+        &after,
+        &settle(&after, &owner, false)
+    ));
+}
+
+/// An interrupted turn does not wait for the agents it keeps in the
+/// process, so an agent's end may come after its generation stopped. The
+/// permit takes that end at the generation's own scope, and only there:
+/// not at another generation's, not for a detached agent, not twice.
+#[test]
+fn actor_permit_takes_the_end_of_a_stopped_generations_kept_agent() {
+    let fence = started_operation().generations[0].fence.clone();
+    let other_fence = super::super::SurfaceOperationFence {
+        generation_id: super::super::SurfaceGenerationId::new(1),
+        ..fence.clone()
+    };
+    let kept = super::super::SurfaceSubagentOwner::Generation {
+        fence: fence.clone(),
+    };
+    let at_own_scope = || SurfaceScope::Generation {
+        fence: fence.clone(),
+    };
+    let agent_id = super::super::SurfaceSubagentId::try_new("late-agent").unwrap();
+    let state = kept_agent_under_generation(super::super::GenerationPhase::Stopped, &kept);
+
+    // Its end, as an interrupt or a person's stop ends it, or as it ends
+    // on its own.
+    for (task_status, subagent_status) in [
+        (
+            super::super::SurfaceTaskStatus::Cancelled,
+            super::super::SurfaceSubagentTerminalStatus::Cancelled,
+        ),
+        (
+            super::super::SurfaceTaskStatus::Stopped,
+            super::super::SurfaceSubagentTerminalStatus::Cancelled,
+        ),
+        (
+            super::super::SurfaceTaskStatus::Completed,
+            super::super::SurfaceSubagentTerminalStatus::Completed,
+        ),
+    ] {
+        let batch = late_agent_report(
+            &state,
+            at_own_scope(),
+            &kept,
+            Some((task_status, subagent_status.clone())),
+        );
+        assert!(
+            actor_control_subagent_activity_authorized(&state, &batch),
+            "a {subagent_status:?} end ending a {task_status:?} task"
+        );
+        assert!(stopped_generation_admits_subagent_end(
+            state.snapshot(),
+            &batch.events.as_slice()[1].event,
+            &agent_id,
+            &fence,
+            &fence,
+        ));
+    }
+    let cancelled = Some((
+        super::super::SurfaceTaskStatus::Cancelled,
+        super::super::SurfaceSubagentTerminalStatus::Cancelled,
+    ));
+
+    // At another generation's scope, or claiming another owner.
+    let elsewhere = late_agent_report(
+        &state,
+        SurfaceScope::Generation {
+            fence: other_fence.clone(),
+        },
+        &kept,
+        cancelled.clone(),
+    );
+    assert!(!actor_control_subagent_activity_authorized(
+        &state, &elsewhere
+    ));
+    assert!(!stopped_generation_admits_subagent_end(
+        state.snapshot(),
+        &elsewhere.events.as_slice()[1].event,
+        &agent_id,
+        &fence,
+        &other_fence,
+    ));
+    let other_owner = super::super::SurfaceSubagentOwner::Generation {
+        fence: other_fence.clone(),
+    };
+    assert!(!actor_control_subagent_activity_authorized(
+        &state,
+        &late_agent_report(&state, at_own_scope(), &other_owner, cancelled.clone()),
+    ));
+    // A stopped generation of another thread, owning the row.
+    let foreign = super::super::SurfaceOperationFence {
+        thread_id: super::super::SurfaceThreadId::try_from_bytes([2; 16]).unwrap(),
+        ..fence.clone()
+    };
+    let mut foreign_snapshot = state.snapshot().clone();
+    foreign_snapshot.operation_history[0].generations[0].fence = foreign.clone();
+    foreign_snapshot.subagents[0].owner = super::super::SurfaceSubagentOwner::Generation {
+        fence: foreign.clone(),
+    };
+    assert!(!stopped_generation_admits_subagent_end(
+        &foreign_snapshot,
+        &elsewhere.events.as_slice()[1].event,
+        &agent_id,
+        &foreign,
+        &foreign,
+    ));
+
+    // A detached agent's row is not a generation's to end.
+    let detached = super::super::SurfaceSubagentOwner::DetachedTask {
+        owner: super::super::SurfaceTaskOwnerRef::new(
+            super::super::SurfaceTaskId::try_new("late-task").unwrap(),
+            super::super::TaskRevision::try_new(3).unwrap(),
+            super::super::SurfaceTaskAttemptId::try_new("attempt-late").unwrap(),
+            super::super::Sha256Digest::new([9; 32]),
+        ),
+    };
+    let detached_state =
+        kept_agent_under_generation(super::super::GenerationPhase::Stopped, &detached);
+    let claimed = late_agent_report(&detached_state, at_own_scope(), &kept, cancelled.clone());
+    assert!(!actor_control_subagent_activity_authorized(
+        &detached_state,
+        &claimed
+    ));
+    assert!(!stopped_generation_admits_subagent_end(
+        detached_state.snapshot(),
+        &claimed.events.as_slice()[1].event,
+        &agent_id,
+        &fence,
+        &fence,
+    ));
+
+    // A row that has already ended is not ended again.
+    let mut ended = state.snapshot().clone();
+    ended.subagents[0].status = super::super::SurfaceSubagentStatus::Cancelled;
+    let ended = SurfaceReducerState::new(ended);
+    assert!(!stopped_generation_admits_subagent_end(
+        ended.snapshot(),
+        &late_agent_report(&ended, at_own_scope(), &kept, cancelled.clone())
+            .events
+            .as_slice()[1]
+            .event,
+        &agent_id,
+        &fence,
+        &fence,
+    ));
+
+    // A live generation's end goes through the live arm, not this one.
+    let live = kept_agent_under_generation(super::super::GenerationPhase::Started, &kept);
+    let live_end = late_agent_report(&live, at_own_scope(), &kept, cancelled.clone());
+    assert!(actor_control_subagent_activity_authorized(&live, &live_end));
+    assert!(!stopped_generation_admits_subagent_end(
+        live.snapshot(),
+        &live_end.events.as_slice()[1].event,
+        &agent_id,
+        &fence,
+        &fence,
+    ));
+    // Nor does a generation that is only reserved take it.
+    let reserved = kept_agent_under_generation(super::super::GenerationPhase::Reserved, &kept);
+    assert!(!actor_control_subagent_activity_authorized(
+        &reserved,
+        &late_agent_report(&reserved, at_own_scope(), &kept, cancelled),
+    ));
+}
+
+/// Only the end of a stopped generation's agent is taken late; a
+/// progress report of it is still refused, as it is taken while the
+/// generation runs.
+#[test]
+fn a_late_progress_of_an_ended_generation_is_still_refused() {
+    let fence = started_operation().generations[0].fence.clone();
+    let kept = super::super::SurfaceSubagentOwner::Generation {
+        fence: fence.clone(),
+    };
+    let agent_id = super::super::SurfaceSubagentId::try_new("late-agent").unwrap();
+    let at_own_scope = SurfaceScope::Generation {
+        fence: fence.clone(),
+    };
+
+    let stopped = kept_agent_under_generation(super::super::GenerationPhase::Stopped, &kept);
+    let progress = late_agent_report(&stopped, at_own_scope.clone(), &kept, None);
+    assert!(!actor_control_subagent_activity_authorized(
+        &stopped, &progress
+    ));
+    assert!(!stopped_generation_admits_subagent_end(
+        stopped.snapshot(),
+        &progress.events.as_slice()[1].event,
+        &agent_id,
+        &fence,
+        &fence,
+    ));
+
+    let running = kept_agent_under_generation(super::super::GenerationPhase::Started, &kept);
+    assert!(actor_control_subagent_activity_authorized(
+        &running,
+        &late_agent_report(&running, at_own_scope, &kept, None),
+    ));
+}
+
+#[test]
+fn child_permission_authority_binds_activity_and_request_decision_epochs() {
+    let mut snapshot = reducer_snapshot();
+    let operation = started_operation();
+    let fence = operation.generations[0].fence.clone();
+    let turn_id = operation.generations[0].logical_turn_id.clone();
+    snapshot.foreground_operation = Some(operation);
+
+    let tool_call_id = super::super::SurfaceToolCallId::try_new("child-tool-1").unwrap();
+    let task_id = super::super::SurfaceTaskId::try_new("child-task-1").unwrap();
+    let agent_id = super::super::SurfaceSubagentId::try_new("child-agent-1").unwrap();
+    snapshot.tools.push(super::super::SurfaceToolView {
+        request: super::super::SurfaceToolRequest {
+            tool_call_id: tool_call_id.clone(),
+            source_response_id: None,
+            turn_id: turn_id.clone(),
+            name: super::super::NonEmptyText::try_new("bash").unwrap(),
+            action: super::super::SurfaceToolAction::Shell,
+            target: None,
+            raw_arguments: super::super::DisplayText::new("{}"),
+            arguments_digest: digest(120),
+        },
+        state: super::super::SurfaceToolViewState::Requested,
+        invocation_started: None,
+        arguments_bytes: super::super::ByteCount::new(2),
+        output_bytes: super::super::ByteCount::new(0),
+        streamed_output: super::super::DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: Vec::new(),
+        terminal_leases: Vec::new(),
+    });
+    snapshot.tasks.push(super::super::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: super::super::TaskRevision::try_new(1).unwrap(),
+        task_type: super::super::SurfaceTaskType::Subagent,
+        status: super::super::SurfaceTaskStatus::Running,
+        backgrounded: false,
+        description: super::super::DisplayText::new("child task"),
+        created_at: super::super::UnixMillis::new(1),
+        started_at: Some(super::super::UnixMillis::new(1)),
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: Some(agent_id.clone()),
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    });
+    snapshot.subagents.push(super::super::SurfaceSubagent {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        revision: super::super::SubagentRevision::try_new(1).unwrap(),
+        description: super::super::DisplayText::new("child agent"),
+        child_thread_id: None,
+        batch_id: super::super::NonEmptyText::try_new("batch-child").unwrap(),
+        batch_size: 1,
+        status: super::super::SurfaceSubagentStatus::Running,
+        activity: Some(super::super::DisplayText::new("bash")),
+        subagent_activity_history: Vec::new(),
+        turn: Some(1),
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: super::super::SurfaceSubagentOwner::Generation {
+            fence: fence.clone(),
+        },
+        source: super::super::SurfaceSubagentSource::new(
+            super::super::SurfaceTaskAttemptId::try_new("attempt-1").unwrap(),
+            turn_id.clone(),
+            1,
+            super::super::UnixMillis::new(1),
+            super::super::SurfaceCommitId::try_from_bytes(uuid_v7_bytes(122)).unwrap(),
+            super::super::Sha256Digest::new([1; 32]),
+        ),
+    });
+    let state = SurfaceReducerState::new(snapshot);
+    let interaction_id =
+        super::super::SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(121)).unwrap();
+    let context = super::super::SurfacePermissionContext {
+        owner: super::super::SurfacePermissionOwnerRef::Child {
+            task_id: task_id.clone(),
+            task_revision: super::super::TaskRevision::try_new(1).unwrap(),
+            agent_id: agent_id.clone(),
+            agent_revision: super::super::SubagentRevision::try_new(1).unwrap(),
+            activity_id: super::super::SurfaceActivityId::try_new(tool_call_id.as_str())
+                .unwrap(),
+            turn_id,
+            tool_call_id: tool_call_id.clone(),
+        },
+        origin: super::super::SurfacePermissionOrigin::ChildAgent,
+    };
+    let interaction = super::super::SurfaceInteractionView {
+        interaction_id: interaction_id.clone(),
+        revision: super::super::InteractionRevision::try_new(1).unwrap(),
+        fence: fence.clone(),
+        kind: super::super::SurfaceInteractionKind::PermissionRequest,
+        request: super::super::SurfaceInteractionRequest::PermissionRequest {
+            tool_call_id: tool_call_id.clone(),
+            context,
+            reason: None,
+            permissions: super::super::SurfacePermissionProfile::empty(),
+            authority: super::super::AuthorityFingerprint::new(
+                fence.operation_id.clone(),
+                digest(122),
+                digest(123),
+                state.snapshot().settings.effective.cwd.clone(),
+                digest(124),
+                state.snapshot().settings.effective.policy_epoch,
+                digest(125),
+                digest(126),
+                digest(127),
+            ),
+        },
+        route: super::super::SurfaceInteractionRoute::Unassigned {
+            epoch: super::super::ResponseRouteEpoch::try_new(1).unwrap(),
+        },
+        lifecycle: super::super::SurfaceInteractionLifecycle::Requested,
+        recovery_disposition: super::super::InteractionUnavailableDisposition::FailOperation,
+    };
+    let request_batch = test_batch_with_events(
+        &state,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                super::super::SurfaceEvent::Interaction(
+                    super::super::InteractionPatch::Requested {
+                        interaction: interaction.clone(),
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Thread,
+                super::super::SurfaceEvent::Task(super::super::TaskPatch::InteractionChanged {
+                    task_id: task_id.clone(),
+                    expected_revision: super::super::TaskRevision::try_new(1).unwrap(),
+                    next_revision: super::super::TaskRevision::try_new(2).unwrap(),
+                    status: super::super::SurfaceTaskStatus::ApprovalRequired,
+                    pending_interaction_id: Some(interaction_id.clone()),
+                }),
+            ),
+        ],
+    );
+    let actor = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([21; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let generation = SurfacePublisherPermit::Generation {
+        permit_id: super::super::SurfacePublisherPermitId::new([22; 32]),
+        fence: fence.clone(),
+    };
+    let permits = [actor.clone(), generation.clone()];
+    assert!(actor_generation_permission_request_authorized(
+        &state,
+        &permits,
+        &actor,
+        &generation,
+        &request_batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    // A bare actor permit must not be able to publish a child prompt. The
+    // paired generation permit and task transition are the authority
+    // boundary for this lifecycle event.
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&actor),
+        &actor,
+        &request_batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let mut stale_activity = request_batch.clone();
+    let mut stale_events = stale_activity.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Interaction(super::super::InteractionPatch::Requested {
+        interaction: stale_interaction,
+    }) = &mut stale_events[0].event
+    else {
+        unreachable!();
+    };
+    let super::super::SurfaceInteractionRequest::PermissionRequest { context, .. } =
+        &mut stale_interaction.request
+    else {
+        unreachable!();
+    };
+    let super::super::SurfacePermissionOwnerRef::Child { activity_id, .. } = &mut context.owner
+    else {
+        unreachable!();
+    };
+    *activity_id = super::super::SurfaceActivityId::try_new("stale-activity").unwrap();
+    stale_activity.events = super::super::NonEmptyVec::try_new(stale_events).unwrap();
+    stale_activity.batch_digest = super::super::canonical_batch_digest(&stale_activity);
+    assert!(!actor_generation_permission_request_authorized(
+        &state,
+        &permits,
+        &actor,
+        &generation,
+        &stale_activity,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let mut after_snapshot = state.snapshot().clone();
+    after_snapshot.interactions.push(
+        request_batch
+            .events
+            .as_slice()
+            .first()
+            .and_then(|event| match &event.event {
+                super::super::SurfaceEvent::Interaction(
+                    super::super::InteractionPatch::Requested { interaction },
+                ) => Some(interaction.clone()),
+                _ => None,
+            })
+            .expect("request batch contains interaction"),
+    );
+    after_snapshot.tasks[0].revision = super::super::TaskRevision::try_new(2).unwrap();
+    after_snapshot.tasks[0].pending_interaction_id = Some(interaction_id.clone());
+    after_snapshot.tasks[0].status = super::super::SurfaceTaskStatus::ApprovalRequired;
+    let after_request = SurfaceReducerState::new(after_snapshot);
+    let resolution_batch = test_batch_with_events(
+        &after_request,
+        vec![
+            (
+                SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                super::super::SurfaceEvent::Interaction(
+                    super::super::InteractionPatch::Resolved {
+                        interaction_id: interaction_id.clone(),
+                        expected_revision: super::super::InteractionRevision::try_new(1)
+                            .unwrap(),
+                        next_revision: super::super::InteractionRevision::try_new(2).unwrap(),
+                        receipt: super::super::SurfaceInteractionResolutionReceipt {
+                            response_id: super::super::SurfaceResponseId::try_from_bytes(
+                                uuid_v7_bytes(128),
+                            )
+                            .unwrap(),
+                            receipt_id: super::super::SurfaceResponseReceiptId::try_from_bytes(
+                                uuid_v7_bytes(129),
+                            )
+                            .unwrap(),
+                            kind: super::super::SurfaceInteractionKind::PermissionRequest,
+                            safe_projection:
+                                super::super::SurfaceInteractionSafeProjection::PermissionRequest {
+                                    decision: super::super::SurfaceAllowDeny::Allow,
+                                    scope: super::super::PermissionGrantScope::Turn,
+                                    permissions: super::super::SurfacePermissionProfile {
+                                        file_system: None,
+                                        network: None,
+                                    },
+                                    strict_auto_review: false,
+                                },
+                        },
+                        continuation: None,
+                    },
+                ),
+            ),
+            (
+                SurfaceScope::Thread,
+                super::super::SurfaceEvent::Task(
+                    super::super::TaskPatch::InteractionChanged {
+                        task_id,
+                        expected_revision: super::super::TaskRevision::try_new(2).unwrap(),
+                        next_revision: super::super::TaskRevision::try_new(3).unwrap(),
+                        status: super::super::SurfaceTaskStatus::Running,
+                        pending_interaction_id: None,
+                    },
+                ),
+            ),
+        ],
+    );
+    assert!(actor_generation_permission_resolution_authorized(
+        &after_request,
+        &permits,
+        &actor,
+        &generation,
+        &resolution_batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    assert!(!permit_authorizes(
+        &after_request,
+        std::slice::from_ref(&actor),
+        &actor,
+        &resolution_batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+    let cancellation_batch = test_batch_with_events(
+        &after_request,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Interaction(
+                super::super::InteractionPatch::Cancelled {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision: super::super::InteractionRevision::try_new(1).unwrap(),
+                    next_revision: super::super::InteractionRevision::try_new(2).unwrap(),
+                    reason: super::super::InteractionCancelReason::CapabilityUnavailable,
+                },
+            ),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &after_request,
+        std::slice::from_ref(&actor),
+        &actor,
+        &cancellation_batch,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let mut stale = resolution_batch.clone();
+    let mut stale_events = stale.events.as_slice().to_vec();
+    let super::super::SurfaceEvent::Task(super::super::TaskPatch::InteractionChanged {
+        expected_revision,
+        ..
+    }) = &mut stale_events[1].event
+    else {
+        unreachable!();
+    };
+    *expected_revision = super::super::TaskRevision::try_new(1).unwrap();
+    stale.events = super::super::NonEmptyVec::try_new(stale_events).unwrap();
+    stale.batch_digest = super::super::canonical_batch_digest(&stale);
+    assert!(!actor_generation_permission_resolution_authorized(
+        &after_request,
+        &permits,
+        &actor,
+        &generation,
+        &stale,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn actor_control_permit_rejects_specialized_authority_classes() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let operation_fence = test_operation_fence(112);
+    let operation_id = operation_fence.operation_id.clone();
+    let permit = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([13; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let finalizing = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Operation {
+                operation_id: operation_id.clone(),
+            },
+            super::super::SurfaceEvent::Operation(finalization_started(
+                operation_id,
+                super::super::SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(113))
+                    .unwrap(),
+            )),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &finalizing,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let generation = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Generation {
+                fence: operation_fence,
+            },
+            super::super::SurfaceEvent::Session(super::super::SessionPatch::RuntimeFault {
+                class: super::super::FailureClass::Persistence,
+                message: super::super::DisplayText::new("generation authority"),
+                causative_generation: None,
+            }),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &generation,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let goal_id = super::super::SurfaceGoalId::try_new("actor-control-goal").unwrap();
+    let goal = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Goal {
+                goal_id: goal_id.clone(),
+                causative_generation: None,
+            },
+            super::super::SurfaceEvent::Goal(super::super::GoalPatchEnvelope {
+                receipt: super::super::SurfaceGoalStoreReceipt {
+                    goal_id: goal_id.clone(),
+                    goal_revision: super::super::GoalRevision::try_new(2).unwrap(),
+                    objective_revision: super::super::GoalObjectiveRevision::new(1),
+                    catalog_revision: super::super::GoalCatalogRevision::try_new(1).unwrap(),
+                    goal_owner_epoch: super::super::GoalOwnerEpoch::try_new(1).unwrap(),
+                    row_state: super::super::SurfaceGoalReceiptState::Removed {
+                        tombstone_revision: super::super::GoalRevision::try_new(2).unwrap(),
+                    },
+                    store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(114))
+                        .unwrap(),
+                    receipt_digest: digest(114),
+                },
+                patch: super::super::GoalPatch::Removed {
+                    goal_id,
+                    previous_revision: super::super::GoalRevision::try_new(1).unwrap(),
+                    tombstone_revision: super::super::GoalRevision::try_new(2).unwrap(),
+                },
+            }),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &goal,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let mut poison_task = terminal_history_task(
+        super::super::SurfaceTaskId::try_new("poison-child").unwrap(),
+        super::super::SurfaceTaskStatus::Completed,
+    );
+    poison_task.task_type = super::super::SurfaceTaskType::Subagent;
+    poison_task.status = super::super::SurfaceTaskStatus::Running;
+    poison_task.completed_at = None;
+    poison_task.result = None;
+    poison_task.subagent_id =
+        Some(super::super::SurfaceSubagentId::try_new("poison-child-agent").unwrap());
+    let poison = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Task(super::super::TaskPatch::Upserted {
+                expected_revision: None,
+                task: poison_task,
+            }),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &poison,
+        ThreadOwnerEpoch::new(1),
+    ));
+
+    let materialized = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Thread,
+            super::super::SurfaceEvent::Session(super::super::SessionPatch::Materialized {
+                thread: state.snapshot().thread.clone(),
+            }),
+        )],
+    );
+    assert!(!permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
+        &materialized,
+        ThreadOwnerEpoch::new(1),
+    ));
+}
+
+#[test]
+fn permission_receipt_profile_must_be_a_subset_of_the_request() {
+    let label =
+        |value| super::super::SurfacePermissionPathLabel(super::super::DisplayText::new(value));
+    let requested = super::super::SurfacePermissionProfile {
+        file_system: Some(super::super::SurfaceFileSystemPermissionProfile {
+            read: None,
+            write: Some(vec![label("/workspace")]),
+        }),
+        network: None,
+    };
+    let exact = requested.clone();
+    let broader = super::super::SurfacePermissionProfile {
+        file_system: Some(super::super::SurfaceFileSystemPermissionProfile {
+            read: None,
+            write: Some(vec![label("/workspace"), label("/etc")]),
+        }),
+        network: None,
+    };
+    assert!(permission_profile_is_subset(&exact, &requested));
+    assert!(!permission_profile_is_subset(&broader, &requested));
+}
+
+#[test]
+fn actor_generation_terminalization_requires_matching_interaction_cancel_reason() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let fence = test_operation_fence(113);
+    let actor = SurfacePublisherPermit::ActorControl {
+        permit_id: super::super::SurfacePublisherPermitId::new([31; 32]),
+        thread_id: thread_id(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let generation = SurfacePublisherPermit::Generation {
+        permit_id: super::super::SurfacePublisherPermitId::new([32; 32]),
+        fence: fence.clone(),
+    };
+    let issued = vec![actor.clone(), generation.clone()];
+    let cases = [
+        (
+            super::super::TerminalizationCause::UserCancel,
+            super::super::InteractionCancelReason::OperationCancelled {
+                reason: super::super::CancelReason::User,
+            },
+        ),
+        (
+            super::super::TerminalizationCause::GoalPause,
+            super::super::InteractionCancelReason::OperationCancelled {
+                reason: super::super::CancelReason::GoalPause,
+            },
+        ),
+        (
+            super::super::TerminalizationCause::HostShutdown,
+            super::super::InteractionCancelReason::HostShutdown,
+        ),
+        (
+            super::super::TerminalizationCause::ThreadClose,
+            super::super::InteractionCancelReason::ThreadClose,
+        ),
+    ];
+
+    for (cause_index, (cause, _)) in cases.iter().enumerate() {
+        for (reason_index, (_, reason)) in cases.iter().enumerate() {
+            let operation_id = fence.operation_id.clone();
+            let batch = test_batch_with_events(
+                &state,
+                vec![
+                    (
+                        SurfaceScope::Operation {
+                            operation_id: operation_id.clone(),
+                        },
+                        super::super::SurfaceEvent::Operation(
+                            super::super::OperationPatch::ControlIntentCommitted {
+                                operation_id: operation_id.clone(),
+                                request_id: super::super::SurfaceRequestId::try_from_bytes(
+                                    uuid_v7_bytes(130),
+                                )
+                                .unwrap(),
+                                intent: super::super::PendingControlIntent::Terminalize {
+                                    operation_id: operation_id.clone(),
+                                    cause: *cause,
+                                },
+                            },
+                        ),
+                    ),
+                    (
+                        SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        super::super::SurfaceEvent::Interaction(
+                            super::super::InteractionPatch::Cancelled {
+                                interaction_id:
+                                    super::super::SurfaceInteractionId::try_from_bytes(
+                                        uuid_v7_bytes(131),
+                                    )
+                                    .unwrap(),
+                                expected_revision: super::super::InteractionRevision::try_new(
+                                    1,
+                                )
+                                .unwrap(),
+                                next_revision: super::super::InteractionRevision::try_new(2)
+                                    .unwrap(),
+                                reason: reason.clone(),
+                            },
+                        ),
+                    ),
+                ],
+            );
+
+            assert_eq!(
+                actor_generation_terminalization_authorized(
+                    &state,
+                    &issued,
+                    &actor,
+                    &generation,
+                    &batch,
+                    ThreadOwnerEpoch::new(1),
+                ),
+                cause_index == reason_index,
+                "cause {cause:?} with cancellation {reason:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn finalizer_permit_binds_operation_and_finalize_intent() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let operation_id = test_operation_fence(113).operation_id;
+    let finalize_intent_id =
+        super::super::SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(114)).unwrap();
+    let batch = test_batch_with_events(
+        &state,
+        vec![(
+            SurfaceScope::Operation {
+                operation_id: operation_id.clone(),
+            },
+            super::super::SurfaceEvent::Operation(finalization_started(
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+            )),
+        )],
+    );
+    let permit = SurfacePublisherPermit::Finalizer {
+        permit_id: super::super::SurfacePublisherPermitId::new([4; 32]),
+        operation_id: operation_id.clone(),
+        finalize_intent_id,
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+    let wrong_intent = SurfacePublisherPermit::Finalizer {
+        permit_id: super::super::SurfacePublisherPermitId::new([5; 32]),
+        operation_id,
+        finalize_intent_id: super::super::SurfaceFinalizeIntentId::try_from_bytes(
+            uuid_v7_bytes(115),
+        )
+        .unwrap(),
+        owner_epoch: ThreadOwnerEpoch::new(1),
+    };
+
+    assert!(permit_authorizes(
+        &state,
+        std::slice::from_ref(&permit),
+        &permit,
