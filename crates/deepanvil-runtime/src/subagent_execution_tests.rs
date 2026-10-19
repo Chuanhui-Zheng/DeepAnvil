@@ -2575,3 +2575,861 @@ fn hosted_child_thread_binding_uses_the_canonical_task_identity() {
     let mut cost_tracker = CostTracker::new(None);
     let cancel = CancelToken::new();
     let task_registry = TaskRegistry::new("hosted-canonical-binding".to_string());
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let controller = Arc::new(crate::agent_controller::AgentController::new(
+        host_handle.clone(),
+        "hosted-canonical-binding".to_string(),
+        "hosted-canonical-binding".to_string(),
+        0,
+    ));
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd.path(),
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress.clone()),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted canonical binding result");
+
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    let tasks = task_registry.list();
+    assert_eq!(tasks.len(), 1);
+    let canonical_task_id = tasks[0].id.as_str();
+    assert_ne!(canonical_task_id, request.id);
+    let activity = activity_ingress.events.lock().unwrap();
+    assert!(activity.iter().all(|event| {
+        event.task_id.as_str() == canonical_task_id
+            && event.subagent_id.as_str() == canonical_task_id
+    }));
+    let child_thread_id = activity
+        .iter()
+        .find_map(|event| match &event.payload {
+            SubagentActivityPayload::ChildThreadBound { thread_id } => {
+                Some(uuid::Uuid::from_bytes(*thread_id.as_bytes()).to_string())
+            }
+            _ => None,
+        })
+        .expect("typed child thread binding");
+    drop(activity);
+    let child = host_handle
+        .resolve_live_thread(&child_thread_id)
+        .expect("bound child thread remains live");
+    assert_eq!(child.parent_thread_id(), Some("hosted-canonical-binding"));
+    assert_eq!(
+        child
+            .snapshot()
+            .expect("child transcript snapshot")
+            .session_id(),
+        Some(child_thread_id.as_str())
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Runs one hosted Sync child through the subagent tool, as a parent
+/// turn does with this controller and config, and gives back the tool's
+/// result and the child's thread id as the launch bound it.
+fn launch_hosted_sync_child_with(
+    controller: crate::agent_controller::AgentController,
+    config: RunConfig,
+    cwd: &std::path::Path,
+    label: &str,
+    prompt: &str,
+) -> (tool_types::ToolResult, String) {
+    let request = hosted_request(label, "delegated child", prompt);
+    launch_hosted_sync_child_for(controller, config, cwd, label, request)
+}
+
+fn launch_hosted_sync_child_for(
+    controller: crate::agent_controller::AgentController,
+    config: RunConfig,
+    cwd: &std::path::Path,
+    label: &str,
+    request: tool_types::ToolRequest,
+) -> (tool_types::ToolResult, String) {
+    let mut events = EventFactory::new(label.to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new(label.to_string());
+    let controller = Arc::new(controller);
+    let activity_ingress = Arc::new(CapturingActivityIngress::default());
+    let mut event_error = None;
+
+    let (result, _receipt) = super::execute_subagent_tool_with_activity_ingress(
+        None,
+        &config,
+        cwd,
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        false,
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        unexpected_child_executor::<io::Sink>,
+        None,
+        Some(activity_ingress),
+        Some(controller),
+        &mut event_error,
+        None,
+        None,
+    )
+    .expect("hosted sync child result");
+    assert!(event_error.is_none(), "{event_error:?}");
+    // The child's thread shares this registry: a main-session record made
+    // for its turn would be a second record here, never settled.
+    let tasks = task_registry.list();
+    assert_eq!(tasks.len(), 1, "one child, one task record: {tasks:?}");
+    // What lets a person's stop reach it before its row names its thread.
+    assert!(
+        task_registry
+            .get(&tasks[0].id)
+            .expect("the child's record")
+            .control
+            .runs_on_its_own_thread()
+    );
+    let child_thread_id = tasks[0]
+        .subagent_child_thread_id
+        .clone()
+        .expect("the launch bound the child's thread to its task");
+    (result, child_thread_id)
+}
+
+/// What a view of the child reads: the child thread resolved from the
+/// host by its id, and a fresh attachment's snapshot of its surface, as
+/// the TUI's child bridge takes it.
+fn child_surface_snapshot(
+    host: &crate::runtime_host::RuntimeHostHandle,
+    child_thread_id: &str,
+) -> Arc<crate::surface::SurfaceSnapshot> {
+    let child = host
+        .resolve_live_thread(child_thread_id)
+        .expect("the child thread is live");
+    match child
+        .surface()
+        .attach_fresh(crate::surface::FreshAttachRequest {
+            request_id: crate::surface::SurfaceRequestId::new(),
+            role: crate::surface::SurfaceAttachmentRole::Tui,
+            requested_capabilities: std::collections::BTreeSet::from([
+                crate::surface::SurfaceCapability::ReadSnapshot,
+            ]),
+            interaction_capabilities: std::collections::BTreeSet::new(),
+        }) {
+        crate::surface::AttachResult::FreshAttached { attachment } => {
+            attachment.baseline.snapshot
+        }
+        _ => panic!("a fresh attachment to the child's surface failed"),
+    }
+}
+
+fn surface_operations(
+    snapshot: &crate::surface::SurfaceSnapshot,
+) -> Vec<&crate::surface::OperationRecord> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(&snapshot.queued_operations)
+        .chain(&snapshot.operation_history)
+        .collect()
+}
+
+fn surface_user_texts(snapshot: &crate::surface::SurfaceSnapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::surface::SurfaceItem::UserMessage {
+                input:
+                    crate::surface::SurfaceUserInputState::Resolved {
+                        fact: crate::surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                    },
+                ..
+            } => Some(input.canonical_text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn surface_assistant_texts(snapshot: &crate::surface::SurfaceSnapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::surface::SurfaceItem::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The record types of the session the child's thread recorded under
+/// `home`, in the order they were written.
+fn child_session_record_types(home: &std::path::Path, child_thread_id: &str) -> Vec<String> {
+    let suffix = format!("-{child_thread_id}.jsonl");
+    let mut directories = vec![home.join("sessions")];
+    let mut session = None;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+            {
+                session = Some(path);
+            }
+        }
+    }
+    let session = session.unwrap_or_else(|| {
+        panic!(
+            "the child {child_thread_id} recorded a session under {}",
+            home.display()
+        )
+    });
+    std::fs::read_to_string(&session)
+        .expect("read the child's session")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|record| record["type"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A child the host runs on its own thread takes the effort the call
+/// names; without one it keeps the parent's.
+#[test]
+fn a_hosted_child_runs_at_the_reasoning_effort_the_call_names() {
+    let home = tempfile::tempdir().expect("temp home");
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let effort_of_child = |label: &str, effort: Option<&str>| {
+        let mut arguments = serde_json::json!({"mode": "sync",
+            "description": "delegated child",
+            "prompt": "mock_stream_delay_ms 1",
+        });
+        if let Some(effort) = effort {
+            arguments["reasoning_effort"] = effort.into();
+        }
+        let request = tool_types::ToolRequest {
+            raw_arguments: Some(arguments.to_string()),
+            ..subagent_request(label)
+        };
+        let (result, child_thread_id) = launch_hosted_sync_child_for(
+            parent_controller(&host_handle, label, false),
+            config_in(cwd.path(), SubagentConfig::default()),
+            cwd.path(),
+            label,
+            request,
+        );
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        child_surface_snapshot(&host_handle, &child_thread_id)
+            .settings
+            .effective
+            .reasoning_effort
+    };
+
+    assert_eq!(
+        effort_of_child("hosted-effort-low", Some("low")),
+        crate::surface::SurfaceReasoningEffort::Low
+    );
+    assert_eq!(
+        effort_of_child("hosted-effort-inherited", None),
+        crate::surface::SurfaceReasoningEffort::Max
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Under a host that was not asked to keep its subagents, a delegated
+/// turn starts as it did before the child had a surface to go to: the
+/// child's surface has no operation and its session no surface commit.
+#[test]
+fn a_delegated_turn_of_a_host_that_did_not_ask_is_not_on_the_childs_surface() {
+    let home = tempfile::tempdir().expect("temp home");
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "delegated-turn-not-kept";
+    let prompt = "mock_stream_delay_ms 1";
+    let reply = "Mock slow stream started.Mock slow stream completed.";
+
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, false),
+        config_in(cwd.path(), SubagentConfig::default()),
+        cwd.path(),
+        label,
+        prompt,
+    );
+
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.output.as_deref(), Some(reply));
+    let snapshot = child_surface_snapshot(&host_handle, &child_thread_id);
+    assert!(
+        surface_operations(&snapshot).is_empty(),
+        "the child's turn is not an operation of its surface: {:?}",
+        surface_operations(&snapshot)
+    );
+    assert!(surface_user_texts(&snapshot).is_empty());
+    host.shutdown().expect("shutdown runtime host");
+    let records = child_session_record_types(home.path(), &child_thread_id);
+    assert!(
+        records
+            .iter()
+            .any(|record| record == "conversation.message"),
+        "the child recorded its conversation: {records:?}"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.starts_with("runtime.surface_commit")),
+        "the child's session has no surface commit: {records:?}"
+    );
+}
+
+/// Under a host that keeps its subagents, a delegated turn is an
+/// operation of the child's surface, so a view of the child reads the
+/// conversation the child had while and after it ran.
+#[test]
+fn a_delegated_turn_is_recorded_on_the_childs_surface() {
+    let home = tempfile::tempdir().expect("temp home");
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "delegated-turn-surface";
+    // The mock answers this prompt with two text deltas.
+    let prompt = "mock_stream_delay_ms 1";
+    let reply = "Mock slow stream started.Mock slow stream completed.";
+
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, true),
+        config_in(cwd.path(), SubagentConfig::default()),
+        cwd.path(),
+        label,
+        prompt,
+    );
+
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.output.as_deref(), Some(reply));
+    let snapshot = child_surface_snapshot(&host_handle, &child_thread_id);
+    let operations = surface_operations(&snapshot);
+    assert_eq!(
+        operations.len(),
+        1,
+        "the delegated turn is the child surface's one operation: {operations:?}"
+    );
+    let operation = operations[0];
+    assert_eq!(
+        operation.intent.kind,
+        crate::surface::OperationKind::UserTurn
+    );
+    assert!(
+        matches!(
+            operation.terminal.as_ref().map(|record| &record.terminal),
+            Some(crate::surface::OperationTerminal::Succeeded { .. })
+        ),
+        "the delegated turn ended on the child's surface: {:?}",
+        operation.terminal
+    );
+    assert_eq!(surface_user_texts(&snapshot), vec![prompt]);
+    assert_eq!(surface_assistant_texts(&snapshot), vec![reply]);
+    host.shutdown().expect("shutdown runtime host");
+    let records = child_session_record_types(home.path(), &child_thread_id);
+    assert!(
+        records
+            .iter()
+            .any(|record| record == "runtime.surface_commit.committed"),
+        "the child's session has the commits of its surface: {records:?}"
+    );
+}
+
+/// A kept child whose surface does not take the delegated turn still
+/// does its work: the turn starts raw, as it does under a host that does
+/// not keep its subagents, and only the child's conversation is missing
+/// from that surface.
+#[test]
+fn a_delegated_turn_that_the_surface_refuses_still_runs() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "delegated-turn-refused";
+    let prompt = crate::runtime_host::REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST;
+
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, true),
+        config_in(cwd.path(), SubagentConfig::default()),
+        cwd.path(),
+        label,
+        prompt,
+    );
+
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(
+        result.output.as_deref(),
+        Some("Mock runtime completed the headless harness contract.")
+    );
+    let snapshot = child_surface_snapshot(&host_handle, &child_thread_id);
+    assert!(
+        surface_operations(&snapshot).is_empty(),
+        "a refused turn leaves nothing of itself on the child's surface: {:?}",
+        surface_operations(&snapshot)
+    );
+    assert!(surface_user_texts(&snapshot).is_empty());
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A stdio MCP server that lists no tools and writes its process id to
+/// `<dir>/<name>.pid` as it starts.
+#[cfg(unix)]
+fn pid_writing_mcp_server(
+    name: &str,
+    dir: &std::path::Path,
+) -> deepanvil_core::mcp_types::McpServerConfig {
+    let script = dir.join(format!("{name}-mcp.sh"));
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+echo $$ > "$1"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"pid","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write the MCP fixture");
+    deepanvil_core::mcp_types::McpServerConfig {
+        name: name.to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            dir.join(format!("{name}.pid"))
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        startup_timeout_ms: Some(15_000),
+        tool_timeout_ms: Some(15_000),
+        ..Default::default()
+    }
+}
+
+/// Runs one hosted Sync child, of a host asked to keep its subagents or
+/// not, whose config has one MCP server, `docs`. Gives back how the
+/// child's thread, which stays, holds that server once the launch has
+/// returned, and whether the server's process still runs.
+#[cfg(unix)]
+fn mcp_server_after_a_hosted_child(
+    keep: bool,
+    label: &str,
+) -> (deepanvil_mcp::McpServerState, bool) {
+    let home = tempfile::tempdir().expect("temp home");
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let mut config = config_in(cwd.path(), SubagentConfig::default());
+    config.mcp_servers = vec![pid_writing_mcp_server("docs", cwd.path())];
+
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, keep),
+        config,
+        cwd.path(),
+        label,
+        "mock_stream_delay_ms 1",
+    );
+
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    let pid = std::fs::read_to_string(cwd.path().join("docs.pid"))
+        .expect("the child started the server of its config");
+    let statuses = host_handle
+        .resolve_live_thread(&child_thread_id)
+        .expect("the child's thread stays")
+        .mcp_registry()
+        .server_statuses();
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    let running = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .expect("ask whether the server's process runs")
+        .success();
+    host.shutdown().expect("shutdown runtime host");
+    (statuses[0].state.clone(), running)
+}
+
+/// Under a host that keeps its subagents, a child's thread stays for its
+/// conversation once its task has ended, and the MCP servers it started
+/// for that task are stopped then.
+#[cfg(unix)]
+#[test]
+fn a_kept_childs_mcp_servers_stop_once_its_task_has_ended() {
+    let (state, running) = mcp_server_after_a_hosted_child(true, "kept-child-mcp");
+
+    assert_eq!(
+        state,
+        deepanvil_mcp::McpServerState::Failed {
+            message: "MCP server 'docs' was stopped".to_string()
+        }
+    );
+    assert!(!running, "the server's process still runs");
+}
+
+/// Under a host that was not asked, a hosted child's MCP servers are
+/// left to its thread, as before.
+#[cfg(unix)]
+#[test]
+fn a_childs_mcp_servers_under_a_host_that_did_not_ask_are_left_to_its_thread() {
+    let (state, running) = mcp_server_after_a_hosted_child(false, "not-kept-child-mcp");
+
+    assert_eq!(state, deepanvil_mcp::McpServerState::Ready);
+    assert!(running, "the server's process has ended");
+}
+
+/// The mock's reply once a call of the turn has its result.
+const MOCK_REPLY_AFTER_A_TOOL: &str = "Mock completed after tool execution.";
+
+/// A parent's controller made from the host's registry, as the host makes
+/// one; with `keep`, the host was first asked to keep its subagents.
+fn parent_controller(
+    host: &crate::runtime_host::RuntimeHostHandle,
+    label: &str,
+    keep: bool,
+) -> crate::agent_controller::AgentController {
+    if keep {
+        host.keep_subagents_in_process();
+    }
+    crate::agent_controller::AgentController::new_with_registry(
+        host.clone(),
+        host.agent_registry_for_test(),
+        label.to_string(),
+        label.to_string(),
+        0,
+    )
+}
+
+/// A parent in suggest whose events are JSONL, so a child that resolves
+/// an approval from its own config is denied instead of reading stdin.
+fn suggest_config_in(cwd: &std::path::Path) -> RunConfig {
+    let mut config = config_in(cwd, SubagentConfig::default());
+    config.approval_mode = deepanvil_core::approval_types::ApprovalMode::Suggest;
+    config.output_format = OutputFormat::Jsonl;
+    config
+}
+
+fn child_messages(
+    host: &crate::runtime_host::RuntimeHostHandle,
+    child_thread_id: &str,
+) -> Vec<deepanvil_core::conversation::Message> {
+    host.resolve_live_thread(child_thread_id)
+        .expect("the child thread is live")
+        .snapshot()
+        .expect("the child's snapshot")
+        .messages()
+        .to_vec()
+}
+
+/// The context pinned ahead of the child's task.
+fn pinned_child_context(messages: &[deepanvil_core::conversation::Message]) -> &str {
+    messages
+        .iter()
+        .find_map(|message| match message {
+            deepanvil_core::conversation::Message::User {
+                content,
+                pinned: true,
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the child has its pinned context: {messages:?}"))
+}
+
+/// The result the provider was sent for one call, and where it is.
+fn tool_result_sent(
+    messages: &[deepanvil_core::conversation::Message],
+    tool_call_id: &str,
+) -> (usize, String) {
+    messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| match message {
+            deepanvil_core::conversation::Message::Tool {
+                tool_call_id: id,
+                content,
+                ..
+            } if id == tool_call_id => Some((index, content.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no result for {tool_call_id}: {messages:?}"))
+}
+
+/// The child's reply: its last assistant text, and where it is.
+fn last_reply(messages: &[deepanvil_core::conversation::Message]) -> (usize, &str) {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| match message {
+            deepanvil_core::conversation::Message::Assistant {
+                content: Some(content),
+                ..
+            } => Some((index, content.as_str())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the child replied: {messages:?}"))
+}
+
+/// A child the host keeps asks nobody: its call that needs an approval
+/// is refused, it is told so, and it still replies to its parent.
+#[test]
+fn a_kept_child_in_suggest_is_refused_and_still_replies() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-child-refused";
+    // The mock calls bash `echo hi` and, once the call has a result,
+    // replies with MOCK_REPLY_AFTER_A_TOOL.
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, true),
+        suggest_config_in(cwd.path()),
+        cwd.path(),
+        label,
+        "bash echo hi",
+    );
+
+    assert_eq!(
+        result.status,
+        tool_types::ToolStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.output.as_deref(), Some(MOCK_REPLY_AFTER_A_TOOL));
+    let messages = child_messages(&host_handle, &child_thread_id);
+    let (result_at, sent) = tool_result_sent(&messages, "mock-tool-1");
+    assert!(
+        sent.contains(crate::child_refusal::APPROVAL_REFUSED),
+        "the provider was told the call was refused: {sent}"
+    );
+    let (reply_at, reply) = last_reply(&messages);
+    assert_eq!(reply, MOCK_REPLY_AFTER_A_TOOL);
+    assert!(result_at < reply_at, "the reply came after the refusal");
+    let context = pinned_child_context(&messages);
+    assert!(
+        context.starts_with(crate::agent_controller::DELEGATED_CHILD_CONTEXT),
+        "{context}"
+    );
+    assert!(
+        context.contains(crate::child_refusal::UNATTENDED_CHILD_CONTEXT),
+        "{context}"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A host that did not ask to keep its subagents gives a child what it
+/// gave before: approvals resolved from the child's config, and no word
+/// of refusals in its context.
+#[test]
+fn a_child_of_a_host_that_did_not_ask_keeps_todays_handlers() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "unkept-child-today";
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, false),
+        suggest_config_in(cwd.path()),
+        cwd.path(),
+        label,
+        "bash echo hi",
+    );
+
+    assert!(!host_handle.keeps_subagents_in_process());
+    let messages = child_messages(&host_handle, &child_thread_id);
+    let context = pinned_child_context(&messages);
+    assert!(
+        context.starts_with(crate::agent_controller::DELEGATED_CHILD_CONTEXT),
+        "{context}"
+    );
+    assert!(
+        !context.contains(crate::child_refusal::UNATTENDED_CHILD_CONTEXT),
+        "{context}"
+    );
+    // Today's handler: the child's config, which denies in JSONL mode
+    // and stops the child for an approval.
+    let (_, sent) = tool_result_sent(&messages, "mock-tool-1");
+    assert!(
+        sent.contains("interactive confirmation unavailable in jsonl mode"),
+        "{sent}"
+    );
+    assert!(
+        !sent.contains(crate::child_refusal::APPROVAL_REFUSED),
+        "{sent}"
+    );
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(result.error.as_deref(), Some("agent requires permission"));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A child the host keeps is a built-in role, and no role offers a way
+/// to put a question to the user: not `ask_user_question`, not an MCP
+/// tool (whose server could ask). It is offered its role's tools only.
+#[test]
+fn a_kept_child_is_offered_no_way_to_ask_the_user() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-child-tools";
+    let config = suggest_config_in(cwd.path());
+    // Not a headless run: a parent here would be offered the question.
+    assert!(!config.tools.headless_exec);
+    let (result, _child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, true),
+        config,
+        cwd.path(),
+        label,
+        "mock_offered_tools",
+    );
+
+    let output = result.output.as_deref().unwrap_or_default();
+    let offered = output
+        .strip_prefix("Mock offered tools: ")
+        .unwrap_or_else(|| panic!("the child named its tools: {output}"))
+        .split(", ")
+        .collect::<Vec<_>>();
+    assert!(!offered.is_empty(), "{output}");
+    assert!(!offered.contains(&"ask_user_question"), "{output}");
+    assert!(!offered.contains(&"list_mcp_resources"), "{output}");
+    assert!(!offered.contains(&"read_mcp_resource"), "{output}");
+    // The role names some tools by an alias (`list_files` is `glob`).
+    let registry = deepanvil_tools::registry::tool_registry_with_mcp_and_external(None, &[]);
+    let role = crate::child_agent_entrypoints::role_tool_ceiling(
+        &deepanvil_core::subagent_types::SubagentType::General,
+    )
+    .iter()
+    .filter_map(|tool| {
+        registry
+            .resolve(tool)
+            .map(|resolved| resolved.tool.name().to_string())
+    })
+    .collect::<Vec<_>>();
+    for tool in &offered {
+        assert!(
+            role.iter().any(|allowed| allowed == tool),
+            "{tool} is not one of the role's tools: {output}"
+        );
+    }
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Should the model of a kept child call for a question anyway, nobody
+/// is asked: the role refuses the call it was not offered, the model is
+/// sent why, and the child's turn ends there, as it does for any child
+/// that calls a tool outside its role.
+#[test]
+fn a_kept_childs_question_ends_its_turn_without_asking() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let label = "kept-child-question";
+    // The mock calls ask_user_question with this question.
+    let (result, child_thread_id) = launch_hosted_sync_child_with(
+        parent_controller(&host_handle, label, true),
+        suggest_config_in(cwd.path()),
+        cwd.path(),
+        label,
+        "ask Go on?",
+    );
+
+    let refusal = "role 'general' tool policy disallows tool 'ask_user_question'";
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(result.error.as_deref(), Some(refusal));
+    let messages = child_messages(&host_handle, &child_thread_id);
+    let (_, sent) = tool_result_sent(&messages, "mock-tool-1");
+    assert!(sent.contains(refusal), "{sent}");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Records what a kept child reports to its parent. Told to, it refuses
+/// the child's end as the parent's thread does once the turn that
+/// started the child is over.
+#[derive(Debug, Default)]
+struct KeptChildActivity {
+    refuses_the_end: bool,
+    events: Mutex<Vec<SubagentActivityEvent>>,
+}
+
+impl RuntimeSubagentActivityIngress for KeptChildActivity {
+    fn owner(&self) -> SubagentActivityOwner {
+        SubagentActivityOwner::DetachedTask {
+            task_id: SurfaceTaskId::try_new("kept-child-owner").unwrap(),
