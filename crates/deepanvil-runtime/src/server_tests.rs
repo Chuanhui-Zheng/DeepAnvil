@@ -3264,3 +3264,819 @@ fn server_writer_streams_failed_external_tool_exit_code_in_dynamic_item_error() 
                 br#"{"type":"tool.call.completed","payload":{"id":"external-1","name":"deploy","status":"failed","error":"deploy failed","exit_code":42}}"#,
             )
             .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "dynamicToolCall"
+                && event["item"]["id"] == "external-1"
+        })
+        .expect("external item_completed");
+    assert_eq!(completed["item"]["status"], "failed");
+    assert_eq!(completed["item"]["success"], false);
+    assert!(completed["item"]["contentItems"].is_null());
+    assert_eq!(completed["item"]["error"]["message"], "deploy failed");
+    assert_eq!(completed["item"]["error"]["exitCode"], 42);
+}
+
+#[test]
+fn server_writer_streams_file_change_item_lifecycle_for_edit() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"edit-1","name":"edit","target":"note.txt :: hello => hi"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"edit-1","name":"edit","status":"completed","output":"edited note.txt","exit_code":0}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "edit-1:file-change"
+        })
+        .expect("file_change item_started");
+    assert_eq!(started["item"]["status"], "inProgress");
+    assert!(started["item"].get("tool").is_none());
+    assert_eq!(started["item"]["changes"][0]["path"], "note.txt");
+    assert_eq!(started["item"]["changes"][0]["kind"], "edit");
+    assert!(started["item"]["changes"][0]["diff"].as_str().is_some());
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "edit-1:file-change"
+        })
+        .expect("file_change item_completed");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert!(completed["item"].get("output").is_none());
+    assert!(completed["item"].get("error").is_none());
+    assert!(completed["item"].get("tool").is_none());
+    assert_eq!(completed["item"]["changes"][0]["path"], "note.txt");
+    assert!(completed["item"]["changes"][0]["diff"].as_str().is_some());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "tool_completed" && event["tool"] == "edit")
+    );
+}
+
+#[test]
+fn server_writer_streams_failed_file_change_item_lifecycle_for_edit() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"edit-1","name":"edit","target":"note.txt :: hello => hi"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"edit-1","name":"edit","status":"failed","error":"edit old text was not found","exit_code":1}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "edit-1:file-change"
+        })
+        .expect("file_change item_completed");
+    assert_eq!(completed["item"]["status"], "failed");
+    assert!(completed["item"].get("output").is_none());
+    assert!(completed["item"].get("error").is_none());
+    assert!(completed["item"].get("tool").is_none());
+    assert_eq!(completed["item"]["changes"][0]["path"], "note.txt");
+    assert_eq!(completed["item"]["changes"][0]["kind"], "edit");
+    assert!(completed["item"]["changes"][0]["diff"].as_str().is_some());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "tool_completed" && event["tool"] == "edit")
+    );
+}
+
+#[test]
+fn server_writer_streams_failed_file_change_output_as_error_detail() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"edit-1","name":"edit","target":"note.txt :: hello => hi"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"edit-1","name":"edit","status":"failed","output":"edit old text was not found","exit_code":1}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "edit-1:file-change"
+        })
+        .expect("file_change item_completed");
+    assert_eq!(completed["item"]["status"], "failed");
+    assert!(completed["item"].get("output").is_none());
+    assert!(completed["item"].get("error").is_none());
+    assert!(completed["item"].get("tool").is_none());
+    assert_eq!(completed["item"]["changes"][0]["path"], "note.txt");
+    assert_eq!(completed["item"]["changes"][0]["kind"], "edit");
+    assert!(completed["item"]["changes"][0]["diff"].as_str().is_some());
+}
+
+#[test]
+fn server_writer_streams_file_change_item_lifecycle_for_write_file() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"write-1","name":"write_file","target":"new.txt"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"write-1","name":"write_file","status":"completed","output":"wrote 3 bytes to new.txt","exit_code":0}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "write-1:file-change"
+        })
+        .expect("file_change item_started");
+    assert!(started["item"].get("tool").is_none());
+    assert_eq!(started["item"]["status"], "inProgress");
+    assert_eq!(started["item"]["changes"][0]["path"], "new.txt");
+    assert_eq!(started["item"]["changes"][0]["kind"], "write");
+    assert!(started["item"]["changes"][0]["diff"].as_str().is_some());
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "fileChange"
+                && event["item"]["id"] == "write-1:file-change"
+        })
+        .expect("file_change item_completed");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert!(completed["item"].get("output").is_none());
+    assert!(completed["item"].get("error").is_none());
+    assert!(completed["item"].get("tool").is_none());
+    assert_eq!(completed["item"]["changes"][0]["path"], "new.txt");
+    assert_eq!(completed["item"]["changes"][0]["kind"], "write");
+    assert!(completed["item"]["changes"][0]["diff"].as_str().is_some());
+}
+
+#[test]
+fn server_writer_streams_workflow_item_lifecycle() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"workflow.started","payload":{"taskId":"task-1","runId":"workflow-run-1","workflowName":"audit","task":{"kind":"workflow","status":"running"}}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"workflow.result.available","payload":{"taskId":"task-1","runId":"workflow-run-1","result":"done","task":{"kind":"workflow","status":"running"}}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"workflow.completed","payload":{"taskId":"task-1","runId":"workflow-run-1","workflowName":"audit","task":{"kind":"workflow","status":"completed"}}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "workflow"
+                && event["item"]["id"] == "workflow-run-1"
+        })
+        .expect("workflow item_started");
+    assert_eq!(started["item"]["workflowName"], "audit");
+    assert_eq!(started["item"]["taskId"], "task-1");
+    assert_eq!(started["item"]["status"], "running");
+
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "workflow_started"),
+        "workflow start was not projected: {events:#?}"
+    );
+    assert!(events.iter().any(|event| {
+        event["event"] == "workflow_result_available" && event["result"] == "done"
+    }));
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "workflow"
+                && event["item"]["id"] == "workflow-run-1"
+        })
+        .expect("workflow item_completed");
+    assert_eq!(completed["item"]["id"], started["item"]["id"]);
+    assert_eq!(completed["item"]["workflowName"], "audit");
+    assert_eq!(completed["item"]["taskId"], "task-1");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert_eq!(completed["item"]["result"], "done");
+}
+
+#[test]
+fn server_writer_streams_failed_workflow_item_lifecycle() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"workflow.started","payload":{"taskId":"task-1","runId":"workflow-run-1","workflowName":"audit","task":{"kind":"workflow","status":"running"}}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"workflow.failed","payload":{"taskId":"task-1","runId":"workflow-run-1","error":"boom","task":{"kind":"workflow","status":"failed"}}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "workflow"
+                && event["item"]["id"] == "workflow-run-1"
+        })
+        .expect("workflow item_completed");
+    assert_eq!(completed["item"]["workflowName"], "audit");
+    assert_eq!(completed["item"]["status"], "failed");
+    assert_eq!(completed["item"]["error"], "boom");
+    assert!(completed["item"]["result"].is_null());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "workflow_failed" && event["error"] == "boom")
+    );
+}
+
+#[test]
+fn server_writer_streams_reasoning_item_lifecycle() {
+    let mut output = Vec::new();
+    let identity = ModelResponseIdentity::new(TurnId::new());
+    let item_id = identity.item_ids.reasoning_item_id.to_string();
+    let completed = CompletedModelResponse::new(
+        identity.clone(),
+        Some("answer".to_string()),
+        Some("thinking".to_string()),
+        Vec::new(),
+    );
+    let mut events = EventFactory::new("server-writer-reasoning".to_string());
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        emit_runtime_event(
+            &mut writer,
+            events.assistant_reasoning_delta(&identity, "thinking"),
+        );
+        emit_runtime_event(&mut writer, events.model_response_completed(&completed));
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "reasoning"
+                && event["item"]["id"] == item_id
+        })
+        .expect("reasoning item_started");
+    assert_eq!(started["item"]["summary"], "");
+    assert_eq!(started["item"]["content"], "");
+
+    assert!(events.iter().any(|event| {
+        event["event"] == "item_reasoning_delta"
+            && event["itemId"] == item_id
+            && event["delta"] == "thinking"
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "reasoning_delta" && event["text"] == "thinking")
+    );
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "reasoning"
+                && event["item"]["id"] == item_id
+        })
+        .expect("reasoning item_completed");
+    assert_eq!(completed["item"]["summary"], "thinking");
+    assert_eq!(completed["item"]["content"], "");
+}
+
+#[test]
+fn server_writer_streams_proposed_plan_item_lifecycle() {
+    let mut output = Vec::new();
+    let content = "Preface\n<proposed_plan>\n# Final plan\n- first\n- second\n</proposed_plan>\nPostscript";
+    let identity = ModelResponseIdentity::new(TurnId::new());
+    let agent_message_item_id = identity.item_ids.agent_message_item_id().to_string();
+    let plan_item_id = identity.item_ids.plan_item_id.to_string();
+    let completed = CompletedModelResponse::new(
+        identity.clone(),
+        Some(content.to_string()),
+        None,
+        Vec::new(),
+    );
+    let mut events = EventFactory::new("server-writer-plan".to_string());
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        emit_runtime_event(
+            &mut writer,
+            events.assistant_message_delta(&identity, content),
+        );
+        emit_runtime_event(&mut writer, events.model_response_completed(&completed));
+    }
+
+    let events = parse_jsonl(&output);
+    let plan_started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "plan"
+                && event["item"]["id"] == plan_item_id
+        })
+        .expect("plan item_started");
+    assert_eq!(plan_started["item"]["text"], "");
+
+    let plan_delta = events
+        .iter()
+        .find(|event| event["event"] == "item_plan_delta")
+        .expect("plan delta");
+    assert_eq!(plan_delta["itemId"], plan_item_id);
+    assert_eq!(plan_delta["delta"], "# Final plan\n- first\n- second\n");
+
+    let plan_completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "plan"
+                && event["item"]["id"] == plan_item_id
+        })
+        .expect("plan item_completed");
+    assert_eq!(
+        plan_completed["item"]["text"],
+        "# Final plan\n- first\n- second\n"
+    );
+
+    let message_delta_text = events
+        .iter()
+        .filter(|event| event["event"] == "item_message_delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect::<String>();
+    assert_eq!(message_delta_text, "Preface\n\nPostscript");
+
+    let agent_completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "agent_message"
+                && event["item"]["id"] == agent_message_item_id
+        })
+        .expect("agent message item_completed");
+    assert_eq!(agent_completed["item"]["text"], "Preface\n\nPostscript");
+}
+
+#[test]
+fn server_writer_parses_proposed_plan_tag_split_across_deltas() {
+    let mut output = Vec::new();
+    let identity = ModelResponseIdentity::new(TurnId::new());
+    let completed = CompletedModelResponse::new(
+        identity.clone(),
+        Some("Intro\n<proposed_plan>\n- Step 1\n</proposed_plan>\nOutro".to_string()),
+        None,
+        Vec::new(),
+    );
+    let mut events = EventFactory::new("server-writer-split-plan".to_string());
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        emit_runtime_event(
+            &mut writer,
+            events.assistant_message_delta(&identity, "Intro\n<proposed"),
+        );
+        emit_runtime_event(
+            &mut writer,
+            events.assistant_message_delta(
+                &identity,
+                "_plan>\n- Step 1\n</proposed_plan>\nOutro",
+            ),
+        );
+        emit_runtime_event(&mut writer, events.model_response_completed(&completed));
+    }
+
+    let events = parse_jsonl(&output);
+    let plan_delta = events
+        .iter()
+        .find(|event| event["event"] == "item_plan_delta")
+        .expect("plan delta");
+    assert_eq!(plan_delta["delta"], "- Step 1\n");
+
+    let message_delta_text = events
+        .iter()
+        .filter(|event| event["event"] == "item_message_delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect::<String>();
+    assert_eq!(message_delta_text, "Intro\n\nOutro");
+
+    let agent_completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed" && event["item"]["type"] == "agent_message"
+        })
+        .expect("agent message item_completed");
+    assert_eq!(agent_completed["item"]["text"], "Intro\n\nOutro");
+}
+
+#[test]
+fn server_writer_leaves_incomplete_proposed_plan_tag_as_agent_message() {
+    let mut output = Vec::new();
+    let content = "Intro\n<proposed_plan> not a complete block";
+    let identity = ModelResponseIdentity::new(TurnId::new());
+    let completed = CompletedModelResponse::new(
+        identity.clone(),
+        Some(content.to_string()),
+        None,
+        Vec::new(),
+    );
+    let mut events = EventFactory::new("server-writer-incomplete-plan".to_string());
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        emit_runtime_event(
+            &mut writer,
+            events.assistant_message_delta(&identity, content),
+        );
+        emit_runtime_event(&mut writer, events.model_response_completed(&completed));
+    }
+
+    let events = parse_jsonl(&output);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "item_started" && event["item"]["type"] == "plan")
+    );
+    let agent_completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed" && event["item"]["type"] == "agent_message"
+        })
+        .expect("agent message item_completed");
+    assert_eq!(
+        agent_completed["item"]["text"],
+        "Intro\n<proposed_plan> not a complete block"
+    );
+}
+
+#[test]
+fn workflow_submit_streams_background_result() {
+    let output = SharedVecWriter::default();
+    let input = EofAfterEventReader::new(
+        r#"{"id":7,"op":"submit","prompt":"workflow inline"}"#,
+        "turn_completed",
+        output.clone(),
+    );
+
+    run_with_io(
+        ServerConfig {
+            run_config: test_run_config(),
+        },
+        input,
+        output.clone(),
+    )
+    .expect("server run");
+
+    let events = parse_jsonl(&output.bytes());
+    assert!(events.iter().all(|event| event["id"] == 7));
+    assert!(events.iter().any(|event| {
+        event["event"] == "tool_completed"
+            && event["tool"] == "Workflow"
+            && event["status"] == "completed"
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "workflow_started"),
+        "workflow start was not projected: {events:#?}"
+    );
+    let workflow_started = events
+        .iter()
+        .find(|event| event["event"] == "workflow_started")
+        .expect("workflow started event");
+    assert_eq!(workflow_started["task"]["kind"], "workflow");
+    assert_eq!(workflow_started["task"]["status"], "running");
+    let turn_completed = events
+        .iter()
+        .position(|event| event["event"] == "turn_completed")
+        .expect("turn completed event");
+    for required in [
+        "workflow_started",
+        "workflow_completed",
+        "workflow_result_available",
+    ] {
+        let position = events
+            .iter()
+            .position(|event| event["event"] == required)
+            .unwrap_or_else(|| panic!("missing {required}: {events:#?}"));
+        assert!(
+            position < turn_completed,
+            "{required} must be projected before turn_completed"
+        );
+    }
+    let item_completed = events
+        .iter()
+        .position(|event| {
+            event["event"] == "item_completed" && event["item"]["type"] == "workflow"
+        })
+        .expect("workflow item completion");
+    assert!(
+        item_completed < turn_completed,
+        "workflow item must complete before turn_completed"
+    );
+}
+
+#[test]
+fn a_submitted_turn_streams_its_proposed_plan_once() {
+    let output = SharedVecWriter::default();
+    let input = EofAfterEventReader::new(
+        r#"{"id":9,"op":"submit","prompt":"mock_proposed_plan"}"#,
+        "turn_completed",
+        output.clone(),
+    );
+    run_with_io(
+        ServerConfig {
+            run_config: test_run_config(),
+        },
+        input,
+        output.clone(),
+    )
+    .expect("server clean EOF completion");
+
+    let events = parse_jsonl(&output.bytes());
+    let deltas = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event["event"] == kind)
+            .filter_map(|event| event["delta"].as_str())
+            .collect::<String>()
+    };
+    let completed = |kind: &str| {
+        events
+            .iter()
+            .find(|event| event["event"] == "item_completed" && event["item"]["type"] == kind)
+            .and_then(|event| event["item"]["text"].as_str())
+            .map(str::to_string)
+    };
+    // Each item's deltas add up to its completed text: the plan streamed
+    // while the reply did is not sent again when the reply completes.
+    assert_eq!(
+        deltas("item_plan_delta"),
+        "# Final plan\n- first\n- second\n"
+    );
+    assert_eq!(
+        completed("plan").as_deref(),
+        Some("# Final plan\n- first\n- second\n")
+    );
+    assert_eq!(deltas("item_message_delta"), "Preface\n\nPostscript");
+    assert_eq!(
+        completed("agent_message").as_deref(),
+        Some("Preface\n\nPostscript")
+    );
+}
+
+#[test]
+fn stateless_submit_clean_eof_waits_for_terminal_and_joins_the_actor() {
+    let output = SharedVecWriter::default();
+    let input = EofAfterEventReader::new(
+        r#"{"id":8,"op":"submit","prompt":"mock_stream_delay_ms 2500"}"#,
+        "turn_started",
+        output.clone(),
+    );
+    let started_at = std::time::Instant::now();
+
+    run_with_io(
+        ServerConfig {
+            run_config: test_run_config(),
+        },
+        input,
+        output.clone(),
+    )
+    .expect("server clean EOF completion");
+
+    assert!(
+        started_at.elapsed() >= Duration::from_secs(2),
+        "clean EOF returned before the slow stateless actor reached terminal"
+    );
+    assert_eq!(
+        Arc::strong_count(&output.0),
+        1,
+        "EOF shutdown retained the stateless projection writer"
+    );
+    let events = parse_jsonl(&output.bytes());
+    assert!(events.iter().any(|event| event["event"] == "turn_started"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event["event"] == "turn_completed" && event["status"] == "success"
+            })
+            .count(),
+        1,
+        "clean EOF must preserve one successful terminal: {events:?}"
+    );
+}
+
+#[test]
+fn stateless_submit_clean_eof_cancels_published_user_input_before_shutdown() {
+    let output = SharedVecWriter::default();
+    let input = EofAfterEventReader::new(
+        r#"{"id":"input","op":"submit","prompt":"ask Continue?"}"#,
+        "user_input_request",
+        output.clone(),
+    );
+
+    run_with_io(
+        ServerConfig {
+            run_config: test_run_config(),
+        },
+        input,
+        output.clone(),
+    )
+    .expect("server resolves published user input at clean EOF");
+
+    assert_eq!(
+        Arc::strong_count(&output.0),
+        1,
+        "EOF shutdown retained the stateless projection writer"
+    );
+    let events = parse_jsonl(&output.bytes());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "user_input_request"),
+        "the reader must close only after physical interaction publication: {events:?}"
+    );
+    let completed = events
+        .iter()
+        .filter(|event| event["event"] == "turn_completed")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        completed.len(),
+        1,
+        "clean EOF must project exactly one terminal after cancelling user input: {events:?}"
+    );
+    assert_eq!(completed[0]["status"], "cancelled");
+}
+
+#[test]
+fn stateless_provider_failure_emits_one_failed_terminal_and_reaps_runtime_resources() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"provider-failure","op":"submit","prompt":"mock_provider_error"}"#,
+            Arc::clone(&writer),
+        )
+        .expect("start stateless provider failure");
+        state.join_active_turns();
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let turn_started = events
+            .iter()
+            .find(|event| event["id"] == "provider-failure" && event["event"] == "turn_started")
+            .expect("stateless turn started");
+        let task_id = turn_started["task"]["task_id"]
+            .as_str()
+            .expect("ephemeral task id");
+        let thread_id = task_id
+            .rsplit_once(":task-")
+            .map(|(thread_id, _)| thread_id)
+            .expect("task id binds the ephemeral thread");
+        let terminal = events
+            .iter()
+            .filter(|event| {
+                event["id"] == "provider-failure" && event["event"] == "turn_completed"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1, "provider failure must have one terminal");
+        assert_eq!(terminal[0]["status"], "failed");
+        let provider_errors = events
+            .iter()
+            .filter(|event| event["id"] == "provider-failure" && event["event"] == "error")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            provider_errors.len(),
+            1,
+            "provider failure must preserve one error event: {events:#?}"
+        );
+        let error_index = events
+            .iter()
+            .position(|event| event == provider_errors[0])
+            .expect("provider error remains in event stream");
+        let terminal_index = events
+            .iter()
+            .position(|event| event == terminal[0])
+            .expect("terminal remains in event stream");
+        assert!(
+            error_index < terminal_index,
+            "provider error must precede its terminal: {events:#?}"
+        );
+        let provider_error = provider_errors[0]["message"]
+            .as_str()
+            .expect("provider error message");
+        assert_eq!(
+            provider_error, "mock provider error: api_key=<redacted>",
+            "provider failure must preserve a redacted diagnostic"
+        );
+        assert!(
+            !provider_error.contains("super-secret"),
+            "provider error leaked a secret: {events:#?}"
+        );
+        assert!(
+            state.threads.jsonl_surface(thread_id).is_none(),
+            "terminal transport must release the ephemeral runtime actor"
+        );
+        assert_eq!(
+            Arc::strong_count(&writer),
+            1,
+            "terminal transport worker retained its projection writer"
+        );
+        assert_stateless_session_is_unpersisted(&state, home);
+
+        state
+            .shutdown(JsonlSupervisorCloseTrigger::NonIo(
+                JsonlNonIoCloseTrigger::SupervisorShutdown,
+            ))
+            .expect("shutdown server after provider failure");
+    });
+}
+
+#[test]
+fn stateless_adapter_shutdown_cancels_joins_and_reaps_the_in_flight_turn() {
+    with_deepanvil_home(|home| {
