@@ -2448,3 +2448,819 @@ enabled = true
     );
 }
 
+#[test]
+fn command_exec_sandbox_materializes_custom_permission_profile_workspace_roots() {
+    let mut config = test_run_config();
+    let runtime_root = std::env::current_dir().unwrap().join("runtime-root");
+    let docs = runtime_root.join("docs");
+    config.permission_profiles.insert(
+        "docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                PathBuf::from(":workspace_roots/docs"),
+                deepanvil_core::config::PermissionProfileFileAccess::Write,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = command_exec_sandbox_mode(
+        &config,
+        &options,
+        None,
+        std::path::Path::new("/workspace"),
+        std::slice::from_ref(&runtime_root),
+        None,
+    )
+    .expect("workspace roots profile");
+
+    assert_eq!(sandbox.additional_writable_roots, vec![docs]);
+}
+
+#[test]
+fn command_exec_sandbox_collects_custom_permission_profile_read_roots() {
+    let mut config = test_run_config();
+    let readable = std::env::current_dir().unwrap().join("readable-root");
+    config.permission_profiles.insert(
+        "docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                readable.clone(),
+                deepanvil_core::config::PermissionProfileFileAccess::Read,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("read roots profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&readable));
+    assert_includes_platform_default_read_roots(&sandbox.additional_readable_roots);
+    assert!(sandbox.additional_writable_roots.is_empty());
+}
+
+#[test]
+fn command_exec_custom_read_profile_uses_strict_read_roots() {
+    let mut config = test_run_config();
+    let readable = std::env::current_dir()
+        .unwrap()
+        .join("strict-readable-root");
+    config.permission_profiles.insert(
+        "strict-docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                readable.clone(),
+                deepanvil_core::config::PermissionProfileFileAccess::Read,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("strict-docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("strict read profile");
+
+    assert_eq!(
+        sandbox.mode,
+        ShellSandboxMode::ReadOnly {
+            network_access: false,
+            allow_global_read: false,
+        }
+    );
+    assert!(sandbox.additional_readable_roots.contains(&readable));
+    assert_includes_platform_default_read_roots(&sandbox.additional_readable_roots);
+}
+
+#[test]
+fn command_exec_sandbox_collects_custom_permission_profile_read_write_roots() {
+    let mut config = test_run_config();
+    let root = std::env::current_dir().unwrap().join("read-write-root");
+    config.permission_profiles.insert(
+        "docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                root.clone(),
+                deepanvil_core::config::PermissionProfileFileAccess::ReadWrite,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("read-write roots profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&root));
+    assert_includes_platform_default_read_roots(&sandbox.additional_readable_roots);
+    assert_eq!(sandbox.additional_writable_roots, vec![root]);
+}
+
+#[test]
+fn command_exec_sandbox_keeps_exact_metadata_profile_roots_separate() {
+    let workspace = std::env::current_dir()
+        .unwrap()
+        .join("metadata-profile-workspace");
+    let git_dir = workspace.join(".git");
+    let git_config = git_dir.join("config");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "metadata".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":workspace".to_string()),
+            filesystem: std::collections::HashMap::from([
+                (
+                    git_dir.clone(),
+                    deepanvil_core::config::PermissionProfileFileAccess::Write,
+                ),
+                (
+                    git_config.clone(),
+                    deepanvil_core::config::PermissionProfileFileAccess::Write,
+                ),
+                (
+                    workspace.clone(),
+                    deepanvil_core::config::PermissionProfileFileAccess::Write,
+                ),
+            ])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("metadata".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = command_exec_sandbox_mode(&config, &options, None, &workspace, &[], None)
+        .expect("metadata profile");
+
+    assert_eq!(sandbox.metadata_writable_roots, vec![git_dir]);
+    assert_eq!(sandbox.additional_writable_roots.len(), 2);
+    assert!(sandbox.additional_writable_roots.contains(&git_config));
+    assert!(sandbox.additional_writable_roots.contains(&workspace));
+}
+
+#[test]
+fn command_exec_sandbox_expands_custom_permission_profile_deny_globs() {
+    let temp = tempdir().expect("temp");
+    let secret = temp.path().join("secret.env");
+    let ordinary = temp.path().join("ordinary.txt");
+    std::fs::write(&secret, "secret").expect("write secret");
+    std::fs::write(&ordinary, "ordinary").expect("write ordinary");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "deny-env".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([
+                (
+                    temp.path().to_path_buf(),
+                    deepanvil_core::config::PermissionProfileFileAccess::Write,
+                ),
+                (
+                    temp.path().join("*.env"),
+                    deepanvil_core::config::PermissionProfileFileAccess::Deny,
+                ),
+            ])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("deny-env".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("deny glob profile");
+
+    assert_eq!(sandbox.additional_writable_roots, vec![temp.path()]);
+    assert!(sandbox.denied_writable_roots.contains(&secret));
+    assert!(!sandbox.denied_writable_roots.contains(&ordinary));
+    assert!(
+        !sandbox
+            .denied_writable_roots
+            .contains(&temp.path().to_path_buf())
+    );
+}
+
+#[test]
+fn command_exec_sandbox_expands_custom_permission_profile_write_globs() {
+    let temp = tempdir().expect("temp");
+    let writable = temp.path().join("allowed.txt");
+    let ordinary = temp.path().join("ordinary.md");
+    std::fs::write(&writable, "allowed").expect("write allowed");
+    std::fs::write(&ordinary, "ordinary").expect("write ordinary");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "write-glob".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                temp.path().join("*.txt"),
+                deepanvil_core::config::PermissionProfileFileAccess::Write,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("write-glob".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("write glob profile");
+
+    assert!(sandbox.additional_writable_roots.contains(&writable));
+    assert!(!sandbox.additional_writable_roots.contains(&ordinary));
+    assert!(
+        !sandbox
+            .additional_writable_roots
+            .contains(&temp.path().to_path_buf())
+    );
+}
+
+#[test]
+fn command_exec_sandbox_expands_custom_permission_profile_read_write_globs() {
+    let temp = tempdir().expect("temp");
+    let shared = temp.path().join("shared");
+    let nested = shared.join("docs");
+    let matched = nested.join("guide.md");
+    let ignored = nested.join("image.png");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    std::fs::write(&matched, "guide").expect("write matched");
+    std::fs::write(&ignored, "image").expect("write ignored");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "rw-glob".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                shared.join("**/*.md"),
+                deepanvil_core::config::PermissionProfileFileAccess::ReadWrite,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("rw-glob".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("read-write glob profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&matched));
+    assert!(sandbox.additional_writable_roots.contains(&matched));
+    assert!(!sandbox.additional_readable_roots.contains(&ignored));
+    assert!(!sandbox.additional_writable_roots.contains(&ignored));
+}
+
+#[test]
+fn command_exec_sandbox_respects_permission_profile_glob_scan_max_depth() {
+    let temp = tempdir().expect("temp");
+    let shallow = temp.path().join("docs");
+    let deep = shallow.join("nested");
+    let shallow_match = shallow.join("guide.md");
+    let deep_match = deep.join("hidden.md");
+    std::fs::create_dir_all(&deep).expect("mkdir nested");
+    std::fs::write(&shallow_match, "guide").expect("write shallow");
+    std::fs::write(&deep_match, "hidden").expect("write deep");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "shallow-docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: deepanvil_core::config::PermissionProfileFilesystemConfig::from_parts(
+                Some(2),
+                std::collections::HashMap::from([(
+                    temp.path().join("**/*.md"),
+                    deepanvil_core::config::PermissionProfileFileAccess::Read,
+                )]),
+            ),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("shallow-docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("shallow glob profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&shallow_match));
+    assert!(!sandbox.additional_readable_roots.contains(&deep_match));
+}
+
+#[test]
+fn command_exec_sandbox_inherits_permission_profile_glob_scan_max_depth() {
+    let temp = tempdir().expect("temp");
+    let shallow = temp.path().join("docs");
+    let deep = shallow.join("nested");
+    let shallow_match = shallow.join("guide.md");
+    let deep_match = deep.join("hidden.md");
+    std::fs::create_dir_all(&deep).expect("mkdir nested");
+    std::fs::write(&shallow_match, "guide").expect("write shallow");
+    std::fs::write(&deep_match, "hidden").expect("write deep");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "base-depth".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: deepanvil_core::config::PermissionProfileFilesystemConfig::from_parts(
+                Some(2),
+                Default::default(),
+            ),
+            ..Default::default()
+        },
+    );
+    config.permission_profiles.insert(
+        "child-docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some("base-depth".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                temp.path().join("**/*.md"),
+                deepanvil_core::config::PermissionProfileFileAccess::Read,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("child-docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("inherited depth profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&shallow_match));
+    assert!(!sandbox.additional_readable_roots.contains(&deep_match));
+}
+
+#[test]
+fn command_exec_sandbox_overrides_inherited_permission_profile_glob_scan_max_depth() {
+    let temp = tempdir().expect("temp");
+    let shallow = temp.path().join("docs");
+    let deep = shallow.join("nested");
+    let shallow_match = shallow.join("guide.md");
+    let deep_match = deep.join("hidden.md");
+    std::fs::create_dir_all(&deep).expect("mkdir nested");
+    std::fs::write(&shallow_match, "guide").expect("write shallow");
+    std::fs::write(&deep_match, "hidden").expect("write deep");
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "base-depth".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: deepanvil_core::config::PermissionProfileFilesystemConfig::from_parts(
+                Some(2),
+                Default::default(),
+            ),
+            ..Default::default()
+        },
+    );
+    config.permission_profiles.insert(
+        "child-docs".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some("base-depth".to_string()),
+            filesystem: deepanvil_core::config::PermissionProfileFilesystemConfig::from_parts(
+                Some(4),
+                std::collections::HashMap::from([(
+                    temp.path().join("**/*.md"),
+                    deepanvil_core::config::PermissionProfileFileAccess::Read,
+                )]),
+            ),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("child-docs".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = test_profile_sandbox(&config, &options).expect("overridden depth profile");
+
+    assert!(sandbox.additional_readable_roots.contains(&shallow_match));
+    assert!(sandbox.additional_readable_roots.contains(&deep_match));
+}
+
+#[test]
+fn command_exec_sandbox_rejects_broad_custom_permission_profile_deny_globs() {
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "broad-glob".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                PathBuf::from("/*.env"),
+                deepanvil_core::config::PermissionProfileFileAccess::Deny,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("broad-glob".to_string()),
+        ..Default::default()
+    };
+
+    let error = test_profile_sandbox(&config, &options).expect_err("broad glob error");
+
+    assert_eq!(
+        error,
+        "command/exec permissionProfile filesystem glob is too broad to scan safely: /*.env"
+    );
+}
+
+#[test]
+fn command_exec_sandbox_materializes_custom_permission_profile_special_tmp_roots() {
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "tmp".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([
+                (
+                    PathBuf::from(":slash_tmp"),
+                    deepanvil_core::config::PermissionProfileFileAccess::Write,
+                ),
+                (
+                    PathBuf::from(":tmpdir"),
+                    deepanvil_core::config::PermissionProfileFileAccess::Deny,
+                ),
+            ])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let tmpdir = std::env::temp_dir().join("deepanvil-special-tmpdir");
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("tmp".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = command_exec_sandbox_mode(
+        &config,
+        &options,
+        None,
+        std::path::Path::new("/workspace"),
+        &[],
+        Some(&tmpdir),
+    )
+    .expect("special tmp profile");
+
+    assert_eq!(
+        sandbox.additional_writable_roots,
+        vec![platform_slash_tmp_path()]
+    );
+    assert_eq!(sandbox.denied_writable_roots, vec![tmpdir]);
+}
+
+#[test]
+fn command_exec_sandbox_materializes_custom_permission_profile_root_path() {
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "root".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                PathBuf::from(":root"),
+                deepanvil_core::config::PermissionProfileFileAccess::Write,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("root".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = command_exec_sandbox_mode(
+        &config,
+        &options,
+        None,
+        std::path::Path::new("/workspace"),
+        &[],
+        None,
+    )
+    .expect("root profile");
+
+    assert_eq!(sandbox.additional_writable_roots, vec![PathBuf::from("/")]);
+}
+
+#[test]
+fn command_exec_sandbox_materializes_custom_permission_profile_minimal_path() {
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "minimal".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some(":read-only".to_string()),
+            filesystem: std::collections::HashMap::from([(
+                PathBuf::from(":minimal"),
+                deepanvil_core::config::PermissionProfileFileAccess::Read,
+            )])
+            .into(),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("minimal".to_string()),
+        ..Default::default()
+    };
+
+    let sandbox = command_exec_sandbox_mode(
+        &config,
+        &options,
+        None,
+        std::path::Path::new("/workspace"),
+        &[],
+        None,
+    )
+    .expect("minimal profile");
+
+    assert_eq!(
+        sandbox.additional_readable_roots,
+        deepanvil_tools::sandbox::platform_default_read_roots()
+    );
+}
+
+fn assert_includes_platform_default_read_roots(actual_roots: &[PathBuf]) {
+    for root in deepanvil_tools::sandbox::platform_default_read_roots() {
+        assert!(
+            actual_roots.contains(&root),
+            "missing platform default read root: {root:?}"
+        );
+    }
+}
+
+#[test]
+fn command_exec_sandbox_rejects_custom_permission_profile_cycle() {
+    let mut config = test_run_config();
+    config.permission_profiles.insert(
+        "a".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some("b".to_string()),
+            ..Default::default()
+        },
+    );
+    config.permission_profiles.insert(
+        "b".to_string(),
+        deepanvil_core::config::PermissionProfileConfig {
+            extends: Some("a".to_string()),
+            ..Default::default()
+        },
+    );
+    let options = protocol::CommandExecOptions {
+        permission_profile: Some("a".to_string()),
+        ..Default::default()
+    };
+
+    let error = test_profile_sandbox(&config, &options).expect_err("cycle error");
+
+    assert_eq!(error, "command/exec permissionProfile cycle: a -> b -> a");
+}
+
+fn test_profile_sandbox(
+    config: &RunConfig,
+    options: &protocol::CommandExecOptions,
+) -> Result<CommandExecSandbox, String> {
+    command_exec_sandbox_mode(
+        config,
+        options,
+        None,
+        std::path::Path::new("/workspace"),
+        &[],
+        None,
+    )
+}
+
+fn command_exec_process(shell_id: &str) -> CommandExecProcess {
+    CommandExecProcess {
+        shell_id: Some(shell_id.to_string()),
+        command_event_id: Value::from("cmd"),
+        command: test_command_argv("true"),
+        cwd: std::env::temp_dir(),
+        display_cwd: std::env::temp_dir(),
+        stream_output: false,
+        output_bytes_cap: None,
+        output_offset: 0,
+        stdout_len: 0,
+        stderr_len: 0,
+        stdout_cap_reached: false,
+        stderr_cap_reached: false,
+        network_permission_blocks: None,
+        permission_request: None,
+        _network_proxy: None,
+    }
+}
+
+#[test]
+fn server_writer_streams_mcp_tool_call_item_lifecycle() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"mcp-1","name":"mcp__local__search","target":"{\"query\":\"deepanvil\"}","raw_arguments":"{\"query\":\"deepanvil\"}"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"mcp-1","name":"mcp__local__search","status":"completed","output":"{\"content\":[{\"type\":\"text\",\"text\":\"found\"}],\"structuredContent\":{\"count\":1},\"_meta\":{\"source\":\"test\"}}","exit_code":0}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "mcpToolCall"
+                && event["item"]["id"] == "mcp-1"
+        })
+        .expect("mcp item_started");
+    assert_eq!(started["item"]["server"], "local");
+    assert_eq!(started["item"]["tool"], "search");
+    assert_eq!(started["item"]["status"], "in_progress");
+    assert_eq!(started["item"]["arguments"]["query"], "deepanvil");
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "mcpToolCall"
+                && event["item"]["id"] == "mcp-1"
+        })
+        .expect("mcp item_completed");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert_eq!(completed["item"]["server"], "local");
+    assert_eq!(completed["item"]["tool"], "search");
+    assert_eq!(completed["item"]["result"]["content"][0]["text"], "found");
+    assert_eq!(completed["item"]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(completed["item"]["result"]["_meta"]["source"], "test");
+    assert!(completed["item"]["error"].is_null());
+}
+
+#[test]
+fn server_writer_streams_failed_mcp_tool_exit_code_in_item_error() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"mcp-1","name":"mcp__local__search","target":"{\"query\":\"deepanvil\"}","raw_arguments":"{\"query\":\"deepanvil\"}"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"mcp-1","name":"mcp__local__search","status":"failed","error":"MCP request timed out","exit_code":124}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "mcpToolCall"
+                && event["item"]["id"] == "mcp-1"
+        })
+        .expect("mcp item_completed");
+    assert_eq!(completed["item"]["status"], "failed");
+    assert!(completed["item"]["result"].is_null());
+    assert_eq!(
+        completed["item"]["error"]["message"],
+        "MCP request timed out"
+    );
+    assert_eq!(completed["item"]["error"]["exitCode"], 124);
+}
+
+#[test]
+fn server_writer_streams_external_tool_as_dynamic_tool_call_item() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"external-1","name":"deploy","target":"{\"env\":\"staging\"}","raw_arguments":"{\"env\":\"staging\"}"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"external-1","name":"deploy","status":"completed","output":"deployed staging","exit_code":0}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started"
+                && event["item"]["type"] == "dynamicToolCall"
+                && event["item"]["id"] == "external-1"
+        })
+        .expect("external item_started");
+    assert!(started["item"]["namespace"].is_null());
+    assert_eq!(started["item"]["tool"], "deploy");
+    assert_eq!(started["item"]["status"], "in_progress");
+    assert_eq!(started["item"]["arguments"]["env"], "staging");
+
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "dynamicToolCall"
+                && event["item"]["id"] == "external-1"
+        })
+        .expect("external item_completed");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert_eq!(completed["item"]["success"], true);
+    assert_eq!(completed["item"]["contentItems"][0]["type"], "text");
+    assert_eq!(
+        completed["item"]["contentItems"][0]["text"],
+        "deployed staging"
+    );
+    assert!(completed["item"]["error"].is_null());
+}
+
+#[test]
+fn server_writer_streams_denied_external_tool_as_failed_dynamic_item() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"external-denied-1","name":"deploy","target":"{\"env\":\"production\"}","raw_arguments":"{\"env\":\"production\"}"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"external-denied-1","name":"deploy","status":"denied","output":"policy denied deploy"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+    }
+
+    let events = parse_jsonl(&output);
+    let completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed"
+                && event["item"]["type"] == "dynamicToolCall"
+                && event["item"]["id"] == "external-denied-1"
+        })
+        .expect("external item_completed");
+    assert_eq!(completed["item"]["status"], "denied");
+    assert_eq!(completed["item"]["success"], false);
+    assert!(completed["item"]["contentItems"].is_null());
+    assert_eq!(
+        completed["item"]["error"]["message"],
+        "policy denied deploy"
+    );
+}
+
+#[test]
+fn server_writer_streams_failed_external_tool_exit_code_in_dynamic_item_error() {
+    let mut output = Vec::new();
+    {
+        let mut writer = ServerRequestWriter::new(Value::from("turn"), &mut output);
+        writer
+            .write_all(
+                br#"{"type":"tool.call.requested","payload":{"id":"external-1","name":"deploy","target":"{\"env\":\"staging\"}","raw_arguments":"{\"env\":\"staging\"}"}}"#,
+            )
+            .unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer
+            .write_all(
+                br#"{"type":"tool.call.completed","payload":{"id":"external-1","name":"deploy","status":"failed","error":"deploy failed","exit_code":42}}"#,
+            )
+            .unwrap();
