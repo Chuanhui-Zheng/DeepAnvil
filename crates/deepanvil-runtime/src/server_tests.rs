@@ -4080,3 +4080,819 @@ fn stateless_provider_failure_emits_one_failed_terminal_and_reaps_runtime_resour
 #[test]
 fn stateless_adapter_shutdown_cancels_joins_and_reaps_the_in_flight_turn() {
     with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"shutdown","op":"submit","prompt":"mock_stream_delay_ms 30000"}"#,
+            Arc::clone(&writer),
+        )
+        .expect("start slow stateless turn");
+        let started = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["id"] == "shutdown" && event["event"] == "turn_started"
+        })
+        .expect("stateless turn started");
+        let task_id = started["task"]["task_id"]
+            .as_str()
+            .expect("ephemeral task id");
+        let thread_id = task_id
+            .rsplit_once(":task-")
+            .map(|(thread_id, _)| thread_id)
+            .expect("task id binds the ephemeral thread")
+            .to_string();
+        assert!(state.threads.jsonl_surface(&thread_id).is_some());
+        assert_stateless_session_is_unpersisted(&state, home);
+
+        let shutdown_started = std::time::Instant::now();
+        state
+            .threads
+            .shutdown()
+            .expect("shutdown JSONL runtime adapter");
+
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(3),
+            "adapter shutdown did not cancel the slow stateless actor promptly"
+        );
+        assert!(
+            state.threads.jsonl_surface(&thread_id).is_none(),
+            "adapter shutdown returned before the ephemeral actor was reaped"
+        );
+        assert_eq!(
+            Arc::strong_count(&writer),
+            1,
+            "adapter shutdown returned before the transport worker released its writer"
+        );
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let terminals = events
+            .iter()
+            .filter(|event| event["id"] == "shutdown" && event["event"] == "turn_completed")
+            .collect::<Vec<_>>();
+        assert_eq!(terminals.len(), 1, "shutdown must emit one terminal");
+        assert_eq!(terminals[0]["status"], "cancelled");
+        assert_eq!(
+            recorded_session_files_under(home),
+            Vec::<std::path::PathBuf>::new(),
+            "adapter shutdown materialized a recorded session transcript"
+        );
+
+        state
+            .shutdown(JsonlSupervisorCloseTrigger::NonIo(
+                JsonlNonIoCloseTrigger::SupervisorShutdown,
+            ))
+            .expect("close supervisor after adapter shutdown");
+    });
+}
+
+#[test]
+fn stateless_adapter_shutdown_cancels_a_turn_waiting_for_user_input() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"waiting","op":"submit","prompt":"ask Continue?"}"#,
+            Arc::clone(&writer),
+        )
+        .expect("start stateless turn that asks for input");
+        wait_for_event(&writer, Duration::from_secs(5), |event| {
+            event["event"] == "user_input_request"
+        })
+        .expect("user input request published");
+
+        // The shutdown cancels the request, then closes the thread's
+        // mailbox while the cancelled tool's result is still on its way.
+        state
+            .threads
+            .shutdown()
+            .expect("shutdown JSONL runtime adapter");
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let terminals = events
+            .iter()
+            .filter(|event| event["id"] == "waiting" && event["event"] == "turn_completed")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            terminals.len(),
+            1,
+            "shutdown must emit one terminal: {events:?}"
+        );
+        assert_eq!(
+            terminals[0]["status"], "cancelled",
+            "a host closing during a turn sees it cancelled: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["id"] == "waiting" && event["event"] == "error"),
+            "the mailbox the shutdown closed must not reach the host as an error: {events:?}"
+        );
+
+        state
+            .shutdown(JsonlSupervisorCloseTrigger::NonIo(
+                JsonlNonIoCloseTrigger::SupervisorShutdown,
+            ))
+            .expect("close supervisor after adapter shutdown");
+    });
+}
+
+#[test]
+fn submit_turn_started_event_preserves_task_lifecycle_metadata() {
+    let input = Cursor::new(br#"{"id":7,"op":"submit","prompt":"reply once"}"#.to_vec());
+    let output = SharedVecWriter::default();
+
+    run_with_io(
+        ServerConfig {
+            run_config: test_run_config(),
+        },
+        input,
+        output.clone(),
+    )
+    .expect("server run");
+
+    let events = parse_jsonl(&output.bytes());
+    let turn_started = events
+        .iter()
+        .find(|event| event["event"] == "turn_started")
+        .expect("turn started event");
+
+    assert_eq!(turn_started["turn"], 1);
+    let turn_id = turn_started["turnId"].as_str().expect("logical turn id");
+    assert!(turn_id.starts_with("turn_"));
+    assert_eq!(turn_started["task"]["kind"], "agent");
+    assert_eq!(turn_started["task"]["status"], "running");
+    assert_eq!(turn_started["task"]["turn"], 1);
+    assert_ne!(turn_started["task"]["task_id"], turn_id);
+    assert!(
+        turn_started["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .contains(":task-1")
+    );
+}
+
+#[test]
+fn stateless_submit_uses_non_catalogued_one_shot_surface() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let mut state = ServerState::default();
+
+        let prepared = state
+            .threads
+            .prepare_stateless_turn_with_interactions(
+                &config,
+                "reply once",
+                None,
+                PermissionProfileOverride::default(),
+                &serde_json::json!("stateless-submit"),
+                surface_adapter::JsonlInteractionTransport::new(
+                    state.permission_routes.clone(),
+                    state.direct_interactions.clone(),
+                ),
+            )
+            .expect("prepare stateless typed turn");
+        let ephemeral_thread_id = prepared.thread_id().to_string();
+
+        assert!(
+            !state.threads.has_thread(&ephemeral_thread_id),
+            "stateless submit must not enter the recorded thread catalog"
+        );
+        assert!(
+            state
+                .threads
+                .read_session(&ephemeral_thread_id, true, true)
+                .is_err(),
+            "stateless submit must not materialize persisted history"
+        );
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let operation = prepared
+            .start_with_output(ServerTurnOutput::new(
+                serde_json::json!("stateless-submit"),
+                Arc::clone(&output),
+            ))
+            .expect("start stateless typed turn");
+        state.threads.register_transport_turn(operation);
+        state.join_active_turns();
+
+        let events = parse_jsonl(&output.lock().expect("output").clone());
+        assert!(events.iter().any(|event| {
+            event["id"] == "stateless-submit" && event["event"] == "turn_started"
+        }));
+        assert!(events.iter().any(|event| {
+            event["id"] == "stateless-submit" && event["event"] == "turn_completed"
+        }));
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "thread_started"),
+            "stateless submit must not publish recorded-thread lifecycle"
+        );
+    });
+}
+
+#[test]
+fn stateless_submit_wire_route_stays_out_of_thread_catalog() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &config,
+            &mut state,
+            r#"{"id":"wire-stateless","op":"submit","prompt":"reply once"}"#,
+            &mut output,
+        )
+        .expect("route stateless wire submit");
+
+        let events = parse_jsonl(&output);
+        assert!(events.iter().any(|event| {
+            event["id"] == "wire-stateless" && event["event"] == "turn_started"
+        }));
+        assert!(events.iter().any(|event| {
+            event["id"] == "wire-stateless" && event["event"] == "turn_completed"
+        }));
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != "thread_started")
+        );
+        assert!(
+            state
+                .threads
+                .list_threads(
+                    None,
+                    usize::MAX,
+                    ThreadListFilters::active(),
+                    ThreadSortKey::UpdatedAt,
+                    SortDirection::Desc,
+                    None,
+                )
+                .expect("list recorded threads")
+                .data
+                .is_empty(),
+            "wire stateless submit must not create a recorded catalog entry"
+        );
+    });
+}
+
+#[test]
+fn stateless_submit_can_be_interrupted_by_admitted_turn_id() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"stateless-wait","op":"submit","prompt":"ask Continue?"}"#,
+            Arc::clone(&writer),
+        )
+        .expect("start stateless interactive turn");
+        let started = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["event"] == "turn_started"
+        })
+        .expect("stateless turn started");
+        let turn_id = started["turnId"]
+            .as_str()
+            .expect("canonical stateless turn id")
+            .to_string();
+        wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["event"] == "user_input_request"
+        })
+        .expect("stateless turn paused for input");
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"stateless-interrupt","method":"turn/interrupt","params":{{"turnId":"{turn_id}"}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("interrupt stateless turn");
+        state.join_active_turns();
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        assert!(events.iter().any(|event| {
+            event["id"] == "stateless-interrupt"
+                && event["event"] == "turn_controlled"
+                && event["turnId"] == turn_id
+                && event["status"] == "interrupted"
+        }));
+        assert!(
+            state
+                .threads
+                .list_threads(
+                    None,
+                    usize::MAX,
+                    ThreadListFilters::active(),
+                    ThreadSortKey::UpdatedAt,
+                    SortDirection::Desc,
+                    None,
+                )
+                .expect("list recorded threads")
+                .data
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn jsonl_interrupt_keeps_the_published_reply() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .unwrap();
+        let started = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["event"] == "thread_started"
+        })
+        .unwrap();
+        let thread_id = started["threadId"].as_str().unwrap();
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"mock_stream_delay_ms 30000"}}]}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .unwrap();
+        let started = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["id"] == "turn" && event["event"] == "turn_started"
+        })
+        .unwrap();
+        let turn_id = started["turnId"].as_str().unwrap();
+        let surface = state.threads.jsonl_surface(thread_id).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let crate::surface::AttachResult::FreshAttached { attachment } = surface
+                .attach_fresh(crate::surface::FreshAttachRequest {
+                    request_id: crate::surface::SurfaceRequestId::new(),
+                    role: crate::surface::SurfaceAttachmentRole::Jsonl,
+                    requested_capabilities: std::collections::BTreeSet::from([
+                        crate::surface::SurfaceCapability::ReadSnapshot,
+                    ]),
+                    interaction_capabilities: Default::default(),
+                })
+            else {
+                panic!("attach reply reader");
+            };
+            let published =
+                attachment
+                    .baseline
+                    .snapshot
+                    .assistant_streams
+                    .iter()
+                    .any(|stream| {
+                        stream.channel == crate::surface::AssistantChannel::Message
+                            && stream.text.as_str() == "Mock slow stream started."
+                    });
+            surface.detach(
+                &attachment.client,
+                crate::surface::DetachRequest {
+                    request_id: crate::surface::SurfaceRequestId::new(),
+                },
+            );
+            if published {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reply text never published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"interrupt","method":"turn/interrupt","params":{{"threadId":"{thread_id}","turnId":"{turn_id}"}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .unwrap();
+        state.join_active_turns();
+
+        let events = parse_jsonl(&writer.lock().unwrap());
+        assert!(
+            events.iter().any(|event| {
+                event["id"] == "turn"
+                    && event["event"] == "turn_completed"
+                    && event["status"] == "cancelled"
+            }),
+            "{events:?}"
+        );
+        let transcript = crate::thread_store::SessionStore::new()
+            .load_session(thread_id)
+            .unwrap();
+        let replies: Vec<_> = transcript
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::Assistant { .. }))
+            .collect();
+        assert!(
+            matches!(replies.as_slice(), [Message::Assistant {
+            content: Some(text),
+            cut_short: Some(deepanvil_core::conversation::CutShort::Interrupted),
+            tool_calls,
+            ..
+        }] if text == "Mock slow stream started." && tool_calls.is_empty()),
+            "{replies:?}"
+        );
+    });
+}
+
+#[test]
+fn stateless_submit_user_input_response_resumes_one_shot_turn() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"stateless-input","op":"submit","prompt":"ask Continue?"}"#,
+            Arc::clone(&writer),
+        )
+        .expect("start stateless interactive turn");
+        let request = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["event"] == "user_input_request"
+        })
+        .expect("stateless user input request");
+        let request_id = request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"stateless-input-response","method":"user_input/respond","params":{{"requestId":"{request_id}","answer":"yes"}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("respond to stateless user input");
+        state.join_active_turns();
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        assert!(events.iter().any(|event| {
+            event["id"] == "stateless-input-response"
+                && event["event"] == "user_input_resolved"
+                && event["answered"] == true
+        }));
+        assert!(events.iter().any(|event| {
+            event["id"] == "stateless-input" && event["event"] == "turn_completed"
+        }));
+        assert!(
+            state
+                .threads
+                .list_threads(
+                    None,
+                    usize::MAX,
+                    ThreadListFilters::active(),
+                    ThreadSortKey::UpdatedAt,
+                    SortDirection::Desc,
+                    None,
+                )
+                .expect("list recorded threads")
+                .data
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn thread_start_materializes_recorded_history_when_enabled() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+
+        let events = parse_jsonl(&output);
+        let thread_id = events
+            .iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str())
+            .expect("thread id")
+            .to_string();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"persist this server thread"}}]}}}}"#
+            ),
+            &mut output,
+        )
+        .expect("thread turn");
+
+        let store = crate::thread_store::SessionStore::new();
+        let transcript = store.load_session("latest").expect("latest transcript");
+        assert_eq!(transcript.meta.session_id, thread_id);
+        assert!(transcript.messages.iter().any(|message| {
+            matches!(message, Message::User { content, .. } if content == "persist this server thread")
+        }));
+        assert!(transcript.messages.iter().any(|message| {
+            matches!(message, Message::Assistant { content: Some(content), .. } if content == "Mock runtime completed the headless harness contract.")
+        }));
+    });
+}
+
+#[test]
+fn thread_read_returns_persisted_thread_projection() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&output)
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"readable server thread"}}]}}}}"#
+            ),
+            &mut output,
+        )
+        .expect("thread turn");
+
+        let mut read_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{thread_id}","includeMessages":true}}}}"#
+            ),
+            &mut read_output,
+        )
+        .expect("thread read");
+
+        let events = parse_jsonl(&read_output);
+        assert_eq!(events.len(), 1);
+        let read = &events[0];
+        assert_eq!(read["id"], "read");
+        assert_eq!(read["event"], "thread_read");
+        assert_eq!(read["threadId"], thread_id);
+        assert_eq!(read["storageHealth"], "healthy");
+        assert!(read["storageHealthIssue"].is_null());
+        assert!(
+            read["sourceFingerprint"]
+                .as_str()
+                .is_some_and(|fingerprint| !fingerprint.is_empty())
+        );
+        assert!(
+            read["storageIdentity"]
+                .as_str()
+                .is_some_and(|identity| identity.starts_with("storage-"))
+        );
+        let messages = read["messages"].as_array().expect("messages");
+        assert_eq!(read["messageCount"], messages.len());
+        assert!(messages.iter().any(|message| {
+            message["role"] == "user" && message["content"] == "readable server thread"
+        }));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["role"] == "assistant")
+        );
+
+        let mut turns_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"read-turns","method":"thread/read","params":{{"threadId":"{thread_id}","includeTurns":true}}}}"#
+            ),
+            &mut turns_output,
+        )
+        .expect("thread read with turns");
+
+        let turn_events = parse_jsonl(&turns_output);
+        assert_eq!(turn_events.len(), 1);
+        assert_eq!(turn_events[0]["event"], "thread_read");
+        let turns = turn_events[0]["turns"].as_array().expect("turns");
+        let projected_users = turns
+            .iter()
+            .flat_map(|turn| {
+                turn["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["role"] == "user")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            projected_users.len(),
+            1,
+            "one server turn must project one user item: {projected_users:#?}"
+        );
+        assert!(turns.iter().any(|turn| {
+            turn["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["role"] == "user" && item["content"] == "readable server thread"
+                }) && items.iter().any(|item| {
+                    item["type"] == "agent_message"
+                        && item["text"]
+                            == "Mock runtime completed the headless harness contract."
+                })
+            })
+        }));
+
+        drop(state);
+        let mut cold_state = ServerState::default();
+        let mut cold_output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut cold_state,
+            &format!(
+                r#"{{"id":"cold-read","method":"thread/read","params":{{"threadId":"{thread_id}","includeMessages":true,"includeTurns":true}}}}"#
+            ),
+            &mut cold_output,
+        )
+        .expect("cold thread read");
+
+        let cold_events = parse_jsonl(&cold_output);
+        assert_eq!(cold_events.len(), 1);
+        let cold_read = &cold_events[0];
+        assert_eq!(cold_read["event"], "thread_read");
+        let cold_messages = cold_read["messages"].as_array().expect("cold messages");
+        assert_eq!(
+            cold_messages
+                .iter()
+                .filter(|message| {
+                    message["role"] == "user" && message["content"] == "readable server thread"
+                })
+                .count(),
+            1
+        );
+        let cold_users = cold_read["turns"]
+            .as_array()
+            .expect("cold turns")
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+            .filter(|item| {
+                item["role"] == "user" && item["content"] == "readable server thread"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cold_users.len(),
+            1,
+            "cold projection must preserve one canonical user item: {cold_users:#?}"
+        );
+    });
+}
+
+#[test]
+fn thread_read_reports_typed_quarantine_without_mutating_the_source() {
+    with_deepanvil_home(|home| {
+        let path = home
+            .join("sessions")
+            .join("2026")
+            .join("01")
+            .join("01")
+            .join("corrupt.jsonl");
+        std::fs::create_dir_all(path.parent().expect("session parent"))
+            .expect("create session parent");
+        let source = b"{\"type\":\"session.meta\",bad}\n";
+        std::fs::write(&path, source).expect("write corrupt session");
+        let summary = SessionStore::new()
+            .list_sessions(1)
+            .expect("catalog corrupt session")
+            .into_iter()
+            .next()
+            .expect("corrupt summary");
+
+        let server_config = ServerConfig {
+            run_config: test_run_config(),
+        };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"read-corrupt","method":"thread/read","params":{{"threadId":"{}","includeMessages":true}}}}"#,
+                summary.storage_identity
+            ),
+            &mut output,
+        )
+        .expect("typed corrupt thread read");
+
+        let events = parse_jsonl(&output);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "error");
+        assert_eq!(events[0]["code"], "stored_session_health");
+        assert_eq!(events[0]["storageHealth"], "quarantined");
+        assert_eq!(events[0]["storageHealthIssue"]["code"], "malformed_record");
+        assert_eq!(std::fs::read(path).expect("read source"), source);
+    });
+}
+
+#[test]
+fn thread_projections_prefer_the_live_owner_over_persisted_records() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let mut output = Vec::new();
+
+        handle_line_for_test(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            &mut output,
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&output)
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        let expected_read = state
+            .threads
+            .read_thread(&thread_id, true, false)
+            .expect("live read projection");
+        let expected_turns = state
+            .threads
+            .list_thread_turns(
+                &thread_id,
+                None,
+                10,
+                SortDirection::Asc,
+                TurnItemsView::Full,
+            )
+            .expect("live turns projection");
+        let expected_items = state
+            .threads
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("live items projection");
+
+        let transcript = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load live transcript path");
+        let mut persisted = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript.path)
