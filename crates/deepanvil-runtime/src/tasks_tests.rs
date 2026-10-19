@@ -759,3 +759,764 @@ fn persistent_detached_permission_ack_clears_process_cache() {
         attempt_id,
         authority_digest,
         request_digest: request_digest.clone(),
+        response: None,
+        response_digest: None,
+        permission_response_public_key: [1; 32],
+        response_signature: None,
+    };
+    let persistence = registry.persistence.as_ref().expect("persistent registry");
+    let mut persisted = HashMap::new();
+    persisted.insert(key.clone(), entry.clone());
+    persistence
+        .write_detached_permission_requests_unlocked(&session_id, &persisted)
+        .unwrap();
+    registry
+        .detached_permission_requests
+        .lock()
+        .unwrap()
+        .insert(key.clone(), entry);
+
+    let response = RuntimePermissionResponse {
+        decision: crate::protocol::PermissionResponseDecision::Deny,
+        scope: crate::protocol::PermissionGrantScope::Turn,
+        permissions: crate::protocol::RequestPermissionProfile::default(),
+        strict_auto_review: false,
+    };
+    registry
+        .resolve_detached_permission_request(&key, &request_digest, response)
+        .unwrap();
+    let resolved = registry
+        .detached_permission_request(&key)
+        .unwrap()
+        .expect("resolved mailbox entry");
+    let response_digest = resolved
+        .response_digest
+        .clone()
+        .expect("resolved response digest");
+    registry
+        .acknowledge_detached_permission_request(&key, &request_digest, &response_digest)
+        .unwrap();
+
+    assert!(
+        registry
+            .detached_permission_requests
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_none()
+    );
+    assert!(registry.detached_permission_requests().unwrap().is_empty());
+}
+
+#[test]
+fn detached_permission_digests_are_stable_for_hash_map_profiles() {
+    let task_id = SurfaceTaskId::try_new("task-1").unwrap();
+    let agent_id = crate::runtime_surface::SurfaceSubagentId::try_new("agent-1").unwrap();
+    let tool_call_id =
+        crate::runtime_surface::SurfaceToolCallId::try_new("child-tool").unwrap();
+    let turn_id = crate::runtime_surface::SurfaceTurnId::new();
+    let context = RuntimePermissionContext::child(
+        task_id,
+        TaskRevision::try_new(1).unwrap(),
+        agent_id,
+        crate::runtime_surface::SubagentRevision::try_new(1).unwrap(),
+        crate::runtime_surface::SurfaceActivityId::try_new("child-tool").unwrap(),
+        turn_id,
+        tool_call_id,
+    );
+    let profile = |domains| crate::protocol::RequestPermissionProfile {
+        file_system: None,
+        network: Some(crate::protocol::RequestNetworkPermissions {
+            enabled: Some(true),
+            domains,
+        }),
+    };
+    let mut first_domains = HashMap::new();
+    first_domains.insert(
+        "z.example".to_string(),
+        deepanvil_core::config::PermissionProfileNetworkAccess::Allow,
+    );
+    first_domains.insert(
+        "a.example".to_string(),
+        deepanvil_core::config::PermissionProfileNetworkAccess::Deny,
+    );
+    let mut second_domains = HashMap::new();
+    second_domains.insert(
+        "a.example".to_string(),
+        deepanvil_core::config::PermissionProfileNetworkAccess::Deny,
+    );
+    second_domains.insert(
+        "z.example".to_string(),
+        deepanvil_core::config::PermissionProfileNetworkAccess::Allow,
+    );
+    let first = RuntimePermissionRequest {
+        id: "child-tool".to_string(),
+        reason: Some("network access".to_string()),
+        permissions: profile(first_domains),
+        context: context.clone(),
+    };
+    let second = RuntimePermissionRequest {
+        permissions: profile(second_domains),
+        ..first.clone()
+    };
+    let attempt_id = AgentAttemptId::new();
+    let authority_digest = Sha256Digest::new([6; 32]);
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    assert_eq!(
+        detached_permission_request_digest(
+            &first,
+            &attempt_id,
+            &authority_digest,
+            &interaction_id,
+            &[1; 32],
+        )
+        .unwrap(),
+        detached_permission_request_digest(
+            &second,
+            &attempt_id,
+            &authority_digest,
+            &interaction_id,
+            &[1; 32],
+        )
+        .unwrap()
+    );
+
+    let first_response = RuntimePermissionResponse {
+        decision: crate::protocol::PermissionResponseDecision::Allow,
+        scope: crate::protocol::PermissionGrantScope::Session,
+        permissions: first.permissions.clone(),
+        strict_auto_review: false,
+    };
+    let second_response = RuntimePermissionResponse {
+        permissions: second.permissions.clone(),
+        ..first_response.clone()
+    };
+    let request_digest = Sha256Digest::new([5; 32]);
+    assert_eq!(
+        detached_permission_response_digest(&request_digest, &first_response).unwrap(),
+        detached_permission_response_digest(&request_digest, &second_response).unwrap()
+    );
+}
+
+#[test]
+fn detached_permission_mailbox_rejects_a_map_key_alias() {
+    let registry = TaskRegistry::new("detached-permission-alias".to_string());
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let attempt_id = AgentAttemptId::new();
+    let authority_digest = Sha256Digest::new([8; 32]);
+    let key = format!("task-1:{}:child-tool", attempt_id.as_str());
+    let request = detached_mailbox_test_request("child-tool");
+    let request_digest = detached_permission_request_digest(
+        &request,
+        &attempt_id,
+        &authority_digest,
+        &interaction_id,
+        &[1; 32],
+    )
+    .unwrap();
+    let entry = DetachedPermissionRequest {
+        schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+        key: key.clone(),
+        interaction_id,
+        request,
+        attempt_id,
+        authority_digest,
+        request_digest,
+        response: None,
+        response_digest: None,
+        permission_response_public_key: [1; 32],
+        response_signature: None,
+    };
+    registry
+        .detached_permission_requests
+        .lock()
+        .unwrap()
+        .insert("detached:alias".to_string(), entry);
+
+    let error = registry.detached_permission_requests().unwrap_err();
+    assert!(error.contains("integrity validation"));
+}
+
+#[test]
+fn detached_permission_interaction_identity_is_binding_derived() {
+    let attempt_id = AgentAttemptId::new();
+    let binding = DetachedSubagentBinding {
+        task_id: "task-1".to_string(),
+        subagent_id: "agent-1".to_string(),
+        parent_task_id: None,
+        task_revision: TaskRevision::try_new(1).unwrap(),
+        attempt_id,
+        parent_fence: None,
+        authority_digest: Sha256Digest::new([9; 32]),
+        permission_response_public_key: [1; 32],
+    };
+    let first = detached_permission_interaction_id(&binding, "child-tool").unwrap();
+    assert_eq!(
+        first,
+        detached_permission_interaction_id(&binding, "child-tool").unwrap()
+    );
+    assert_ne!(
+        first,
+        detached_permission_interaction_id(&binding, "other-tool").unwrap()
+    );
+
+    let request = detached_mailbox_test_request("child-tool");
+    let key = format!("task-1:{}:child-tool", binding.attempt_id.as_str());
+    let request_digest = detached_permission_request_digest(
+        &request,
+        &binding.attempt_id,
+        &binding.authority_digest,
+        &first,
+        &binding.permission_response_public_key,
+    )
+    .unwrap();
+    let entry = DetachedPermissionRequest {
+        schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+        key,
+        interaction_id: first.clone(),
+        request,
+        attempt_id: binding.attempt_id.clone(),
+        authority_digest: binding.authority_digest,
+        permission_response_public_key: binding.permission_response_public_key,
+        request_digest,
+        response: None,
+        response_digest: None,
+        response_signature: None,
+    };
+    assert!(validate_detached_permission_binding(&entry, &binding).is_ok());
+
+    let mut forged = entry.clone();
+    forged.interaction_id = detached_permission_interaction_id(&binding, "other-tool").unwrap();
+    forged.request_digest = detached_permission_request_digest(
+        &forged.request,
+        &forged.attempt_id,
+        &forged.authority_digest,
+        &forged.interaction_id,
+        &forged.permission_response_public_key,
+    )
+    .unwrap();
+    assert!(validate_detached_permission_binding(&forged, &binding).is_err());
+    assert!(!detached_permission_identity_matches(
+        &forged,
+        &entry.request,
+        &binding,
+    ));
+}
+
+#[test]
+fn detached_permission_prunes_terminal_denial_tombstones() {
+    let registry = TaskRegistry::new("detached-permission-prune".to_string());
+    let task = registry.create_subagent("detached child".to_string(), Some("general".into()));
+    let mut record = registry.get(&task.id).expect("task record");
+    record.id = "task-1".to_string();
+    record.blocker = None;
+    record.status = TaskStatus::Completed;
+    record.completed_at_ms = Some(10);
+    record.worker_pid = None;
+    record.lease_owner = None;
+    registry
+        .inner
+        .lock()
+        .unwrap()
+        .insert(record.id.clone(), record);
+
+    let attempt_id = AgentAttemptId::new();
+    let binding = DetachedSubagentBinding {
+        task_id: "task-1".to_string(),
+        subagent_id: "agent-1".to_string(),
+        parent_task_id: None,
+        task_revision: TaskRevision::try_new(1).unwrap(),
+        attempt_id,
+        parent_fence: None,
+        authority_digest: Sha256Digest::new([4; 32]),
+        permission_response_public_key: [2; 32],
+    };
+    let interaction_id = detached_permission_interaction_id(&binding, "child-tool").unwrap();
+    let request = detached_mailbox_test_request("child-tool");
+    let key = format!("task-1:{}:child-tool", binding.attempt_id.as_str());
+    let request_digest = detached_permission_request_digest(
+        &request,
+        &binding.attempt_id,
+        &binding.authority_digest,
+        &interaction_id,
+        &binding.permission_response_public_key,
+    )
+    .unwrap();
+    let response = RuntimePermissionResponse {
+        decision: crate::protocol::PermissionResponseDecision::Deny,
+        scope: crate::protocol::PermissionGrantScope::Turn,
+        permissions: crate::protocol::RequestPermissionProfile::default(),
+        strict_auto_review: false,
+    };
+    registry
+        .detached_permission_requests
+        .lock()
+        .unwrap()
+        .insert(
+            key.clone(),
+            DetachedPermissionRequest {
+                schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+                key,
+                interaction_id,
+                request,
+                attempt_id: binding.attempt_id,
+                authority_digest: binding.authority_digest,
+                permission_response_public_key: binding.permission_response_public_key,
+                request_digest: request_digest.clone(),
+                response_digest: Some(
+                    detached_permission_response_digest(&request_digest, &response).unwrap(),
+                ),
+                response: Some(response),
+                response_signature: None,
+            },
+        );
+    assert_eq!(registry.prune_detached_permission_requests().unwrap(), 1);
+    assert!(registry.detached_permission_requests().unwrap().is_empty());
+}
+
+#[test]
+fn detached_permission_schema_rejects_unknown_fields() {
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let attempt_id = AgentAttemptId::new();
+    let authority_digest = Sha256Digest::new([8; 32]);
+    let key = format!("task-1:{}:child-tool", attempt_id.as_str());
+    let request = detached_mailbox_test_request("child-tool");
+    let request_digest = detached_permission_request_digest(
+        &request,
+        &attempt_id,
+        &authority_digest,
+        &interaction_id,
+        &[1; 32],
+    )
+    .unwrap();
+    let entry = DetachedPermissionRequest {
+        schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+        key,
+        interaction_id,
+        request,
+        attempt_id,
+        authority_digest,
+        request_digest,
+        response: None,
+        response_digest: None,
+        permission_response_public_key: [1; 32],
+        response_signature: None,
+    };
+    let mut encoded = serde_json::to_value(entry).unwrap();
+    encoded
+        .as_object_mut()
+        .expect("permission request object")
+        .insert("unexpected".to_string(), serde_json::json!(true));
+    assert!(serde_json::from_value::<DetachedPermissionRequest>(encoded).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_permission_digest_rejects_non_utf8_paths_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut request = detached_mailbox_test_request("child-tool");
+    request.permissions.file_system = Some(crate::protocol::RequestFileSystemPermissions {
+        read: Some(vec![std::path::PathBuf::from(OsString::from_vec(vec![
+            b'/', 0xff,
+        ]))]),
+        write: None,
+        entries: None,
+    });
+    let attempt_id = AgentAttemptId::new();
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let error = detached_permission_request_digest(
+        &request,
+        &attempt_id,
+        &Sha256Digest::new([3; 32]),
+        &interaction_id,
+        &[1; 32],
+    )
+    .expect_err("non-UTF-8 paths must fail closed");
+    assert!(error.contains("not serializable"));
+}
+
+#[test]
+fn detached_permission_mailbox_fails_closed_when_persistence_is_unavailable() {
+    let mut registry = TaskRegistry::new("detached-permission-unavailable".to_string());
+    registry.persistent_open_error = Some(Arc::from("simulated persistence failure"));
+
+    let error = registry.detached_permission_requests().unwrap_err();
+    assert!(error.contains("persistent task registry is unavailable"));
+    assert!(registry.has_pending_detached_permission_requests().is_err());
+}
+
+#[test]
+fn detached_permission_mailbox_rejects_an_oversized_record() {
+    let registry = TaskRegistry::new("detached-permission-size".to_string());
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let attempt_id = AgentAttemptId::new();
+    let authority_digest = Sha256Digest::new([4; 32]);
+    let key = format!("task-1:{}:child-tool", attempt_id.as_str());
+    let mut request = detached_mailbox_test_request("child-tool");
+    request.reason = Some("x".repeat(MAX_DETACHED_PERMISSION_ENTRY_BYTES));
+    let request_digest = detached_permission_request_digest(
+        &request,
+        &attempt_id,
+        &authority_digest,
+        &interaction_id,
+        &[1; 32],
+    )
+    .unwrap();
+    registry
+        .detached_permission_requests
+        .lock()
+        .unwrap()
+        .insert(
+            key.clone(),
+            DetachedPermissionRequest {
+                schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+                key,
+                interaction_id,
+                request,
+                attempt_id,
+                authority_digest,
+                request_digest,
+                response: None,
+                response_digest: None,
+                permission_response_public_key: [1; 32],
+                response_signature: None,
+            },
+        );
+
+    let error = registry.detached_permission_requests().unwrap_err();
+    assert!(error.contains("integrity validation"));
+}
+
+#[cfg(unix)]
+#[test]
+fn persistent_detached_permission_mailbox_rejects_a_symlinked_file() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "detached-permission-symlink".to_string();
+    let registry = TaskRegistry::new_persistent(session_id.clone(), root.clone()).unwrap();
+    let persistence = registry.persistence.as_ref().expect("persistent registry");
+    let mailbox_path = persistence.session_detached_permission_requests_path(&session_id);
+    let target_path = temp.path().join("mailbox-target.json");
+    fs::write(&target_path, b"{}").unwrap();
+    symlink(&target_path, &mailbox_path).unwrap();
+
+    let error = registry.detached_permission_requests().unwrap_err();
+    assert!(
+        error.contains("is a symlink")
+            || error.contains("reparse")
+            || error.contains("without following links")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn persistent_detached_permission_mailbox_rejects_a_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "detached-permission-dangling-symlink".to_string();
+    let registry = TaskRegistry::new_persistent(session_id.clone(), root.clone()).unwrap();
+    let persistence = registry.persistence.as_ref().expect("persistent registry");
+    let mailbox_path = persistence.session_detached_permission_requests_path(&session_id);
+    symlink(temp.path().join("missing-mailbox.json"), &mailbox_path).unwrap();
+
+    let error = registry.detached_permission_requests().unwrap_err();
+    assert!(error.contains("is a symlink"));
+}
+
+fn detached_mailbox_test_request(id: &str) -> RuntimePermissionRequest {
+    let task_id = SurfaceTaskId::try_new("task-1").unwrap();
+    let agent_id = crate::runtime_surface::SurfaceSubagentId::try_new("agent-1").unwrap();
+    let tool_call_id = crate::runtime_surface::SurfaceToolCallId::try_new(id).unwrap();
+    let turn_id = crate::runtime_surface::SurfaceTurnId::new();
+    RuntimePermissionRequest {
+        id: id.to_string(),
+        reason: Some("test permission".to_string()),
+        permissions: crate::protocol::RequestPermissionProfile::default(),
+        context: RuntimePermissionContext::child(
+            task_id,
+            TaskRevision::try_new(1).unwrap(),
+            agent_id,
+            crate::runtime_surface::SubagentRevision::try_new(1).unwrap(),
+            crate::runtime_surface::SurfaceActivityId::try_new(id).unwrap(),
+            turn_id,
+            tool_call_id,
+        ),
+    }
+}
+
+fn test_surface_commit_id(seed: u8) -> crate::surface::SurfaceCommitId {
+    let mut bytes = [seed; 16];
+    bytes[6] = 0x70 | (seed & 0x0f);
+    bytes[8] = 0x80 | (seed & 0x3f);
+    crate::surface::SurfaceCommitId::try_from_bytes(bytes).unwrap()
+}
+
+#[test]
+fn persistent_terminal_reconciliation_receipt_filters_and_sorts_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "terminal-reconciliation".to_string();
+    let registry = TaskRegistry::new_persistent_attached(session_id.clone(), root).unwrap();
+    let template_id = registry.create_main_session("template".to_string()).id;
+    let template = registry.get(&template_id).expect("template record");
+
+    let insert = |id: &str,
+                  task_type: TaskType,
+                  status: TaskStatus,
+                  publication_revision: u64,
+                  unsafe_state: bool| {
+        let mut record = template.clone();
+        record.id = id.to_string();
+        record.task_type = task_type;
+        record.status = status;
+        record.description = format!("history {id}");
+        record.started_at_ms = Some(20);
+        record.completed_at_ms = is_terminal(status).then_some(30);
+        record.result = is_terminal(status).then(|| format!("result {id}"));
+        record.publication_revision = publication_revision;
+        record.worker_pid = unsafe_state.then_some(42);
+        record.lease_owner = unsafe_state.then(|| "legacy-owner".to_string());
+        record.pending_tool_approval_response = unsafe_state.then_some(true);
+        registry
+            .insert_task(id.to_string(), record)
+            .expect("persist reconciliation fixture");
+    };
+
+    insert(
+        "legacy-z-completed",
+        TaskType::MainSession,
+        TaskStatus::Completed,
+        7,
+        false,
+    );
+    insert(
+        "legacy-a-stopped",
+        TaskType::MainSession,
+        TaskStatus::Stopped,
+        2,
+        false,
+    );
+    insert(
+        "legacy-m-cancelled",
+        TaskType::MainSession,
+        TaskStatus::Cancelled,
+        5,
+        false,
+    );
+    for (id, status) in [
+        ("legacy-queued", TaskStatus::Queued),
+        ("legacy-running", TaskStatus::Running),
+        ("legacy-paused", TaskStatus::Paused),
+        ("legacy-stopping", TaskStatus::Stopping),
+        ("legacy-approval", TaskStatus::ApprovalRequired),
+        ("legacy-failed", TaskStatus::Failed),
+    ] {
+        insert(id, TaskType::MainSession, status, 3, false);
+    }
+    insert(
+        "legacy-workflow",
+        TaskType::Workflow,
+        TaskStatus::Completed,
+        4,
+        false,
+    );
+    insert(
+        "legacy-unsafe-terminal",
+        TaskType::MainSession,
+        TaskStatus::Completed,
+        8,
+        true,
+    );
+    insert("", TaskType::MainSession, TaskStatus::Completed, 9, false);
+
+    let mut missing_completion = template.clone();
+    missing_completion.id = "legacy-missing-completion".to_string();
+    missing_completion.status = TaskStatus::Completed;
+    missing_completion.completed_at_ms = None;
+    missing_completion.publication_revision = 10;
+    registry
+        .insert_task(missing_completion.id.clone(), missing_completion)
+        .expect("persist missing-completion fixture");
+
+    let mut worker_owned = template.clone();
+    worker_owned.id = "legacy-worker-owned".to_string();
+    worker_owned.status = TaskStatus::Completed;
+    worker_owned.completed_at_ms = Some(30);
+    worker_owned.worker_pid = Some(42);
+    worker_owned.publication_revision = 11;
+    registry
+        .insert_task(worker_owned.id.clone(), worker_owned)
+        .expect("persist worker-owned fixture");
+
+    let mut leased = template.clone();
+    leased.id = "legacy-leased".to_string();
+    leased.status = TaskStatus::Completed;
+    leased.completed_at_ms = Some(30);
+    leased.lease_owner = Some("legacy-owner".to_string());
+    leased.publication_revision = 12;
+    registry
+        .insert_task(leased.id.clone(), leased)
+        .expect("persist leased fixture");
+
+    let mut pending_tool = template.clone();
+    pending_tool.id = "legacy-pending-tool".to_string();
+    pending_tool.status = TaskStatus::Completed;
+    pending_tool.completed_at_ms = Some(30);
+    pending_tool.pending_tool_call = Some(PendingToolCallSummary {
+        id: "legacy-tool-call".to_string(),
+        name: "task_list".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    pending_tool.publication_revision = 13;
+    registry
+        .insert_task(pending_tool.id.clone(), pending_tool)
+        .expect("persist pending-tool fixture");
+
+    let mut pending_provider = template.clone();
+    pending_provider.id = "legacy-pending-provider".to_string();
+    pending_provider.status = TaskStatus::Completed;
+    pending_provider.completed_at_ms = Some(30);
+    pending_provider.pending_provider_response = Some(runtime_response(ProviderResponse {
+        steps: Vec::new(),
+        assistant_content: Some("legacy pending provider response".to_string()),
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+    }));
+    pending_provider.publication_revision = 14;
+    registry
+        .insert_task(pending_provider.id.clone(), pending_provider)
+        .expect("persist pending-provider fixture");
+
+    let mut pending_approval = template.clone();
+    pending_approval.id = "legacy-pending-approval".to_string();
+    pending_approval.status = TaskStatus::Completed;
+    pending_approval.completed_at_ms = Some(30);
+    pending_approval.pending_tool_approval_response = Some(true);
+    pending_approval.publication_revision = 15;
+    registry
+        .insert_task(pending_approval.id.clone(), pending_approval)
+        .expect("persist pending-approval fixture");
+
+    let first = registry
+        .with_terminal_main_session_reconciliation(|receipt| {
+            (
+                receipt.session_id().to_string(),
+                receipt.publication_horizon(),
+                receipt.digest(),
+                receipt
+                    .records()
+                    .iter()
+                    .map(|record| {
+                        (
+                            record.id().to_string(),
+                            record.status(),
+                            record.publication_revision(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("issue terminal reconciliation receipt")
+        .expect("persistent registries issue receipts");
+    let second_digest = registry
+        .with_terminal_main_session_reconciliation(|receipt| receipt.digest())
+        .expect("reissue terminal reconciliation receipt")
+        .expect("persistent registries issue receipts");
+
+    assert_eq!(first.0, session_id);
+    assert_eq!(first.1, 8);
+    assert_eq!(first.2, second_digest);
+    assert_eq!(
+        first.3,
+        vec![
+            ("legacy-a-stopped".to_string(), TaskStatus::Stopped, 2,),
+            ("legacy-m-cancelled".to_string(), TaskStatus::Cancelled, 5,),
+            ("legacy-z-completed".to_string(), TaskStatus::Completed, 7,),
+        ]
+    );
+}
+
+#[test]
+fn persistent_active_main_session_adoption_receipt_filters_and_sorts_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "active-adoption".to_string();
+    let registry = TaskRegistry::new_persistent_attached(session_id.clone(), root).unwrap();
+    let template_id = registry.create_main_session("template".to_string()).id;
+    let template = registry.get(&template_id).expect("template record");
+
+    let insert = |id: &str, status: TaskStatus, publication_revision: u64| {
+        let mut record = template.clone();
+        record.id = id.to_string();
+        record.status = status;
+        record.description = format!("active {id}");
+        record.started_at_ms = Some(20);
+        record.completed_at_ms = None;
+        record.publication_revision = publication_revision;
+        registry
+            .insert_task(id.to_string(), record)
+            .expect("persist active-adoption fixture");
+    };
+
+    insert("legacy-z-running", TaskStatus::Running, 7);
+    insert("legacy-a-running", TaskStatus::Running, 2);
+    insert("legacy-provider-outcome", TaskStatus::Running, 6);
+    for (id, status) in [
+        ("legacy-queued", TaskStatus::Queued),
+        ("legacy-paused", TaskStatus::Paused),
+        ("legacy-stopping", TaskStatus::Stopping),
+        ("legacy-approval", TaskStatus::ApprovalRequired),
+        ("legacy-failed", TaskStatus::Failed),
+    ] {
+        insert(id, status, 3);
+    }
+    for (id, task_type) in [
+        ("legacy-workflow", TaskType::Workflow),
+        ("legacy-subagent", TaskType::Subagent),
+        ("legacy-shell", TaskType::Shell),
+        ("legacy-monitor", TaskType::Monitor),
+    ] {
+        let mut record = template.clone();
+        record.id = id.to_string();
+        record.task_type = task_type;
+        record.blocker = None;
+        record.status = TaskStatus::Running;
+        record.started_at_ms = Some(20);
+        record.publication_revision = 4;
+        registry.insert_task(record.id.clone(), record).unwrap();
+    }
+
+    let mut no_started_at = template.clone();
+    no_started_at.id = "legacy-no-start".to_string();
+    no_started_at.status = TaskStatus::Running;
+    no_started_at.publication_revision = 8;
+    registry
+        .insert_task(no_started_at.id.clone(), no_started_at)
+        .unwrap();
+
+    let mut residual_result = template.clone();
+    residual_result.id = "legacy-result".to_string();
+    residual_result.status = TaskStatus::Running;
+    residual_result.started_at_ms = Some(20);
+    residual_result.result = Some("stale result".to_string());
+    residual_result.publication_revision = 9;
+    registry
+        .insert_task(residual_result.id.clone(), residual_result)
+        .unwrap();
