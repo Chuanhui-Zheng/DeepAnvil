@@ -5712,3 +5712,819 @@ fn user_input_response_with_unknown_request_id_reports_error() {
 
 #[test]
 fn mcp_elicitation_response_with_unknown_request_id_reports_error() {
+    let server_config = ServerConfig {
+        run_config: test_run_config(),
+    };
+    let mut state = ServerState::default();
+    let mut output = Vec::new();
+
+    handle_line_for_test(
+        &server_config,
+        &mut state,
+        r#"{"id":"mcp-response","method":"mcp_elicitation/respond","params":{"requestId":"mcp_elicitation:github:missing","accepted":false}}"#,
+        &mut output,
+    )
+    .expect("mcp elicitation response");
+
+    let events = parse_jsonl(&output);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "mcp-response");
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(
+        events[0]["message"],
+        "unknown MCP elicitation request: mcp_elicitation:github:missing"
+    );
+}
+
+#[test]
+fn turn_tool_and_permission_interactions_project_and_route_typed_responses() {
+    with_deepanvil_home(|home| {
+        for (label, prompt, expect_permissions) in [
+            ("tool-approval", "bash printf jsonl-matrix-approval", false),
+            (
+                "permission-request",
+                "request_network_permissions_then_done example.com",
+                true,
+            ),
+        ] {
+            let mut config = test_run_config();
+            config.cwd = Some(home.to_path_buf());
+            config.approval_mode = ApprovalMode::Suggest;
+            let server_config = ServerConfig { run_config: config };
+            let mut state = ServerState::default();
+            let writer = Arc::new(Mutex::new(Vec::new()));
+
+            handle_line(
+                &server_config,
+                &mut state,
+                &format!(r#"{{"id":"thread-{label}","method":"thread/start","params":{{}}}}"#),
+                Arc::clone(&writer),
+            )
+            .expect("thread start");
+            let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+                .into_iter()
+                .find(|event| event["event"] == "thread_started")
+                .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+                .expect("thread id");
+
+            let turn_id = format!("turn-{label}");
+            handle_line(
+                &server_config,
+                &mut state,
+                &serde_json::json!({
+                    "id": turn_id,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": thread_id,
+                        "input": [{ "type": "text", "text": prompt }],
+                    },
+                })
+                .to_string(),
+                Arc::clone(&writer),
+            )
+            .expect("turn start");
+
+            let request = wait_for_event(&writer, Duration::from_secs(5), |event| {
+                event["event"] == "permission_request"
+            })
+            .unwrap_or_else(|| panic!("{label} permission projection"));
+            let request_id = request["requestId"]
+                .as_str()
+                .expect("request id")
+                .to_string();
+            assert_eq!(request["threadId"], thread_id);
+            assert_eq!(
+                request["permissions"]
+                    .as_object()
+                    .is_some_and(|permissions| !permissions.is_empty()),
+                expect_permissions,
+                "unexpected JSONL permission payload for {label}: {request:?}"
+            );
+
+            let response_id = format!("response-{label}");
+            handle_line(
+                &server_config,
+                &mut state,
+                &serde_json::json!({
+                    "id": response_id,
+                    "method": "permission/respond",
+                    "params": {
+                        "requestId": request_id,
+                        "decision": "allow",
+                        "scope": "turn",
+                        "permissions": request["permissions"].clone(),
+                        "strictAutoReview": false,
+                    },
+                })
+                .to_string(),
+                Arc::clone(&writer),
+            )
+            .expect("typed permission response");
+
+            let events = parse_jsonl(&writer.lock().expect("writer").clone());
+            assert!(events.iter().any(|event| {
+                event["event"] == "permission_resolved" && event["id"] == response_id
+            }));
+            state
+                .shutdown(JsonlSupervisorCloseTrigger::NonIo(
+                    JsonlNonIoCloseTrigger::SupervisorShutdown,
+                ))
+                .expect("shutdown JSONL matrix case");
+        }
+    });
+}
+
+#[test]
+fn turn_user_input_request_waits_for_protocol_response() {
+    with_deepanvil_home(|home| {
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"ask Continue?"}}]}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("turn start");
+
+        let request = wait_for_event(&writer, Duration::from_secs(2), |event| {
+            event["event"] == "user_input_request"
+        })
+        .expect("user input request");
+        let request_id = request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(request["threadId"], thread_id);
+        assert!(
+            request["question"]
+                .as_str()
+                .is_some_and(|question| question == "Confirm: Continue?")
+        );
+        assert_eq!(request["choices"], json!(["yes - Continue", "no - Stop"]));
+        assert_eq!(request["questions"][0]["id"], "question-1");
+        assert_eq!(request["questions"][0]["question"], "Continue?");
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &json!({
+                "id": "input-response",
+                "method": "user_input/respond",
+                "params": {
+                    "requestId": request_id,
+                    "answers": [{
+                        "questionId": "question-1",
+                        "answers": ["yes"],
+                    }],
+                },
+            })
+            .to_string(),
+            Arc::clone(&writer),
+        )
+        .expect("user input response");
+        state.join_active_turns();
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &json!({
+                "id": "input-response-retry",
+                "method": "user_input/respond",
+                "params": {
+                    "requestId": request_id,
+                    "answers": [{
+                        "questionId": "question-1",
+                        "answers": ["yes"],
+                    }],
+                },
+            })
+            .to_string(),
+            Arc::clone(&writer),
+        )
+        .expect("idempotent user input response retry");
+        handle_line(
+            &server_config,
+            &mut state,
+            &json!({
+                "id": "input-response-conflict",
+                "method": "user_input/respond",
+                "params": {
+                    "requestId": request_id,
+                    "answers": [{
+                        "questionId": "question-1",
+                        "answers": ["no"],
+                    }],
+                },
+            })
+            .to_string(),
+            Arc::clone(&writer),
+        )
+        .expect("conflicting user input response retry");
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let resolved = events
+            .iter()
+            .find(|event| event["event"] == "user_input_resolved")
+            .expect("user input resolved");
+        assert_eq!(resolved["id"], "input-response");
+        assert_eq!(resolved["requestId"], request_id);
+        assert_eq!(resolved["answered"], true);
+        assert!(events.iter().any(|event| {
+            event["event"] == "user_input_resolved" && event["id"] == "input-response-retry"
+        }));
+        assert!(events.iter().any(|event| {
+            event["event"] == "error"
+                && event["id"] == "input-response-conflict"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("different response"))
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "turn_completed"),
+            "turn should complete after user input response: {events:?}"
+        );
+    });
+}
+
+#[test]
+fn turn_mcp_elicitation_request_waits_for_protocol_response() {
+    with_deepanvil_home(|home| {
+        let script = home.join("eliciting-mcp-server.js");
+        std::fs::write(
+            &script,
+            r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+let pendingToolCallId = null;
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: { capabilities: {} } });
+    return;
+  }
+  if (message.method === "notifications/initialized") {
+    return;
+  }
+  if (message.method === "tools/list") {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        tools: [
+          {
+            name: "wait",
+            description: "Waits for an elicitation response",
+            inputSchema: { type: "object", properties: {}, required: [] }
+          }
+        ]
+      }
+    });
+    return;
+  }
+  if (message.method === "tools/call") {
+    pendingToolCallId = message.id;
+    send({
+      jsonrpc: "2.0",
+      id: "device-flow",
+      method: "elicitation/create",
+      params: {
+        message: "Authorize slow wait",
+        url: "https://example.test/device",
+        requestedSchema: {
+          type: "object",
+          properties: { code: { type: "string" } },
+          required: ["code"]
+        }
+      }
+    });
+    return;
+  }
+  if (message.id === "device-flow" && pendingToolCallId !== null) {
+    const action = message.result?.action || "missing";
+    const code = message.result?.content?.code || "";
+    send({
+      jsonrpc: "2.0",
+      id: pendingToolCallId,
+      result: {
+        content: [{ type: "text", text: `elicitation ${action} ${code}` }],
+        isError: false
+      }
+    });
+    pendingToolCallId = null;
+  }
+});
+"#,
+        )
+        .expect("write fake MCP server");
+
+        let node = deepanvil_platform::shell::resolve_program("node")
+            .expect("node must be discoverable for the MCP fixture");
+        let mut config = test_run_config();
+        config.cwd = Some(home.to_path_buf());
+        config.mcp_servers = vec![McpServerConfig {
+            name: "slow".to_string(),
+            command: Some(node.display().to_string()),
+            args: vec![script.display().to_string()],
+            startup_timeout_ms: Some(10_000),
+            tool_timeout_ms: Some(5_000),
+            ..Default::default()
+        }];
+        let server_config = ServerConfig { run_config: config };
+        let mut state = ServerState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+
+        handle_line(
+            &server_config,
+            &mut state,
+            r#"{"id":"thread","method":"thread/start","params":{}}"#,
+            Arc::clone(&writer),
+        )
+        .expect("thread start");
+        let thread_id = parse_jsonl(&writer.lock().expect("writer").clone())
+            .into_iter()
+            .find(|event| event["event"] == "thread_started")
+            .and_then(|event| event["threadId"].as_str().map(ToString::to_string))
+            .expect("thread id");
+        let startup_warnings = state
+            .threads
+            .thread(&thread_id)
+            .map(|thread| thread.mcp_registry.errors())
+            .unwrap_or_default();
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{thread_id}","input":[{{"type":"text","text":"mcp__slow__wait"}}]}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("turn start");
+
+        let request = wait_for_event(&writer, Duration::from_secs(10), |event| {
+            event["event"] == "mcp_elicitation_request"
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "MCP elicitation request; startup warnings: {startup_warnings:?}; observed events: {:?}",
+                parse_complete_jsonl(&writer.lock().expect("writer").clone()),
+            )
+        });
+        let request_id = request["requestId"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        assert_eq!(request["threadId"], thread_id);
+        deepanvil_core::thread_identity::TurnId::parse(
+            request["turnId"].as_str().expect("logical turn id"),
+        )
+        .expect("typed logical turn id");
+        assert_eq!(request["serverName"], "slow");
+        assert_eq!(request["mode"], "url");
+        assert_eq!(request["message"], "Authorize slow wait");
+        assert_eq!(request["url"], "https://example.test/device");
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"mcp-response","method":"mcp_elicitation/respond","params":{{"requestId":"{request_id}","accepted":true,"contentJson":{{"code":"ABCD-1234"}}}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("MCP elicitation response");
+        state.join_active_turns();
+
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"mcp-response-retry","method":"mcp_elicitation/respond","params":{{"requestId":"{request_id}","accepted":true,"contentJson":{{"code":"ABCD-1234"}}}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("idempotent MCP elicitation response retry");
+        handle_line(
+            &server_config,
+            &mut state,
+            &format!(
+                r#"{{"id":"mcp-response-conflict","method":"mcp_elicitation/respond","params":{{"requestId":"{request_id}","accepted":false}}}}"#
+            ),
+            Arc::clone(&writer),
+        )
+        .expect("conflicting MCP elicitation response retry");
+
+        let events = parse_jsonl(&writer.lock().expect("writer").clone());
+        let resolved = events
+            .iter()
+            .find(|event| event["event"] == "mcp_elicitation_resolved")
+            .expect("MCP elicitation resolved");
+        assert_eq!(resolved["id"], "mcp-response");
+        assert_eq!(resolved["requestId"], request_id);
+        assert_eq!(resolved["accepted"], true);
+        assert!(events.iter().any(|event| {
+            event["event"] == "mcp_elicitation_resolved" && event["id"] == "mcp-response-retry"
+        }));
+        assert!(events.iter().any(|event| {
+            event["event"] == "error"
+                && event["id"] == "mcp-response-conflict"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("different response"))
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "turn_completed"),
+            "turn should complete after MCP elicitation response: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event["event"] == "tool_completed"
+                && event["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("elicitation accept ABCD-1234"))),
+            "tool output should include the accepted elicitation content: {events:?}"
+        );
+    });
+}
+
+fn test_run_config() -> RunConfig {
+    // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+    // parallel tests never contend with live `deepanvil` processes or each
+    // other's deleted temp dirs; an explicitly provided home (recovery
+    // child fixture) is preserved.
+    let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+    RunConfig {
+        app_version: "0.0.0-test".to_string(),
+        prompt: String::new(),
+        cwd: Some(std::env::current_dir().expect("cwd")),
+        output_format: OutputFormat::Text,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        approval_mode: ApprovalMode::FullAuto,
+        startup_approval_mode: None,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::parse(None).expect("model"),
+        model_runtime: Default::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode: HistoryMode::Disabled,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: Default::default(),
+        runtime_workspace_roots: None,
+        permission_rules: PermissionRules::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig {
+            shell_enforcement_decision: Some(
+                deepanvil_core::capability::SandboxEnforcementDecision::new(
+                    deepanvil_core::capability::EnforcementState::Enforced,
+                    "test-sandbox",
+                    Vec::new(),
+                ),
+            ),
+            ..ToolConfig::default()
+        },
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::Dark,
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
+
+fn assert_stateless_session_is_unpersisted(state: &ServerState, home: &std::path::Path) {
+    assert!(
+        state
+            .threads
+            .list_threads(
+                None,
+                usize::MAX,
+                ThreadListFilters::active(),
+                ThreadSortKey::UpdatedAt,
+                SortDirection::Desc,
+                None,
+            )
+            .expect("list recorded threads")
+            .data
+            .is_empty(),
+        "stateless submit entered the recorded thread catalog"
+    );
+    assert_eq!(
+        recorded_session_files_under(home),
+        Vec::<std::path::PathBuf>::new(),
+        "stateless submit materialized a recorded session transcript"
+    );
+}
+
+fn recorded_session_files_under(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut pending = [home.join("sessions"), home.join("archive")]
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect::<Vec<_>>();
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.expect("read DEEPANVIL_HOME entry");
+            let file_type = entry.file_type().expect("read DEEPANVIL_HOME entry type");
+            let path = entry.path();
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+                    })
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn drain_until_command_exec_permission_request(
+    state: &mut ServerState,
+    writer: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        let events = parse_complete_jsonl(&writer.lock().expect("writer").clone());
+        if events
+            .iter()
+            .any(|event| event["event"] == "permission_request")
+        {
+            return events;
+        }
+        let drain_outcome = {
+            let mut output = writer.lock().expect("writer");
+            drain_command_exec_processes_until_output_or_timeout(
+                state,
+                &mut *output,
+                Duration::from_millis(100),
+            )
+            .expect("drain command/exec process")
+        };
+        match drain_outcome {
+            CommandExecDrainOutcome::NetworkPermissionRequired { request, block } => {
+                let mut output = writer.lock().expect("writer");
+                request_command_exec_network_permission(state, request, block, &mut *output)
+                    .expect("request network permission");
+            }
+            CommandExecDrainOutcome::NetworkPermissionDenied {
+                command_event_id,
+                reason,
+            } => {
+                let mut output = writer.lock().expect("writer");
+                protocol::write_server_event(
+                    &mut *output,
+                    &command_event_id,
+                    ServerEvent::error(reason),
+                )
+                .expect("write network denial");
+            }
+            CommandExecDrainOutcome::Drained => {}
+        }
+        let events = parse_complete_jsonl(&writer.lock().expect("writer").clone());
+        if events
+            .iter()
+            .any(|event| event["event"] == "permission_request")
+        {
+            return events;
+        }
+        if std::time::Instant::now() >= deadline {
+            return events;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_event(
+    writer: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Option<Value> {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        let events = parse_complete_jsonl(&writer.lock().expect("writer").clone());
+        if let Some(event) = events.into_iter().find(|event| predicate(event)) {
+            return Some(event);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(windows))]
+fn handle_thread_list_until_event(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    writer: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        handle_line(
+            config,
+            state,
+            r#"{"id":"threads","method":"thread/list","params":{}}"#,
+            Arc::clone(writer),
+        )
+        .expect("thread list");
+        let events = parse_complete_jsonl(&writer.lock().expect("writer").clone());
+        if events.iter().any(&mut predicate) {
+            return events;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for server event: {events:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn parse_complete_jsonl(stdout: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(stdout);
+    let lines = text.lines();
+    let has_trailing_newline = stdout.ends_with(b"\n");
+    let last_index = lines.clone().count().saturating_sub(1);
+    lines
+        .enumerate()
+        .filter_map(|(index, line)| {
+            if !has_trailing_newline && index == last_index {
+                return None;
+            }
+            Some(serde_json::from_str(line).expect("valid complete jsonl line"))
+        })
+        .collect()
+}
+
+#[test]
+fn parse_complete_jsonl_ignores_trailing_partial_line_while_writer_is_active() {
+    let output = br#"{"event":"turn_completed"}
+{"event":"message_delta","text":"partial"#;
+
+    let events = parse_complete_jsonl(output);
+
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "turn_completed");
+}
+
+#[test]
+fn replaced_generation_drops_terminal_event_until_current_generation_commits() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut writer = ServerTurnOutput::new(json!("turn"), Arc::clone(&output));
+    writer
+        .write_all(b"{\"type\":\"session.completed\",\"payload\":{\"status\":\"cancelled\"}}\n")
+        .expect("write cancelled terminal");
+    writer.finish(false).expect("drop replaced terminal");
+    assert!(output.lock().expect("output").is_empty());
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut writer = ServerTurnOutput::new(json!("turn"), Arc::clone(&output));
+    writer
+        .write_all(b"{\"type\":\"session.completed\",\"payload\":{\"status\":\"success\"}}\n")
+        .expect("write successful terminal");
+    writer.finish(true).expect("commit current terminal");
+    let events = parse_complete_jsonl(&output.lock().expect("output"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "turn_completed");
+    assert_eq!(events[0]["status"], "success");
+}
+
+#[test]
+fn replaced_generation_drops_runtime_cancellation_error() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut writer = ServerTurnOutput::new(json!("turn"), Arc::clone(&output));
+    writer
+        .write_all(
+            b"{\"version\":\"1\",\"run_id\":\"run\",\"seq\":1,\"timestamp_ms\":1,\"type\":\"error\",\"payload\":{\"message\":\"turn cancelled\"}}\n",
+        )
+        .expect("write cancellation error");
+    writer.finish(false).expect("drop replaced error");
+
+    assert!(output.lock().expect("output").is_empty());
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    // Provide an exclusive never-removed subdirectory of the process-wide
+    // isolated home for repository/trust fixtures, and resolve DEEPANVIL_HOME
+    // to it for this thread and any host spawned inside the closure.
+    // `DEEPANVIL_HOME` itself is never mutated: the override is a thread-local
+    // that concurrent tests, background hosts, and server threads cannot
+    // observe, so they always resolve the process-wide home.
+    let _guard = crate::history::lock_test_env();
+    let home = crate::history::isolated_test_deepanvil_home_subdir("with-deepanvil-home");
+    crate::history::with_test_deepanvil_home(&home, f)
+}
+
+#[allow(dead_code, reason = "used by platform-specific sandbox tests")]
+fn trust_test_folder(home: &std::path::Path, folder: &std::path::Path) {
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        folder,
+        home,
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trust test folder");
+}
+
+#[allow(dead_code, reason = "used by platform-specific sandbox tests")]
+fn sandbox_test_parent(prefix: &str) -> TempDir {
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(
+            std::env::var_os("HOME").expect("HOME is required for macOS Seatbelt tests"),
+        )
+        .canonicalize()
+        .expect("canonical macOS HOME");
+        for root in [
+            Some(platform_slash_tmp_path()),
+            std::env::var_os("TMPDIR").map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let root = root.canonicalize().unwrap_or(root);
+            assert!(
+                !home.starts_with(&root),
+                "macOS Seatbelt fixtures require HOME outside temporary allow root {}",
+                root.display()
+            );
+        }
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(home)
+            .expect("sandbox parent outside temporary allow roots")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("sandbox parent")
+    }
+}
