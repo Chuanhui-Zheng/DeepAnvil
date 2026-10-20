@@ -3800,3 +3800,763 @@ fn subagent_activity_updates_live_task_summary() {
     assert_eq!(record.subagent_activity_history.len(), 1);
     assert_eq!(
         record.subagent_activity_history[0].activity,
+        "bash: cargo test"
+    );
+
+    let summary = registry.list().into_iter().next().unwrap();
+    assert_eq!(
+        summary.subagent_current_activity.as_deref(),
+        Some("bash: cargo test")
+    );
+    assert_eq!(summary.subagent_turn, Some(2));
+    assert!(summary.last_activity_at_ms.is_some());
+    assert_eq!(summary.subagent_activity_history.len(), 1);
+}
+
+#[test]
+fn subagent_activity_history_is_bounded_ordered_and_persistent() {
+    let root = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("activity-history".to_string(), root.path().to_path_buf())
+            .unwrap();
+    let task = registry.create_subagent("inspect auth".to_string(), None);
+    registry.mark_running(&task.id).unwrap();
+
+    for index in 0..10 {
+        registry
+            .update_subagent_activity_at(
+                &task.id,
+                format!("tool-{index}"),
+                Some(index),
+                None,
+                1_000 + index as i64,
+            )
+            .unwrap();
+    }
+    // A repeated relay frame is compressed without changing the live
+    // timestamp or consuming another history slot.
+    registry
+        .update_subagent_activity_at(&task.id, "tool-9".to_string(), Some(9), None, 2_000)
+        .unwrap();
+    // An older replay cannot move the recency marker backwards.
+    registry
+        .update_subagent_activity_at(&task.id, "tool-replay".to_string(), Some(8), None, 900)
+        .unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(
+        record.subagent_activity_history.len(),
+        deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY
+    );
+    assert_eq!(
+        record
+            .subagent_activity_history
+            .first()
+            .map(|entry| entry.activity.as_str()),
+        Some("tool-3")
+    );
+    assert_eq!(
+        record
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("tool-replay")
+    );
+    assert_eq!(record.last_activity_at_ms, Some(2_000));
+
+    let reloaded = TaskRegistry::new_persistent_attached(
+        "activity-history".to_string(),
+        root.path().to_path_buf(),
+    )
+    .unwrap();
+    let summary = reloaded.summary(&task.id).unwrap();
+    assert_eq!(
+        summary.subagent_activity_history,
+        record.subagent_activity_history
+    );
+    assert_eq!(summary.last_activity_at_ms, Some(2_000));
+}
+
+#[test]
+fn stopped_subagent_relay_is_not_replayable() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_subagent("late activity".to_string(), None);
+
+    assert!(registry.subagent_relay_replay_allowed(&task.id).unwrap());
+
+    registry.request_stop(&task.id).unwrap();
+    assert!(!registry.subagent_relay_replay_allowed(&task.id).unwrap());
+
+    registry.stop(&task.id, "stopped".to_string()).unwrap();
+    assert!(!registry.subagent_relay_replay_allowed(&task.id).unwrap());
+
+    let completed = registry.create_subagent("completed activity".to_string(), None);
+    registry
+        .complete(&completed.id, "done".to_string())
+        .unwrap();
+    assert!(
+        registry
+            .subagent_relay_replay_allowed(&completed.id)
+            .unwrap()
+    );
+
+    let failed = registry.create_subagent("failed activity".to_string(), None);
+    registry.fail(&failed.id, "failed".to_string()).unwrap();
+    assert!(registry.subagent_relay_replay_allowed(&failed.id).unwrap());
+}
+
+#[test]
+fn missing_subagent_relay_task_is_a_lifecycle_error() {
+    let registry = TaskRegistry::new("session-1".to_string());
+
+    let error = registry
+        .subagent_relay_replay_allowed("missing-task")
+        .expect_err("missing tasks must not look explicitly cleaned up");
+
+    assert!(error.contains("disappeared without an explicit terminal state"));
+}
+
+#[test]
+fn persistent_relay_replay_gate_observes_external_stop_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = parent.create_subagent("late activity".to_string(), None);
+    assert!(parent.subagent_relay_replay_allowed(&task.id).unwrap());
+
+    let worker = TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    worker.request_stop(&task.id).unwrap();
+
+    assert!(!parent.subagent_relay_replay_allowed(&task.id).unwrap());
+}
+
+#[test]
+fn a_sessions_own_task_is_read_without_the_global_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = parent.create_subagent("explore".to_string(), None);
+    let worker =
+        TaskRegistry::new_persistent_attached("session-1".to_string(), root.clone()).unwrap();
+    worker.request_stop(&task.id).unwrap();
+    // The index lists every task of every session, and the relay poll
+    // parsed all of it for each running child every 50ms. A session's own
+    // records answer for its own tasks.
+    std::fs::remove_file(root.join("task-index.json")).unwrap();
+
+    assert!(
+        !parent.subagent_relay_replay_allowed(&task.id).unwrap(),
+        "the worker's stop request is read from the session's records"
+    );
+}
+
+#[test]
+fn only_a_settled_subagent_has_a_settled_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = parent.create_subagent("explore".to_string(), None);
+    assert!(parent.settled_subagent_record(&task.id).unwrap().is_none());
+
+    let worker = TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    worker.complete(&task.id, "report".to_string()).unwrap();
+    let settled = parent
+        .settled_subagent_record(&task.id)
+        .unwrap()
+        .expect("the worker's completion is observed");
+    assert_eq!(settled.status, TaskStatus::Completed);
+    assert_eq!(settled.result.as_deref(), Some("report"));
+
+    let approval = parent.create_subagent("parked".to_string(), None);
+    parent
+        .approval_required_for_pending_tool(&approval.id, "needs approval".to_string(), None)
+        .unwrap();
+    assert!(
+        parent
+            .settled_subagent_record(&approval.id)
+            .unwrap()
+            .is_none(),
+        "a child parked on an approval has not settled"
+    );
+    let mut unavailable = TaskRegistry::new("unavailable".into());
+    assert!(
+        unavailable
+            .refresh_task_from_persistence("absent")
+            .unwrap()
+            .is_none()
+    );
+    unavailable.persistent_open_error = Some(Arc::from("failed to open"));
+    assert!(unavailable.persistence_unavailable());
+    assert!(
+        unavailable
+            .refresh_task_from_persistence("absent")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_workspace_service_survives_cancelling_the_task_that_started_it() {
+    let registry = TaskRegistry::new("lifetime-workspace".to_string());
+    let root = registry.create_main_session("root".to_string());
+    let service = registry.create_subagent_with_parent(
+        "dev server".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+
+    assert!(registry.mark_task_lifetime(&service.id, TaskLifetime::Workspace));
+    assert_eq!(
+        registry.get(&service.id).map(|task| task.lifetime),
+        Some(TaskLifetime::Workspace)
+    );
+
+    // Cancelling the starting task must not sweep the service.
+    let signalled = registry.signal_stop_tree(&root.id).expect("signal root");
+    assert!(
+        !signalled.contains(&service.id),
+        "a workspace service must not be stopped by its starter's cancellation: {signalled:?}"
+    );
+    assert!(
+        !registry
+            .get(&service.id)
+            .is_some_and(|task| task.stop_requested),
+        "the service must not be marked stopping"
+    );
+
+    // It can still be stopped explicitly.
+    registry
+        .stop(&service.id, "explicit stop".to_string())
+        .expect("explicit stop");
+    assert_eq!(
+        registry.get(&service.id).map(|task| task.status),
+        Some(TaskStatus::Stopped)
+    );
+}
+
+#[test]
+fn a_task_lifetime_child_is_still_cancelled_with_its_starter() {
+    let registry = TaskRegistry::new("lifetime-task".to_string());
+    let root = registry.create_main_session("root".to_string());
+    let child = registry.create_subagent_with_parent(
+        "finite work".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+
+    assert_eq!(
+        registry.get(&child.id).map(|task| task.lifetime),
+        Some(TaskLifetime::Task),
+        "the default lifetime owns the work to its starter"
+    );
+
+    let signalled = registry.signal_stop_tree(&root.id).expect("signal root");
+    assert!(
+        signalled.contains(&child.id),
+        "a task-lifetime child must be cancelled with its starter: {signalled:?}"
+    );
+}
+
+#[test]
+fn guidance_reaches_a_running_child_and_is_read_exactly_once() {
+    let registry = TaskRegistry::new("child-message".to_string());
+    let child = registry.create_subagent("worker".to_string(), None);
+    registry.mark_running(&child.id).expect("running");
+
+    let queued = registry
+        .queue_child_message(&child.id, "the API moved to v2")
+        .expect("queued");
+    assert!(!queued.message_id.is_empty());
+    assert_eq!(registry.pending_child_message_count(&child.id), 1);
+
+    // The child reads it at its next boundary.
+    let delivered = registry.drain_child_messages(&child.id);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].text, "the API moved to v2");
+    assert_eq!(delivered[0].message_id, queued.message_id);
+    assert_eq!(
+        registry.pending_child_message_count(&child.id),
+        0,
+        "draining reads the message once"
+    );
+    assert!(
+        registry.drain_child_messages(&child.id).is_empty(),
+        "a second boundary must not redeliver the same guidance"
+    );
+}
+
+#[test]
+fn guidance_is_queued_from_any_accepting_state_including_a_full_scope() {
+    let registry = TaskRegistry::new("child-message-states".to_string());
+    // A queued child can be steered before it starts: the parent may have
+    // learned something while it waited for a lease.
+    let queued = registry.create_subagent("queued".to_string(), None);
+    assert!(
+        registry
+            .queue_child_message(&queued.id, "narrow the scope")
+            .is_ok()
+    );
+
+    // A child safely requeued at a dependency boundary is still steerable.
+    let parent = registry.create_subagent("parent".to_string(), None);
+    registry.mark_running(&parent.id).expect("running");
+    assert!(registry.requeue_for_resume(&parent.id, crate::task_view::WaitReason::Dependency));
+    assert!(
+        registry
+            .queue_child_message(&parent.id, "prioritise the auth path")
+            .is_ok(),
+        "steering must not require an execution lease"
+    );
+}
+
+#[test]
+fn a_finished_child_is_not_steerable_and_says_what_to_do_instead() {
+    let registry = TaskRegistry::new("child-message-finished".to_string());
+    let child = registry.create_subagent("worker".to_string(), None);
+    registry
+        .complete(&child.id, "done".to_string())
+        .expect("complete");
+
+    let error = registry
+        .queue_child_message(&child.id, "one more thing")
+        .expect_err("a finished child cannot be steered");
+    assert!(error.contains("resume_from"), "unexpected error: {error}");
+    assert_eq!(registry.pending_child_message_count(&child.id), 0);
+}
+
+#[test]
+fn an_empty_message_and_an_unknown_task_are_refused() {
+    let registry = TaskRegistry::new("child-message-invalid".to_string());
+    let child = registry.create_subagent("worker".to_string(), None);
+
+    assert!(registry.queue_child_message(&child.id, "   ").is_err());
+    assert!(
+        registry
+            .queue_child_message("task-missing", "hello")
+            .is_err()
+    );
+}
+
+#[test]
+fn a_child_that_never_reads_its_queue_is_bounded() {
+    let registry = TaskRegistry::new("child-message-bound".to_string());
+    let child = registry.create_subagent("worker".to_string(), None);
+    for index in 0..MAX_QUEUED_CHILD_MESSAGES {
+        registry
+            .queue_child_message(&child.id, format!("message {index}"))
+            .expect("queued");
+    }
+
+    let error = registry
+        .queue_child_message(&child.id, "one too many")
+        .expect_err("the queue is bounded");
+    assert!(
+        error.contains("unread messages"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        registry.pending_child_message_count(&child.id),
+        MAX_QUEUED_CHILD_MESSAGES
+    );
+}
+
+#[test]
+fn a_workspace_lifetime_survives_a_refresh_from_disk() {
+    // It was set in memory only, so the next read of the session's
+    // task file (the relay poll lists tasks every 50ms) put back
+    // `Task`, and closing the session stopped the service anyway.
+    let temp = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let service = registry.create_subagent("dev server".to_string(), None);
+    registry.mark_running(&service.id).unwrap();
+
+    assert!(registry.mark_task_lifetime(&service.id, TaskLifetime::Workspace));
+    let _ = registry.list();
+    assert_eq!(
+        registry.get(&service.id).map(|task| task.lifetime),
+        Some(TaskLifetime::Workspace)
+    );
+    assert_eq!(
+        registry.lifetime(&service.id),
+        Some(TaskLifetime::Workspace)
+    );
+}
+
+#[test]
+fn reading_a_lifetime_never_panics() {
+    // `ShellSession::drop` asks for it; a panic there while another
+    // panic unwinds aborts the process.
+    let registry = TaskRegistry::new("lifetime-poisoned".to_string());
+    let task = registry.create_subagent("service".to_string(), None);
+    let poisoner = registry.clone();
+    let _ = std::thread::spawn(move || {
+        let _ = poisoner.with_tasks(|_| panic!("poison the registry"));
+    })
+    .join();
+
+    assert_eq!(registry.lifetime(&task.id), None);
+}
+
+#[test]
+fn a_terminal_task_cannot_change_its_lifetime() {
+    let registry = TaskRegistry::new("lifetime-terminal".to_string());
+    let child = registry.create_subagent("finished".to_string(), None);
+    registry
+        .complete(&child.id, "done".to_string())
+        .expect("complete");
+
+    assert!(
+        !registry.mark_task_lifetime(&child.id, TaskLifetime::Workspace),
+        "ownership must not change after the task ends"
+    );
+    assert_eq!(
+        registry.get(&child.id).map(|task| task.lifetime),
+        Some(TaskLifetime::Task)
+    );
+}
+
+#[test]
+fn task_summary_reports_ownership() {
+    let registry = TaskRegistry::new("lifetime-summary".to_string());
+    let child = registry.create_subagent("service".to_string(), None);
+    assert!(registry.mark_task_lifetime(&child.id, TaskLifetime::Workspace));
+
+    let summary = registry
+        .list()
+        .into_iter()
+        .find(|task| task.id == child.id)
+        .expect("summary");
+    assert_eq!(summary.lifetime, TaskLifetime::Workspace);
+}
+
+#[test]
+fn task_summary_preserves_retry_and_truncation_visibility_after_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("retry-visibility".to_string(), root.path().to_path_buf())
+            .unwrap();
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    registry.mark_running(&task.id).unwrap();
+    registry
+        .record_retry(&task.id, "provider timed out")
+        .unwrap();
+    registry.mark_output_truncated(&task.id).unwrap();
+
+    let reloaded = TaskRegistry::new_persistent_attached(
+        "retry-visibility".to_string(),
+        root.path().to_path_buf(),
+    )
+    .unwrap();
+    let summary = reloaded.summary(&task.id).expect("reloaded task");
+    assert_eq!(summary.retry_count, 1);
+    assert!(summary.output_truncated);
+    assert_eq!(summary.error.as_deref(), Some("provider timed out"));
+    assert!(summary.last_activity_at_ms.is_some());
+}
+
+#[test]
+fn pause_and_resume_toggle_state() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        0,
+    );
+
+    registry.request_pause(&task.id).unwrap();
+    let paused = registry.get(&task.id).unwrap();
+    assert_eq!(paused.status, TaskStatus::Paused);
+    assert!(paused.control.pause.load(Ordering::SeqCst));
+
+    registry.request_resume(&task.id).unwrap();
+    let running = registry.get(&task.id).unwrap();
+    assert_eq!(running.status, TaskStatus::Running);
+    assert!(!running.control.pause.load(Ordering::SeqCst));
+}
+
+#[test]
+fn direct_subagent_pause_and_resume_cannot_bypass_scope() {
+    let registry = TaskRegistry::new("no-direct-resume".into());
+    let limits = deepanvil_core::subagent_config::SubagentLimits {
+        max_running: 1,
+        ..Default::default()
+    };
+    let scope = registry.execution_scope(&limits);
+    let running = scope
+        .submit_subagent("running".into(), None, None, now_ms())
+        .unwrap();
+    let queued = scope
+        .submit_subagent("queued".into(), None, None, now_ms())
+        .unwrap();
+    assert!(registry.request_pause(&running.task_id).is_err());
+    assert!(registry.request_resume(&queued.task_id).is_err());
+    assert_eq!(scope.running(), 1);
+    assert_eq!(
+        registry.get(&running.task_id).unwrap().status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        registry.get(&queued.task_id).unwrap().status,
+        TaskStatus::Queued
+    );
+}
+
+#[test]
+fn independent_registries_preserve_fair_branch_rotation() {
+    let root = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent_attached("fair-reopen".into(), root.path().into())
+            .unwrap();
+    let limits = deepanvil_core::subagent_config::SubagentLimits {
+        max_running: 1,
+        ..Default::default()
+    };
+    let a1 = registry.create_subagent_with_parent("a1".into(), None, Some("a".into()));
+    let a2 = registry.create_subagent_with_parent("a2".into(), None, Some("a".into()));
+    let b1 = registry.create_subagent_with_parent("b1".into(), None, Some("b".into()));
+    assert_eq!(
+        registry.execution_scope(&limits).acquire(&a1.id, now_ms()),
+        crate::execution_scope::Admission::Started
+    );
+    registry.complete(&a1.id, "done".into()).unwrap();
+    let other = TaskRegistry::new_persistent_attached("fair-reopen".into(), root.path().into())
+        .unwrap();
+    assert_eq!(
+        other.execution_scope(&limits).ready_to_start(now_ms()),
+        vec![b1.id.clone()]
+    );
+    assert_eq!(
+        other.execution_scope(&limits).acquire(&a2.id, now_ms()),
+        crate::execution_scope::Admission::Queued
+    );
+    assert_eq!(
+        other.execution_scope(&limits).acquire(&b1.id, now_ms()),
+        crate::execution_scope::Admission::Started
+    );
+}
+
+#[test]
+fn registry_marks_backgrounded_main_session_foregrounded() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("long prompt".to_string());
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+
+    registry.mark_foregrounded(&task.id).unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Running);
+    assert!(!record.is_backgrounded);
+    assert!(record.last_activity_at_ms.is_some());
+}
+
+#[test]
+fn main_session_terminal_update_reports_background_state_and_rejects_late_foreground() {
+    let registry = TaskRegistry::new("session-terminal-background".to_string());
+    let task = registry.create_main_session("long prompt".to_string());
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+
+    let transition = registry
+        .apply_main_session_terminal_update(
+            &task.id,
+            MainSessionTerminalUpdate::Completed {
+                result: "done".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+
+    assert!(transition.is_backgrounded);
+    let error = registry.mark_foregrounded(&task.id).unwrap_err();
+    assert!(error.contains("Completed"));
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Completed);
+    assert!(record.is_backgrounded);
+}
+
+#[test]
+fn main_session_stop_request_wins_atomic_terminal_settlement() {
+    let registry = TaskRegistry::new("session-terminal-stop".to_string());
+    let task = registry.create_main_session("long prompt".to_string());
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry.request_stop(&task.id).unwrap();
+    let usage = UsageTotals {
+        input_tokens: 10,
+        output_tokens: 2,
+        cache_tokens: 1,
+        estimated_cost_usd: 0.01,
+        service: Default::default(),
+    };
+
+    let transition = registry
+        .apply_main_session_terminal_update(
+            &task.id,
+            MainSessionTerminalUpdate::Completed {
+                result: "done".to_string(),
+            },
+            Some(usage),
+        )
+        .unwrap();
+
+    assert!(transition.is_backgrounded);
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Stopped);
+    assert_eq!(record.result.as_deref(), Some("cancelled"));
+    assert_eq!(record.usage, Some(usage));
+}
+
+#[test]
+fn foreground_and_terminal_update_observe_one_atomic_order() {
+    for iteration in 0..64 {
+        let registry = TaskRegistry::new(format!("session-terminal-race-{iteration}"));
+        let task = registry.create_main_session("long prompt".to_string());
+        registry.mark_running(&task.id).unwrap();
+        registry.mark_backgrounded(&task.id).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let foreground_registry = registry.clone();
+        let foreground_task_id = task.id.clone();
+        let foreground_barrier = barrier.clone();
+        let foreground = std::thread::spawn(move || {
+            foreground_barrier.wait();
+            foreground_registry.mark_foregrounded(&foreground_task_id)
+        });
+
+        barrier.wait();
+        let transition = registry
+            .apply_main_session_terminal_update(
+                &task.id,
+                MainSessionTerminalUpdate::Completed {
+                    result: "done".to_string(),
+                },
+                None,
+            )
+            .unwrap();
+        let foreground_result = foreground.join().unwrap();
+
+        assert_eq!(
+            foreground_result.is_ok(),
+            !transition.is_backgrounded,
+            "foreground result and terminal snapshot diverged on iteration {iteration}"
+        );
+        assert_eq!(
+            registry.get(&task.id).unwrap().status,
+            TaskStatus::Completed
+        );
+    }
+}
+
+#[test]
+fn mark_running_updates_status() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        0,
+    );
+
+    registry.mark_running(&task.id).unwrap();
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Running);
+}
+
+#[test]
+fn fail_stores_error() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        0,
+    );
+
+    registry.fail(&task.id, "boom".to_string()).unwrap();
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert_eq!(record.error.as_deref(), Some("boom"));
+    let summary = registry.list().into_iter().next().unwrap();
+    assert_eq!(summary.result, None);
+    assert_eq!(summary.error.as_deref(), Some("boom"));
+}
+#[test]
+fn in_band_results_are_never_claimed_as_background_notifications() {
+    let registry = TaskRegistry::new("in-band-delivery".into());
+    let task = registry.create_subagent("sync".into(), None);
+    registry
+        .complete(&task.id, "already returned".into())
+        .unwrap();
+    assert!(registry.claim_pending_subagent_results().is_empty());
+    assert!(registry.outstanding_subagent_results().is_empty());
+}
+
+#[test]
+fn child_delivery_is_owned_by_the_immediate_parent() {
+    let registry = TaskRegistry::new("owned-delivery".into());
+    let parent = registry.create_subagent("parent".into(), None);
+    let child =
+        registry.create_subagent_with_parent("child".into(), None, Some(parent.id.clone()));
+    registry.mark_subagent_result_pending(&child.id);
+    registry.complete(&child.id, "report".into()).unwrap();
+    assert!(registry.claim_subagent_results_for_parent(None).is_empty());
+    assert!(
+        registry
+            .claim_subagent_results_for_parent(Some("other"))
+            .is_empty()
+    );
+    let claims = registry.claim_subagent_results_for_parent(Some(&parent.id));
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].task_id, child.id);
+}
+
+#[test]
+fn new_child_inherits_deadline_without_an_explicit_child_limit() {
+    let registry = TaskRegistry::new("inherited-deadline".into());
+    let parent = registry.create_subagent("parent".into(), None);
+    registry.set_deadline_at(&parent.id, now_ms() + 60_000, "root");
+    let child =
+        registry.create_subagent_with_parent("child".into(), None, Some(parent.id.clone()));
+    assert_eq!(
+        registry.get(&child.id).unwrap().deadline_at_ms,
+        registry.get(&parent.id).unwrap().deadline_at_ms
+    );
+}
+
+#[test]
+fn submission_order_survives_independent_registry_instances() {
+    let root = tempfile::tempdir().unwrap();
+    let first =
+        TaskRegistry::new_persistent_attached("sequence".into(), root.path().into()).unwrap();
+    let second =
+        TaskRegistry::new_persistent_attached("sequence".into(), root.path().into()).unwrap();
+    let a = first.create_subagent("a".into(), None);
+    let b = second.create_subagent("b".into(), None);
+    let c = first.create_subagent("c".into(), None);
+    assert!(first.get(&a.id).unwrap().sequence < second.get(&b.id).unwrap().sequence);
+    assert!(second.get(&b.id).unwrap().sequence < first.get(&c.id).unwrap().sequence);
+}
+#[test]
+fn persistent_admission_serializes_independent_registry_instances() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = deepanvil_core::subagent_config::SubagentLimits {
+        max_running: 8,
+        max_queued: 64,
+        max_live_tasks: 100,
+    };
+    let mut workers = Vec::new();
+    for index in 0..40 {
+        let registry =
+            TaskRegistry::new_persistent_attached("shared-scope".into(), root.path().into())
+                .unwrap();
+        workers.push(std::thread::spawn(move || {
+            registry
+                .execution_scope(&limits)
+                .submit_subagent(format!("job {index}"), None, None, now_ms())
+                .unwrap()
+        }));
