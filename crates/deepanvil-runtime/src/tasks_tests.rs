@@ -2280,3 +2280,763 @@ fn persistent_list_refreshes_tasks_published_by_attached_registry() {
         observer
             .list()
             .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>(),
+        vec![task.id]
+    );
+}
+
+#[test]
+fn persistent_summary_refreshes_a_terminal_update_from_another_registry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let owner = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = owner.create_subagent("published by worker".to_string(), None);
+    let observer =
+        TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    assert_eq!(
+        observer.summary(&task.id).unwrap().status,
+        TaskStatus::Queued
+    );
+
+    owner
+        .complete(&task.id, "completed elsewhere".to_string())
+        .unwrap();
+
+    let summary = observer.summary(&task.id).unwrap();
+    assert_eq!(summary.status, TaskStatus::Completed);
+    assert_eq!(summary.publication_revision, Some(1));
+}
+
+#[test]
+fn cwd_constructor_migrates_legacy_project_task_sessions_to_deepanvil_home() {
+    let cwd = tempfile::tempdir().unwrap();
+    // Synchronous registry work only; the exclusive redirect serializes
+    // the env switch against every other test and restores on panic.
+    crate::history::with_redirected_deepanvil_home("task-migration", |home| {
+        let legacy_root = cwd.path().join(".deepanvil").join("task-sessions");
+        let legacy =
+            TaskRegistry::new_persistent("legacy-session".to_string(), legacy_root).unwrap();
+        let task = legacy
+            .create_subagent("legacy async task".to_string(), Some("general".to_string()));
+        legacy
+            .complete(&task.id, "legacy result".to_string())
+            .unwrap();
+        drop(legacy);
+
+        let registry = TaskRegistry::new_for_cwd("new-session".to_string(), cwd.path());
+        let recovered = registry.get(&task.id).expect("legacy task should migrate");
+
+        assert_eq!(recovered.status, TaskStatus::Completed);
+        assert_eq!(recovered.result.as_deref(), Some("legacy result"));
+        assert!(
+            home.join("task-sessions").join("task-index.json").exists(),
+            "migrated task index should be written under DEEPANVIL_HOME"
+        );
+    });
+}
+
+#[test]
+fn cwd_constructor_persists_new_tasks_under_deepanvil_home_without_project_storage() {
+    let cwd = tempfile::tempdir().unwrap();
+    // Synchronous registry work only; the exclusive redirect serializes
+    // the env switch against every other test and restores on panic.
+    crate::history::with_redirected_deepanvil_home("task-persist", |home| {
+        let registry = TaskRegistry::new_for_cwd("new-session".to_string(), cwd.path());
+        registry.create_subagent("new async task".to_string(), Some("general".to_string()));
+
+        assert!(home.join("task-sessions/task-index.json").exists());
+        assert!(!cwd.path().join(".deepanvil/task-sessions").exists());
+    });
+}
+
+#[test]
+fn registry_creates_and_lists_workflow_tasks() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        2,
+    );
+
+    assert!(task.id.starts_with("task-"));
+    assert_eq!(task.workflow_run_id.as_deref(), Some("workflow-run-1"));
+
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].task_type, TaskType::Workflow);
+    assert_eq!(list[0].status, TaskStatus::Queued);
+    assert_eq!(list[0].name.as_deref(), Some("audit"));
+    assert_eq!(list[0].workflow_run_id.as_deref(), Some("workflow-run-1"));
+    assert_eq!(list[0].phase_count, Some(2));
+}
+
+#[test]
+fn registry_creates_and_lists_subagent_tasks() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+
+    assert!(task.id.starts_with("task-"));
+    assert_eq!(task.task_type, TaskType::Subagent);
+
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].task_type, TaskType::Subagent);
+    assert_eq!(list[0].status, TaskStatus::Queued);
+    assert_eq!(list[0].description, "inspect auth");
+    assert_eq!(list[0].agent_type.as_deref(), Some("general"));
+    assert!(list[0].created_at_ms > 0);
+    assert_eq!(list[0].started_at_ms, None);
+    assert_eq!(list[0].completed_at_ms, None);
+}
+
+#[test]
+fn registry_creates_and_lists_main_session_tasks() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Summarize architecture".to_string());
+
+    assert!(task.id.starts_with("task-"));
+    assert_eq!(task.task_type, TaskType::MainSession);
+
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].task_type, TaskType::MainSession);
+    assert_eq!(list[0].status, TaskStatus::Queued);
+    assert_eq!(list[0].description, "Summarize architecture");
+    assert_eq!(list[0].agent_type.as_deref(), Some("main-session"));
+    assert!(list[0].created_at_ms > 0);
+    assert_eq!(list[0].started_at_ms, None);
+    assert_eq!(list[0].completed_at_ms, None);
+}
+
+#[test]
+fn registry_marks_running_main_session_backgrounded() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Long analysis".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].task_type, TaskType::MainSession);
+    assert_eq!(list[0].status, TaskStatus::Running);
+    assert!(list[0].is_backgrounded);
+}
+
+#[test]
+fn registry_activity_converges_active_and_attention_states() {
+    let registry = TaskRegistry::new("activity-summary".to_string());
+    let workflow = registry.create_workflow(
+        "workflow-run".to_string(),
+        "audit".to_string(),
+        "Audit".to_string(),
+        0,
+    );
+    registry.mark_running(&workflow.id).unwrap();
+    assert_eq!(registry.activity_summary().active_count, 1);
+    assert_eq!(registry.activity_summary().attention_count, 0);
+    assert!(registry.has_active_tasks());
+    assert!(!registry.requires_attention());
+
+    let main = registry.create_main_session("Needs approval".to_string());
+    registry.mark_running(&main.id).unwrap();
+    registry
+        .apply_main_session_terminal_update(
+            &main.id,
+            MainSessionTerminalUpdate::ApprovalRequired {
+                summary: "approve".to_string(),
+                pending_tool_call: None,
+                pending_provider_response: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(registry.activity_summary().active_count, 1);
+    assert_eq!(registry.activity_summary().attention_count, 1);
+    assert!(registry.requires_attention());
+
+    registry.stop(&workflow.id, "done".to_string()).unwrap();
+    assert_eq!(registry.activity_summary().active_count, 0);
+    assert_eq!(registry.activity_summary().attention_count, 1);
+    assert!(!registry.has_active_tasks());
+    assert!(registry.requires_attention());
+}
+
+#[test]
+fn registry_marks_backgrounded_main_session_approval_required() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs a tool".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required(&task.id, "approval_required".to_string())
+        .unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.task_type, TaskType::MainSession);
+    assert_eq!(record.status, TaskStatus::ApprovalRequired);
+    assert!(record.is_backgrounded);
+    assert_eq!(record.result.as_deref(), Some("approval_required"));
+    assert_eq!(record.error, None);
+    assert!(record.completed_at_ms.is_some());
+}
+
+#[test]
+fn registry_lists_approval_required_tool_name() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::task_types::PendingToolCallSummary;
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs a tool".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_tool(
+            &task.id,
+            "approval_required".to_string(),
+            Some(PendingToolCallSummary {
+                id: "mock-tool-1".to_string(),
+                name: "task_list".to_string(),
+                action: ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+        )
+        .unwrap();
+
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].status, TaskStatus::ApprovalRequired);
+    assert_eq!(list[0].tool.as_deref(), Some("task_list"));
+    let pending_tool = list[0].pending_tool_call.as_ref().unwrap();
+    assert_eq!(pending_tool.id, "mock-tool-1");
+    assert_eq!(pending_tool.name, "task_list");
+    assert_eq!(pending_tool.action, ActionKind::Read);
+    assert_eq!(pending_tool.arguments, "{}");
+}
+
+#[test]
+fn registry_records_pending_tool_approval_response_once() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::task_types::PendingToolCallSummary;
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs approval".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_tool(
+            &task.id,
+            "approval_required".to_string(),
+            Some(PendingToolCallSummary {
+                id: "mock-tool-1".to_string(),
+                name: "task_list".to_string(),
+                action: ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(
+        registry
+            .take_pending_tool_approval_response(&task.id)
+            .unwrap(),
+        None
+    );
+
+    registry
+        .submit_pending_tool_approval_response(&task.id, true)
+        .unwrap();
+
+    assert_eq!(
+        registry
+            .take_pending_tool_approval_response(&task.id)
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        registry
+            .take_pending_tool_approval_response(&task.id)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn registry_records_pending_tool_approval_response_by_request_id() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::task_types::PendingToolCallSummary;
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs approval".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_tool(
+            &task.id,
+            "approval_required".to_string(),
+            Some(PendingToolCallSummary {
+                id: "approval-request-1".to_string(),
+                name: "task_list".to_string(),
+                action: ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+        )
+        .unwrap();
+
+    let resolved_task_id = registry
+        .submit_pending_tool_approval_response_by_request_id("approval-request-1", true)
+        .unwrap();
+
+    assert_eq!(resolved_task_id, task.id);
+    assert!(
+        registry
+            .submit_pending_tool_approval_response_by_request_id("approval-request-1", false)
+            .is_err()
+    );
+    assert_eq!(
+        registry
+            .take_pending_tool_approval_response(&task.id)
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
+fn registry_finishes_denied_pending_tool_approval() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::task_types::PendingToolCallSummary;
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs approval".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry.mark_worker_spawned(&task.id, 42).unwrap();
+    registry
+        .approval_required_for_pending_tool(
+            &task.id,
+            "approval_required".to_string(),
+            Some(PendingToolCallSummary {
+                id: "mock-tool-1".to_string(),
+                name: "task_list".to_string(),
+                action: ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+        )
+        .unwrap();
+    registry
+        .submit_pending_tool_approval_response(&task.id, false)
+        .unwrap();
+
+    assert!(
+        registry
+            .finish_denied_pending_tool_approval(&task.id)
+            .unwrap()
+    );
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Stopped);
+    assert_eq!(record.result.as_deref(), Some("Approval denied"));
+    assert_eq!(record.error, None);
+    assert_eq!(record.tool, None);
+    assert_eq!(record.pending_tool_call, None);
+    assert_eq!(record.pending_tool_approval_response, None);
+    assert_eq!(record.worker_pid, None);
+    assert!(record.completed_at_ms.is_some());
+
+    assert!(
+        !registry
+            .finish_denied_pending_tool_approval(&task.id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn registry_takes_approved_pending_provider_response() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs approval".to_string());
+    let tool_request = ToolRequest {
+        id: "mock-tool-1".to_string(),
+        name: ToolName::TaskList,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+    let response = runtime_response(ProviderResponse {
+        steps: vec![ProviderStep::ToolCall(tool_request.clone())],
+        assistant_content: Some("I need to inspect tasks.".to_string()),
+        assistant_reasoning: Some("Need task_list.".to_string()),
+        tool_calls: Vec::new(),
+        usage: None,
+    });
+    let expected_identity = response.identity.clone();
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_provider_response(
+            &task.id,
+            "approval_required".to_string(),
+            response,
+        )
+        .unwrap();
+
+    let pending = registry.get(&task.id).unwrap();
+    assert_eq!(pending.status, TaskStatus::ApprovalRequired);
+    assert_eq!(
+        pending.pending_tool_call.as_ref().unwrap().id,
+        "mock-tool-1"
+    );
+    assert!(
+        registry
+            .take_approved_pending_provider_response(&task.id)
+            .unwrap()
+            .is_none()
+    );
+
+    registry
+        .submit_pending_tool_approval_response(&task.id, true)
+        .unwrap();
+
+    let approved = registry
+        .take_approved_pending_provider_response(&task.id)
+        .unwrap()
+        .expect("approved provider response");
+    assert_eq!(
+        approved.response.assistant_content.as_deref(),
+        Some("I need to inspect tasks.")
+    );
+    assert_eq!(approved.response.steps.len(), 1);
+    assert_eq!(approved.identity, expected_identity);
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Running);
+    assert_eq!(record.result, None);
+    assert_eq!(record.error, None);
+    assert_eq!(record.tool, None);
+    assert_eq!(record.pending_tool_call, None);
+    assert_eq!(record.pending_tool_approval_response, None);
+    assert_eq!(record.completed_at_ms, None);
+
+    assert!(
+        registry
+            .take_approved_pending_provider_response(&task.id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn runtime_continuation_takes_approved_provider_response_with_preapproved_tool_id() {
+    use crate::background_turn::take_approved_background_turn_continuation;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("Needs approval".to_string());
+    let tool_request = ToolRequest {
+        id: "mock-tool-1".to_string(),
+        name: ToolName::TaskList,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    let response = runtime_response(ProviderResponse {
+        steps: vec![ProviderStep::ToolCall(tool_request)],
+        assistant_content: Some("I need to inspect tasks.".to_string()),
+        assistant_reasoning: Some("Need task_list.".to_string()),
+        tool_calls: Vec::new(),
+        usage: None,
+    });
+    let expected_identity = response.identity.clone();
+    registry
+        .approval_required_for_pending_provider_response(
+            &task.id,
+            "approval_required".to_string(),
+            response,
+        )
+        .unwrap();
+    registry
+        .submit_pending_tool_approval_response(&task.id, true)
+        .unwrap();
+
+    let continuation = take_approved_background_turn_continuation(&registry, &task.id)
+        .unwrap()
+        .expect("approved background continuation");
+
+    assert_eq!(
+        continuation.preapproved_tool_call_id.as_deref(),
+        Some("mock-tool-1")
+    );
+    assert_eq!(
+        continuation.response.response.assistant_content.as_deref(),
+        Some("I need to inspect tasks.")
+    );
+    assert_eq!(continuation.response.identity, expected_identity);
+    assert!(
+        take_approved_background_turn_continuation(&registry, &task.id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn persistent_registry_restores_pending_provider_response_for_background_continuation() {
+    use crate::background_turn::take_approved_background_turn_continuation;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let registry = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = registry.create_main_session("Needs approval".to_string());
+    let tool_request = ToolRequest {
+        id: "mock-tool-1".to_string(),
+        name: ToolName::TaskList,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    let response = runtime_response(ProviderResponse {
+        steps: vec![ProviderStep::ToolCall(tool_request)],
+        assistant_content: Some("I need to inspect tasks.".to_string()),
+        assistant_reasoning: Some("Need task_list.".to_string()),
+        tool_calls: Vec::new(),
+        usage: None,
+    });
+    let expected_identity = response.identity.clone();
+    registry
+        .approval_required_for_pending_provider_response(
+            &task.id,
+            "approval_required".to_string(),
+            response,
+        )
+        .unwrap();
+    drop(registry);
+
+    let reloaded = TaskRegistry::new_persistent("session-1".to_string(), root).unwrap();
+    let pending = reloaded.get(&task.id).expect("persistent task record");
+    assert_eq!(pending.status, TaskStatus::ApprovalRequired);
+    assert_eq!(
+        pending
+            .pending_tool_call
+            .as_ref()
+            .map(|tool| tool.id.as_str()),
+        Some("mock-tool-1")
+    );
+
+    reloaded
+        .submit_pending_tool_approval_response(&task.id, true)
+        .unwrap();
+    let approved = reloaded
+        .get(&task.id)
+        .expect("approved persistent task record");
+    assert_eq!(approved.status, TaskStatus::ApprovalRequired);
+    assert_eq!(approved.pending_tool_approval_response, Some(true));
+    assert!(approved.pending_provider_response.is_some());
+    let continuation = take_approved_background_turn_continuation(&reloaded, &task.id)
+        .unwrap()
+        .expect("approved background continuation after reload");
+
+    assert_eq!(
+        continuation.preapproved_tool_call_id.as_deref(),
+        Some("mock-tool-1")
+    );
+    assert_eq!(
+        continuation.response.response.assistant_content.as_deref(),
+        Some("I need to inspect tasks.")
+    );
+    assert_eq!(continuation.response.response.steps.len(), 1);
+    assert_eq!(continuation.response.identity, expected_identity);
+}
+
+#[test]
+fn persistent_registry_fails_closed_invalid_pending_provider_response() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let registry = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = registry.create_main_session("Needs approval".to_string());
+    let tool_request = ToolRequest {
+        id: "mock-tool-1".to_string(),
+        name: ToolName::TaskList,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_provider_response(
+            &task.id,
+            "approval_required".to_string(),
+            runtime_response(ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool_request)],
+                assistant_content: Some("I need to inspect tasks.".to_string()),
+                assistant_reasoning: Some("Need task_list.".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+            }),
+        )
+        .unwrap();
+    drop(registry);
+
+    let tasks_path = root.join("session-1").join("tasks.json");
+    let mut tasks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&tasks_path).unwrap()).unwrap();
+    tasks[&task.id]["pending_provider_response"]["steps"][0]["type"] =
+        serde_json::Value::String("future_step".to_string());
+    std::fs::write(&tasks_path, serde_json::to_string_pretty(&tasks).unwrap()).unwrap();
+
+    let reloaded = TaskRegistry::new_persistent("session-1".to_string(), root)
+        .expect("invalid pending continuation should not prevent registry recovery");
+    let recovered = reloaded.get(&task.id).expect("recovered task record");
+
+    assert_eq!(recovered.status, TaskStatus::Failed);
+    assert_eq!(recovered.pending_tool_call, None);
+    assert_eq!(recovered.pending_tool_approval_response, None);
+    assert!(recovered.pending_provider_response.is_none());
+    assert!(recovered.completed_at_ms.is_some());
+    assert!(
+        recovered
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("invalid pending provider response")),
+        "expected invalid continuation error, got {:?}",
+        recovered.error
+    );
+    let rewritten: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&tasks_path).unwrap()).unwrap();
+    assert_eq!(rewritten[&task.id]["status"], serde_json::json!("failed"));
+    assert!(rewritten[&task.id]["pending_provider_response"].is_null());
+}
+
+#[test]
+fn registry_rejects_approval_response_without_pending_tool() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_main_session("No pending tool".to_string());
+
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+
+    let error = registry
+        .submit_pending_tool_approval_response(&task.id, true)
+        .expect_err("approval response should require pending tool approval");
+
+    assert!(error.contains("approval_required"), "{error}");
+}
+
+#[test]
+fn registry_tracks_task_lifecycle_timestamps() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_subagent("inspect auth".to_string(), None);
+
+    registry.mark_running(&task.id).unwrap();
+    let running = registry.get(&task.id).unwrap();
+    assert!(running.started_at_ms.is_some());
+    assert_eq!(running.completed_at_ms, None);
+
+    registry
+        .complete(&task.id, "finished audit".to_string())
+        .unwrap();
+    let completed = registry.list().into_iter().next().unwrap();
+    assert_eq!(completed.status, TaskStatus::Completed);
+    assert!(completed.started_at_ms.is_some());
+    assert!(completed.completed_at_ms.is_some());
+}
+
+#[test]
+fn registry_lists_workflow_progress() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        3,
+    );
+
+    registry
+        .update_workflow_progress(
+            &task.id,
+            deepanvil_core::task_types::WorkflowTaskProgress {
+                total_agents: 5,
+                running_agents: 2,
+                completed_agents: 2,
+                failed_agents: 1,
+                completed_phases: 1,
+                running_phases: 1,
+                failed_phases: 0,
+            },
+        )
+        .unwrap();
+
+    let list = registry.list();
+    assert_eq!(
+        list[0].workflow_progress,
+        Some(deepanvil_core::task_types::WorkflowTaskProgress {
+            total_agents: 5,
+            running_agents: 2,
+            completed_agents: 2,
+            failed_agents: 1,
+            completed_phases: 1,
+            running_phases: 1,
+            failed_phases: 0,
+        })
+    );
+}
+
+#[test]
+fn registry_lists_workflow_phase_details() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        1,
+    );
+    let phase = WorkflowPhaseTaskSummary {
+        name: "scan".to_string(),
+        status: deepanvil_core::workflow_types::WorkflowRunStatus::Failed,
+        agent_count: 1,
+        error: Some("scan failed".to_string()),
+        fallback: Some("value".to_string()),
+    };
