@@ -4560,3 +4560,763 @@ fn persistent_admission_serializes_independent_registry_instances() {
                 .submit_subagent(format!("job {index}"), None, None, now_ms())
                 .unwrap()
         }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let registry =
+        TaskRegistry::new_persistent_attached("shared-scope".into(), root.path().into())
+            .unwrap();
+    let capacity = registry.execution_scope(&limits).capacity();
+    assert_eq!(
+        (capacity.running, capacity.queued, capacity.live),
+        (8, 32, 40)
+    );
+    let records = registry.records_snapshot().unwrap();
+    let sequences: HashSet<_> = records.iter().map(|record| record.sequence).collect();
+    assert_eq!(sequences.len(), 40);
+}
+
+#[test]
+fn result_revision_changes_with_result_but_not_delivery_claims() {
+    let registry = TaskRegistry::new("result-revision".into());
+    let task = registry.create_subagent("child".into(), None);
+    assert!(registry.mark_subagent_result_pending(&task.id));
+    registry.complete(&task.id, "report".into()).unwrap();
+    let revision = registry.get(&task.id).unwrap().result_revision;
+    assert!(revision > 0);
+    let claims = registry.claim_pending_subagent_results();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].result_revision, revision);
+    assert!(registry.ack_subagent_result(&DeliveryAck::from(&claims[0])));
+    assert_eq!(registry.get(&task.id).unwrap().result_revision, revision);
+}
+
+#[test]
+fn result_outbox_survives_owner_loss_between_claim_and_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = "result-outbox-owner-loss".to_string();
+    let registry =
+        TaskRegistry::new_persistent_attached(session_id.clone(), root.path().into()).unwrap();
+    let task = registry.create_subagent("durable result".into(), None);
+    assert!(registry.mark_subagent_result_pending(&task.id));
+    registry.complete(&task.id, "report".into()).unwrap();
+
+    let first = registry.claim_pending_subagent_results().pop().unwrap();
+    assert!(registry.claim_pending_subagent_results().is_empty());
+    drop(registry);
+
+    let reopened =
+        TaskRegistry::new_persistent_attached(session_id.clone(), root.path().into()).unwrap();
+    assert_eq!(reopened.outstanding_subagent_results().len(), 1);
+    reopened
+        .mutate_task(&task.id, |record| {
+            record.delivery_claimed_at_ms = Some(
+                now_ms()
+                    .saturating_sub(DELIVERY_CLAIM_GRACE_MS)
+                    .saturating_sub(1),
+            );
+            Ok(((), true))
+        })
+        .unwrap();
+    let second = reopened.claim_pending_subagent_results().pop().unwrap();
+    assert_eq!(second.task_id, first.task_id);
+    assert_eq!(second.result_revision, first.result_revision);
+    assert_ne!(second.claim_id, first.claim_id);
+    assert!(
+        !reopened.ack_subagent_result(&DeliveryAck::from(&first)),
+        "an acknowledgement from the dead owner must not consume the retried claim"
+    );
+    assert!(reopened.ack_subagent_result(&DeliveryAck::from(&second)));
+    drop(reopened);
+
+    let final_view =
+        TaskRegistry::new_persistent_attached(session_id, root.path().into()).unwrap();
+    assert!(final_view.outstanding_subagent_results().is_empty());
+    assert_eq!(
+        final_view.get(&task.id).unwrap().result_delivery,
+        ResultDelivery::Delivered
+    );
+}
+
+fn queued_launch_intent(cwd: &std::path::Path) -> QueuedSubagentLaunchIntent {
+    let tool_request = deepanvil_core::tool_types::ToolRequest {
+        id: "durable-launch".into(),
+        name: deepanvil_core::tool_types::ToolName::Subagent,
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        raw_arguments: Some(
+            serde_json::json!({"description":"recover me","prompt":"inspect"}).to_string(),
+        ),
+    };
+    let request = crate::subagent::create_subagent_request(&tool_request);
+    QueuedSubagentLaunchIntent {
+        schema_version: QueuedSubagentLaunchIntent::SCHEMA_VERSION,
+        tool_request,
+        request,
+        cwd: cwd.to_path_buf(),
+        child_depth: 1,
+        batch_id: "durable-batch".into(),
+        batch_size: 1,
+    }
+}
+
+/// A turn's subagents that run on a thread of their own in this
+/// process count, from when each is accepted for one, until each has
+/// ended and said how. Another turn's never count.
+#[test]
+fn a_turns_unended_subagents_in_this_process_are_found_below_it() {
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = TaskRegistry::new("unended-subagents".into());
+    let turn = registry.create_main_session("the turn".into());
+    let other_turn = registry.create_main_session("another turn".into());
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+
+    // Another turn's.
+    let elsewhere = registry.create_subagent_with_parent_and_intent(
+        "elsewhere".into(),
+        None,
+        Some(other_turn.id.clone()),
+        Some(queued_launch_intent(cwd.path())),
+        true,
+    );
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+    assert!(registry.has_unended_subagent_in_process_below(&other_turn.id));
+    registry.fail(&elsewhere.id, "never ran".into()).unwrap();
+
+    // This turn's, accepted for a thread of its own: it counts while it
+    // waits for its place, before that thread exists.
+    let kept = registry.create_subagent_with_parent_and_intent(
+        "kept".into(),
+        None,
+        Some(turn.id.clone()),
+        Some(queued_launch_intent(cwd.path())),
+        true,
+    );
+    assert_eq!(registry.get(&kept.id).unwrap().status, TaskStatus::Queued);
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.mark_running(&kept.id).unwrap();
+    let control = registry.get(&kept.id).unwrap().control;
+    control.mark_runs_on_its_own_thread();
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+
+    // Its record ends before it says how it ended, and it counts until
+    // it has.
+    registry.complete(&kept.id, "done".into()).unwrap();
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+    control.mark_end_reported();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+
+    // An agent of one of the turn's agents counts as the turn's.
+    let nested = registry.create_subagent_with_parent_and_intent(
+        "nested".into(),
+        None,
+        Some(kept.id.clone()),
+        Some(queued_launch_intent(cwd.path())),
+        true,
+    );
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.fail(&nested.id, "never ran".into()).unwrap();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+}
+
+/// What makes a turn's subagent count, one condition at a time: a
+/// launch intent alone does not, a thread of its own alone does, and a
+/// worker process alone takes away one that would.
+#[test]
+fn only_a_subagent_on_a_thread_of_its_own_in_this_process_counts() {
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = TaskRegistry::new("one-condition-at-a-time".into());
+    let turn = registry.create_main_session("the turn".into());
+
+    // A launch intent alone: a child accepted to run in this process
+    // without a thread of its own runs within its parent's call, and
+    // does not count, queued, running or ended.
+    let threadless = registry.create_subagent_with_parent_and_intent(
+        "threadless".into(),
+        None,
+        Some(turn.id.clone()),
+        Some(queued_launch_intent(cwd.path())),
+        false,
+    );
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.mark_running(&threadless.id).unwrap();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.complete(&threadless.id, "done".into()).unwrap();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+
+    // A thread of its own alone: a child whose worker made its record,
+    // with no launch intent, counts once its turn runs on that thread,
+    // until it has said how it ended.
+    let unadmitted =
+        registry.create_subagent_with_parent("unadmitted".into(), None, Some(turn.id.clone()));
+    registry.mark_running(&unadmitted.id).unwrap();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+    let control = registry.get(&unadmitted.id).unwrap().control;
+    control.mark_runs_on_its_own_thread();
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.complete(&unadmitted.id, "done".into()).unwrap();
+    control.mark_end_reported();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+
+    // A worker pid alone: a running child that would count does not
+    // once it is recorded in a worker process.
+    let in_a_worker = registry.create_subagent_with_parent_and_intent(
+        "in a worker".into(),
+        None,
+        Some(turn.id.clone()),
+        Some(queued_launch_intent(cwd.path())),
+        true,
+    );
+    registry.mark_running(&in_a_worker.id).unwrap();
+    assert!(registry.has_unended_subagent_in_process_below(&turn.id));
+    registry.mark_worker_spawned(&in_a_worker.id, 4242).unwrap();
+    assert!(!registry.has_unended_subagent_in_process_below(&turn.id));
+}
+
+#[test]
+fn restart_requeues_an_admitted_launch_that_never_started() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+    let registry =
+        TaskRegistry::new_persistent("durable-queue".into(), root.path().into()).unwrap();
+    let submission = registry
+        .execution_scope(&limits)
+        .submit_subagent_with_intent(
+            "recover me".into(),
+            Some("general".into()),
+            Some("stable-root".into()),
+            now_ms(),
+            Some(queued_launch_intent(cwd.path())),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        submission.admission,
+        crate::execution_scope::Admission::Started
+    );
+    drop(registry);
+
+    let recovered =
+        TaskRegistry::new_persistent("durable-queue".into(), root.path().into()).unwrap();
+    let record = recovered.get(&submission.task_id).unwrap();
+    assert_eq!(record.status, TaskStatus::Queued);
+    assert!(!record.subagent_execution_started);
+    assert_eq!(
+        recovered
+            .queued_subagent_launches(Some("stable-root"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+fn walkdir_tasks_json(root: &std::path::Path) -> std::path::PathBuf {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "tasks.json") {
+                return path;
+            }
+        }
+    }
+    panic!("no tasks.json under {}", root.display());
+}
+
+/// A build of this branch froze a custom agent's effort inside its
+/// definition, which v0.6.5 reads with `deny_unknown_fields`. Such a launch
+/// still reads here, with the effort beside the definition, and is written
+/// back the way v0.6.5 reads it.
+#[test]
+fn a_launch_saved_with_the_effort_inside_its_frozen_definition_reads_with_it_beside() {
+    use deepanvil_core::config::ReasoningEffort;
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+    let registry =
+        TaskRegistry::new_persistent("frozen-effort".into(), root.path().into()).unwrap();
+    let mut intent = queued_launch_intent(cwd.path());
+    intent.request.subagent_type = deepanvil_core::subagent_types::SubagentType::Custom("audit".into());
+    intent.request.reasoning_effort = Some(ReasoningEffort::Low);
+    intent.request.frozen_agent = Some(deepanvil_core::subagent_config::FrozenAgentConfig {
+        definition: deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition {
+            name: "audit".into(),
+            description: "Inspect source".into(),
+            system_prompt: "Inspect the source.".into(),
+            allowed_tools: vec!["read_file".into()],
+            model: None,
+            reasoning_effort: None,
+        },
+        delegation: deepanvil_core::config::DelegationSnapshot::default(),
+    });
+    let submission = registry
+        .execution_scope(&limits)
+        .submit_subagent_with_intent(
+            "recover me".into(),
+            Some("audit".into()),
+            Some("stable-root".into()),
+            now_ms(),
+            Some(intent),
+            false,
+        )
+        .unwrap();
+    drop(registry);
+
+    // Put the effort where a build of this branch wrote it.
+    let tasks = walkdir_tasks_json(root.path());
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    saved[&submission.task_id]["subagent_launch_intent"]["request"]["frozen_agent"]["definition"]
+        ["reasoning_effort"] = "low".into();
+    std::fs::write(&tasks, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+    let recovered =
+        TaskRegistry::new_persistent("frozen-effort".into(), root.path().into()).unwrap();
+    let launches = recovered
+        .queued_subagent_launches(Some("stable-root"))
+        .unwrap();
+    let request = &launches[0].1.request;
+    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(
+        request
+            .frozen_agent
+            .as_ref()
+            .unwrap()
+            .definition
+            .reasoning_effort,
+        None
+    );
+
+    recovered
+        .fail(&submission.task_id, "never ran".into())
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    let request = &saved[&submission.task_id]["subagent_launch_intent"]["request"];
+    assert_eq!(request["reasoning_effort"], "low", "{request}");
+    assert!(
+        request["frozen_agent"]["definition"]
+            .get("reasoning_effort")
+            .is_none(),
+        "{request}"
+    );
+}
+
+#[test]
+fn restart_never_replays_a_launch_after_execution_started() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+    let registry =
+        TaskRegistry::new_persistent("durable-start".into(), root.path().into()).unwrap();
+    let submission = registry
+        .execution_scope(&limits)
+        .submit_subagent_with_intent(
+            "started".into(),
+            Some("general".into()),
+            Some("stable-root".into()),
+            now_ms(),
+            Some(queued_launch_intent(cwd.path())),
+            false,
+        )
+        .unwrap();
+    registry
+        .mark_subagent_execution_started(&submission.task_id)
+        .unwrap();
+    drop(registry);
+
+    let recovered =
+        TaskRegistry::new_persistent("durable-start".into(), root.path().into()).unwrap();
+    let record = recovered.get(&submission.task_id).unwrap();
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert!(record.continuation_indeterminate);
+    assert!(
+        recovered
+            .queued_subagent_launches(Some("stable-root"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+mod continuation_blocker_tests {
+    use super::*;
+    use crate::agent_continuation::{
+        AgentCheckpoint, AgentPromptId, ChildAgentCoordinator, ChildConversationSnapshot,
+        ContinuationCompatibility, ContinuationLease, CreateContinuationInput,
+        PreparedContinuation, ResumeContinuationInput,
+    };
+    use crate::subagent::SubagentIsolation;
+    use deepanvil_core::conversation::Conversation;
+    use deepanvil_core::goal_runtime::{BlockerKind, BlockerSummary};
+
+    fn blocker() -> BlockerSummary {
+        BlockerSummary {
+            kind: BlockerKind::UserDecision,
+            summary: "choose target".into(),
+            question: Some("Which target?".into()),
+            fingerprint: "target".into(),
+            evidence: vec![],
+        }
+    }
+
+    fn checkpoint(attempt_id: AgentAttemptId, sequence: u64) -> AgentCheckpoint {
+        let (conversation, last_tool_boundary) =
+            ChildConversationSnapshot::try_capture_safe(&Conversation::new(), 1).unwrap();
+        let mut checkpoint = AgentCheckpoint {
+            checkpoint_id: AgentCheckpointId::new(),
+            attempt_id,
+            sequence,
+            conversation,
+            turn: 0,
+            usage: BudgetUsage::default(),
+            last_tool_boundary,
+            created_at_ms: now_ms(),
+            digest: Sha256Digest::new([0; 32]),
+            full_digest: None,
+        };
+        checkpoint.seal().unwrap();
+        checkpoint
+    }
+
+    fn blocked_continuation(
+        registry: &TaskRegistry,
+        parent_id: &str,
+    ) -> (TaskHandle, ChildAgentCoordinator, PreparedContinuation) {
+        let child = registry.create_subagent_with_parent(
+            "blocked child".into(),
+            Some("general".into()),
+            Some(parent_id.into()),
+        );
+        registry.mark_running(&child.id).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: None,
+                parent_task_id: Some(parent_id.into()),
+                task_id: child.id.clone(),
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: "general".into(),
+                    frozen_agent: None,
+                    reasoning_effort: None,
+                    model: None,
+                    isolation: SubagentIsolation::None,
+                    effective_cwd: std::env::temp_dir().display().to_string(),
+                    worktree: None,
+                    compatibility_hash: Sha256Digest::new([7; 32]),
+                },
+            })
+            .unwrap();
+        let lease = coordinator.acquire(&prepared).unwrap();
+        let projection = coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0),
+            )
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &lease,
+                projection.revision,
+                AgentTerminal::Failed {
+                    error: "choose target".into(),
+                },
+            )
+            .unwrap();
+        registry
+            .block_summary_with_usage(&child.id, blocker(), None)
+            .unwrap();
+        (child, coordinator, prepared)
+    }
+
+    fn resume(
+        registry: &TaskRegistry,
+        coordinator: &ChildAgentCoordinator,
+        source: &PreparedContinuation,
+    ) -> (TaskHandle, PreparedContinuation, ContinuationLease) {
+        let child = registry.create_subagent_with_parent(
+            "resumed child".into(),
+            Some("general".into()),
+            source.parent_task_id.clone(),
+        );
+        let resumed = coordinator
+            .prepare_resume(ResumeContinuationInput {
+                selector: source.continuation_id.to_string(),
+                parent_task_id: source.parent_task_id.clone(),
+                task_id: child.id.clone(),
+                prompt_id: AgentPromptId::new(),
+                compatibility: source.compatibility.clone(),
+            })
+            .unwrap();
+        assert_ne!(resumed.attempt_id, source.attempt_id);
+        assert_ne!(child.id, source.latest_task_id);
+        assert_eq!(resumed.continuation_id, source.continuation_id);
+        let lease = coordinator.acquire(&resumed).unwrap();
+        registry.mark_running(&child.id).unwrap();
+        (child, resumed, lease)
+    }
+
+    fn blocker_ids(registry: &TaskRegistry, root_id: &str) -> Vec<String> {
+        registry
+            .task_tree_blockers(root_id)
+            .unwrap()
+            .into_iter()
+            .map(|blocker| blocker["task_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn task_tree_blockers_successful_resume_resolves_only_its_predecessor() {
+        for persistent in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let registry = if persistent {
+                TaskRegistry::new_persistent("resume-blockers".into(), home.path().into())
+                    .unwrap()
+            } else {
+                TaskRegistry::new("resume-blockers-local".into())
+            };
+            let root = registry.create_main_session("root".into());
+            let branch = registry.create_subagent_with_parent(
+                "branch".into(),
+                None,
+                Some(root.id.clone()),
+            );
+            let other_root = registry.create_main_session("other root".into());
+            let (old, _, source) = blocked_continuation(&registry, &branch.id);
+            let (unrelated, _, _) = blocked_continuation(&registry, &branch.id);
+            let (foreign, _, _) = blocked_continuation(&registry, &other_root.id);
+            let worker = if persistent {
+                TaskRegistry::new_persistent_attached(
+                    "resume-blockers".into(),
+                    home.path().into(),
+                )
+                .unwrap()
+            } else {
+                registry.clone()
+            };
+            let coordinator = ChildAgentCoordinator::new(worker.clone()).unwrap();
+            let (replacement, _, lease) = resume(&worker, &coordinator, &source);
+            assert!(blocker_ids(&registry, &root.id).contains(&old.id));
+
+            coordinator
+                .commit_terminal(
+                    &lease,
+                    lease.revision,
+                    AgentTerminal::Completed {
+                        result: Some("resolved".into()),
+                    },
+                )
+                .unwrap();
+            // A continuation terminal alone does not prove task settlement succeeded.
+            assert!(blocker_ids(&registry, &root.id).contains(&old.id));
+            if persistent {
+                let task_lease = worker.acquire_task_lease(&replacement.id).unwrap();
+                worker
+                    .complete_with_usage_and_lease(
+                        &task_lease,
+                        &replacement.id,
+                        "resolved".into(),
+                        None,
+                    )
+                    .unwrap();
+            } else {
+                worker.complete(&replacement.id, "resolved".into()).unwrap();
+            }
+            assert_eq!(blocker_ids(&registry, &root.id), vec![unrelated.id.clone()]);
+            assert_eq!(
+                blocker_ids(&registry, &other_root.id),
+                vec![foreign.id.clone()]
+            );
+            // Historical attempt evidence remains available for inspection.
+            let historical = registry.get(&old.id).unwrap();
+            assert_eq!(historical.status, TaskStatus::Blocked);
+            assert!(historical.blocker.is_some());
+            if persistent {
+                let reloaded = TaskRegistry::new_persistent_attached(
+                    "resume-blockers".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                assert_eq!(blocker_ids(&reloaded, &root.id), vec![unrelated.id]);
+            }
+        }
+    }
+
+    #[test]
+    fn task_tree_blockers_unsuccessful_resume_keeps_predecessor() {
+        for outcome in ["failed", "blocked", "cancelled", "indeterminate"] {
+            let registry = TaskRegistry::new(format!("resume-blockers-{outcome}"));
+            let root = registry.create_main_session("root".into());
+            let (old, coordinator, source) = blocked_continuation(&registry, &root.id);
+            let (replacement, _, lease) = resume(&registry, &coordinator, &source);
+            assert_eq!(blocker_ids(&registry, &root.id), vec![old.id.clone()]);
+            let terminal = match outcome {
+                "cancelled" => AgentTerminal::Cancelled { reason: None },
+                "indeterminate" => AgentTerminal::Indeterminate {
+                    reason: "unknown".into(),
+                },
+                _ => AgentTerminal::Failed {
+                    error: "still blocked".into(),
+                },
+            };
+            coordinator
+                .commit_terminal(&lease, lease.revision, terminal)
+                .unwrap();
+            match outcome {
+                "blocked" => registry
+                    .block_summary_with_usage(&replacement.id, blocker(), None)
+                    .unwrap(),
+                "cancelled" => registry.stop(&replacement.id, "cancelled".into()).unwrap(),
+                "indeterminate" => registry
+                    .mark_execution_indeterminate(&replacement.id, "unknown".into())
+                    .unwrap(),
+                _ => registry.fail(&replacement.id, "failed".into()).unwrap(),
+            }
+            let ids = blocker_ids(&registry, &root.id);
+            assert!(ids.contains(&old.id), "{outcome} hid the predecessor");
+            assert_eq!(ids.len(), if outcome == "blocked" { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn task_tree_blockers_successful_retry_resolves_all_earlier_blocked_attempts() {
+        let registry = TaskRegistry::new("resume-blockers-retry".into());
+        let root = registry.create_main_session("root".into());
+        let (old, coordinator, source) = blocked_continuation(&registry, &root.id);
+        let (second, second_source, second_lease) = resume(&registry, &coordinator, &source);
+        let projection = coordinator
+            .commit_checkpoint(
+                &second_lease,
+                second_lease.revision,
+                checkpoint(second_lease.attempt_id.clone(), 1),
+            )
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &second_lease,
+                projection.revision,
+                AgentTerminal::Failed {
+                    error: "still blocked".into(),
+                },
+            )
+            .unwrap();
+        registry
+            .block_summary_with_usage(&second.id, blocker(), None)
+            .unwrap();
+        assert_eq!(blocker_ids(&registry, &root.id).len(), 2);
+        let (third, _, third_lease) = resume(&registry, &coordinator, &second_source);
+        assert_eq!(blocker_ids(&registry, &root.id).len(), 2);
+        coordinator
+            .commit_terminal(
+                &third_lease,
+                third_lease.revision,
+                AgentTerminal::Completed {
+                    result: Some("resolved".into()),
+                },
+            )
+            .unwrap();
+        registry.complete(&third.id, "resolved".into()).unwrap();
+        assert!(blocker_ids(&registry, &root.id).is_empty());
+        assert_eq!(registry.get(&old.id).unwrap().status, TaskStatus::Blocked);
+    }
+
+    #[test]
+    fn task_tree_blockers_unrelated_parent_resume_cannot_resolve_predecessor() {
+        let registry = TaskRegistry::new("resume-blockers-parent".into());
+        let root = registry.create_main_session("root".into());
+        let other = registry.create_main_session("other".into());
+        let (old, coordinator, source) = blocked_continuation(&registry, &root.id);
+        let unrelated = registry.create_subagent_with_parent(
+            "wrong parent".into(),
+            None,
+            Some(other.id.clone()),
+        );
+        assert!(matches!(
+            coordinator.prepare_resume(ResumeContinuationInput {
+                selector: source.continuation_id.to_string(),
+                parent_task_id: Some(other.id.clone()),
+                task_id: unrelated.id.clone(),
+                prompt_id: AgentPromptId::new(),
+                compatibility: source.compatibility.clone(),
+            }),
+            Err(AgentContinuationError::TaskBindingMismatch { .. })
+        ));
+        registry
+            .complete(&unrelated.id, "unrelated success".into())
+            .unwrap();
+        assert_eq!(blocker_ids(&registry, &root.id), vec![old.id.clone()]);
+
+        let (replacement, _, lease) = resume(&registry, &coordinator, &source);
+        coordinator
+            .commit_terminal(
+                &lease,
+                lease.revision,
+                AgentTerminal::Completed {
+                    result: Some("resolved".into()),
+                },
+            )
+            .unwrap();
+        registry
+            .complete(&replacement.id, "resolved".into())
+            .unwrap();
+        // An imported mirror under another parent must not inherit that resolution.
+        registry
+            .update_task(&old.id, |record| {
+                record.parent_task_id = Some(other.id.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(blocker_ids(&registry, &other.id), vec![old.id]);
+    }
+
+    #[test]
+    fn task_tree_blockers_completed_task_without_successful_continuation_keeps_predecessor() {
+        let registry = TaskRegistry::new("resume-blockers-failed-terminal".into());
+        let root = registry.create_main_session("root".into());
+        let (old, coordinator, source) = blocked_continuation(&registry, &root.id);
+        let (replacement, _, lease) = resume(&registry, &coordinator, &source);
+        coordinator
+            .commit_terminal(
+                &lease,
+                lease.revision,
+                AgentTerminal::Failed {
+                    error: "resume failed".into(),
+                },
+            )
+            .unwrap();
+        registry
+            .complete(&replacement.id, "stale success mirror".into())
+            .unwrap();
+        assert_eq!(blocker_ids(&registry, &root.id), vec![old.id]);
+    }
+
+    #[test]
+    fn task_tree_blockers_same_attempt_mirror_is_not_a_successful_supersession() {
+        let registry = TaskRegistry::new("resume-blockers-same-attempt".into());
+        let root = registry.create_main_session("root".into());
+        let (old, coordinator, source) = blocked_continuation(&registry, &root.id);
+        let (replacement, _, lease) = resume(&registry, &coordinator, &source);
+        let mut projection = coordinator
+            .commit_terminal(
+                &lease,
+                lease.revision,
+                AgentTerminal::Completed {
+                    result: Some("resolved".into()),
+                },
+            )
+            .unwrap();
+        registry
+            .complete(&replacement.id, "resolved".into())
+            .unwrap();
+        projection.latest_task_id = old.id.clone();
+        registry
+            .install_continuation_projection(&old.id, &projection)
+            .unwrap();
+        assert_eq!(blocker_ids(&registry, &root.id), vec![old.id]);
+    }
+}
