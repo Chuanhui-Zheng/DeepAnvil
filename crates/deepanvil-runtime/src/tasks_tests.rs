@@ -1520,3 +1520,763 @@ fn persistent_active_main_session_adoption_receipt_filters_and_sorts_records() {
     registry
         .insert_task(residual_result.id.clone(), residual_result)
         .unwrap();
+
+    let mut residual_error = template.clone();
+    residual_error.id = "legacy-error".to_string();
+    residual_error.status = TaskStatus::Running;
+    residual_error.started_at_ms = Some(20);
+    residual_error.error = Some("stale error".to_string());
+    residual_error.publication_revision = 9;
+    registry
+        .insert_task(residual_error.id.clone(), residual_error)
+        .unwrap();
+
+    let mut residual_tool = template.clone();
+    residual_tool.id = "legacy-tool".to_string();
+    residual_tool.status = TaskStatus::Running;
+    residual_tool.started_at_ms = Some(20);
+    residual_tool.tool = Some("task_list".to_string());
+    residual_tool.publication_revision = 9;
+    registry
+        .insert_task(residual_tool.id.clone(), residual_tool)
+        .unwrap();
+
+    let mut completed_at = template.clone();
+    completed_at.id = "legacy-completed-at".to_string();
+    completed_at.status = TaskStatus::Running;
+    completed_at.started_at_ms = Some(20);
+    completed_at.completed_at_ms = Some(30);
+    completed_at.publication_revision = 9;
+    registry
+        .insert_task(completed_at.id.clone(), completed_at)
+        .unwrap();
+
+    let mut worker_owned = template.clone();
+    worker_owned.id = "legacy-worker".to_string();
+    worker_owned.status = TaskStatus::Running;
+    worker_owned.started_at_ms = Some(20);
+    worker_owned.worker_pid = Some(42);
+    worker_owned.publication_revision = 10;
+    registry
+        .insert_task(worker_owned.id.clone(), worker_owned)
+        .unwrap();
+
+    let mut leased = template.clone();
+    leased.id = "legacy-lease".to_string();
+    leased.status = TaskStatus::Running;
+    leased.started_at_ms = Some(20);
+    leased.lease_owner = Some("legacy-owner".to_string());
+    leased.lease_expires_at_ms = Some(now_ms().saturating_add(10_000));
+    leased.publication_revision = 11;
+    registry.insert_task(leased.id.clone(), leased).unwrap();
+
+    let mut stop_requested = template.clone();
+    stop_requested.id = "legacy-stop-requested".to_string();
+    stop_requested.status = TaskStatus::Running;
+    stop_requested.started_at_ms = Some(20);
+    stop_requested.stop_requested = true;
+    stop_requested.publication_revision = 12;
+    registry
+        .insert_task(stop_requested.id.clone(), stop_requested)
+        .unwrap();
+
+    let mut pending_tool = template.clone();
+    pending_tool.id = "legacy-pending-tool".to_string();
+    pending_tool.status = TaskStatus::Running;
+    pending_tool.started_at_ms = Some(20);
+    pending_tool.pending_tool_call = Some(PendingToolCallSummary {
+        id: "tool-call".to_string(),
+        name: "task_list".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    pending_tool.publication_revision = 13;
+    registry
+        .insert_task(pending_tool.id.clone(), pending_tool)
+        .unwrap();
+
+    let mut pending_approval = template.clone();
+    pending_approval.id = "legacy-pending-approval".to_string();
+    pending_approval.status = TaskStatus::Running;
+    pending_approval.started_at_ms = Some(20);
+    pending_approval.pending_tool_approval_response = Some(true);
+    pending_approval.publication_revision = 13;
+    registry
+        .insert_task(pending_approval.id.clone(), pending_approval)
+        .unwrap();
+
+    let mut pending_provider = template.clone();
+    pending_provider.id = "legacy-pending-provider".to_string();
+    pending_provider.status = TaskStatus::Running;
+    pending_provider.started_at_ms = Some(20);
+    pending_provider.pending_provider_response = Some(runtime_response(ProviderResponse {
+        steps: Vec::new(),
+        assistant_content: Some("pending provider".to_string()),
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+    }));
+    pending_provider.publication_revision = 13;
+    registry
+        .insert_task(pending_provider.id.clone(), pending_provider)
+        .unwrap();
+
+    let mut malformed_id = template.clone();
+    malformed_id.id = String::new();
+    malformed_id.status = TaskStatus::Running;
+    malformed_id.started_at_ms = Some(20);
+    malformed_id.publication_revision = 14;
+    registry
+        .insert_task(malformed_id.id.clone(), malformed_id)
+        .unwrap();
+
+    registry
+        .record_typed_provider_outcome(
+            "legacy-provider-outcome",
+            DurableTypedProviderOutcome {
+                status: TaskStatus::Stopped,
+                response: None,
+                error: Some("terminal provider outcome".to_string()),
+                usage: None,
+                operation_terminal: None,
+                completed_at_ms: 40,
+            },
+        )
+        .unwrap();
+
+    let observed = registry
+        .with_active_main_session_adoption(|receipt| {
+            assert!(receipt.is_valid());
+            (
+                receipt.session_id().to_string(),
+                receipt.publication_horizon(),
+                receipt.digest(),
+                receipt
+                    .records()
+                    .iter()
+                    .map(|record| {
+                        (
+                            record.id().to_string(),
+                            record.description().to_string(),
+                            record.started_at_ms(),
+                            record.publication_revision(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("issue active-adoption receipt")
+        .expect("persistent registries issue receipts");
+    let second_digest = registry
+        .with_active_main_session_adoption(|receipt| receipt.digest())
+        .expect("reissue active-adoption receipt")
+        .expect("persistent registries issue receipts");
+
+    assert_eq!(observed.0, session_id);
+    assert_eq!(observed.1, 8);
+    assert_eq!(observed.2, second_digest);
+    assert_eq!(
+        observed.3,
+        vec![
+            (
+                "legacy-a-running".to_string(),
+                "active legacy-a-running".to_string(),
+                Some(20),
+                2,
+            ),
+            (
+                "legacy-z-running".to_string(),
+                "active legacy-z-running".to_string(),
+                Some(20),
+                7,
+            ),
+        ]
+    );
+    assert!(
+        TaskRegistry::new("process-local-active-adoption".to_string())
+            .with_active_main_session_adoption(|_| ())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn persistent_typed_provider_outcome_round_trips_budget_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "provider-budget-terminal".to_string();
+    let registry = TaskRegistry::new_persistent(session_id.clone(), root.clone()).unwrap();
+    let task = registry.create_main_session("background provider".to_string());
+    registry.mark_running(&task.id).unwrap();
+    let terminal = deepanvil_core::budget::OperationTerminal::Stopped {
+        reason: deepanvil_core::budget::StopReason::WallTimeBudget {
+            max_wall_time_ms: 1_000,
+        },
+        usage: deepanvil_core::budget::BudgetUsage {
+            turns: 2,
+            tool_calls: 1,
+            cost_usd_micros: 50,
+            wall_time_ms: 1_001,
+        },
+        checkpoint_id: "provider-budget-stop".to_string(),
+        resumable: false,
+    };
+    registry
+        .record_typed_provider_outcome(
+            &task.id,
+            DurableTypedProviderOutcome {
+                status: TaskStatus::Stopped,
+                response: None,
+                error: Some("budget stopped: wall_time_budget".to_string()),
+                usage: None,
+                operation_terminal: Some(terminal.clone()),
+                completed_at_ms: 42,
+            },
+        )
+        .unwrap();
+
+    let reloaded = TaskRegistry::new_persistent_attached(session_id, root).unwrap();
+    let outcome = reloaded
+        .typed_provider_outcome(&task.id)
+        .expect("durable provider outcome reloads");
+    assert_eq!(outcome.status, TaskStatus::Stopped);
+    assert_eq!(outcome.operation_terminal, Some(terminal));
+}
+
+fn runtime_response(response: ProviderResponse) -> RuntimeModelResponse {
+    RuntimeModelResponse::new(response, TurnId::new())
+}
+
+#[test]
+fn concurrent_persistent_sessions_merge_task_index_updates() {
+    let root = tempfile::tempdir().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let barrier = Arc::clone(&barrier);
+            let root = root.path().to_path_buf();
+            scope.spawn(move || {
+                let registry =
+                    TaskRegistry::new_persistent(format!("concurrent-session-{worker}"), root)
+                        .unwrap();
+                barrier.wait();
+                registry.create_main_session(format!("concurrent task {worker}"));
+            });
+        }
+        barrier.wait();
+    });
+
+    let index = TaskPersistence::new(root.path().to_path_buf(), String::new())
+        .load_index()
+        .unwrap();
+    assert_eq!(
+        index.len(),
+        4,
+        "concurrent task index lost updates: {index:?}"
+    );
+    for worker in 0..4 {
+        assert!(
+            index
+                .values()
+                .any(|session| session == &format!("concurrent-session-{worker}")),
+            "missing concurrent session {worker}: {index:?}"
+        );
+    }
+}
+
+#[test]
+fn process_local_workflow_storage_is_shared_and_explicitly_released() {
+    let registry = TaskRegistry::new("ephemeral-thread".to_string());
+    let clone = registry.clone();
+    let cwd = tempfile::tempdir().unwrap();
+    let session_dir = registry.workflow_session_dir(cwd.path()).unwrap();
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(session_dir.join("state.json"), "ephemeral state").unwrap();
+
+    assert!(registry.is_process_local());
+    assert_eq!(clone.workflow_session_dir(cwd.path()).unwrap(), session_dir);
+    assert!(session_dir.join("state.json").is_file());
+
+    clone.release_process_local_artifacts();
+    assert!(!session_dir.exists());
+    let replacement = registry.workflow_session_dir(cwd.path()).unwrap();
+    assert_ne!(replacement, session_dir);
+    registry.release_process_local_artifacts();
+    assert!(!replacement.exists());
+}
+
+#[test]
+fn recorded_workflow_storage_preserves_workspace_path() {
+    let cwd = tempfile::tempdir().unwrap();
+    let workspace_root = cwd.path().canonicalize().unwrap();
+    for (workspace, state_dir) in [("fresh", ".deepanvil"), ("existing", ".deepanvil")] {
+        let root = workspace_root.join(workspace);
+        std::fs::create_dir(&root).unwrap();
+        if workspace == "existing" {
+            std::fs::create_dir(root.join(".deepanvil")).unwrap();
+        }
+        let registry = TaskRegistry::new_for_cwd("recorded-thread".to_string(), &root);
+        assert!(!registry.is_process_local());
+        let expected = root
+            .join(state_dir)
+            .join("workflow-sessions/recorded-thread");
+        assert_eq!(registry.workflow_session_dir(&root).unwrap(), expected);
+        registry.ensure_workflow_session(&root).unwrap();
+        assert!(expected.is_dir());
+        registry.open_workflow_session(&root).unwrap();
+    }
+}
+
+#[test]
+fn recorded_workflow_storage_keeps_the_original_root_in_a_mixed_workspace() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+    let session_id = "recorded-thread".to_string();
+    let session_dir = cwd.join(".deepanvil/workflow-sessions").join(&session_id);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let registry = TaskRegistry::new_for_cwd(session_id.clone(), &cwd);
+    assert_eq!(registry.workflow_session_dir(&cwd).unwrap(), session_dir);
+
+    std::fs::create_dir(cwd.join(".deepanvil")).unwrap();
+    for registry in [
+        registry.clone(),
+        TaskRegistry::new_for_cwd(session_id, &cwd),
+    ] {
+        assert_eq!(registry.workflow_session_dir(&cwd).unwrap(), session_dir);
+        registry.open_workflow_session(&cwd).unwrap();
+        registry.ensure_workflow_session(&cwd).unwrap();
+    }
+    assert!(!cwd.join(".deepanvil/workflow-sessions").exists());
+}
+
+#[test]
+fn legacy_pending_provider_response_gets_one_typed_migration_identity() {
+    let response = PersistedProviderResponse {
+        steps: Vec::new(),
+        assistant_content: Some("legacy pending response".to_string()),
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+        attempt_usage: None,
+        identity: None,
+        cut_short: None,
+        background_patch: None,
+    }
+    .into_runtime_response_with_migration_identity();
+
+    assert!(TurnId::parse(response.identity.turn_id.to_string()).is_ok());
+    assert_ne!(
+        response.identity.item_ids.agent_message_item_id(),
+        &response.identity.item_ids.plan_item_id
+    );
+    assert_ne!(
+        response.identity.item_ids.agent_message_item_id(),
+        &response.identity.item_ids.reasoning_item_id
+    );
+}
+
+#[test]
+fn degraded_registry_still_admits_children_and_records_applied_writes() {
+    let mut registry = TaskRegistry::new("degraded".into());
+    registry.persistent_open_error = Some(Arc::from("failed to open"));
+    let parent = registry.create_main_session("parent".into());
+    let child = registry.create_subagent_with_parent("child".into(), None, Some(parent.id));
+    registry.record_applied_write(&child.id).unwrap();
+    assert_eq!(registry.get(&child.id).unwrap().applied_file_writes, 1);
+}
+
+#[test]
+fn registry_attach_with_unreadable_continuation_keeps_the_persistent_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_owned();
+    let registry = TaskRegistry::new_persistent("session".into(), root.clone()).unwrap();
+    let task = registry.create_subagent("orphan".into(), None);
+    registry.mark_running(&task.id).unwrap();
+    drop(registry);
+    let index = serde_json::json!({ AgentContinuationId::new().as_str(): "session" });
+    fs::write(root.join("continuation-index.json"), index.to_string()).unwrap();
+    let resumed =
+        TaskRegistry::open_persistent("session".into(), root.clone(), RegistryOpen::Resume)
+            .unwrap();
+    assert!(resumed.persistence.is_some());
+    assert_eq!(resumed.get(&task.id).unwrap().status, TaskStatus::Running);
+    resumed.record_applied_write(&task.id).unwrap();
+    let durable: serde_json::Value = read_json(&root.join("session/tasks.json")).unwrap();
+    assert_eq!(durable[&task.id]["status"], "running");
+    assert_eq!(durable[&task.id]["applied_file_writes"], 1);
+}
+
+#[test]
+fn registry_attach_without_resume_leaves_a_dead_owner_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = TaskRegistry::new_persistent("session".into(), temp.path().into()).unwrap();
+    let task = registry.create_subagent("orphan".into(), None);
+    registry.mark_running(&task.id).unwrap();
+    drop(registry);
+    let attached =
+        TaskRegistry::new_persistent_attached("session".into(), temp.path().into()).unwrap();
+    assert_eq!(attached.get(&task.id).unwrap().status, TaskStatus::Running);
+}
+
+#[test]
+fn fresh_open_still_recovers_a_dead_owner_with_a_task_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = TaskRegistry::new_persistent("session".into(), temp.path().into()).unwrap();
+    let task = gone.create_subagent("leased".into(), None);
+    gone.mark_running(&task.id).unwrap();
+    gone.acquire_task_lease(&task.id).unwrap();
+    drop(gone);
+    let open = TaskRegistry::new_persistent("session".into(), temp.path().into()).unwrap();
+    assert_eq!(open.get(&task.id).unwrap().status, TaskStatus::Failed);
+}
+
+#[test]
+fn registry_attach_recovers_only_stamped_orphans_without_a_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let live = TaskRegistry::new_persistent("session".into(), root.clone()).unwrap();
+    let gone = TaskRegistry::new_persistent_attached("session".into(), root.clone()).unwrap();
+    let running = |registry: &TaskRegistry, description: &str| {
+        let task = registry.create_subagent(description.into(), None);
+        registry.mark_running(&task.id).unwrap();
+        task.id
+    };
+    let hosted = running(&live, "live");
+    let orphan = running(&gone, "orphan");
+    let finished = running(&gone, "finished while away");
+    assert!(gone.mark_subagent_result_pending(&orphan));
+    assert!(gone.mark_subagent_result_pending(&finished));
+    gone.complete(&finished, "done".into()).unwrap();
+    let leased = running(&gone, "leased");
+    let lease = live.acquire_task_lease(&leased).unwrap();
+    let legacy = running(&gone, "legacy");
+    gone.with_tasks(|records| {
+        records.get_mut(&legacy).unwrap().registry_owner = None;
+        gone.persist_current_task(records, &legacy).unwrap();
+    })
+    .unwrap();
+    drop(gone);
+
+    let attached =
+        TaskRegistry::open_persistent("session".into(), root, RegistryOpen::Resume).unwrap();
+    assert_eq!(attached.get(&orphan).unwrap().status, TaskStatus::Failed);
+    assert_eq!(
+        attached.root_subagent_results_that_wake_parent(),
+        vec![finished]
+    );
+    assert_eq!(
+        attached.get(&orphan).unwrap().result_delivery,
+        ResultDelivery::Pending
+    );
+    for task_id in [hosted, legacy, leased.clone()] {
+        assert_eq!(attached.get(&task_id).unwrap().status, TaskStatus::Running);
+    }
+    live.renew_task_lease(&lease, &leased).unwrap();
+}
+
+#[test]
+fn persistent_registry_recovers_interrupted_subagent_task_by_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    registry.mark_running(&task.id).unwrap();
+    drop(registry);
+
+    let reloaded =
+        TaskRegistry::new_persistent("session-2".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let recovered = reloaded.get(&task.id).expect("persistent task record");
+
+    assert_eq!(recovered.task_type, TaskType::Subagent);
+    assert_eq!(recovered.status, TaskStatus::Failed);
+    assert_eq!(recovered.description, "inspect auth");
+    assert_eq!(recovered.agent_type.as_deref(), Some("general"));
+    assert!(
+        recovered
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("interrupted before completion")
+    );
+    assert!(recovered.completed_at_ms.is_some());
+}
+
+#[test]
+fn persistent_registry_recovers_active_task_with_unmatched_partial_continuation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let session_id = "partial-continuation-recovery".to_string();
+    let registry = TaskRegistry::new_persistent(session_id.clone(), root.clone()).unwrap();
+    let task = registry.create_subagent("resume partial state".to_string(), None);
+    registry.mark_running(&task.id).unwrap();
+    registry
+        .with_tasks(|tasks| {
+            tasks
+                .get_mut(&task.id)
+                .expect("task record")
+                .continuation_id = Some(AgentContinuationId::new());
+            registry
+                .persist_current_task(tasks, &task.id)
+                .expect("persist partial continuation");
+        })
+        .expect("task registry lock");
+    drop(registry);
+
+    let reloaded = TaskRegistry::new_persistent(session_id, root).unwrap();
+    let recovered = reloaded.get(&task.id).expect("persistent task record");
+
+    assert_eq!(recovered.status, TaskStatus::Failed);
+    assert!(
+        recovered
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("interrupted before completion"))
+    );
+    assert!(recovered.completed_at_ms.is_some());
+}
+
+#[test]
+fn persistent_registry_keeps_worker_owned_subagent_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_worker_spawned(&task.id, 12345).unwrap();
+
+    let reloaded =
+        TaskRegistry::new_persistent("session-2".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let recovered = reloaded.get(&task.id).expect("persistent task record");
+
+    assert_eq!(recovered.status, TaskStatus::Running);
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.worker_pid, Some(12345));
+    assert_eq!(recovered.completed_at_ms, None);
+}
+
+#[test]
+fn persistent_task_lease_rejects_second_live_owner_and_publishes_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let owner = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = owner.create_subagent("durable task".to_string(), None);
+
+    let lease = owner.acquire_task_lease(&task.id).unwrap();
+    owner.mark_running_with_lease(&lease, &task.id).unwrap();
+
+    let observer =
+        TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    assert!(matches!(
+        observer.acquire_task_lease(&task.id),
+        Err(TaskLeaseError::Held { .. })
+    ));
+    assert_eq!(
+        owner.summary(&task.id).unwrap().publication_revision,
+        Some(2)
+    );
+}
+
+#[test]
+fn relay_append_is_lease_and_attempt_fenced_before_updating_task_mirror() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let registry =
+        TaskRegistry::new_persistent("relay-session".to_string(), root.clone()).unwrap();
+    let task = registry.create_subagent("durable activity".to_string(), None);
+    let lease = registry.acquire_task_lease(&task.id).unwrap();
+    let attempt = AgentAttemptId::new();
+    registry
+        .mutate_task_for_lease(&task.id, |record| {
+            record.continuation_attempt_id = Some(attempt.clone());
+            Ok(())
+        })
+        .unwrap();
+    let relay_lease = RelayLease::new(
+        &task.id,
+        RelayTaskType::Subagent,
+        lease.owner_id(),
+        lease.epoch(),
+        attempt.as_str(),
+    )
+    .unwrap();
+    let mut invalid = RelayRecord::new(
+        &relay_lease,
+        1,
+        test_surface_commit_id(1),
+        b"started".to_vec(),
+    );
+    invalid.payload = b"tampered".to_vec();
+    assert!(matches!(
+        registry.append_subagent_event_with_lease(&lease, &task.id, attempt.as_str(), invalid,),
+        Err(TaskLeaseError::Relay(RelayError::DigestMismatch { .. }))
+    ));
+    assert_eq!(registry.get(&task.id).unwrap().last_activity_at_ms, None);
+
+    let valid = RelayRecord::new(
+        &relay_lease,
+        1,
+        test_surface_commit_id(1),
+        b"started".to_vec(),
+    );
+    registry
+        .append_subagent_event_with_lease(&lease, &task.id, attempt.as_str(), valid.clone())
+        .unwrap();
+    assert!(
+        registry
+            .get(&task.id)
+            .unwrap()
+            .last_activity_at_ms
+            .is_some()
+    );
+    let revision_after_append = registry.get(&task.id).unwrap().publication_revision;
+    assert!(matches!(
+        registry
+            .append_subagent_event_with_lease(&lease, &task.id, attempt.as_str(), valid)
+            .unwrap(),
+        crate::subagent_event_relay::AppendResult::AlreadyApplied { .. }
+    ));
+    assert_eq!(
+        registry.get(&task.id).unwrap().publication_revision,
+        revision_after_append
+    );
+    let relay = registry
+        .open_subagent_event_relay_reader(&task.id, attempt.as_str())
+        .unwrap();
+    assert_eq!(relay.read_page(0).unwrap().records.len(), 1);
+}
+
+#[test]
+fn stale_task_lease_cannot_publish_terminal_state_after_takeover() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let first = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = first.create_subagent("durable task".to_string(), None);
+    let stale_lease = first.acquire_task_lease(&task.id).unwrap();
+
+    first
+        .mutate_task_for_lease(&task.id, |record| {
+            record.lease_expires_at_ms = Some(0);
+            Ok(())
+        })
+        .unwrap();
+    let replacement =
+        TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    let current_lease = replacement.acquire_task_lease(&task.id).unwrap();
+    assert!(current_lease.epoch > stale_lease.epoch);
+
+    assert_eq!(
+        first
+            .complete_with_usage_and_lease(&stale_lease, &task.id, "stale".to_string(), None)
+            .unwrap_err(),
+        TaskLeaseError::Fenced
+    );
+    assert_eq!(
+        replacement.get(&task.id).unwrap().status,
+        TaskStatus::Queued
+    );
+}
+
+#[test]
+fn same_owner_reacquire_after_expiry_fences_its_old_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let task = registry.create_subagent("durable task".to_string(), None);
+    let old_lease = registry.acquire_task_lease(&task.id).unwrap();
+    registry
+        .mutate_task_for_lease(&task.id, |record| {
+            record.lease_expires_at_ms = Some(0);
+            Ok(())
+        })
+        .unwrap();
+
+    let current_lease = registry.acquire_task_lease(&task.id).unwrap();
+    assert!(current_lease.epoch > old_lease.epoch);
+    assert_eq!(
+        registry
+            .complete_with_usage_and_lease(&old_lease, &task.id, "late".to_string(), None)
+            .unwrap_err(),
+        TaskLeaseError::Fenced
+    );
+}
+
+#[test]
+fn stop_request_revokes_the_current_task_lease_epoch() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry =
+        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks"))
+            .unwrap();
+    let task = registry.create_subagent("stoppable task".to_string(), None);
+    let lease = registry.acquire_task_lease(&task.id).unwrap();
+
+    registry.request_stop(&task.id).unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert!(record.lease_epoch > lease.epoch);
+    assert!(record.stop_requested);
+    assert!(record.control.cancel.is_cancelled());
+    assert_eq!(record.lease_owner, None);
+    assert_eq!(
+        registry
+            .complete_with_usage_and_lease(&lease, &task.id, "late".to_string(), None)
+            .unwrap_err(),
+        TaskLeaseError::Fenced
+    );
+}
+
+#[test]
+fn refreshed_durable_stop_cancels_the_existing_local_control_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let observer =
+        TaskRegistry::new_persistent("session-stop-refresh".to_string(), root.clone()).unwrap();
+    let task = observer.create_subagent("stoppable task".to_string(), None);
+    let local_cancel = observer.get(&task.id).expect("local task").control.cancel;
+    let controller =
+        TaskRegistry::new_persistent_attached("session-stop-refresh".to_string(), root)
+            .unwrap();
+
+    controller.request_stop(&task.id).unwrap();
+    assert!(!local_cancel.is_cancelled());
+
+    let refreshed = observer.summary(&task.id).expect("refreshed task");
+    assert_eq!(refreshed.status, TaskStatus::Stopping);
+    assert!(local_cancel.is_cancelled());
+}
+
+#[test]
+fn cached_lookup_does_not_load_a_record_from_disk() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().to_path_buf();
+    let reader = TaskRegistry::new_persistent("session".into(), root.clone()).unwrap();
+    let writer = TaskRegistry::new_persistent_attached("session".into(), root).unwrap();
+    let task = writer.create_main_session("running".into());
+    assert!(reader.get_cached(&task.id).is_none());
+    assert!(reader.get(&task.id).is_some());
+    assert!(reader.get_cached(&task.id).is_some());
+}
+
+#[test]
+fn persistent_list_refreshes_tasks_published_by_attached_registry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let observer = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let worker = TaskRegistry::new_persistent_attached("session-1".to_string(), root).unwrap();
+    let task = worker.create_subagent("published by worker".to_string(), None);
+
+    assert_eq!(
+        observer
+            .list()
+            .into_iter()
