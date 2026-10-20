@@ -3040,3 +3040,763 @@ fn registry_lists_workflow_phase_details() {
         error: Some("scan failed".to_string()),
         fallback: Some("value".to_string()),
     };
+
+    registry
+        .update_workflow_phases(&task.id, vec![phase.clone()])
+        .unwrap();
+
+    let list = registry.list();
+    assert_eq!(list[0].workflow_phases, vec![phase]);
+}
+
+#[test]
+fn stop_sets_cancel_flag_and_status() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        0,
+    );
+
+    registry.request_stop(&task.id).unwrap();
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Stopping);
+    assert!(record.control.cancel.is_cancelled());
+}
+
+#[test]
+fn request_stop_tree_stops_active_descendants_and_leaves_detached_tasks_running() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let root = registry.create_main_session("foreground turn".to_string());
+    registry.mark_running(&root.id).unwrap();
+    let child = registry.create_subagent_with_parent(
+        "owned child".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+    registry.mark_running(&child.id).unwrap();
+    let grandchild = registry.create_subagent_with_parent(
+        "owned grandchild".to_string(),
+        None,
+        Some(child.id.clone()),
+    );
+    registry.mark_running(&grandchild.id).unwrap();
+    let detached = registry.create_subagent("detached child".to_string(), None);
+    registry.mark_running(&detached.id).unwrap();
+
+    let stopped = registry.request_stop_tree(&root.id).unwrap();
+
+    assert_eq!(
+        stopped,
+        vec![root.id, child.id.clone(), grandchild.id.clone()]
+    );
+    assert_eq!(
+        registry.get(&grandchild.id).unwrap().status,
+        TaskStatus::Stopping
+    );
+    assert_eq!(
+        registry.get(&child.id).unwrap().status,
+        TaskStatus::Stopping
+    );
+    assert_eq!(
+        registry.get(&detached.id).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(!registry.is_cancelled(&detached.id));
+}
+
+#[test]
+fn persistent_stop_tree_discovers_descendants_created_by_attached_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("tasks");
+    let owner =
+        TaskRegistry::new_persistent("shared-session".to_string(), root_path.clone()).unwrap();
+    let root = owner.create_main_session("foreground turn".to_string());
+    owner.mark_running(&root.id).unwrap();
+    let detached = owner.create_subagent("detached background".to_string(), None);
+    owner.mark_running(&detached.id).unwrap();
+
+    let worker =
+        TaskRegistry::new_persistent_attached("shared-session".to_string(), root_path.clone())
+            .unwrap();
+    assert_eq!(worker.get(&root.id).unwrap().status, TaskStatus::Running);
+    let child = worker.create_subagent_with_parent(
+        "worker child".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+    worker.mark_running(&child.id).unwrap();
+    let grandchild = worker.create_subagent_with_parent(
+        "worker grandchild".to_string(),
+        None,
+        Some(child.id.clone()),
+    );
+    worker.mark_running(&grandchild.id).unwrap();
+    assert_eq!(owner.get(&child.id).unwrap().status, TaskStatus::Running);
+    assert!(
+        owner.list().iter().any(|task| task.id == grandchild.id),
+        "task-wide publication did not expose the worker-created grandchild"
+    );
+
+    let stopped = owner.request_stop_tree(&root.id).unwrap();
+
+    assert_eq!(
+        stopped,
+        vec![root.id, child.id.clone(), grandchild.id.clone()]
+    );
+    assert_eq!(owner.get(&child.id).unwrap().status, TaskStatus::Stopping);
+    assert_eq!(
+        owner.get(&grandchild.id).unwrap().status,
+        TaskStatus::Stopping
+    );
+    assert_eq!(owner.get(&detached.id).unwrap().status, TaskStatus::Running);
+    let persisted =
+        TaskRegistry::new_persistent_attached("shared-session".to_string(), root_path).unwrap();
+    assert_eq!(
+        persisted.get(&child.id).unwrap().status,
+        TaskStatus::Stopping
+    );
+    assert_eq!(
+        persisted.get(&grandchild.id).unwrap().status,
+        TaskStatus::Stopping
+    );
+    assert_eq!(
+        persisted.get(&detached.id).unwrap().status,
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn a_rejected_stop_leaves_the_owner_seeing_the_task_another_instance_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("tasks");
+    let owner =
+        TaskRegistry::new_persistent("shared-session".to_string(), root_path.clone()).unwrap();
+    let root = owner.create_main_session("foreground turn".to_string());
+    owner.mark_running(&root.id).unwrap();
+    let child = owner.create_subagent_with_parent(
+        "worker child".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+    owner.mark_running(&child.id).unwrap();
+    let worker =
+        TaskRegistry::new_persistent_attached("shared-session".to_string(), root_path).unwrap();
+    worker.complete(&child.id, "done".to_string()).unwrap();
+    assert_eq!(owner.get(&child.id).unwrap().status, TaskStatus::Running);
+
+    let error = owner
+        .request_stop(&child.id)
+        .expect_err("a finished task cannot be asked to stop");
+
+    assert!(error.contains("Completed"), "{error}");
+    assert_eq!(
+        owner.get(&child.id).unwrap().status,
+        TaskStatus::Completed,
+        "the owner still shows the state the durable record rejected"
+    );
+}
+
+#[test]
+fn signalling_a_stop_tree_skips_a_task_another_instance_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("tasks");
+    let owner =
+        TaskRegistry::new_persistent("shared-session".to_string(), root_path.clone()).unwrap();
+    let root = owner.create_main_session("foreground turn".to_string());
+    owner.mark_running(&root.id).unwrap();
+    let finished = owner.create_subagent_with_parent(
+        "finished child".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+    owner.mark_running(&finished.id).unwrap();
+    let running = owner.create_subagent_with_parent(
+        "running child".to_string(),
+        None,
+        Some(root.id.clone()),
+    );
+    owner.mark_running(&running.id).unwrap();
+    let worker =
+        TaskRegistry::new_persistent_attached("shared-session".to_string(), root_path).unwrap();
+    worker.complete(&finished.id, "done".to_string()).unwrap();
+
+    let signalled = owner
+        .signal_stop_tree(&root.id)
+        .expect("a child that already finished is not a failure");
+
+    assert!(!signalled.contains(&finished.id));
+    assert!(signalled.contains(&running.id));
+    assert!(signalled.contains(&root.id));
+    assert_eq!(
+        owner.get(&finished.id).unwrap().status,
+        TaskStatus::Completed
+    );
+    assert_eq!(owner.get(&running.id).unwrap().status, TaskStatus::Stopping);
+    assert_eq!(owner.get(&root.id).unwrap().status, TaskStatus::Stopping);
+}
+
+#[test]
+fn persistent_child_creation_refreshes_cancelled_parent_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("tasks");
+    let owner =
+        TaskRegistry::new_persistent("shared-session".to_string(), root_path.clone()).unwrap();
+    let root = owner.create_main_session("foreground turn".to_string());
+    owner.mark_running(&root.id).unwrap();
+    let worker =
+        TaskRegistry::new_persistent_attached("shared-session".to_string(), root_path).unwrap();
+    assert_eq!(worker.get(&root.id).unwrap().status, TaskStatus::Running);
+
+    owner.request_stop(&root.id).unwrap();
+    let child = worker.create_subagent_with_parent(
+        "late worker child".to_string(),
+        None,
+        Some(root.id),
+    );
+
+    let child = worker.get(&child.id).unwrap();
+    assert_eq!(child.status, TaskStatus::Stopping);
+    assert!(child.control.cancel.is_cancelled());
+}
+
+#[cfg(unix)]
+#[test]
+fn request_stop_does_not_signal_reused_worker_pid() {
+    use std::os::unix::process::CommandExt;
+
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_subagent("inspect auth".to_string(), None);
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("sleep 30")
+        .arg0("unrelated-process")
+        .process_group(0);
+    let mut unrelated = command.spawn().expect("spawn unrelated process");
+    registry
+        .mark_worker_spawned(&task.id, unrelated.id())
+        .unwrap();
+    registry.mark_running(&task.id).unwrap();
+
+    registry.request_stop(&task.id).unwrap();
+
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "reused PID with a different identity must not be signalled"
+    );
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Stopped);
+    assert_eq!(
+        record.result.as_deref(),
+        Some("Task stopped; worker already exited")
+    );
+    deepanvil_tools::process::kill_child_tree(&mut unrelated);
+    let _ = unrelated.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovered_worker_identity_accepts_current_and_legacy_launch_shapes() {
+    let agent_id = "task-1234";
+
+    assert!(subagent_worker_command_matches(
+        "deepanvil-subagent-worker-task-1234 subagent-worker --agent-id task-1234",
+        agent_id
+    ));
+    assert!(subagent_worker_command_matches(
+        "/opt/deepanvil/bin/deepanvil subagent-worker --cwd /tmp --agent-id task-1234 --subagent-depth 1",
+        agent_id
+    ));
+    assert!(!subagent_worker_command_matches(
+        "/opt/deepanvil/bin/deepanvil subagent-worker --agent-id task-reused",
+        agent_id
+    ));
+    assert!(!subagent_worker_command_matches(
+        "/bin/sh -c 'echo --agent-id task-1234'",
+        agent_id
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn request_stop_terminates_verified_recovered_worker_group() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let signal_file = temp.path().join("signals");
+    let ready_file = temp.path().join("ready");
+    let descendant_ready_file = temp.path().join("descendant-ready");
+    let root = temp.path().join("tasks");
+    let registry = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = registry.create_subagent("long-running recovered work".to_string(), None);
+    let mut command = std::process::Command::new("sh");
+    command
+        .env("DEEPANVIL_TEST_SIGNAL_FILE", &signal_file)
+        .env("DEEPANVIL_TEST_READY_FILE", &ready_file)
+        .env("DEEPANVIL_TEST_DESCENDANT_READY_FILE", &descendant_ready_file)
+        .arg("-c")
+        .arg(
+            r#"
+trap 'printf "worker\n" >> "$DEEPANVIL_TEST_SIGNAL_FILE"; exit 0' TERM
+sh -c 'trap '\''printf "descendant\n" >> "$DEEPANVIL_TEST_SIGNAL_FILE"; exit 0'\'' TERM; printf "ready\n" > "$DEEPANVIL_TEST_DESCENDANT_READY_FILE"; while :; do :; done' &
+while [ ! -e "$DEEPANVIL_TEST_DESCENDANT_READY_FILE" ]; do sleep 0.01; done
+printf 'ready\n' > "$DEEPANVIL_TEST_READY_FILE"
+while :; do :; done
+"#,
+        )
+        .arg0(subagent_worker_process_name(&task.id))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = command.spawn().expect("spawn recovered worker fixture");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready_file.exists(),
+        "recovered worker fixture did not start"
+    );
+
+    registry.mark_worker_spawned(&task.id, child.id()).unwrap();
+    registry.mark_running(&task.id).unwrap();
+    let recovered = TaskRegistry::new_persistent("session-2".to_string(), root).unwrap();
+    let loaded = recovered.get(&task.id).expect("recovered worker task");
+    assert_eq!(loaded.worker_pid, Some(child.id()));
+
+    let stop_result = recovered.request_stop(&task.id);
+    if stop_result.is_err() {
+        deepanvil_tools::process::kill_child_tree(&mut child);
+    }
+    let _ = child.wait();
+    stop_result.unwrap();
+
+    let stopped = recovered.get(&task.id).unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(stopped.worker_pid, None);
+    let signals = fs::read_to_string(&signal_file).unwrap_or_default();
+    assert!(signals.contains("worker"), "recovered worker missed TERM");
+    assert!(
+        signals.contains("descendant"),
+        "recovered worker descendant missed process-group TERM"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn request_stop_terminates_worker_through_reopened_named_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let owner = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = owner.create_subagent("long-running recovered work".to_string(), None);
+    let mut command = std::process::Command::new("cmd.exe");
+    command
+        .args(["/D", "/S", "/C", "ping", "-n", "30", "127.0.0.1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let broker = deepanvil_core::execution_broker::ExecutionBroker::with_backend(
+        deepanvil_core::capability::EnforcementState::Advisory,
+        "test-worker-fixture",
+    );
+    let launched = broker
+        .launch_user_trusted_named(
+            command,
+            format!("test-worker:{}", task.id),
+            &root,
+            deepanvil_core::capability::CapabilitySet::read_only(),
+            &async_worker_job_name(&task.id),
+        )
+        .expect("spawn Windows recovered worker fixture inside named job");
+    let (child, process_job) = (launched.child, launched.process_job);
+    let pid = child.id();
+    owner
+        .adopt_subagent_worker_with_job(&task.id, child, process_job)
+        .unwrap();
+
+    let recovered = TaskRegistry::new_persistent("session-2".to_string(), root).unwrap();
+    assert_eq!(recovered.get(&task.id).unwrap().worker_pid, Some(pid));
+
+    recovered.request_stop(&task.id).unwrap();
+
+    let stopped = recovered.get(&task.id).unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(stopped.worker_pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_during_worker_launch_waits_for_the_worker_and_stops_it() {
+    let registry = TaskRegistry::new("session-launch-stop".to_string());
+    let task = registry.create_subagent("launching async work".to_string(), None);
+    // The launch records a starting worker (pid 0) before it spawns one.
+    registry.mark_worker_spawned(&task.id, 0).unwrap();
+    let launcher = registry.clone();
+    let task_id = task.id.clone();
+    let handoff = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn launching worker fixture");
+        launcher.adopt_subagent_worker(&task_id, child)
+    });
+
+    registry.request_stop(&task.id).unwrap();
+
+    handoff.join().unwrap().unwrap();
+    let stopped = registry.get(&task.id).unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(stopped.worker_pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_detached_stop_before_the_launch_records_a_worker_waits_for_it() {
+    let registry = TaskRegistry::new("session-detached-stop".to_string());
+    let task = registry.create_subagent("detached async work".to_string(), None);
+    // The agent already shows as running before its launch records any
+    // worker, even the starting pid 0.
+    let launcher = registry.clone();
+    let task_id = task.id.clone();
+    let handoff = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        launcher.mark_worker_spawned(&task_id, 0)?;
+        thread::sleep(Duration::from_millis(100));
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn detached worker fixture");
+        launcher.adopt_subagent_worker(&task_id, child)
+    });
+
+    registry.request_stop_detached(&task.id).unwrap();
+
+    handoff.join().unwrap().unwrap();
+    let stopped = registry.get(&task.id).unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    assert_eq!(stopped.worker_pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn adopted_worker_is_reaped_after_natural_exit() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_subagent("quick async work".to_string(), None);
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .expect("spawn quick worker");
+    registry.adopt_subagent_worker(&task.id, child).unwrap();
+    let worker = Arc::clone(&registry.get(&task.id).unwrap().control.worker);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let is_reaped = worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none();
+        if is_reaped {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker Child was not reaped after exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reaper_fails_current_worker_that_exits_without_terminal_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent =
+        TaskRegistry::new_persistent("session-reaper-failure".to_string(), root.clone())
+            .unwrap();
+    let task = parent.create_subagent("crashing async work".to_string(), None);
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 30")
+        .spawn()
+        .expect("spawn crashing worker fixture");
+    let child_pid = child.id();
+    parent.adopt_subagent_worker(&task.id, child).unwrap();
+
+    let mut worker =
+        TaskRegistry::new_persistent_attached("session-reaper-failure".to_string(), root)
+            .unwrap();
+    worker.owner_id = new_task_lease_owner_id(child_pid);
+    let lease = worker.acquire_task_lease(&task.id).unwrap();
+    worker.mark_running_with_lease(&lease, &task.id).unwrap();
+    let child_pid = i32::try_from(child_pid).expect("child PID fits pid_t");
+    assert_eq!(unsafe { libc::kill(child_pid, libc::SIGKILL) }, 0);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let record = parent.get(&task.id).expect("parent task");
+        if record.status == TaskStatus::Failed {
+            assert_eq!(
+                record.error.as_deref(),
+                Some("async subagent worker exited without a terminal task update")
+            );
+            assert_eq!(record.worker_pid, None);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker exit did not publish a fenced failure: {record:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_worker_exit_fence_cannot_overwrite_takeover_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent =
+        TaskRegistry::new_persistent("session-reaper-takeover".to_string(), root.clone())
+            .unwrap();
+    let task = parent.create_subagent("recoverable async work".to_string(), None);
+    parent.mark_worker_spawned(&task.id, 4242).unwrap();
+    let mut worker = TaskRegistry::new_persistent_attached(
+        "session-reaper-takeover".to_string(),
+        root.clone(),
+    )
+    .unwrap();
+    worker.owner_id = new_task_lease_owner_id(4242);
+    let old_lease = worker.acquire_task_lease(&task.id).unwrap();
+    worker
+        .mark_running_with_lease(&old_lease, &task.id)
+        .unwrap();
+    let stale_fence = parent
+        .worker_exit_fence(&task.id, 4242, 0)
+        .unwrap()
+        .expect("current worker exit fence");
+
+    worker
+        .mutate_task_for_lease(&task.id, |record| {
+            record.lease_expires_at_ms = Some(0);
+            Ok(())
+        })
+        .unwrap();
+    let recovery =
+        TaskRegistry::new_persistent_attached("session-reaper-takeover".to_string(), root)
+            .unwrap();
+    let takeover_lease = recovery.acquire_task_lease(&task.id).unwrap();
+    recovery
+        .complete_with_usage_and_lease(
+            &takeover_lease,
+            &task.id,
+            "recovered result".to_string(),
+            None,
+        )
+        .unwrap();
+
+    assert!(
+        !parent
+            .fail_worker_exit_if_current(&task.id, &stale_fence)
+            .unwrap()
+    );
+    let terminal = parent.summary(&task.id).expect("takeover terminal");
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(terminal.result.as_deref(), Some("recovered result"));
+}
+
+#[test]
+fn takeover_lease_cannot_be_mistaken_for_exited_worker_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent =
+        TaskRegistry::new_persistent("session-reaper-preempted".to_string(), root.clone())
+            .unwrap();
+    let task = parent.create_subagent("preempted async work".to_string(), None);
+    parent.mark_worker_spawned(&task.id, 4242).unwrap();
+    let recovery =
+        TaskRegistry::new_persistent_attached("session-reaper-preempted".to_string(), root)
+            .unwrap();
+    let takeover_lease = recovery.acquire_task_lease(&task.id).unwrap();
+    recovery
+        .mark_running_with_lease(&takeover_lease, &task.id)
+        .unwrap();
+
+    assert_eq!(parent.worker_exit_fence(&task.id, 4242, 0).unwrap(), None);
+    assert_eq!(
+        parent.summary(&task.id).expect("recovered task").status,
+        TaskStatus::Running
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adopting_subagent_worker_persists_running_state_with_real_pid() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let registry = TaskRegistry::new_persistent("session-1".to_string(), root.clone()).unwrap();
+    let task = registry.create_subagent("quick async work".to_string(), None);
+    registry.mark_worker_spawned(&task.id, 0).unwrap();
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 0.2")
+        .spawn()
+        .expect("spawn adopted worker");
+    let pid = child.id();
+
+    registry.adopt_subagent_worker(&task.id, child).unwrap();
+
+    let local = registry.get(&task.id).expect("local adopted task");
+    assert_eq!(local.status, TaskStatus::Running);
+    assert_eq!(local.worker_pid, Some(pid));
+    assert!(local.started_at_ms.is_some());
+
+    let reloaded = TaskRegistry::new_persistent("session-1".to_string(), root).unwrap();
+    let persisted = reloaded.get(&task.id).expect("persisted adopted task");
+    assert_eq!(persisted.status, TaskStatus::Running);
+    assert_eq!(persisted.worker_pid, Some(pid));
+    assert!(persisted.started_at_ms.is_some());
+
+    registry.request_stop(&task.id).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn adopting_worker_cannot_overwrite_fast_terminal_state() {
+    let registry = TaskRegistry::new("session-fast-terminal".to_string());
+    let task = registry.create_subagent("fast async work".to_string(), None);
+    registry
+        .complete(&task.id, "finished before adoption".to_string())
+        .unwrap();
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 5")
+        .spawn()
+        .expect("spawn late worker");
+
+    let error = registry
+        .adopt_subagent_worker(&task.id, child)
+        .expect_err("terminal task must reject late adoption");
+
+    assert!(
+        error.contains("cannot adopt_subagent_worker task in Completed state"),
+        "unexpected adoption error: {error}"
+    );
+    let completed = registry.get(&task.id).expect("terminal task");
+    assert_eq!(completed.status, TaskStatus::Completed);
+    assert_eq!(
+        completed.result.as_deref(),
+        Some("finished before adoption")
+    );
+    assert_eq!(completed.worker_pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_reaper_refreshes_async_terminal_state_from_persistence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tasks");
+    let parent =
+        TaskRegistry::new_persistent("session-reaper".to_string(), root.clone()).unwrap();
+    let task = parent.create_subagent("persisted terminal".to_string(), None);
+    parent.mark_worker_spawned(&task.id, 0).unwrap();
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 0.2")
+        .spawn()
+        .expect("spawn adopted worker");
+    parent.adopt_subagent_worker(&task.id, child).unwrap();
+
+    let worker = TaskRegistry::new_persistent("session-reaper".to_string(), root).unwrap();
+    worker
+        .complete(&task.id, "worker persisted terminal".to_string())
+        .unwrap();
+    assert_eq!(parent.get(&task.id).unwrap().status, TaskStatus::Running);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let record = parent.get(&task.id).expect("parent task");
+        if record.status == TaskStatus::Completed {
+            assert_eq!(record.result.as_deref(), Some("worker persisted terminal"));
+            assert_eq!(record.worker_pid, None);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent reaper did not observe persisted terminal state"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn complete_stores_result() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_workflow(
+        "workflow-run-1".to_string(),
+        "audit".to_string(),
+        "Audit code".to_string(),
+        0,
+    );
+
+    registry.complete(&task.id, "done".to_string()).unwrap();
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.status, TaskStatus::Completed);
+    assert_eq!(record.result.as_deref(), Some("done"));
+    let summary = registry.list().into_iter().next().unwrap();
+    assert_eq!(summary.result.as_deref(), Some("done"));
+    assert_eq!(summary.error, None);
+}
+
+#[test]
+fn complete_with_usage_stores_task_usage() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_subagent("inspect auth".to_string(), None);
+    let usage = UsageTotals {
+        input_tokens: 120,
+        output_tokens: 30,
+        cache_tokens: 10,
+        estimated_cost_usd: 0.0000252,
+        service: Default::default(),
+    };
+
+    registry
+        .complete_with_usage(&task.id, "done".to_string(), Some(usage))
+        .unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(record.usage, Some(usage));
+    let summary = registry.list().into_iter().next().unwrap();
+    assert_eq!(summary.usage, Some(usage));
+}
+
+#[test]
+fn subagent_activity_updates_live_task_summary() {
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    registry.mark_running(&task.id).unwrap();
+
+    registry
+        .update_subagent_activity(&task.id, "bash: cargo test".to_string(), Some(2), None)
+        .unwrap();
+
+    let record = registry.get(&task.id).unwrap();
+    assert_eq!(
+        record.subagent_current_activity.as_deref(),
+        Some("bash: cargo test")
+    );
+    assert_eq!(record.subagent_turn, Some(2));
+    assert!(record.last_activity_at_ms.is_some());
+    assert_eq!(record.subagent_activity_history.len(), 1);
+    assert_eq!(
+        record.subagent_activity_history[0].activity,
