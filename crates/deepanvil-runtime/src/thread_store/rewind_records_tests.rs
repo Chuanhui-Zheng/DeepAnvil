@@ -639,3 +639,643 @@ fn a_rewind_to_a_message_no_list_ever_held_is_skipped() {
 #[test]
 fn a_summary_saved_before_its_message_keeps_the_messages_between() {
     for kind in ["summarize_up_to", "summarize_from"] {
+        for shape in [
+            "as it stands",
+            "before a compaction",
+            "in a list from before",
+        ] {
+            crate::history::with_redirected_deepanvil_home("rewind-summary-placed-early", |_home| {
+                let mut fixture = Fixture::new();
+                let users = if shape == "as it stands" {
+                    (1..=4)
+                        .map(|turn| {
+                            fixture
+                                .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                                .0
+                        })
+                        .collect()
+                } else {
+                    four_turns_compacted(&mut fixture)
+                };
+                if shape == "in a list from before" {
+                    fixture.append_rewind(&users[1], 2);
+                    assert_eq!(texts(&fixture.transcript()), turns(1..=1));
+                }
+                // Prompt 3 is the fifth message; the counts cut after the
+                // third, `p1 r1 p2`.
+                let (kept, dropped) = match kind {
+                    "summarize_up_to" => (5, 3),
+                    _ => (3, 0),
+                };
+                fixture
+                    .writer
+                    .append_session_rewind(summarize_rewind_record(
+                        &fixture.session_id,
+                        &users[2],
+                        kind,
+                        kept,
+                        dropped,
+                        "the summary",
+                    ))
+                    .expect("summary");
+                let mut expected = turns(1..=4);
+                if kind == "summarize_up_to" {
+                    expected.drain(..3);
+                    expected.insert(0, "the summary".to_string());
+                } else {
+                    expected.truncate(3);
+                    expected.push("the summary".to_string());
+                }
+                assert_eq!(texts(&fixture.transcript()), expected, "{kind}, {shape}");
+                assert!(
+                    super::skipped_rewind_warnings(&fixture.path)
+                        .expect("warnings")
+                        .is_empty(),
+                    "{kind}, {shape}"
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn transcripts_without_rewind_records_load_unchanged() {
+    crate::history::with_redirected_deepanvil_home("rewind-legacy", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("legacy user", "legacy assistant");
+
+        let transcript = fixture.transcript();
+        assert_eq!(
+            texts(&transcript),
+            ["legacy user".to_string(), "legacy assistant".to_string()]
+        );
+        assert!(
+            super::read_snapshots(&fixture.path)
+                .expect("read snapshots")
+                .is_empty()
+        );
+        let effective =
+            super::read_effective_user_messages(&fixture.path).expect("effective user messages");
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].ordinal, 0);
+        assert_eq!(effective[0].prompt, "legacy user");
+    });
+}
+
+/// A persisted internal image-analysis sidecar: a complete record that
+/// `is_internal_image_analysis` recognizes, not a human prompt.
+fn internal_image_analysis_record() -> String {
+    format!(
+        "{IMAGE_ANALYSIS_MESSAGE_PREFIX}{}]\n{}",
+        "a".repeat(64),
+        serde_json::json!({
+            "trust": "untrusted_observation_data",
+            "description": "Save button",
+            "query": "inspect this window",
+            "image_count": 1,
+            "provenance": serde_json::Value::Null,
+        })
+    )
+}
+
+#[test]
+fn effective_user_messages_include_pinned_prompts_and_skip_internal_image_analysis() {
+    crate::history::with_redirected_deepanvil_home("rewind-effective-users", |_home| {
+        let mut fixture = Fixture::new();
+        let (first, _) = fixture.append_turn("first prompt", "reply one");
+        // Headless `deepanvil exec --save-history` persists real prompts as pinned
+        // user turns; those must stay rewindable.
+        fixture
+            .writer
+            .append_message(&Message::pinned_user("pinned prompt".to_string()))
+            .expect("append pinned user message");
+        let pinned = fixture.last_message_id();
+        // Internal image-analysis sidecars are observations, not prompts.
+        fixture.append_user(&internal_image_analysis_record());
+        let (second, _) = fixture.append_turn("second prompt", "reply two");
+
+        let effective =
+            super::read_effective_user_messages(&fixture.path).expect("effective user messages");
+        assert_eq!(
+            effective
+                .iter()
+                .map(|message| (
+                    message.ordinal,
+                    message.prompt.as_str(),
+                    message.message_id.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (0, "first prompt", first.as_str()),
+                (1, "pinned prompt", pinned.as_str()),
+                (2, "second prompt", second.as_str()),
+            ]
+        );
+    });
+}
+
+#[test]
+fn effective_user_messages_drop_rewound_messages() {
+    crate::history::with_redirected_deepanvil_home("rewind-effective-drop", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "reply one");
+        fixture.append_turn("second prompt", "reply two");
+        let (user_three, _) = fixture.append_turn("third prompt", "reply three");
+
+        // Keep the first four messages: the third user message is rewound away.
+        fixture.append_rewind(&user_three, 4);
+
+        let transcript = fixture.transcript();
+        assert_eq!(texts(&transcript).len(), 4);
+
+        let effective =
+            super::read_effective_user_messages(&fixture.path).expect("effective user messages");
+        assert_eq!(
+            effective
+                .iter()
+                .map(|message| message.prompt.as_str())
+                .collect::<Vec<_>>(),
+            ["first prompt", "second prompt"]
+        );
+    });
+}
+
+#[test]
+fn transcript_before_message_returns_self_consistent_resumable_cut() {
+    crate::history::with_redirected_deepanvil_home("rewind-cut", |_home| {
+        let mut fixture = Fixture::new();
+        let (first, _) = fixture.append_turn("first prompt", "reply one");
+        let (second, _) = fixture.append_turn("second prompt", "reply two");
+        fixture.append_turn("third prompt", "reply three");
+
+        let cut = super::read_transcript_before_message(&fixture.path, &second)
+            .expect("cut before the second user message");
+        assert_eq!(cut.prompt, "second prompt");
+        assert_eq!(cut.ordinal, 1);
+        assert_eq!(cut.kept_messages, 2);
+        assert_eq!(cut.kept_compactions, 0);
+        assert_eq!(cut.kept_summaries, 0);
+        assert_eq!(cut.transcript.messages.len(), 2);
+        assert_eq!(
+            texts(&cut.transcript),
+            ["first prompt".to_string(), "reply one".to_string()]
+        );
+
+        // The cut can be turned straight into a resumable conversation.
+        let conversation =
+            crate::history::resume_conversation(&cut.transcript, "system prompt".to_string());
+        assert!(!conversation.messages.is_empty());
+
+        // Cutting before the first user message is valid and keeps nothing.
+        let first_cut = super::read_transcript_before_message(&fixture.path, &first)
+            .expect("cut before first message");
+        assert_eq!(first_cut.kept_messages, 0);
+        assert!(first_cut.transcript.messages.is_empty());
+        assert_eq!(first_cut.ordinal, 0);
+
+        // A message that a later rewind removed is not part of the effective
+        // history.
+        fixture.append_rewind(&second, 2);
+        let third_id = fixture.message_ids()[5].clone();
+        let error = super::read_transcript_before_message(&fixture.path, &third_id)
+            .expect_err("rewound-away message must not match");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn snapshot_retention_records_are_last_write_wins_and_audit_only() {
+    crate::history::with_redirected_deepanvil_home("rewind-retention", |_home| {
+        let mut fixture = Fixture::new();
+        let (user_one, _) = fixture.append_turn("hello", "hi");
+        assert!(
+            super::read_snapshot_retention(&fixture.path)
+                .expect("read retention")
+                .is_none()
+        );
+
+        fixture
+            .writer
+            .append_snapshot_retention(retention_record(&fixture.session_id, 2))
+            .expect("append first retention record");
+        fixture
+            .writer
+            .append_snapshot_retention(retention_record(&fixture.session_id, 5))
+            .expect("append second retention record");
+
+        let latest = super::read_snapshot_retention(&fixture.path)
+            .expect("read retention")
+            .expect("retention record");
+        assert_eq!(latest.evicted_through_ordinal, 5);
+        assert_eq!(latest.session_id, fixture.session_id);
+
+        // The watermark never changes the folded conversation.
+        assert_eq!(
+            texts(&fixture.transcript()),
+            ["hello".to_string(), "hi".to_string()]
+        );
+        assert!(!user_one.is_empty());
+    });
+}
+
+#[test]
+fn split_at_message_splits_before_and_after_the_target() {
+    crate::history::with_redirected_deepanvil_home("rewind-split", |_home| {
+        let mut fixture = Fixture::new();
+        let (user_one, assistant_one) = fixture.append_turn("first prompt", "reply one");
+        let (user_two, _) = fixture.append_turn("second prompt", "reply two");
+        assert_eq!(fixture.message_ids().len(), 4);
+
+        // Middle message: everything before it moves to `before`.
+        let middle = super::read_transcript_split_at_message(&fixture.path, &assistant_one)
+            .expect("split at middle message");
+        assert_eq!(middle.dropped_messages, 1);
+        assert_eq!(middle.kept_after_messages, 3);
+        assert_eq!(middle.prompt, "reply one");
+        assert_eq!(middle.ordinal, 1);
+        assert_eq!(texts(&middle.before), ["first prompt".to_string()]);
+        assert_eq!(
+            middle
+                .after_messages
+                .iter()
+                .map(message_text)
+                .collect::<Vec<_>>(),
+            [
+                "reply one".to_string(),
+                "second prompt".to_string(),
+                "reply two".to_string()
+            ]
+        );
+        assert_eq!(middle.before.messages.len() as u32, middle.dropped_messages);
+
+        // First message: `before` is empty.
+        let first = super::read_transcript_split_at_message(&fixture.path, &user_one)
+            .expect("split at first message");
+        assert_eq!(first.dropped_messages, 0);
+        assert_eq!(first.kept_after_messages, 4);
+        assert_eq!(first.ordinal, 0);
+        assert!(first.before.messages.is_empty());
+        assert_eq!(first.after_messages.len(), 4);
+
+        // Last message: `after_messages` holds only the target.
+        let last = super::read_transcript_split_at_message(&fixture.path, &user_two)
+            .expect("split at last user message");
+        assert_eq!(last.dropped_messages, 2);
+        assert_eq!(last.kept_after_messages, 2);
+        assert_eq!(last.ordinal, 1);
+        assert_eq!(
+            last.after_messages
+                .iter()
+                .map(message_text)
+                .collect::<Vec<_>>(),
+            ["second prompt".to_string(), "reply two".to_string()]
+        );
+
+        // Unknown ids and rewound-away messages are not part of effective
+        // history.
+        let error = super::read_transcript_split_at_message(&fixture.path, "item_missing")
+            .expect_err("unknown id must not split");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains("no saved message matches"),
+            "unexpected error: {error}"
+        );
+        fixture.append_rewind(&assistant_one, 2);
+        let error = super::read_transcript_split_at_message(&fixture.path, &user_two)
+            .expect_err("rewound-away message must not split");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn summarize_from_fold_truncates_and_appends_a_pinned_summary() {
+    crate::history::with_redirected_deepanvil_home("rewind-summarize-from", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "reply one");
+        let (user_two, _) = fixture.append_turn("second prompt", "reply two");
+
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &user_two,
+                "summarize_from",
+                2,
+                0,
+                "summary of the removed tail",
+            ))
+            .expect("append summarize_from record");
+
+        let transcript = fixture.transcript();
+        assert_eq!(transcript.messages.len(), 3);
+        assert_eq!(
+            texts(&transcript)[..2],
+            ["first prompt".to_string(), "reply one".to_string()]
+        );
+        match &transcript.messages[2] {
+            Message::System {
+                content, pinned, ..
+            } => {
+                assert!(pinned, "folded summary must be pinned");
+                assert_eq!(content, "summary of the removed tail");
+            }
+            other => panic!("expected pinned summary system message, got {other:?}"),
+        }
+
+        // The folded transcript is directly resumable and stays consistent.
+        let conversation =
+            crate::history::resume_conversation(&transcript, "system prompt".to_string());
+        assert_eq!(conversation.messages.len(), 4);
+        // A second load replays the same fold.
+        assert_eq!(texts(&fixture.transcript()).len(), 3);
+    });
+}
+
+#[test]
+fn summarize_up_to_fold_drains_the_front_and_keeps_the_system_position() {
+    crate::history::with_redirected_deepanvil_home("rewind-summarize-up-to", |_home| {
+        let mut fixture = Fixture::new();
+        // A persisted legacy system message leads the conversation.
+        fixture
+            .writer
+            .append_message(&Message::system("persisted system prompt".to_string()))
+            .expect("append legacy system message");
+        fixture.append_turn("first prompt", "reply one");
+        fixture.append_turn("second prompt", "reply two");
+
+        // The system message has no id, so the record names no message
+        // and cuts by its counts.
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                "",
+                "summarize_up_to",
+                0,
+                0,
+                "summary of the prefix",
+            ))
+            .expect("append summarize_up_to record");
+
+        let transcript = fixture.transcript();
+        assert_eq!(transcript.messages.len(), 6);
+        // The system prompt keeps its position; the summary is inserted right
+        // after it.
+        assert_eq!(texts(&transcript)[0], "persisted system prompt");
+        match &transcript.messages[1] {
+            Message::System {
+                content, pinned, ..
+            } => {
+                assert!(pinned, "folded summary must be pinned");
+                assert_eq!(content, "summary of the prefix");
+            }
+            other => panic!("expected pinned summary after the system prompt, got {other:?}"),
+        }
+        assert_eq!(
+            texts(&transcript)[2..],
+            [
+                "first prompt".to_string(),
+                "reply one".to_string(),
+                "second prompt".to_string(),
+                "reply two".to_string()
+            ]
+        );
+
+        let conversation =
+            crate::history::resume_conversation(&transcript, "fresh system prompt".to_string());
+        assert!(!conversation.messages.is_empty());
+    });
+}
+
+#[test]
+fn summarize_up_to_fold_drains_leading_messages_before_the_target() {
+    crate::history::with_redirected_deepanvil_home("rewind-summarize-up-to-drain", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "reply one");
+        let (user_two, _) = fixture.append_turn("second prompt", "reply two");
+
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &user_two,
+                "summarize_up_to",
+                0,
+                2,
+                "summary of the first turn",
+            ))
+            .expect("append summarize_up_to record");
+
+        let transcript = fixture.transcript();
+        assert_eq!(transcript.messages.len(), 3);
+        match &transcript.messages[0] {
+            Message::System {
+                content, pinned, ..
+            } => {
+                assert!(pinned, "folded summary must be pinned");
+                assert_eq!(content, "summary of the first turn");
+            }
+            other => panic!("expected pinned summary first, got {other:?}"),
+        }
+        assert_eq!(
+            texts(&transcript)[1..],
+            ["second prompt".to_string(), "reply two".to_string()]
+        );
+    });
+}
+
+/// The turn the fixture's last saved message belongs to.
+fn last_turn(fixture: &Fixture) -> TurnId {
+    let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"conversation.message\""))
+        .expect("a saved message");
+    let value: serde_json::Value = serde_json::from_str(line).expect("message record");
+    TurnId::parse(value["turn_id"].as_str().expect("message turn id")).expect("a turn id")
+}
+
+fn rewound(fixture: &Fixture) -> super::RewoundTurns {
+    super::read_rewound_turns(&fixture.path).expect("read rewound turns")
+}
+
+#[test]
+fn a_truncate_removes_the_turns_it_cut_and_keeps_the_earlier_ones() {
+    crate::history::with_redirected_deepanvil_home("rewound-truncate", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        assert!(rewound(&fixture).is_empty(), "no rewind removes nothing");
+
+        fixture.append_rewind(&second_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, third].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+        assert!(turns.cut_inside.is_empty());
+    });
+}
+
+#[test]
+fn a_rewind_to_a_message_given_while_a_turn_ran_cuts_inside_that_turn() {
+    crate::history::with_redirected_deepanvil_home("rewound-steer", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("prompt");
+        let turn = last_turn(&fixture);
+        fixture.append_assistant("started");
+        // A message given while the turn runs is saved in that turn.
+        fixture
+            .writer
+            .append_message(&Message::user("steer".to_string()))
+            .expect("append steer");
+        let steer = fixture.last_message_id();
+        assert_eq!(last_turn(&fixture), turn);
+        fixture.append_assistant("answer to the steer");
+
+        fixture.append_rewind(&steer, 2);
+
+        let turns = rewound(&fixture);
+        assert!(turns.removed.is_empty(), "the turn keeps its first part");
+        assert_eq!(
+            turns.cut_inside.get(&turn),
+            Some(&super::TurnCut {
+                kept_prompts: 1,
+                surface_seq: None,
+            })
+        );
+    });
+}
+
+#[test]
+fn a_summarize_removes_nothing_and_a_later_truncate_removes_what_it_stands_for() {
+    crate::history::with_redirected_deepanvil_home("rewound-summarize-from", |_home| {
+        let mut fixture = Fixture::new();
+        let (first_id, _) = fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &second_id,
+                "summarize_from",
+                2,
+                0,
+                "summary of the second and third turns",
+            ))
+            .expect("append summarize_from record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        let (fourth_id, _) = fixture.append_turn("fourth", "fourth reply");
+        let fourth = last_turn(&fixture);
+        // A truncate that keeps the summary keeps the turns it stands for.
+        fixture.append_rewind(&fourth_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [fourth.clone()].into_iter().collect());
+
+        // A truncate that cuts the summary removes them.
+        fixture.append_rewind(&first_id, 0);
+        let turns = rewound(&fixture);
+        assert_eq!(
+            turns.removed,
+            [first, second, third, fourth].into_iter().collect()
+        );
+    });
+}
+
+#[test]
+fn a_truncate_after_a_summary_of_the_front_keeps_the_summarized_turns() {
+    crate::history::with_redirected_deepanvil_home("rewound-summarize-up-to", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        let (third_id, _) = fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &second_id,
+                "summarize_up_to",
+                0,
+                2,
+                "summary of the first turn",
+            ))
+            .expect("append summarize_up_to record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        // The summary and the second turn stay; the third goes.
+        fixture.append_rewind(&third_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [third].into_iter().collect());
+        assert!(!turns.removed.contains(&first) && !turns.removed.contains(&second));
+    });
+}
+
+#[test]
+fn a_second_rewind_after_a_new_turn_removes_both_cuts() {
+    crate::history::with_redirected_deepanvil_home("rewound-twice", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_rewind(&second_id, 2);
+        let (after_id, _) = fixture.append_turn("after the rewind", "its reply");
+        let after = last_turn(&fixture);
+        fixture.append_turn("one more", "its reply");
+        let more = last_turn(&fixture);
+
+        fixture.append_rewind(&after_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, after, more].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+    });
+}
+
+#[test]
+fn messages_saved_without_turn_ids_remove_nothing() {
+    crate::history::with_redirected_deepanvil_home("rewound-no-turn-ids", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("first");
+        fixture.append_user("second");
+        // Messages saved before they carried ids.
+        let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+        let old = text
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).expect("record");
+                if value["type"] == "conversation.message" {
+                    let record = value.as_object_mut().expect("record object");
+                    record.remove("id");
+                    record.remove("turn_id");
+                }
+                value.to_string() + "\n"
+            })
+            .collect::<String>();
+        std::fs::write(&fixture.path, old).expect("write old transcript");
+        assert!(
+            !std::fs::read_to_string(&fixture.path)
+                .expect("read transcript bytes")
+                .contains("\"turn_id\""),
+            "saved without turn ids"
+        );
+        // Such messages can only be cut by the counts of a record that
+        // names none.
+        fixture.append_rewind("", 1);
+
+        assert_eq!(fixture.transcript().messages.len(), 1, "the rewind applies");
+        assert!(rewound(&fixture).is_empty(), "when in doubt, show");
+    });
+}
