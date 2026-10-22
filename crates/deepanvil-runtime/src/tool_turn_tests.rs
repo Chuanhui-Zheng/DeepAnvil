@@ -798,3 +798,802 @@ mod scheduler_network {
             tool_results(&conversation),
             [
                 ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("c", ToolStatus::Completed)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failing_fetch_does_not_disturb_the_others_order() {
+        let (conversation, _, peak, _) = run_fetches(
+            network_config(ApprovalMode::FullAuto, 3),
+            &[fetch("a"), fetch("b"), fetch("c")],
+            Some("b"),
+        );
+        assert_eq!(peak, 3);
+        assert_eq!(
+            tool_results(&conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Failed),
+                ("c", ToolStatus::Completed)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_indeterminate_fetch_settles_the_batch_before_stopping_later_tools() {
+        let requests = [
+            fetch("a"),
+            fetch("indeterminate"),
+            fetch("c"),
+            ToolRequest {
+                id: "write".to_string(),
+                name: ToolName::WriteFile,
+                action: ActionKind::Write,
+                target: None,
+                raw_arguments: Some(json!({"path": "a.txt", "content": "hello"}).to_string()),
+            },
+        ];
+        let (conversation, _, peak, _) = run_fetches(
+            network_config(ApprovalMode::FullAuto, 3),
+            &requests,
+            Some("indeterminate"),
+        );
+        assert_eq!(peak, 3);
+        assert_eq!(
+            tool_results(&conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("indeterminate", ToolStatus::Indeterminate),
+                ("c", ToolStatus::Completed),
+                ("write", ToolStatus::Cancelled),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_ends_the_network_batch() {
+        let requests = [
+            fetch("a"),
+            fetch("b"),
+            ToolRequest {
+                id: "write".to_string(),
+                name: ToolName::WriteFile,
+                action: ActionKind::Write,
+                target: None,
+                raw_arguments: Some(json!({"path": "a.txt", "content": "hello"}).to_string()),
+            },
+            fetch("c"),
+        ];
+        let (conversation, _, peak, _) =
+            run_fetches(network_config(ApprovalMode::FullAuto, 4), &requests, None);
+        assert_eq!(peak, 2);
+        assert_eq!(
+            tool_results(&conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("write", ToolStatus::Completed),
+                ("c", ToolStatus::Completed)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_batch_respects_max_read_parallel() {
+        let (conversation, _, peak, _) = run_fetches(
+            network_config(ApprovalMode::FullAuto, 2),
+            &[fetch("a"), fetch("b"), fetch("c")],
+            None,
+        );
+        assert_eq!(peak, 2);
+        assert_eq!(tool_results(&conversation).len(), 3);
+    }
+
+    /// How long the fixture holds each response in the budget timing test.
+    const BUDGET_DELAY: Duration = Duration::from_millis(400);
+
+    fn budgeted_network_config(
+        limit: usize,
+        max_tool_calls: Option<u32>,
+        max_cost_usd_micros: Option<u64>,
+    ) -> (RunConfig, OperationContext) {
+        let mut config = network_config(ApprovalMode::FullAuto, limit);
+        config.budget.max_tool_calls = max_tool_calls;
+        config.budget.max_cost_usd_micros = max_cost_usd_micros;
+        let operation =
+            OperationContext::for_tests(config.budget.to_spec(), "network-batch-budget");
+        (config, operation)
+    }
+
+    fn fetch_fee() -> u64 {
+        crate::runtime_tool_scheduler::worst_case_service_fee_usd_micros(&fetch("a"))
+            .expect("a fetch has a known fee")
+    }
+
+    fn four_fetches() -> [ToolRequest; 4] {
+        [fetch("a"), fetch("b"), fetch("c"), fetch("d")]
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    /// The operation journal's tool records, by call id.
+    fn journaled_tools(operation: &OperationContext) -> Vec<(String, String)> {
+        let mut records = operation
+            .journal
+            .committed()
+            .iter()
+            .filter_map(|record| match record {
+                crate::execution_journal::JournalRecord::ToolStarted { tool_call_id, .. } => {
+                    Some((tool_call_id.clone(), "started".to_string()))
+                }
+                crate::execution_journal::JournalRecord::ToolCompleted {
+                    tool_call_id,
+                    status,
+                    ..
+                } => Some((tool_call_id.clone(), status.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        records.sort();
+        records
+    }
+
+    #[test]
+    fn network_reads_run_in_parallel_under_a_tool_call_budget_that_covers_them() {
+        let (config, mut operation) = budgeted_network_config(4, Some(10), None);
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            BUDGET_DELAY,
+            4,
+        );
+
+        // The fixture's span leaves out the journal writes before and after
+        // the fetches, which wait on the disk.
+        eprintln!(
+            "four fetches of {BUDGET_DELAY:?} each under a 10-call budget: first to last {:?}, whole tool turn {:?}",
+            run.fetch_span, run.elapsed
+        );
+        assert!(
+            run.fetch_span < BUDGET_DELAY * 3,
+            "fetches took {:?}",
+            run.fetch_span
+        );
+        assert_eq!(run.peak, 4);
+        assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+        assert_eq!(
+            tool_results(&run.conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("c", ToolStatus::Completed),
+                ("d", ToolStatus::Completed)
+            ]
+        );
+        assert_eq!(operation.controller.usage().tool_calls, 4);
+    }
+
+    #[test]
+    fn a_network_batch_never_starts_a_call_past_the_tool_call_budget() {
+        let (config, mut operation) = budgeted_network_config(4, Some(3), None);
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            DELAY,
+            3,
+        );
+
+        assert_eq!(sorted(run.served), ["a", "b", "c"]);
+        assert_eq!(run.peak, 3);
+        assert!(matches!(
+            run.outcome,
+            ToolTurnOutcome::Return {
+                status: RunStatus::Failed,
+                ..
+            }
+        ));
+        assert_eq!(
+            tool_results(&run.conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("c", ToolStatus::Completed),
+                ("d", ToolStatus::Cancelled)
+            ]
+        );
+        assert_eq!(operation.controller.usage().tool_calls, 3);
+        assert!(
+            !journaled_tools(&operation).iter().any(|(id, _)| id == "d"),
+            "the call past the budget never started"
+        );
+        assert!(matches!(
+            operation.controller.terminal(),
+            deepanvil_core::budget::OperationTerminal::Stopped {
+                reason: deepanvil_core::budget::StopReason::ToolCallBudget { max_tool_calls: 3 },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_cost_budget_runs_together_only_the_fetches_whose_fees_fit() {
+        let fee = fetch_fee();
+        // Room for two fees with one left over, not for three.
+        let (config, mut operation) = budgeted_network_config(4, None, Some(3 * fee - 1));
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            DELAY,
+            4,
+        );
+
+        assert_eq!(run.peak, 2);
+        assert_eq!(&run.served[2..], ["c", "d"]);
+        assert_eq!(tool_results(&run.conversation).len(), 4);
+        assert_eq!(run.billed_fetches, 4);
+        // The last fetch runs on its own and passes the budget, as it would
+        // one by one; the stop lands at the next admission.
+        assert_eq!(operation.controller.usage().cost_usd_micros, 3_000);
+        assert!(matches!(
+            operation.controller.terminal(),
+            deepanvil_core::budget::OperationTerminal::Stopped {
+                reason: deepanvil_core::budget::StopReason::CostBudget { .. },
+                ..
+            }
+        ));
+    }
+
+    /// Each page a parallel batch fetched is marked as data, as it is when
+    /// the fetches run one by one, and the turn counts every page it read.
+    #[test]
+    fn fetches_in_a_parallel_batch_are_marked_like_fetches_run_one_by_one() {
+        use deepanvil_core::external_content::{marked_sources, unmark};
+        let run_with = |parallel: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let fetch_at = |id: &str| ToolRequest {
+                id: id.to_string(),
+                name: ToolName::WebFetch,
+                action: ActionKind::Network,
+                target: None,
+                raw_arguments: Some(json!({"url": format!("http://{address}/{id}")}).to_string()),
+            };
+            let (config, mut operation) = budgeted_network_config(parallel, Some(10), None);
+            let run = run_fetches_at(
+                listener,
+                None,
+                config,
+                &[fetch_at("a"), fetch_at("b")],
+                None,
+                Some(&mut operation),
+                DELAY,
+                2,
+            );
+            assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+            (run, address.to_string())
+        };
+        // What the model reads of each page, and the source it names, with
+        // the fixture's address left out.
+        let read = |run: &FetchRun, address: &str| {
+            let results = run
+                .conversation
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        let sources = marked_sources(content)
+                            .iter()
+                            .map(|source| source.label().replace(address, "fixture"))
+                            .collect::<Vec<_>>();
+                        Some((tool_call_id.clone(), sources, unmark(content).into_owned()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let reads = run
+                .conversation
+                .external_reads()
+                .iter()
+                .map(|source| source.label().replace(address, "fixture"))
+                .collect::<Vec<_>>();
+            (results, reads)
+        };
+        let (together, together_at) = run_with(2);
+        let (one_by_one, one_by_one_at) = run_with(1);
+        assert_eq!(together.peak, 2, "the two fetches ran together");
+        assert_eq!(one_by_one.peak, 1);
+
+        let (results, reads) = read(&together, &together_at);
+        for (id, sources, text) in &results {
+            assert_eq!(sources, &[format!("web_fetch http://fixture/{id}")]);
+            assert!(text.contains(id.as_str()), "{id}: {text}");
+            assert!(!text.contains("external-data"), "{id}: {text}");
+        }
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, ..)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            reads,
+            ["web_fetch http://fixture/a", "web_fetch http://fixture/b"]
+        );
+        assert_eq!(
+            (results, reads),
+            read(&one_by_one, &one_by_one_at),
+            "a parallel batch is marked like fetches run one by one"
+        );
+    }
+
+    #[test]
+    fn a_budgeted_network_batch_settles_like_fetches_run_one_by_one() {
+        let limit = 1_000_000;
+        let run_with = |parallel: usize| {
+            let (config, mut operation) = budgeted_network_config(parallel, Some(10), Some(limit));
+            let run = run_fetches_with(
+                config,
+                &four_fetches(),
+                None,
+                Some(&mut operation),
+                DELAY,
+                4,
+            );
+            (run, operation)
+        };
+        let (together, together_operation) = run_with(4);
+        let (one_by_one, one_by_one_operation) = run_with(1);
+        assert_eq!(together.peak, 4);
+        assert_eq!(one_by_one.peak, 1);
+
+        assert_eq!(
+            format!("{:?}", together.conversation.messages),
+            format!("{:?}", one_by_one.conversation.messages)
+        );
+        assert_eq!(together.billed_fetches, one_by_one.billed_fetches);
+        let usage = |operation: &OperationContext| {
+            let usage = operation.controller.usage();
+            (usage.turns, usage.tool_calls, usage.cost_usd_micros)
+        };
+        assert_eq!(usage(&together_operation), (0, 4, 3_000));
+        assert_eq!(usage(&together_operation), usage(&one_by_one_operation));
+        assert_eq!(
+            journaled_tools(&together_operation),
+            journaled_tools(&one_by_one_operation)
+        );
+        let fee_ids = |operation: &OperationContext| {
+            sorted(
+                tool_service_accounting_ids(operation)
+                    .into_iter()
+                    .map(|id| id.rsplit_once(':').unwrap().0.to_string())
+                    .collect(),
+            )
+        };
+        assert_eq!(fee_ids(&together_operation), fee_ids(&one_by_one_operation));
+        let event_types = |run: &FetchRun| {
+            sorted(
+                run.events
+                    .iter()
+                    .map(|event| event["type"].as_str().unwrap_or_default().to_string())
+                    .collect(),
+            )
+        };
+        assert_eq!(event_types(&together), event_types(&one_by_one));
+        // Nothing stays reserved: the unspent budget is all available again.
+        assert_eq!(
+            together_operation
+                .controller
+                .batch_headroom()
+                .cost_usd_micros,
+            Some(limit - 3_000)
+        );
+    }
+}
+
+#[test]
+fn run_tool_turns_charges_a_billed_tool_call() {
+    let mut operation = OperationContext::for_tests(
+        deepanvil_core::budget::BudgetSpec {
+            max_cost_usd_micros: Some(1_000_000),
+            ..deepanvil_core::budget::BudgetSpec::default()
+        },
+        "op-billed-call",
+    );
+    let mut cost_tracker = CostTracker::new(None);
+    let mut conversation = Conversation::new();
+    let mut output = Vec::new();
+    let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+
+    run_billed_tool_turn(
+        &[web_search_request("search-1")],
+        &mut sink,
+        Some(&mut operation),
+        &mut cost_tracker,
+        &mut conversation,
+    )
+    .expect("tool turn");
+    drop(sink);
+
+    // One DeepSeek search: $0.75 per 1,000.
+    let total = cost_tracker.totals().estimated_cost_usd;
+    assert!((total - 0.00075).abs() < 1e-12, "{total}");
+    assert_eq!(operation.controller.usage().cost_usd_micros, 750);
+    let ids = tool_service_accounting_ids(&operation);
+    assert!(
+        ids.len() == 1 && ids[0].starts_with("tool-service:search-1:"),
+        "{ids:?}"
+    );
+    assert!(
+        parsed_events(output)
+            .iter()
+            .any(|event| event["type"] == "usage.updated"
+                && (event["payload"]["estimated_cost_usd"]
+                    .as_f64()
+                    .unwrap_or_default()
+                    - 0.00075)
+                    .abs()
+                    < 1e-12),
+        "the fee reaches the usage stream"
+    );
+}
+
+/// Accepts every write except the `usage.updated` event.
+struct FailOnUsageUpdate;
+
+impl io::Write for FailOnUsageUpdate {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(buffer).contains("usage.updated") {
+            return Err(io::Error::other("usage consumer disconnected"));
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn run_tool_turns_closes_unstarted_siblings_when_a_fee_cannot_be_reported() {
+    let mut cost_tracker = CostTracker::new(None);
+    let mut conversation = Conversation::new();
+    let mut sink = EventSink::new(FailOnUsageUpdate, OutputFormat::Jsonl);
+    let requests = vec![
+        web_search_request("search-1"),
+        ToolRequest {
+            id: "never-run".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf never".to_string()),
+            raw_arguments: Some(r#"{"command":"printf never"}"#.to_string()),
+        },
+    ];
+
+    let error = match run_billed_tool_turn(
+        &requests,
+        &mut sink,
+        None,
+        &mut cost_tracker,
+        &mut conversation,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("the fee's event I/O error must stay visible to the caller"),
+    };
+
+    assert!(
+        error.to_string().contains("usage consumer disconnected"),
+        "{error}"
+    );
+    let total = cost_tracker.totals().estimated_cost_usd;
+    assert!(
+        (total - 0.00075).abs() < 1e-12,
+        "the billed call stays charged: {total}"
+    );
+    assert_eq!(
+        conversation.messages.len(),
+        2,
+        "{:?}",
+        conversation.messages
+    );
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Completed
+    ));
+    assert!(
+        matches!(
+            &conversation.messages[1],
+            Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Cancelled
+                && terminal.started == ToolInvocationStarted::No
+        ),
+        "the call that never started has a terminal result: {:?}",
+        conversation.messages
+    );
+}
+
+fn config_with_external(external_tools: Vec<ExternalToolConfig>) -> RunConfig {
+    RunConfig {
+        prompt: "test".to_string(),
+        app_version: "test".to_string(),
+        cwd: Some(std::env::current_dir().expect("cwd")),
+        provider: ProviderKind::Mock,
+        model: ModelSelection::from_unchecked(Some("mock".to_string())),
+        model_runtime: ModelRuntimeConfig::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        approval_mode: ApprovalMode::Suggest,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        output_format: OutputFormat::Jsonl,
+        verifier: None,
+        history_mode: HistoryMode::Disabled,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: Default::default(),
+        runtime_workspace_roots: None,
+        theme: ThemeName::Dark,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        permission_rules: PermissionRules::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        hooks: Vec::new(),
+        workflows: WorkflowConfig::default(),
+        subagents: SubagentConfig {
+            max_depth: 1,
+            ..SubagentConfig::default()
+        },
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig::default(),
+        external_tools,
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
+
+fn request(
+    name: ToolName,
+    action: ActionKind,
+    target: Option<&str>,
+    raw: Option<&str>,
+) -> ToolRequest {
+    ToolRequest {
+        id: "tool-1".to_string(),
+        name,
+        action,
+        target: target.map(str::to_string),
+        raw_arguments: raw.map(str::to_string),
+    }
+}
+
+fn history_writer_that_fails_on_append(label: &str) -> (tempfile::TempDir, SessionWriter) {
+    let history = tempfile::tempdir().expect("history tempdir");
+    let history_path = history.path().join("session.jsonl");
+    let meta = crate::history::create_meta(history.path(), "mock", None, label);
+    let mut meta_record = serde_json::to_value(meta)
+        .expect("serialize history metadata")
+        .as_object()
+        .cloned()
+        .expect("history metadata object");
+    meta_record.insert("type".to_string(), json!("session.meta"));
+    std::fs::write(
+        &history_path,
+        format!("{}\n", serde_json::Value::Object(meta_record)),
+    )
+    .expect("seed history file");
+    let mut writer =
+        SessionWriter::append_to_existing(history_path.clone()).expect("open existing history");
+    writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+    std::fs::remove_file(&history_path).expect("remove history file");
+    std::fs::create_dir(&history_path).expect("replace history file with directory");
+    (history, writer)
+}
+
+fn unused_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    _request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    panic!("read_file turn must not execute child agents")
+}
+
+fn budget_crossing_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    assert_eq!(request.prompt, "first child");
+    child_cost_tracker.add_usage(Usage {
+        input_tokens: 10_000_000,
+        output_tokens: 0,
+        cache_tokens: 0,
+    });
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some("first child completed".to_string()),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+fn delayed_batch_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    _request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some("child finished".to_string()),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+fn scoped_cancellation_child_executor<W: io::Write>(
+    _config: &RunConfig,
+    _request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    let root_task_id = runtime
+        .root_task_id
+        .expect("subagent execution must preserve the parent root task id");
+    let registry = runtime
+        .task_registry
+        .expect("subagent execution must preserve the task registry");
+    let descendant = registry.create_subagent_with_parent(
+        "root-scoped descendant".to_string(),
+        Some("general".to_string()),
+        Some(root_task_id.to_string()),
+    );
+    registry
+        .mark_running(&descendant.id)
+        .expect("start root-scoped descendant");
+    let unrelated = registry
+        .list()
+        .into_iter()
+        .find(|task| task.description == "unrelated branch")
+        .expect("unrelated task fixture");
+
+    let stopped = registry
+        .signal_stop_tree(root_task_id)
+        .expect("stop the selected task tree");
+
+    assert!(stopped.iter().any(|task_id| task_id == root_task_id));
+    assert!(stopped.contains(&descendant.id));
+    assert!(!stopped.contains(&unrelated.id));
+    assert_eq!(
+        registry.get(&unrelated.id).expect("unrelated task").status,
+        deepanvil_core::task_types::TaskStatus::Running
+    );
+    Ok(ChildAgentResult {
+        status: RunStatus::Cancelled,
+        final_message: None,
+        error: Some("root-scoped cancellation".to_string()),
+        budget_usage: None,
+    })
+}
+
+#[derive(Default)]
+struct FailThirdFlush {
+    flushes: usize,
+}
+
+impl io::Write for FailThirdFlush {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.flushes == 3 {
+            return Err(io::Error::other("event consumer disconnected"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FailSecondFlush {
+    flushes: usize,
+}
+
+impl io::Write for FailSecondFlush {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.flushes == 2 {
+            return Err(io::Error::other("tool event consumer disconnected"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn sampling_request_state_advances_over_single_and_batch_tool_requests() {
+    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
+    let second = ToolRequest {
+        id: "tool-2".to_string(),
+        name: ToolName::ListFiles,
+        action: ActionKind::Read,
+        target: Some("src".to_string()),
+        raw_arguments: None,
+    };
+    let third = ToolRequest {
+        id: "tool-3".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("echo hi".to_string()),
+        raw_arguments: None,
+    };
+    let requests = vec![first, second, third];
+
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+
+    assert_eq!(
+        sampling_state
+            .current_tool_request(&requests)
+            .map(|request| request.id.as_str()),
+        Some("tool-1")
+    );
+    sampling_state.advance_tool_cursor_one(requests.len());
+    assert_eq!(sampling_state.tool_cursor_position(), 1);
+    assert_eq!(
+        sampling_state
+            .current_tool_request(&requests)
+            .map(|request| request.id.as_str()),
+        Some("tool-2")
+    );
+    sampling_state.advance_tool_cursor_to(3, requests.len());
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert!(sampling_state.current_tool_request(&requests).is_none());
+    sampling_state.advance_tool_cursor_to(99, requests.len());
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+}
+
+#[test]
+fn sampling_request_state_builds_and_advances_dispatch_windows() {
+    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
+    let second = ToolRequest {
+        id: "tool-2".to_string(),
+        name: ToolName::ListFiles,
+        action: ActionKind::Read,
+        target: Some("src".to_string()),
+        raw_arguments: None,
