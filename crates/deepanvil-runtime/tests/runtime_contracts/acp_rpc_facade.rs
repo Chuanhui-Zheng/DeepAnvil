@@ -818,3 +818,823 @@ async fn inbound_sequences_are_global_monotonic_and_session_local_monotonic() {
     let admissions_done = Arc::new(tokio::sync::Notify::new());
     let (mut client, server) = pending_input();
     let (server_read, _server_write) = tokio::io::split(server);
+    let (_handle, supervisor) = spawn_rpc_facade(
+        server_read,
+        RecordingWriter::short(usize::MAX),
+        recording_handler(seen.clone(), 3, admissions_done.clone()),
+        RpcFacadeConfig::default(),
+    );
+    client
+        .write_all(&request("session/prompt", 1, "session-a"))
+        .await
+        .unwrap();
+    client
+        .write_all(&request("session/prompt", 2, "session-b"))
+        .await
+        .unwrap();
+    client
+        .write_all(&request("session/cancel", 3, "session-a"))
+        .await
+        .unwrap();
+    admissions_done.notified().await;
+    client.shutdown().await.unwrap();
+
+    supervisor.wait().await.unwrap();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort_by_key(|entry| entry.0);
+    assert_eq!(
+        seen,
+        vec![
+            (0, 0, "session-a".to_owned(), "session/prompt".to_owned()),
+            (1, 0, "session-b".to_owned(), "session/prompt".to_owned()),
+            (2, 1, "session-a".to_owned(), "session/cancel".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn inbound_global_sequence_exhaustion_at_u64_max_seals_without_duplicates() {
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let handler = {
+        let admitted = admitted.clone();
+        Arc::new(move |_| {
+            let admitted = admitted.clone();
+            Box::pin(async move {
+                admitted.notify_one();
+                Ok(Box::pin(async {}) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let (_handle, supervisor) = spawn_rpc_facade_with_sequence_seeds(
+        server_read,
+        RecordingWriter::short(usize::MAX),
+        handler,
+        RpcFacadeConfig::default(),
+        SequenceSeeds {
+            inbound_global: u64::MAX,
+            ..SequenceSeeds::default()
+        },
+    );
+    client
+        .write_all(&request("session/prompt", 70, "session-a"))
+        .await
+        .unwrap();
+    admitted.notified().await;
+    client
+        .write_all(&request("session/prompt", 71, "session-b"))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        supervisor.wait().await,
+        Err(RpcFacadeError::SequenceExhausted {
+            scope: SequenceScope::InboundGlobal,
+        })
+    ));
+}
+
+#[tokio::test]
+async fn inbound_session_sequence_exhaustion_at_u64_max_seals_without_duplicates() {
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let handler = {
+        let admitted = admitted.clone();
+        Arc::new(move |_| {
+            let admitted = admitted.clone();
+            Box::pin(async move {
+                admitted.notify_one();
+                Ok(Box::pin(async {}) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let (_handle, supervisor) = spawn_rpc_facade_with_sequence_seeds(
+        server_read,
+        RecordingWriter::short(usize::MAX),
+        handler,
+        RpcFacadeConfig::default(),
+        SequenceSeeds {
+            inbound_session: u64::MAX,
+            ..SequenceSeeds::default()
+        },
+    );
+    client
+        .write_all(&request("session/prompt", 72, "session-a"))
+        .await
+        .unwrap();
+    admitted.notified().await;
+    client
+        .write_all(&request("session/cancel", 73, "session-a"))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        supervisor.wait().await,
+        Err(RpcFacadeError::SequenceExhausted {
+            scope: SequenceScope::InboundSession,
+        })
+    ));
+}
+
+#[tokio::test]
+async fn outbound_sequence_exhaustion_at_u64_max_seals_without_duplicates() {
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let reader_dropped = Arc::new(AtomicBool::new(false));
+    let writer_dropped = Arc::new(AtomicBool::new(false));
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler_admitted = Arc::new(tokio::sync::Notify::new());
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let handler_dropped = handler_dropped.clone();
+        let handler_admitted = handler_admitted.clone();
+        let admissions = admissions.clone();
+        Arc::new(move |_| {
+            let handler_dropped = handler_dropped.clone();
+            let handler_admitted = handler_admitted.clone();
+            let admissions = admissions.clone();
+            Box::pin(async move {
+                admissions.fetch_add(1, Ordering::AcqRel);
+                handler_admitted.notify_one();
+                Ok(Box::pin(PendingDropFuture(handler_dropped)) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let barrier = ReaderAdmissionBarrier::new(1);
+    let (handle, supervisor) = spawn_rpc_facade_with_sequence_seeds_and_reader_admission_barrier(
+        DropTracked::new(server_read, reader_dropped.clone()),
+        DropTracked::new(RecordingWriter::short(usize::MAX), writer_dropped.clone()),
+        handler,
+        RpcFacadeConfig::default(),
+        SequenceSeeds {
+            outbound: u64::MAX,
+            ..SequenceSeeds::default()
+        },
+        barrier.clone(),
+    );
+    client
+        .write_all(&request("session/prompt", 74, "already-running"))
+        .await
+        .unwrap();
+    handler_admitted.notified().await;
+    client
+        .write_all(&request("session/prompt", 76, "too-late"))
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, barrier.wait_reached())
+        .await
+        .expect("second inbound frame did not reach its pre-admission barrier");
+    let receipt = handle
+        .enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(74, "last"),
+        ))
+        .unwrap();
+    assert_eq!(receipt.sequence(), u64::MAX);
+    assert!(matches!(
+        handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(75, "exhausted"),
+        )),
+        Err(RpcFacadeError::SequenceExhausted {
+            scope: SequenceScope::Outbound,
+        })
+    ));
+    assert!(matches!(
+        handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(76, "sealed"),
+        )),
+        Err(RpcFacadeError::Sealed)
+    ));
+    barrier.release();
+    drop(receipt);
+
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, supervisor.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "outbound sequence exhaustion did not wake supervisor; observed {} inbound admissions",
+                    admissions.load(Ordering::Acquire)
+                )
+            }),
+        Err(RpcFacadeError::SequenceExhausted {
+            scope: SequenceScope::Outbound,
+        })
+    ));
+    assert_eq!(admissions.load(Ordering::Acquire), 1);
+    assert!(reader_dropped.load(Ordering::Acquire));
+    assert!(writer_dropped.load(Ordering::Acquire));
+    assert!(handler_dropped.load(Ordering::Acquire));
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_outbound_enqueues_preserve_sequence_and_physical_order() {
+    let (_client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let writer = RecordingWriter::short(usize::MAX);
+    let writer_state = writer.state.clone();
+    let barrier = OutboundReservationBarrier::new(0);
+    let release_guard = OutboundBarrierReleaseGuard::new(barrier.clone());
+    let (handle, supervisor) =
+        spawn_rpc_facade_with_sequence_seeds_and_outbound_reservation_barrier(
+            server_read,
+            writer,
+            immediate_handler(),
+            RpcFacadeConfig::default(),
+            SequenceSeeds::default(),
+            barrier.clone(),
+        );
+    let first_encoded = response(90, "first");
+    let second_encoded = response(91, "second");
+
+    let first_handle = handle.clone();
+    let first_frame = first_encoded.clone();
+    let first = tokio::task::spawn_blocking(move || {
+        first_handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            first_frame,
+        ))
+    });
+    tokio::time::timeout(TEST_TIMEOUT, barrier.wait_reached())
+        .await
+        .expect("first enqueue did not reach its post-reservation barrier");
+
+    let second_handle = handle.clone();
+    let second_frame = second_encoded.clone();
+    let (gate_observed, gate_observed_rx) = oneshot::channel();
+    let second = tokio::task::spawn_blocking(move || {
+        let _ = gate_observed.send(second_handle.outgoing_admission_gate_is_held_for_test());
+        second_handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            second_frame,
+        ))
+    });
+    let gate_observed = tokio::time::timeout(TEST_TIMEOUT, gate_observed_rx).await;
+    release_guard.release();
+    let gate_observed = gate_observed
+        .expect("second enqueue did not probe the outgoing admission gate")
+        .expect("second enqueue dropped its outgoing admission gate probe");
+    assert!(
+        gate_observed,
+        "second enqueue did not observe the first holding admission"
+    );
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    assert_eq!((first.sequence(), second.sequence()), (0, 1));
+    assert_eq!(first.ack().await.unwrap().sequence, 0);
+    assert_eq!(second.ack().await.unwrap().sequence, 1);
+
+    let mut expected = first_encoded;
+    expected.extend_from_slice(&second_encoded);
+    assert_eq!(writer_state.lock().unwrap().bytes, expected);
+    supervisor.shutdown().await.unwrap();
+}
+
+struct OutboundBarrierReleaseGuard(Option<OutboundReservationBarrier>);
+
+impl OutboundBarrierReleaseGuard {
+    fn new(barrier: OutboundReservationBarrier) -> Self {
+        Self(Some(barrier))
+    }
+
+    fn release(mut self) {
+        if let Some(barrier) = self.0.take() {
+            barrier.release();
+        }
+    }
+}
+
+impl Drop for OutboundBarrierReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(barrier) = self.0.take() {
+            barrier.release();
+        }
+    }
+}
+
+#[tokio::test]
+async fn acknowledgements_are_correlated_and_only_resolve_after_physical_flush() {
+    let (_client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let writer = RecordingWriter::gated_flush();
+    let gate = writer.flush_gate.clone();
+    let (handle, supervisor) = spawn_rpc_facade(
+        server_read,
+        writer,
+        immediate_handler(),
+        RpcFacadeConfig::default(),
+    );
+    let first = handle
+        .enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(21, "first"),
+        ))
+        .unwrap();
+    let second = handle
+        .enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(22, "second"),
+        ))
+        .unwrap();
+    assert_eq!((first.sequence(), second.sequence()), (0, 1));
+    let first_ack = tokio::spawn(first.ack());
+    let second_ack = tokio::spawn(second.ack());
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!first_ack.is_finished());
+    assert!(!second_ack.is_finished());
+
+    gate.add_permits(1);
+    assert_eq!(first_ack.await.unwrap().unwrap().sequence, 0);
+    assert!(!second_ack.is_finished());
+    gate.add_permits(1);
+    assert_eq!(second_ack.await.unwrap().unwrap().sequence, 1);
+    supervisor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn eof_seals_ingress_and_cleanly_joins_all_owned_tasks() {
+    assert_eq!(ACP_SUPERVISOR_JOIN_DEADLINE_MS, 5_000);
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let (handle, supervisor) = spawn_rpc_facade(
+        server_read,
+        RecordingWriter::short(usize::MAX),
+        immediate_handler(),
+        RpcFacadeConfig::default(),
+    );
+    client.shutdown().await.unwrap();
+
+    let report = supervisor.wait().await.unwrap();
+    assert!(report.eof);
+    assert!(report.reader_joined && report.scheduler_joined && report.writer_joined);
+    assert!(matches!(
+        handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(30, "after-eof")
+        )),
+        Err(RpcFacadeError::Sealed)
+    ));
+}
+
+#[tokio::test]
+async fn shutdown_cancels_and_joins_reader_scheduler_and_pending_writer() {
+    let (_client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let config = RpcFacadeConfig {
+        write_flush_deadline: Duration::from_secs(60),
+        supervisor_join_deadline: Duration::from_millis(100),
+    };
+    let (handle, supervisor) = spawn_rpc_facade(
+        server_read,
+        RecordingWriter::pending(),
+        Arc::new(|_| {
+            Box::pin(async { Ok(Box::pin(pending()) as HandlerCompletion) }) as HandlerFuture
+        }),
+        config,
+    );
+    let receipt = handle
+        .enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(31, "never-written"),
+        ))
+        .unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let report = tokio::time::timeout(TEST_TIMEOUT, supervisor.shutdown())
+        .await
+        .expect("shutdown hung")
+        .expect("joined shutdown");
+    assert!(report.reader_joined && report.scheduler_joined && report.writer_joined);
+    assert!(matches!(receipt.ack().await, Err(RpcFacadeError::Sealed)));
+}
+
+#[tokio::test]
+async fn live_handler_panic_wakes_supervisor_and_cleans_all_owned_work() {
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let reader_dropped = Arc::new(AtomicBool::new(false));
+    let writer_dropped = Arc::new(AtomicBool::new(false));
+    let survivor_admitted = Arc::new(tokio::sync::Notify::new());
+    let survivor_dropped = Arc::new(AtomicBool::new(false));
+    let handler = {
+        let survivor_admitted = survivor_admitted.clone();
+        let survivor_dropped = survivor_dropped.clone();
+        Arc::new(move |frame: InboundFrame| {
+            let survivor_admitted = survivor_admitted.clone();
+            let survivor_dropped = survivor_dropped.clone();
+            Box::pin(async move {
+                if frame.session_id() == Some("panic") {
+                    panic!("injected handler panic");
+                }
+                survivor_admitted.notify_one();
+                Ok(Box::pin(PendingDropFuture(survivor_dropped)) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (_handle, supervisor) = spawn_rpc_facade(
+        DropTracked::new(server_read, reader_dropped.clone()),
+        DropTracked::new(RecordingWriter::short(usize::MAX), writer_dropped.clone()),
+        handler,
+        RpcFacadeConfig::default(),
+    );
+    client
+        .write_all(&request("session/prompt", 40, "survivor"))
+        .await
+        .unwrap();
+    survivor_admitted.notified().await;
+    client
+        .write_all(&request("session/prompt", 41, "panic"))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, supervisor.wait())
+            .await
+            .expect("handler panic did not wake supervisor"),
+        Err(RpcFacadeError::Task {
+            task: "scheduler",
+            ..
+        })
+    ));
+    assert!(reader_dropped.load(Ordering::Acquire));
+    assert!(writer_dropped.load(Ordering::Acquire));
+    assert!(survivor_dropped.load(Ordering::Acquire));
+    drop(client);
+}
+
+#[tokio::test]
+async fn live_writer_panic_wakes_supervisor_and_cleans_all_owned_work() {
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let reader_dropped = Arc::new(AtomicBool::new(false));
+    let writer_dropped = Arc::new(AtomicBool::new(false));
+    let handler_admitted = Arc::new(tokio::sync::Notify::new());
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler = {
+        let handler_admitted = handler_admitted.clone();
+        let handler_dropped = handler_dropped.clone();
+        Arc::new(move |_| {
+            let handler_admitted = handler_admitted.clone();
+            let handler_dropped = handler_dropped.clone();
+            Box::pin(async move {
+                handler_admitted.notify_one();
+                Ok(Box::pin(PendingDropFuture(handler_dropped)) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (handle, supervisor) = spawn_rpc_facade(
+        DropTracked::new(server_read, reader_dropped.clone()),
+        DropTracked::new(RecordingWriter::panic_write(), writer_dropped.clone()),
+        handler,
+        RpcFacadeConfig::default(),
+    );
+    client
+        .write_all(&request("session/prompt", 42, "session-a"))
+        .await
+        .unwrap();
+    handler_admitted.notified().await;
+    let _receipt = handle
+        .enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(42, "panic"),
+        ))
+        .unwrap();
+
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, supervisor.wait())
+            .await
+            .expect("writer panic did not wake supervisor"),
+        Err(RpcFacadeError::Task { task: "writer", .. })
+    ));
+    assert!(reader_dropped.load(Ordering::Acquire));
+    assert!(writer_dropped.load(Ordering::Acquire));
+    assert!(handler_dropped.load(Ordering::Acquire));
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_join_timeout_still_drops_reader_scheduler_writer_and_handlers() {
+    let reader_dropped = Arc::new(AtomicBool::new(false));
+    let writer_dropped = Arc::new(AtomicBool::new(false));
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler_admitted = Arc::new(tokio::sync::Notify::new());
+    let handler_polling = Arc::new(tokio::sync::Notify::new());
+    let handler = {
+        let handler_dropped = handler_dropped.clone();
+        let handler_admitted = handler_admitted.clone();
+        let handler_polling = handler_polling.clone();
+        Arc::new(move |_| {
+            let handler_dropped = handler_dropped.clone();
+            let handler_admitted = handler_admitted.clone();
+            let handler_polling = handler_polling.clone();
+            Box::pin(async move {
+                handler_admitted.notify_one();
+                Ok(Box::pin(BlockingPendingDropFuture {
+                    dropped: handler_dropped,
+                    polling: handler_polling,
+                }) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let config = RpcFacadeConfig {
+        write_flush_deadline: Duration::from_secs(60),
+        supervisor_join_deadline: Duration::from_millis(10),
+    };
+    let (_handle, supervisor) = spawn_rpc_facade(
+        DropTracked::new(server_read, reader_dropped.clone()),
+        DropTracked::new(RecordingWriter::pending(), writer_dropped.clone()),
+        handler,
+        config,
+    );
+    client
+        .write_all(&request("session/prompt", 60, "session-a"))
+        .await
+        .unwrap();
+    handler_admitted.notified().await;
+    handler_polling.notified().await;
+    client.shutdown().await.unwrap();
+
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, supervisor.wait())
+            .await
+            .expect("cleanup exceeded outer timeout"),
+        Err(RpcFacadeError::Timeout {
+            phase: rpc_facade::TimeoutPhase::SupervisorJoin,
+            ..
+        })
+    ));
+    assert!(reader_dropped.load(Ordering::Acquire));
+    assert!(writer_dropped.load(Ordering::Acquire));
+    assert!(handler_dropped.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn dropping_supervisor_completes_deadline_bounded_detached_cleanup() {
+    let (mut client, server) = pending_input();
+    let (server_read, _server_write) = tokio::io::split(server);
+    let reader_dropped = Arc::new(AtomicBool::new(false));
+    let writer_dropped = Arc::new(AtomicBool::new(false));
+    let handler_admitted = Arc::new(tokio::sync::Notify::new());
+    let handler_dropped = Arc::new(AtomicBool::new(false));
+    let handler = {
+        let handler_admitted = handler_admitted.clone();
+        let handler_dropped = handler_dropped.clone();
+        Arc::new(move |_| {
+            let handler_admitted = handler_admitted.clone();
+            let handler_dropped = handler_dropped.clone();
+            Box::pin(async move {
+                handler_admitted.notify_one();
+                Ok(Box::pin(PendingDropFuture(handler_dropped)) as HandlerCompletion)
+            }) as HandlerFuture
+        })
+    };
+    let (handle, supervisor) = spawn_rpc_facade(
+        DropTracked::new(server_read, reader_dropped.clone()),
+        DropTracked::new(RecordingWriter::pending(), writer_dropped.clone()),
+        handler,
+        RpcFacadeConfig {
+            write_flush_deadline: Duration::from_secs(60),
+            supervisor_join_deadline: Duration::from_millis(100),
+        },
+    );
+    client
+        .write_all(&request("session/prompt", 80, "session-a"))
+        .await
+        .unwrap();
+    handler_admitted.notified().await;
+
+    drop(supervisor);
+    tokio::time::timeout(TEST_TIMEOUT, handle.wait_closed())
+        .await
+        .expect("detached coordinator did not complete cleanup");
+    assert!(reader_dropped.load(Ordering::Acquire));
+    assert!(writer_dropped.load(Ordering::Acquire));
+    assert!(handler_dropped.load(Ordering::Acquire));
+    assert!(matches!(
+        handle.enqueue(TransportFrame::new(
+            FrameDirection::AgentToClient,
+            response(80, "closed"),
+        )),
+        Err(RpcFacadeError::Sealed)
+    ));
+    drop(client);
+}
+
+struct BlockingPendingDropFuture {
+    dropped: Arc<AtomicBool>,
+    polling: Arc<tokio::sync::Notify>,
+}
+
+struct PendingDropFuture(Arc<AtomicBool>);
+
+impl Future for PendingDropFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+impl Drop for PendingDropFuture {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Future for BlockingPendingDropFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.polling.notify_one();
+        std::thread::sleep(Duration::from_millis(50));
+        Poll::Pending
+    }
+}
+
+impl Drop for BlockingPendingDropFuture {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+struct DropTracked<T> {
+    inner: T,
+    dropped: Arc<AtomicBool>,
+}
+
+impl<T> DropTracked<T> {
+    fn new(inner: T, dropped: Arc<AtomicBool>) -> Self {
+        Self { inner, dropped }
+    }
+}
+
+impl<T> Drop for DropTracked<T> {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl<T> AsyncRead for DropTracked<T>
+where
+    T: AsyncRead + Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buffer)
+    }
+}
+
+impl<T> AsyncWrite for DropTracked<T>
+where
+    T: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    bytes: Vec<u8>,
+    write_calls: usize,
+    flush_calls: usize,
+}
+
+enum WriterMode {
+    Short(usize),
+    FailWriteAfter(usize),
+    FailFlush,
+    Pending,
+    GatedFlush,
+    PanicWrite,
+}
+
+struct RecordingWriter {
+    state: Arc<Mutex<WriterState>>,
+    mode: WriterMode,
+    flush_gate: Arc<tokio::sync::Semaphore>,
+    flush_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl RecordingWriter {
+    fn short(max_write: usize) -> Self {
+        Self::new(WriterMode::Short(max_write))
+    }
+
+    fn fail_write_after(bytes: usize) -> Self {
+        Self::new(WriterMode::FailWriteAfter(bytes))
+    }
+
+    fn fail_flush() -> Self {
+        Self::new(WriterMode::FailFlush)
+    }
+
+    fn pending() -> Self {
+        Self::new(WriterMode::Pending)
+    }
+
+    fn gated_flush() -> Self {
+        Self::new(WriterMode::GatedFlush)
+    }
+
+    fn panic_write() -> Self {
+        Self::new(WriterMode::PanicWrite)
+    }
+
+    fn new(mode: WriterMode) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(WriterState::default())),
+            mode,
+            flush_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            flush_wait: None,
+        }
+    }
+}
+
+impl AsyncWrite for RecordingWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut state = this.state.lock().unwrap();
+        state.write_calls += 1;
+        let count = match this.mode {
+            WriterMode::Short(max) => bytes.len().min(max),
+            WriterMode::FailWriteAfter(limit) => {
+                if state.bytes.len() >= limit {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "injected write failure",
+                    )));
+                }
+                bytes.len().min(limit - state.bytes.len())
+            }
+            WriterMode::FailFlush | WriterMode::GatedFlush => bytes.len(),
+            WriterMode::Pending => return Poll::Pending,
+            WriterMode::PanicWrite => panic!("injected writer panic"),
+        };
+        state.bytes.extend_from_slice(&bytes[..count]);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.mode {
+            WriterMode::FailFlush => Poll::Ready(Err(io::Error::other("injected flush failure"))),
+            WriterMode::GatedFlush => {
+                if this.flush_wait.is_none() {
+                    let gate = this.flush_gate.clone();
+                    this.flush_wait = Some(Box::pin(async move {
+                        let permit = gate.acquire_owned().await.unwrap();
+                        permit.forget();
+                    }));
+                }
+                match this.flush_wait.as_mut().unwrap().as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        this.flush_wait = None;
+                        this.state.lock().unwrap().flush_calls += 1;
+                        Poll::Ready(Ok(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            WriterMode::Pending => Poll::Pending,
+            WriterMode::Short(_) | WriterMode::FailWriteAfter(_) | WriterMode::PanicWrite => {
+                this.state.lock().unwrap().flush_calls += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
