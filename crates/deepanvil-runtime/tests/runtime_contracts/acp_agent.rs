@@ -758,3 +758,762 @@ fn acp_message_is_sent_when_only_its_reasoning_was_streamed() {
 #[test]
 fn acp_message_is_still_sent_in_full_when_its_stream_is_discarded() {
     // "Hello" is not a prefix of "Goodbye", so the runtime discards the stream
+    // before completing the response; the client must still get the answer.
+    // ACP cannot take back chunks already sent, so the discarded text stays
+    // ahead of it. (A shared-session observer is told to reload instead.)
+    let updates = prompt_updates(TestBehavior::StreamAndComplete {
+        reasoning_deltas: vec![],
+        message_deltas: vec!["Hel", "lo"],
+        message: "Goodbye",
+    });
+
+    assert_eq!(
+        assistant_text(&updates),
+        vec!["message:Hel", "message:lo", "message:Goodbye"]
+    );
+}
+
+#[test]
+fn acp_typed_prompt_preserves_supported_content_for_runtime_ingress() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::EmitMessageAndComplete {
+            message: "content accepted".to_string(),
+        },
+    ]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let response = local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![
+                    ContentBlock::from("first".to_string()),
+                    ContentBlock::Resource(EmbeddedResource::new(
+                        EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new("embedded", "file:///workspace/context.txt")
+                                .mime_type("text/plain"),
+                        ),
+                    )),
+                    ContentBlock::from("last".to_string()),
+                ],
+            ))
+            .await
+            .expect("supported content prompt")
+    });
+
+    assert_eq!(response.stop_reason, StopReason::EndTurn);
+    assert_eq!(executor.call_count(), 1);
+    assert_eq!(executor.prompts(), vec!["first\nembedded\nlast"]);
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_resource_link_fails_closed_before_runtime_capability_route_exists() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let error = local.block_on(&rt, async {
+        agent
+            .initialize(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().fs(FileSystemCapabilities::new()
+                        .read_text_file(true)
+                        .write_text_file(false)),
+                ),
+            )
+            .await
+            .expect("initialize with read capability");
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::ResourceLink(ResourceLink::new(
+                    "notes",
+                    "file:///workspace/notes.txt",
+                ))],
+            ))
+            .await
+            .expect_err("resource link must fail closed without runtime capability route")
+    });
+
+    assert_eq!(executor.call_count(), 0);
+    assert!(format!("{error:?}").contains("runtime-owned read capability route"));
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_resource_link_rejects_unadvertised_client_read_capability() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let error = local.block_on(&rt, async {
+        agent
+            .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .await
+            .expect("initialize without read capability");
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::ResourceLink(ResourceLink::new(
+                    "notes",
+                    "file:///workspace/notes.txt",
+                ))],
+            ))
+            .await
+            .expect_err("unadvertised client read capability must fail closed")
+    });
+
+    assert_eq!(executor.call_count(), 0);
+    assert!(format!("{error:?}").contains("did not advertise fs/read_text_file"));
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_initialize_cannot_expand_negotiated_client_capabilities() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let (initialize_error, prompt_error) = local.block_on(&rt, async {
+        agent
+            .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .await
+            .expect("initial capability negotiation");
+        let initialize_error = agent
+            .initialize(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().fs(FileSystemCapabilities::new()
+                        .read_text_file(true)
+                        .write_text_file(true)),
+                ),
+            )
+            .await
+            .expect_err("second initialize must not expand client authority");
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        let prompt_error = agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::ResourceLink(ResourceLink::new(
+                    "notes",
+                    "file:///workspace/notes.txt",
+                ))],
+            ))
+            .await
+            .expect_err("failed renegotiation must not grant read capability");
+        (initialize_error, prompt_error)
+    });
+
+    assert!(format!("{initialize_error:?}").contains("already initialized"));
+    assert!(format!("{prompt_error:?}").contains("did not advertise fs/read_text_file"));
+    assert_eq!(executor.call_count(), 0);
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_typed_prompt_rejects_unsupported_content_before_reservation() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let error = local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::Audio(AudioContent::new(
+                    "base64-audio",
+                    "audio/mpeg",
+                ))],
+            ))
+            .await
+            .expect_err("unsupported audio prompt must fail")
+    });
+
+    assert_eq!(executor.call_count(), 0);
+    assert!(format!("{error:?}").contains("unsupported"));
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_typed_load_replays_surface_history_after_restart() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let first_executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::EmitMessageAndComplete {
+            message: "history survives restart".to_string(),
+        },
+    ]));
+    let first_host = RuntimeHost::start_with_executor(first_executor).expect("start first host");
+    let (first_note_tx, _first_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let first_agent = DeepAnvilAcpAgent::new(
+        first_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        first_note_tx,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let session_id = local.block_on(&rt, async {
+        initialize_agent(&first_agent).await;
+        let session = first_agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        first_agent
+            .prompt(PromptRequest::new(
+                session.session_id.clone(),
+                vec![ContentBlock::from("persist this".to_string())],
+            ))
+            .await
+            .expect("prompt");
+        session.session_id
+    });
+    first_host.shutdown().expect("shutdown first host");
+
+    let second_executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let second_host =
+        RuntimeHost::start_with_executor(second_executor.clone()).expect("start second host");
+    let (second_note_tx, mut second_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let second_agent = DeepAnvilAcpAgent::new(
+        second_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        second_note_tx,
+    );
+    local.block_on(&rt, async {
+        initialize_agent(&second_agent).await;
+        second_agent
+            .load_session(LoadSessionRequest::new(
+                session_id,
+                session_cwd.path().to_path_buf(),
+            ))
+            .await
+            .expect("load_session");
+    });
+
+    let updates = drain_notifications(&mut second_note_rx);
+    assert!(updates.iter().any(|update| {
+        matches!(update, SessionUpdate::AgentMessageChunk(chunk)
+            if matches!(&chunk.content, ContentBlock::Text(text) if text.text.contains("history survives restart")))
+    }));
+    assert!(updates.iter().any(|update| {
+        matches!(update, SessionUpdate::UserMessageChunk(chunk)
+            if matches!(&chunk.content, ContentBlock::Text(text) if text.text.contains("persist this")))
+    }));
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, SessionUpdate::Plan(_)))
+    );
+    assert_eq!(second_executor.call_count(), 0);
+    second_host.shutdown().expect("shutdown second host");
+}
+
+/// A prompt that attached an MCP resource reaches the client, when the
+/// session is loaded again, without the lines that mark the resource's text
+/// as read from outside.
+#[test]
+fn acp_load_shows_an_attached_resource_without_its_marker_lines() {
+    use deepanvil_core::external_content::{ExternalSource, mark};
+
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let resource = |text: &str| {
+        format!(
+            "read @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+        )
+    };
+    let sent = resource(&mark(&source, "Memo text."));
+    let shown = resource("Memo text.");
+    let user_texts = |updates: &[SessionUpdate]| {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let first_executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::EmitMessageAndComplete {
+            message: "read it".to_string(),
+        },
+    ]));
+    let first_host = RuntimeHost::start_with_executor(first_executor).expect("start first host");
+    let (first_note_tx, _first_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let first_agent = DeepAnvilAcpAgent::new(
+        first_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        first_note_tx,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let session_id = local.block_on(&rt, async {
+        initialize_agent(&first_agent).await;
+        let session = first_agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        first_agent
+            .prompt(PromptRequest::new(
+                session.session_id.clone(),
+                vec![ContentBlock::from(sent)],
+            ))
+            .await
+            .expect("prompt");
+        session.session_id
+    });
+    first_host.shutdown().expect("shutdown first host");
+
+    let second_host = RuntimeHost::start_with_executor(Arc::new(AcpTestExecutor::new(vec![])))
+        .expect("start second host");
+    let (second_note_tx, mut second_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let second_agent = DeepAnvilAcpAgent::new(
+        second_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        second_note_tx,
+    );
+    local.block_on(&rt, async {
+        initialize_agent(&second_agent).await;
+        second_agent
+            .load_session(LoadSessionRequest::new(
+                session_id,
+                session_cwd.path().to_path_buf(),
+            ))
+            .await
+            .expect("load_session");
+    });
+    assert_eq!(
+        user_texts(&drain_notifications(&mut second_note_rx)),
+        [shown]
+    );
+    second_host.shutdown().expect("shutdown second host");
+}
+
+/// A loaded session replays a response's reasoning before its message, the
+/// order they streamed in, though the surface keeps the message first.
+#[test]
+fn acp_load_replays_reasoning_before_its_message() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let first_host = RuntimeHost::start_with_executor(Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::StreamAndComplete {
+            reasoning_deltas: vec!["Let me ", "think."],
+            message_deltas: vec!["Done"],
+            message: "Done",
+        },
+    ])))
+    .expect("start first host");
+    let (first_note_tx, _first_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let first_agent = DeepAnvilAcpAgent::new(
+        first_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        first_note_tx,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let session_id = local.block_on(&rt, async {
+        initialize_agent(&first_agent).await;
+        let session = first_agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        first_agent
+            .prompt(PromptRequest::new(
+                session.session_id.clone(),
+                vec![ContentBlock::from("think, then answer".to_string())],
+            ))
+            .await
+            .expect("prompt");
+        session.session_id
+    });
+    first_host.shutdown().expect("shutdown first host");
+
+    let second_host = RuntimeHost::start_with_executor(Arc::new(AcpTestExecutor::new(vec![])))
+        .expect("start second host");
+    let (second_note_tx, mut second_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let second_agent = DeepAnvilAcpAgent::new(
+        second_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        second_note_tx,
+    );
+    local.block_on(&rt, async {
+        initialize_agent(&second_agent).await;
+        second_agent
+            .load_session(LoadSessionRequest::new(
+                session_id,
+                session_cwd.path().to_path_buf(),
+            ))
+            .await
+            .expect("load_session");
+    });
+
+    assert_eq!(
+        assistant_text(&drain_notifications(&mut second_note_rx)),
+        vec!["thought:Let me think.", "message:Done"]
+    );
+    second_host.shutdown().expect("shutdown second host");
+}
+
+#[test]
+fn acp_typed_surface_prompt_projects_runtime_batch_and_terminal() {
+    let _home = DeepAnvilHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::EmitMessageAndComplete {
+            message: "Hello from typed surface!".to_string(),
+        },
+    ]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, mut note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let stop_reason = local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("typed new_session");
+        agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::from("Say hello".to_string())],
+            ))
+            .await
+            .expect("typed prompt")
+            .stop_reason
+    });
+
+    assert_eq!(stop_reason, StopReason::EndTurn);
+    assert_eq!(executor.call_count(), 1);
+    let updates = drain_notifications(&mut note_rx);
+    assert!(updates.iter().any(|update| {
+        matches!(update, SessionUpdate::AgentMessageChunk(chunk)
+            if matches!(&chunk.content, ContentBlock::Text(text) if text.text.contains("Hello from typed surface!")))
+    }));
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_typed_surface_prompt_releases_session_after_terminal_error() {
+    let _home = DeepAnvilHomeGuard::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::Fail {
+            message: "typed failure".to_string(),
+        },
+        TestBehavior::EmitMessageAndComplete {
+            message: "recovered typed prompt".to_string(),
+        },
+    ]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(cwd.path().to_path_buf()))
+            .await
+            .expect("typed new_session");
+        assert!(
+            agent
+                .prompt(PromptRequest::new(
+                    session.session_id.clone(),
+                    vec![ContentBlock::from("fail".to_string())],
+                ))
+                .await
+                .is_err()
+        );
+        let recovered = agent
+            .prompt(PromptRequest::new(
+                session.session_id,
+                vec![ContentBlock::from("recover".to_string())],
+            ))
+            .await
+            .expect("typed prompt should be reusable after terminal error");
+        assert_eq!(recovered.stop_reason, StopReason::EndTurn);
+    });
+
+    assert_eq!(executor.call_count(), 2);
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_cancel_stops_in_flight_prompt() {
+    let _home = DeepAnvilHomeGuard::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![TestBehavior::WaitForCancel]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+
+    let stop_reason = local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+
+        let session_id_for_prompt = session.session_id.clone();
+        let session_id_for_cancel = session.session_id.clone();
+
+        // Poll prompt first so it enters start_turn, then issue cancellation
+        // immediately. This exercises the pre-install cancellation window.
+        let prompt_fut = agent.prompt(PromptRequest::new(
+            session_id_for_prompt,
+            vec![ContentBlock::from("long running".to_string())],
+        ));
+        let cancel_fut = async {
+            agent
+                .cancel(CancelNotification::new(session_id_for_cancel))
+                .await
+                .expect("cancel");
+        };
+
+        // Pin the prompt and run both concurrently.
+        tokio::pin!(prompt_fut);
+        tokio::pin!(cancel_fut);
+
+        // Drive both: prompt completes once the compensation interrupt lands.
+        let (prompt_result, _) = tokio::join!(prompt_fut, cancel_fut);
+        prompt_result.expect("prompt").stop_reason
+    });
+
+    assert_eq!(stop_reason, StopReason::Cancelled);
+    assert_eq!(executor.call_count(), 1);
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_cancel_reports_runtime_commit_failure_before_retry_succeeds() {
+    let _home = DeepAnvilHomeGuard::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![TestBehavior::WaitForCancel]));
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        let session = agent
+            .new_session(NewSessionRequest::new(cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        let transcript =
+            RuntimeSurfaceHostHandle::load_saved_session(&session.session_id.to_string())
+                .expect("load active ACP transcript");
+        let transcript_path = transcript.path;
+        let backup_path = transcript_path.with_extension("cancel-error-backup");
+
+        let prompt_fut = agent.prompt(PromptRequest::new(
+            session.session_id.clone(),
+            vec![ContentBlock::from("long running".to_string())],
+        ));
+        let cancel_fut = async {
+            while executor.call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            std::fs::rename(&transcript_path, &backup_path).expect("hide ACP transcript");
+            std::fs::create_dir(&transcript_path).expect("block ACP transcript writes");
+            assert!(
+                agent
+                    .cancel(CancelNotification::new(session.session_id.clone()),)
+                    .await
+                    .is_err(),
+                "ACP cancel must report a runtime commit failure"
+            );
+            std::fs::remove_dir(&transcript_path).expect("remove blocking transcript directory");
+            std::fs::rename(&backup_path, &transcript_path).expect("restore ACP transcript");
+            agent
+                .cancel(CancelNotification::new(session.session_id))
+                .await
+                .expect("retry ACP cancel after restoring persistence");
+        };
+
+        let (prompt_result, ()) = tokio::join!(prompt_fut, cancel_fut);
+        assert_eq!(
+            prompt_result.expect("cancelled prompt").stop_reason,
+            StopReason::Cancelled
+        );
+    });
+
+    assert_eq!(executor.call_count(), 1);
+    host.shutdown().expect("shutdown");
+}
+
+#[test]
+fn acp_prompt_on_unknown_session_returns_error() {
+    let _home = DeepAnvilHomeGuard::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(AcpTestExecutor::new(vec![]));
+    let host = RuntimeHost::start_with_executor(executor).expect("start host");
+    let (note_tx, _note_rx) = mpsc::channel::<SessionNotification>(256);
+    let agent = DeepAnvilAcpAgent::new(
+        host.surface_handle(),
+        test_config(cwd.path().to_path_buf()),
+        note_tx,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+
+    let result = local.block_on(&rt, async {
+        initialize_agent(&agent).await;
+        agent
+            .prompt(PromptRequest::new(
+                SessionId::new("nonexistent-session"),
+                vec![ContentBlock::from("hello".to_string())],
+            ))
+            .await
+    });
+
+    assert!(result.is_err(), "prompt on unknown session should fail");
+    host.shutdown().expect("shutdown");
+}
