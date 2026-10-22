@@ -763,3 +763,768 @@ fn a_linked_home_saves_results_and_deletes_them_with_their_session() {
                     store.archive_session(&id).unwrap();
                 }
                 store.delete_session(&id).unwrap();
+                assert!(!result.exists());
+                assert!(store.load_session(&id).is_err());
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_home_below_a_system_alias_keeps_the_path_older_sessions_saved() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    crate::history::with_test_deepanvil_home(root.path(), |home| {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(home.starts_with("/tmp"));
+        assert_eq!(
+            super::spill::directory(&id).unwrap(),
+            home.join("session-results").join(&id).join("spill")
+        );
+    });
+}
+
+#[test]
+fn spill_deletion_can_be_retried_after_image_cleanup_fails() {
+    crate::history::with_redirected_deepanvil_home("spill-delete-retry", |home| {
+        let writer = SessionWriter::start(home, "mock", None, "spill").unwrap();
+        let id = writer.session_id().unwrap();
+        let transcript = writer.path().to_owned();
+        let blocked = assets::directory(&transcript);
+        fs::write(&blocked, "not an image directory").unwrap();
+        let spill = super::spill::directory(&id).unwrap();
+        fs::create_dir_all(&spill).unwrap();
+        fs::write(spill.join("call.txt"), "saved result").unwrap();
+        drop(writer);
+        let store = JsonlThreadStore::new();
+        assert!(store.delete_session(&id).is_err());
+        assert!(!transcript.exists());
+        assert!(store.load_session(&id).is_err());
+        assert_eq!(fs::read(spill.join("call.txt")).unwrap(), b"saved result");
+        fs::remove_file(blocked).unwrap();
+        store.delete_session(&id).unwrap();
+        assert!(!spill.exists());
+        assert!(!transcript.exists());
+    });
+}
+
+#[test]
+fn deleting_latest_selects_a_visible_session_before_pending_cleanup() {
+    crate::history::with_redirected_deepanvil_home("delete-latest", |home| {
+        let store = JsonlThreadStore::new();
+        let old = SessionWriter::start(home, "mock", None, "old").unwrap();
+        let old_id = old.session_id().unwrap();
+        let old_path = old.path().to_owned();
+        let blocked = assets::directory(&old_path);
+        fs::write(&blocked, b"not an asset directory").unwrap();
+        drop(old);
+        assert!(store.delete_session(&old_id).is_err());
+
+        let visible = SessionWriter::start(home, "mock", None, "visible").unwrap();
+        let path = visible.path().to_owned();
+        drop(visible);
+        assert_eq!(store.delete_session("latest").unwrap(), path);
+        fs::remove_file(blocked).unwrap();
+        assert_eq!(store.delete_session(&old_id).unwrap(), old_path);
+    });
+}
+
+#[test]
+fn retention_preserves_spill_when_the_pending_move_fails() {
+    crate::history::with_redirected_deepanvil_home("retention-move", |home| {
+        let store = JsonlThreadStore::new();
+        let writer = SessionWriter::start(home, "mock", None, "retention").unwrap();
+        let id = writer.session_id().unwrap();
+        drop(writer);
+        let archive = store.archive_session(&id).unwrap();
+        let mut pending = archive.as_os_str().to_owned();
+        pending.push(".pending-delete");
+        fs::create_dir(&pending).unwrap();
+        let spill = super::spill::directory(&id).unwrap();
+        fs::create_dir_all(&spill).unwrap();
+        fs::write(spill.join("call.txt"), b"saved result").unwrap();
+
+        let policy = SessionRetentionPolicy {
+            max_bytes: Some(0),
+            ..Default::default()
+        };
+        let error = retain_sessions(&policy, true).unwrap_err();
+        let error = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<super::retention::SessionRetentionError>()
+            .unwrap();
+        assert!(!error.transcript_removed);
+        assert_eq!(error.report.bytes_before, error.report.bytes_after);
+        assert!(store.load_session(&id).is_ok());
+        assert_eq!(fs::read(spill.join("call.txt")).unwrap(), b"saved result");
+    });
+}
+
+#[test]
+fn assets_survive_fork_rename_archive_compress_and_portable_export() {
+    crate::history::with_redirected_deepanvil_home("asset-lifecycle", |home| {
+        let store = JsonlThreadStore::new();
+        let mut parent = SessionWriter::start(home, "mock", None, "parent").unwrap();
+        parent.enter_turn(TurnId::new());
+        parent.append_message(&image_message(1024 * 1024)).unwrap();
+        let parent_id = parent.session_id().unwrap();
+        let loaded = read_transcript(parent.path()).unwrap();
+        let mut fork = SessionWriter::start_from_meta(crate::history::create_fork_meta(
+            home,
+            "mock",
+            None,
+            "fork",
+            parent_id.clone(),
+        ))
+        .unwrap();
+        fork.enter_turn(TurnId::new());
+        fork.append_message(&loaded.messages[0]).unwrap();
+        let fork_id = fork.session_id().unwrap();
+        let fork_path = fork.path().to_path_buf();
+        drop(fork);
+        drop(parent);
+        store.delete_session(&parent_id).unwrap();
+        assert_eq!(store.load_session(&fork_id).unwrap().messages.len(), 1);
+        store.rename_session(&fork_id, "renamed").unwrap();
+        let archive = store.archive_session(&fork_id).unwrap();
+        assert!(!assets::directory(&fork_path).exists());
+        assert!(assets::directory(&archive).exists());
+        let compressed = store.compress_session(&fork_id).unwrap();
+        assert_eq!(assets::directory(&compressed), assets::directory(&archive));
+        let resumed = SessionWriter::append_to_existing(compressed).unwrap();
+        assert_eq!(
+            read_transcript(resumed.path()).unwrap().meta.title,
+            "renamed"
+        );
+        let export = home.join("portable.jsonl");
+        store.export_session(&fork_id, &export).unwrap();
+        store.delete_session(&fork_id).unwrap();
+        assert!(!assets::directory(&archive).exists());
+        assert_eq!(read_transcript(&export).unwrap().messages.len(), 1);
+    });
+}
+
+#[test]
+fn record_limit_is_64_mib_and_rejection_does_not_modify_the_file() {
+    assert_eq!(MAX_SESSION_LINE_BYTES, 64 * 1024 * 1024);
+    crate::history::with_redirected_deepanvil_home("record-limit", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "limit").unwrap();
+        writer.enter_turn(TurnId::new());
+        let before = fs::read(writer.path()).unwrap();
+        assert!(
+            writer
+                .append_message(&Message::user("x".repeat(MAX_SESSION_LINE_BYTES)))
+                .is_err()
+        );
+        assert_eq!(fs::read(writer.path()).unwrap(), before);
+        assert!(writer.conversation_records().is_empty());
+        assert_eq!(
+            scan_session(writer.path()).unwrap().health,
+            StoredSessionHealth::Healthy
+        );
+    });
+}
+
+#[test]
+fn large_session_streams_past_former_encoded_decoded_and_record_count_limits() {
+    crate::history::with_redirected_deepanvil_home("large-session", |home| {
+        let store = JsonlThreadStore::new();
+        let writer = SessionWriter::start(home, "mock", None, "large").unwrap();
+        let id = writer.session_id().unwrap();
+        let path = writer.path().to_path_buf();
+        // A replaceable plan keeps the replay projection small even though
+        // its history exceeds both former whole-session byte limits.
+        let record = SessionRecord::PlanState {
+            explanation: Some("x".repeat(1024 * 1024)),
+            plan: Vec::new(),
+        };
+        let mut line = Vec::new();
+        write_record_line(&mut line, &record).unwrap();
+        let mut file =
+            std::io::BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        for _ in 0..130 {
+            file.write_all(&line).unwrap();
+        }
+        for _ in 0..100_001 {
+            file.write_all(b"{\"type\":\"event.sequence.reserved\",\"next_seq\":123}\n")
+                .unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        assert!(fs::metadata(&path).unwrap().len() > 128 * 1024 * 1024);
+        let scan = scan_session(&path).unwrap();
+        assert_eq!(scan.health, StoredSessionHealth::InspectionLimited);
+        assert!(!scan.health.blocks_mutation());
+        assert!(scan.records.len() < INDEX_BUDGET.records);
+        assert_eq!(read_transcript(&path).unwrap().next_event_seq, 123);
+        let mut resumed = SessionWriter::append_to_existing(path.clone()).unwrap();
+        resumed.enter_turn(TurnId::new());
+        resumed
+            .append_message(&Message::user("after old limits".into()))
+            .unwrap();
+        assert_eq!(store.load_session(&id).unwrap().messages.len(), 1);
+        drop(resumed);
+        drop(writer);
+        let compressed = store.compress_session(&id).unwrap();
+        assert!(fs::metadata(&compressed).unwrap().len() < 64 * 1024 * 1024);
+        assert_eq!(read_transcript(&compressed).unwrap().messages.len(), 1);
+        assert!(SessionWriter::append_to_existing(compressed).is_ok());
+    });
+}
+
+#[test]
+fn corruption_after_index_budget_still_blocks_authoritative_replay() {
+    crate::history::with_redirected_deepanvil_home("large-corrupt", |home| {
+        let writer = SessionWriter::start(home, "mock", None, "corrupt tail").unwrap();
+        let mut file = OpenOptions::new().append(true).open(writer.path()).unwrap();
+        // Whitespace consumes inspection budget without retained records.
+        for _ in 0..INDEX_BUDGET.records {
+            file.write_all(b"\n").unwrap();
+        }
+        file.write_all(b"{bad}\n").unwrap();
+        assert_eq!(
+            scan_session(writer.path()).unwrap().health,
+            StoredSessionHealth::InspectionLimited
+        );
+        assert!(read_transcript(writer.path()).is_err());
+        assert!(SessionWriter::append_to_existing(writer.path().to_path_buf()).is_err());
+    });
+}
+
+#[test]
+fn retention_is_opt_in_archived_only_and_accounts_for_images() {
+    crate::history::with_redirected_deepanvil_home("retention", |home| {
+        let store = JsonlThreadStore::new();
+        let active = SessionWriter::start(home, "mock", None, "active").unwrap();
+        let mut archived = SessionWriter::start(home, "mock", None, "archive").unwrap();
+        archived.enter_turn(TurnId::new());
+        archived.append_message(&image_message(4096)).unwrap();
+        let id = archived.session_id().unwrap();
+        drop(archived);
+        let archived_path = store.archive_session(&id).unwrap();
+        let policy = SessionRetentionPolicy {
+            max_bytes: Some(0),
+            ..Default::default()
+        };
+        let preview = retain_sessions(&policy, false).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert!(preview.candidates[0].bytes >= 4096);
+        assert!(preview.deleted.is_empty());
+        assert_eq!(
+            preview.bytes_after,
+            preview.bytes_before - preview.candidates[0].bytes,
+        );
+        let feasible = retain_sessions(
+            &SessionRetentionPolicy {
+                max_bytes: Some(preview.bytes_after),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(feasible.quota_satisfied);
+        assert!(archived_path.exists());
+        let lease = deepanvil_platform::fs::ExclusiveFileLock::acquire(
+            &archived_path.with_extension("surface-owner.lock"),
+        )
+        .unwrap();
+        let blocked = retain_sessions(&policy, true).unwrap();
+        assert_eq!(blocked.skipped, [archived_path.clone()]);
+        drop(lease);
+        let applied = retain_sessions(&policy, true).unwrap();
+        assert_eq!(applied.deleted, [archived_path.clone()]);
+        assert!(
+            !applied.quota_satisfied,
+            "active session is protected even above quota"
+        );
+        assert!(active.path().exists());
+        assert!(!assets::directory(&archived_path).exists());
+        assert!(retain_sessions(&SessionRetentionPolicy::default(), true).is_err());
+    });
+}
+
+fn tool_result_image(size: usize) -> ImageInput {
+    ImageInput {
+        source: ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(vec![42; size]),
+        },
+        detail: ImageDetail::High,
+    }
+}
+
+fn find_stored_tool_message(records: Vec<SessionRecord>) -> Option<StoredMessage> {
+    records.into_iter().find_map(|record| match record {
+        SessionRecord::Message {
+            message: message @ StoredMessage::Tool { .. },
+            ..
+        } => Some(message),
+        _ => None,
+    })
+}
+
+fn append_tool_png(writer: &mut SessionWriter) -> ImageInput {
+    let image = deepanvil_core::tool_images::tool_image(
+        "image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+    ).unwrap();
+    writer.enter_turn(TurnId::new());
+    writer
+        .append_message(&Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: "screenshot taken".to_string(),
+            images: vec![image.clone()],
+            terminal: None,
+            pinned: false,
+        })
+        .unwrap();
+    image
+}
+
+fn fully_hydrated_tool_images(path: &std::path::Path) -> Vec<ImageInput> {
+    let records = super::reader::iter_records(path, HydrateImages::All)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    let message = find_stored_tool_message(records).expect("tool message");
+    Message::from(message).images().to_vec()
+}
+
+#[test]
+fn export_keeps_tool_images() {
+    crate::history::with_redirected_deepanvil_home("tool-image-export", |home| {
+        let store = JsonlThreadStore::new();
+        let mut writer = SessionWriter::start(home, "mock", None, "export tool image").unwrap();
+        let image = append_tool_png(&mut writer);
+        let export = home.join("portable.jsonl");
+        store
+            .export_session(&writer.session_id().unwrap(), &export)
+            .unwrap();
+        // Portable exports retain bytes without referring to the source blobs.
+        fs::remove_dir_all(assets::directory(writer.path())).unwrap();
+        assert_eq!(fully_hydrated_tool_images(&export), vec![image]);
+    });
+}
+
+#[test]
+fn unchanged_thread_metadata_does_not_rewrite_the_transcript() {
+    use super::{ThreadMetadataPatch, ThreadStore};
+
+    crate::history::with_redirected_deepanvil_home("metadata-no-op", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "saved title").unwrap();
+        writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        writer
+            .append_message(&Message::user("saved message".into()))
+            .unwrap();
+        let id = writer.session_id().unwrap();
+        let path = writer.path();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        let title = read_session_meta(path).unwrap().title;
+
+        let summary = JsonlThreadStore::new()
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title.clone()),
+                    clear_active_permission_profile: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(summary.title, title);
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    });
+}
+
+#[test]
+fn unchanged_thread_metadata_does_not_load_image_blobs() {
+    use super::ThreadMetadataPatch;
+
+    crate::history::with_redirected_deepanvil_home("metadata-no-op-assets", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "image transcript").unwrap();
+        writer.enter_turn(TurnId::new());
+        writer.append_message(&image_message(1024)).unwrap();
+        let path = writer.path();
+        let id = writer.session_id().unwrap();
+        let title = read_session_meta(path).unwrap().title;
+        let before = fs::read(path).unwrap();
+        assets::remove_directory(path).unwrap();
+
+        let store = JsonlThreadStore::new();
+        store
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .update_thread_metadata(
+                    &id,
+                    ThreadMetadataPatch {
+                        title: Some("renamed".into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    });
+}
+
+#[test]
+fn rewriting_thread_meta_keeps_tool_images() {
+    use super::{ThreadMetadataPatch, ThreadStore};
+    crate::history::with_redirected_deepanvil_home("tool-image-rewrite", |home| {
+        let store = JsonlThreadStore::new();
+        let mut writer = SessionWriter::start(home, "mock", None, "rewrite tool image").unwrap();
+        let image = append_tool_png(&mut writer);
+        store
+            .update_thread_metadata(
+                &writer.session_id().unwrap(),
+                ThreadMetadataPatch {
+                    title: Some("updated title".to_string()),
+                    ..ThreadMetadataPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            read_session_meta(writer.path()).unwrap().title,
+            "updated title"
+        );
+        assert_eq!(fully_hydrated_tool_images(writer.path()), vec![image]);
+    });
+}
+
+#[test]
+fn compressing_and_restoring_a_session_keeps_tool_images() {
+    crate::history::with_redirected_deepanvil_home("tool-image-compress", |home| {
+        let store = JsonlThreadStore::new();
+        let mut writer = SessionWriter::start(home, "mock", None, "compress tool image").unwrap();
+        let image = append_tool_png(&mut writer);
+        let id = writer.session_id().unwrap();
+        drop(writer);
+        let compressed = store.compress_session(&id).unwrap();
+        assert_eq!(fully_hydrated_tool_images(&compressed), vec![image.clone()]);
+        let restored = SessionWriter::append_to_existing(compressed).unwrap();
+        assert_eq!(fully_hydrated_tool_images(restored.path()), vec![image]);
+    });
+}
+
+#[test]
+fn a_tool_image_is_stored_as_an_asset_not_inline() {
+    crate::history::with_redirected_deepanvil_home("tool-image-asset", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "tool image").unwrap();
+        writer.enter_turn(TurnId::new());
+        let image = tool_result_image(4096);
+        writer
+            .append_message(&Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "screenshot taken".to_string(),
+                images: vec![image.clone()],
+                terminal: None,
+                pinned: false,
+            })
+            .unwrap();
+
+        let ImageSource::Base64 { data, .. } = &image.source else {
+            panic!("expected a base64 image source");
+        };
+        let raw = fs::read_to_string(writer.path()).unwrap();
+        assert!(!raw.contains(data.as_str()));
+
+        // Resume readers leave the tool-image slot empty.
+        let tool_message =
+            find_stored_tool_message(read_records(writer.path()).unwrap()).expect("tool message");
+        let Message::Tool { images, .. } = Message::from(tool_message) else {
+            unreachable!("find_stored_tool_message only returns Tool records");
+        };
+        assert!(matches!(&images[0].source, ImageSource::Base64 { data, .. } if data.is_empty()));
+
+        // An on-demand hydration still retrieves the original asset.
+        let stored = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(assets::is_asset_record)
+            .expect("asset record");
+        let record: SessionRecord = serde_json::from_value(
+            assets::hydrate(writer.path(), stored, HydrateImages::All).unwrap(),
+        )
+        .unwrap();
+        let tool_message = find_stored_tool_message(vec![record]).unwrap();
+        assert_eq!(Message::from(tool_message).images(), &[image]);
+    });
+}
+
+#[test]
+fn resume_does_not_read_tool_image_blobs() {
+    crate::history::with_redirected_deepanvil_home("tool-image-no-read", |home| {
+        let store = JsonlThreadStore::new();
+        let mut writer =
+            SessionWriter::start(home, "mock", None, "resume without tool blobs").unwrap();
+        writer.enter_turn(TurnId::new());
+        let user_message = Message::user_with_images("inspect image".to_string(), vec![deepanvil_core::tool_images::tool_image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg1LD5DwAB+AFlawEwEQAAAABJRU5ErkJggg==".to_string()).unwrap()]);
+        writer.append_message(&user_message).unwrap();
+        writer
+            .append_message(&Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "screenshot taken".to_string(),
+                images: vec![deepanvil_core::tool_images::tool_image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string()).unwrap()],
+                terminal: None,
+                pinned: false,
+            })
+            .unwrap();
+        let root = assets::directory(writer.path());
+        let blob = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| fs::metadata(path).unwrap().len() == 68)
+            .expect("tool image blob");
+        fs::remove_file(blob).unwrap();
+
+        let transcript = store.load_session(&writer.session_id().unwrap()).unwrap();
+        assert_eq!(transcript.messages[0].images(), user_message.images());
+        let Message::Tool {
+            images, content, ..
+        } = &transcript.messages[1]
+        else {
+            panic!("expected a tool message");
+        };
+        assert!(images.is_empty());
+        assert!(content.ends_with(deepanvil_core::tool_images::RESUMED_TOOL_IMAGE_NOTE));
+
+        let user_blob = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(user_blob).unwrap();
+        assert!(store.load_session(&writer.session_id().unwrap()).is_err());
+    });
+}
+
+#[test]
+fn a_resumed_session_drops_tool_images_with_a_note() {
+    crate::history::with_redirected_deepanvil_home("tool-image-resume", |home| {
+        let store = JsonlThreadStore::new();
+        let mut writer = SessionWriter::start(home, "mock", None, "resume tool image").unwrap();
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "screenshot taken".to_string(),
+                images: vec![tool_result_image(4096)],
+                terminal: None,
+                pinned: false,
+            })
+            .unwrap();
+        let id = writer.session_id().unwrap();
+
+        let transcript = store.load_session(&id).unwrap();
+        let tool_message = transcript
+            .messages
+            .into_iter()
+            .find(|message| matches!(message, Message::Tool { .. }))
+            .expect("a tool message");
+        let Message::Tool {
+            images, content, ..
+        } = tool_message
+        else {
+            unreachable!("matched a Tool message above");
+        };
+        assert!(images.is_empty());
+        assert!(content.ends_with("\n[image omitted: not kept across session resume]"));
+    });
+}
+
+#[test]
+fn history_without_tool_images_loads_unchanged() {
+    crate::history::with_redirected_deepanvil_home("tool-image-legacy", |home| {
+        let writer = SessionWriter::start(home, "mock", None, "legacy tool").unwrap();
+        let mut file = OpenOptions::new().append(true).open(writer.path()).unwrap();
+        // Hand-written, pre-images-field record: no "images" key at all.
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "conversation.message",
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "legacy output"
+                }
+            })
+        )
+        .unwrap();
+
+        let tool_message =
+            find_stored_tool_message(read_records(writer.path()).unwrap()).expect("tool message");
+        let StoredMessage::Tool {
+            images, content, ..
+        } = tool_message
+        else {
+            unreachable!("find_stored_tool_message only returns Tool records");
+        };
+        assert!(images.is_empty());
+        assert_eq!(content, "legacy output");
+    });
+}
+
+#[test]
+fn a_compaction_snapshot_keeps_only_the_newest_tool_images() {
+    crate::history::with_redirected_deepanvil_home("tool-image-snapshot", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "snapshot tool images").unwrap();
+        writer.enter_turn(TurnId::new());
+        // Five distinct images: the older result holds two, the newer three.
+        let images = (1..=5)
+            .map(|index| tool_result_image(4096 + index))
+            .collect::<Vec<_>>();
+        let tool_message =
+            |tool_call_id: &str, content: &str, images: &[ImageInput]| Message::Tool {
+                tool_call_id: tool_call_id.to_string(),
+                content: content.to_string(),
+                images: images.to_vec(),
+                terminal: None,
+                pinned: false,
+            };
+        let older = tool_message("call_1", "first screenshots", &images[..2]);
+        let newer = tool_message("call_2", "second screenshots", &images[2..]);
+        writer.append_message(&older).unwrap();
+        writer.append_message(&newer).unwrap();
+        let mut conversation = Conversation::new();
+        for (id, content, result_images) in [
+            ("call_1", "first screenshots", &images[..2]),
+            ("call_2", "second screenshots", &images[2..]),
+        ] {
+            let request = deepanvil_core::tool_types::ToolRequest {
+                id: id.to_string(),
+                name: deepanvil_core::tool_types::ToolName::ReadFile,
+                action: deepanvil_core::approval_types::ActionKind::Read,
+                target: None,
+                raw_arguments: None,
+            };
+            let result =
+                deepanvil_core::tool_types::ToolResult::completed(&request, content.to_string(), false)
+                    .with_images(result_images.to_vec());
+            conversation.add_tool_result_with_terminal(&result, content.to_string());
+        }
+        let identity = crate::session::ManualCompactionPersistenceIdentity {
+            operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            snapshot_id: uuid::Uuid::now_v7().to_string(),
+        };
+
+        writer
+            .append_manual_compaction_snapshot(&identity, 2, "local_truncation", &conversation)
+            .unwrap();
+
+        // The live conversation already retains only the newest three images.
+        let live_images = conversation
+            .messages
+            .iter()
+            .flat_map(|message| message.images().iter().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(live_images, images[2..]);
+        assert!(
+            matches!(&conversation.messages[0], Message::Tool { content, .. } if content.ends_with(SUPERSEDED_TOOL_IMAGE_NOTE))
+        );
+
+        let resumed_records = read_records(writer.path()).unwrap();
+        for record in resumed_records {
+            let messages = match record {
+                SessionRecord::Message { message, .. } => vec![message],
+                SessionRecord::ManualCompactionSnapshot(snapshot) => snapshot.messages,
+                _ => Vec::new(),
+            };
+            for message in messages {
+                if let StoredMessage::Tool { images, .. } = message {
+                    assert!(images.iter().all(|image| matches!(&image.source, ImageSource::Base64 { data, .. } if data.is_empty())));
+                }
+            }
+        }
+        // Explicit on-demand hydration verifies persisted originals and the snapshot.
+        let records = fs::read_to_string(writer.path())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let value = serde_json::from_str(line).unwrap();
+                serde_json::from_value::<SessionRecord>(
+                    assets::hydrate(writer.path(), value, HydrateImages::All).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        // Each tool result's own record still holds its images: all five.
+        let recorded_images = records
+            .iter()
+            .filter_map(|record| match record {
+                SessionRecord::Message {
+                    message: StoredMessage::Tool { images, .. },
+                    ..
+                } => Some(images.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(recorded_images, images);
+
+        // The snapshot keeps only the newest three; the older message says why.
+        let snapshot = records
+            .into_iter()
+            .find_map(|record| match record {
+                SessionRecord::ManualCompactionSnapshot(snapshot) => Some(snapshot),
+                _ => None,
+            })
+            .expect("a compaction snapshot");
+        let [
+            StoredMessage::Tool {
+                content: older_content,
+                images: older_images,
+                ..
+            },
+            StoredMessage::Tool {
+                content: newer_content,
+                images: newer_images,
+                ..
+            },
+        ] = snapshot.messages.as_slice()
+        else {
+            panic!("expected the two tool messages in the snapshot");
+        };
+        assert!(older_images.is_empty());
+        assert_eq!(
+            older_content,
+            &format!("first screenshots\n{SUPERSEDED_TOOL_IMAGE_NOTE}")
+        );
+        assert_eq!(newer_images.as_slice(), &images[2..]);
+        assert_eq!(newer_content, "second screenshots");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn asset_symlinks_are_never_followed() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session.jsonl");
+    let original = serde_json::json!({"type":"base64", "media_type":"image/png", "data":"AQID"});
+    let stored = assets::externalize(&path, original).unwrap();
+    let blob = fs::read_dir(assets::directory(&path))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let outside = root.path().join("outside");
+    fs::rename(&blob, &outside).unwrap();
+    symlink(&outside, &blob).unwrap();
+    assert!(assets::hydrate(&path, stored, HydrateImages::All).is_err());
+    assert_eq!(fs::read(outside).unwrap(), [1, 2, 3]);
+}
