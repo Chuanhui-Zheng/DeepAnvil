@@ -2396,3 +2396,802 @@ fn run_normal_tool_turn_preserves_root_task_cancellation_scope() {
         .expect("start root task");
     let unrelated = task_registry.create_main_session("unrelated branch".to_string());
     task_registry
+        .mark_running(&unrelated.id)
+        .expect("start unrelated task");
+    let mut events = EventFactory::new("root-task-scope".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+
+    let execution = run_normal_tool_turn(RuntimeNormalToolTurnContext {
+        sampling_state: &mut sampling_state,
+        request: RuntimeNormalToolTurnRequest {
+            config: &config,
+            cwd: cwd.path(),
+            tool_request: &request,
+            subagent_depth: 0,
+            emit_deltas: false,
+            goal_mode: false,
+            headless: false,
+            policy: &policy,
+            root_task_id: Some(&root.id),
+            task_id: None,
+            child_budget: None,
+        },
+        io: RuntimeNormalToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        services: RuntimeNormalToolTurnServices {
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &registry,
+            hooks: &hooks,
+        },
+        runtime: RuntimeNormalToolTurnRuntime {
+            cancel: &cancel,
+            steer_handle: None,
+            task_registry: &task_registry,
+            workflow_ipc: None,
+            workflow_lifecycle_ingress: None,
+            wait_for_background_workflows: true,
+        },
+        interactions: RuntimeNormalToolTurnInteractions {
+            approval_handler: None,
+            permission_handler: None,
+            permission_handler_owned: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            provider_response_ingress: None,
+        },
+        extensions: None,
+        executors: RuntimeNormalToolTurnExecutors {
+            subagent_child_executor: scoped_cancellation_child_executor::<io::Sink>,
+            workflow_child_executor: unused_child_executor,
+        },
+    })
+    .expect("run scoped subagent turn");
+
+    assert!(matches!(
+        execution.outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(
+        task_registry.get(&root.id).expect("root task").status,
+        deepanvil_core::task_types::TaskStatus::Stopping
+    );
+    assert_eq!(
+        task_registry
+            .get(&unrelated.id)
+            .expect("unrelated task")
+            .status,
+        deepanvil_core::task_types::TaskStatus::Running
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_tool_batch_uses_the_workspace_path_selected_at_acceptance() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let accepted = base.join("accepted");
+    let cwd = base.join("requested");
+    let neighbor = base.join("neighbor");
+    for (directory, text) in [(&accepted, "original"), (&neighbor, "neighbor")] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::write(directory.join("tracked.txt"), text).unwrap();
+    }
+    let link = |source: &std::path::Path, target: &std::path::Path| {
+        std::os::unix::fs::symlink(source, target)
+    };
+    link(&accepted, &cwd).unwrap();
+    let mut config = RunConfig::default();
+    crate::command::config::accept_workspace(&mut config, &cwd).unwrap();
+    std::fs::remove_file(&cwd).unwrap();
+    link(&neighbor, &cwd).unwrap();
+    let mut events = EventFactory::new("readonly-tool-turn".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let requests = vec![
+        request(
+            ToolName::ReadFile,
+            ActionKind::Read,
+            Some("tracked.txt"),
+            Some(json!({ "path": "tracked.txt" }).to_string().as_str()),
+        ),
+        ToolRequest {
+            id: "tool-2".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("other.txt".to_string()),
+            raw_arguments: Some(json!({ "path": "other.txt" }).to_string()),
+        },
+    ];
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+
+    let outcome = run_readonly_tool_turn(RuntimeReadonlyToolTurnContext {
+        request: RuntimeReadonlyToolTurnRequest {
+            cwd: &cwd,
+            workspace_read_root: config.tools.workspace_read_root.as_deref(),
+            tool_requests: &requests,
+            emit_deltas: false,
+            cancel: &CancelToken::new(),
+            output_truncation: ToolConfig::default().output_truncation,
+            max_parallel: 2,
+            network: None,
+        },
+        io: RuntimeReadonlyToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+        },
+        services: RuntimeReadonlyToolTurnServices {
+            mcp_registry: &registry,
+            hooks: &hooks,
+            provider_response_ingress: None,
+            task_registry: None,
+            root_task_id: None,
+        },
+    })
+    .expect("run readonly tool turn");
+
+    assert!(matches!(outcome, ToolTurnOutcome::Continue));
+    assert_eq!(conversation.messages.len(), 2);
+    let combined_tool_content = conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. }
+            if tool_call_id == "tool-1")
+    );
+    assert!(
+        matches!(&conversation.messages[1], Message::Tool { tool_call_id, .. }
+            if tool_call_id == "tool-2")
+    );
+    assert!(
+        combined_tool_content.contains("original"),
+        "{combined_tool_content}"
+    );
+    assert!(!combined_tool_content.contains("neighbor"));
+}
+
+#[test]
+fn run_readonly_tool_turn_executes_and_records_batch_results() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("tracked.txt"), "hello\n").expect("write file");
+    let mut events = EventFactory::new("readonly-tool-turn".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let requests = vec![
+        request(
+            ToolName::ReadFile,
+            ActionKind::Read,
+            Some("tracked.txt"),
+            Some(json!({ "path": "tracked.txt" }).to_string().as_str()),
+        ),
+        ToolRequest {
+            id: "tool-2".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("other.txt".to_string()),
+            raw_arguments: Some(json!({ "path": "other.txt" }).to_string()),
+        },
+    ];
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+
+    let outcome = run_readonly_tool_turn(RuntimeReadonlyToolTurnContext {
+        request: RuntimeReadonlyToolTurnRequest {
+            cwd: cwd.path(),
+            workspace_read_root: None,
+            tool_requests: &requests,
+            emit_deltas: false,
+            cancel: &CancelToken::new(),
+            output_truncation: ToolConfig::default().output_truncation,
+            max_parallel: 2,
+            network: None,
+        },
+        io: RuntimeReadonlyToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+        },
+        services: RuntimeReadonlyToolTurnServices {
+            mcp_registry: &registry,
+            hooks: &hooks,
+            provider_response_ingress: None,
+            task_registry: None,
+            root_task_id: None,
+        },
+    })
+    .expect("run readonly tool turn");
+
+    assert!(matches!(outcome, ToolTurnOutcome::Continue));
+    assert_eq!(conversation.messages.len(), 2);
+    let combined_tool_content = conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. }
+            if tool_call_id == "tool-1")
+    );
+    assert!(
+        matches!(&conversation.messages[1], Message::Tool { tool_call_id, .. }
+            if tool_call_id == "tool-2")
+    );
+    assert!(combined_tool_content.contains("hello"));
+}
+
+#[test]
+fn run_readonly_tool_turn_returns_cancelled_after_closing_batch() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("one.txt"), "one\n").expect("write file");
+    std::fs::write(cwd.path().join("two.txt"), "two\n").expect("write file");
+    let requests = ["one.txt", "two.txt"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| ToolRequest {
+            id: format!("tool-{}", index + 1),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some(path.to_string()),
+            raw_arguments: Some(json!({ "path": path }).to_string()),
+        })
+        .collect::<Vec<_>>();
+    let mut events = EventFactory::new("readonly-tool-turn-cancelled".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let outcome = run_readonly_tool_turn(RuntimeReadonlyToolTurnContext {
+        request: RuntimeReadonlyToolTurnRequest {
+            cwd: cwd.path(),
+            workspace_read_root: None,
+            tool_requests: &requests,
+            emit_deltas: false,
+            cancel: &cancel,
+            output_truncation: ToolConfig::default().output_truncation,
+            max_parallel: 2,
+            network: None,
+        },
+        io: RuntimeReadonlyToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+        },
+        services: RuntimeReadonlyToolTurnServices {
+            mcp_registry: &registry,
+            hooks: &hooks,
+            provider_response_ingress: None,
+            task_registry: None,
+            root_task_id: None,
+        },
+    })
+    .expect("run cancelled readonly tool turn");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(conversation.messages.len(), 2);
+    for message in &conversation.messages {
+        assert!(matches!(
+            message,
+            Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Cancelled
+                && terminal.started == ToolInvocationStarted::No
+        ));
+    }
+}
+
+#[test]
+fn run_readonly_tool_turn_records_pre_hook_failures_without_panicking() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let requests = ["one.txt", "two.txt"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| ToolRequest {
+            id: format!("tool-{}", index + 1),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some(path.to_string()),
+            raw_arguments: Some(json!({ "path": path }).to_string()),
+        })
+        .collect::<Vec<_>>();
+    let mut events = EventFactory::new("readonly-tool-turn-hook-failure".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::new(vec![HookConfig {
+        event: HookEvent::PreToolUse,
+        command: "printf blocked >&2; exit 7".to_string(),
+        tool: Some("read_file".to_string()),
+    }]);
+    let cancel = CancelToken::new();
+
+    let outcome = run_readonly_tool_turn(RuntimeReadonlyToolTurnContext {
+        request: RuntimeReadonlyToolTurnRequest {
+            cwd: cwd.path(),
+            workspace_read_root: None,
+            tool_requests: &requests,
+            emit_deltas: false,
+            cancel: &cancel,
+            output_truncation: ToolConfig::default().output_truncation,
+            max_parallel: 2,
+            network: None,
+        },
+        io: RuntimeReadonlyToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+        },
+        services: RuntimeReadonlyToolTurnServices {
+            mcp_registry: &registry,
+            hooks: &hooks,
+            provider_response_ingress: None,
+            task_registry: None,
+            root_task_id: None,
+        },
+    })
+    .expect("run readonly hook failures");
+
+    assert!(matches!(outcome, ToolTurnOutcome::Continue));
+    assert_eq!(conversation.messages.len(), 2);
+    for message in &conversation.messages {
+        assert!(matches!(
+            message,
+            Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Failed
+                && terminal.started == ToolInvocationStarted::No
+        ));
+    }
+}
+
+#[test]
+fn run_readonly_tool_turn_cancels_blocked_pre_hook_before_tool_start() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let requests = vec![request(
+        ToolName::ReadFile,
+        ActionKind::Read,
+        Some("one.txt"),
+        Some(json!({ "path": "one.txt" }).to_string().as_str()),
+    )];
+    let mut events = EventFactory::new("readonly-tool-turn-hook-cancelled".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::new(vec![HookConfig {
+        event: HookEvent::PreToolUse,
+        command: "sleep 5".to_string(),
+        tool: Some("read_file".to_string()),
+    }]);
+    let cancel = CancelToken::new();
+    let cancel_from_thread = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        cancel_from_thread.cancel();
+    });
+    let started = Instant::now();
+
+    let outcome = run_readonly_tool_turn(RuntimeReadonlyToolTurnContext {
+        request: RuntimeReadonlyToolTurnRequest {
+            cwd: cwd.path(),
+            workspace_read_root: None,
+            tool_requests: &requests,
+            emit_deltas: false,
+            cancel: &cancel,
+            output_truncation: ToolConfig::default().output_truncation,
+            max_parallel: 2,
+            network: None,
+        },
+        io: RuntimeReadonlyToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+        },
+        services: RuntimeReadonlyToolTurnServices {
+            mcp_registry: &registry,
+            hooks: &hooks,
+            provider_response_ingress: None,
+            task_registry: None,
+            root_task_id: None,
+        },
+    })
+    .expect("cancel blocked readonly pre-hook");
+    canceller.join().expect("join canceller");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancelled pre-hook took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn child_policy_failure_cancels_unstarted_siblings_and_ends_the_turn() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.subagents.max_depth = 2;
+    let mut events = EventFactory::new("tool-turns-disallowed".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let allowed = vec!["read_file".to_string()];
+    let requests = vec![
+        request(ToolName::Subagent, ActionKind::Agent, Some("audit"), None),
+        ToolRequest {
+            id: "tool-2".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf should-not-run".to_string()),
+            raw_arguments: Some(r#"{"command":"printf should-not-run"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "tool-3".to_string(),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: Some("never.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"never.txt","content":"never"}"#.to_string()),
+        },
+    ];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turns-disallowed".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::new(Some(&allowed), Some("test child")),
+        1,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let outcome = run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    })
+    .expect("run tool turns");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Failed,
+            ..
+        }
+    ));
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(conversation.messages.len(), 3);
+    for (index, (expected_id, expected_status)) in [
+        ("tool-1", ToolStatus::Failed),
+        ("tool-2", ToolStatus::Cancelled),
+        ("tool-3", ToolStatus::Cancelled),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        } = &conversation.messages[index]
+        else {
+            panic!("expected terminal-aware tool message at {index}")
+        };
+        assert_eq!(tool_call_id, expected_id);
+        assert_eq!(terminal.started, ToolInvocationStarted::No);
+        assert_eq!(terminal.status, *expected_status);
+    }
+
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    let events = emitted
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for id in ["tool-1", "tool-2", "tool-3"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "tool.call.requested" && event["payload"]["id"] == id
+                })
+                .count(),
+            1,
+            "missing or duplicate requested event for {id}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "tool.call.completed" && event["payload"]["id"] == id
+                })
+                .count(),
+            1,
+            "missing or duplicate completed event for {id}"
+        );
+    }
+}
+
+#[test]
+fn run_tool_turns_closes_requests_after_subagent_batch_event_io_error() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.output_format = OutputFormat::Text;
+    config.subagents.limits.max_running = 2;
+    let mut events = EventFactory::new("tool-turn-batch-event-error".to_string());
+    let mut sink = EventSink::new(FailThirdFlush::default(), OutputFormat::Text);
+    let mut conversation = Conversation::new();
+    let requests = ["one", "two", "three"]
+        .into_iter()
+        .map(|id| ToolRequest {
+            id: id.to_string(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: Some(format!("inspect {id}")),
+            raw_arguments: Some(
+                json!({"mode":"sync",
+                    "description": format!("inspect {id}"),
+                    "prompt": format!("inspect {id}")
+                })
+                .to_string(),
+            ),
+        })
+        .collect::<Vec<_>>();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-batch-event-error".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let error = match run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: delayed_batch_child_executor::<io::Sink>,
+        },
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("event I/O error must remain visible to the caller"),
+    };
+
+    assert!(error.to_string().contains("event consumer disconnected"));
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(conversation.messages.len(), 3);
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Completed
+    ));
+    assert!(matches!(
+        &conversation.messages[1],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Failed
+            && terminal.started == ToolInvocationStarted::No
+    ));
+    assert!(matches!(
+        &conversation.messages[2],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn run_tool_turns_preserves_known_current_result_after_event_io_error() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("one.txt"), "one\n").expect("write fixture");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.output_format = OutputFormat::Text;
+    config.tools.max_read_parallel = 1;
+    let mut events = EventFactory::new("tool-turn-normal-event-error".to_string());
+    let mut sink = EventSink::new(FailSecondFlush::default(), OutputFormat::Text);
+    let mut conversation = Conversation::new();
+    let requests = vec![
+        ToolRequest {
+            id: "read-one".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("one.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"one.txt"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "never-run".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf never".to_string()),
+            raw_arguments: Some(r#"{"command":"printf never"}"#.to_string()),
+        },
+    ];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-normal-event-error".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let error = match run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("event I/O error must remain visible to the caller"),
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("tool event consumer disconnected")
+    );
+    assert_eq!(sampling_state.tool_cursor_position(), 2);
+    assert_eq!(conversation.messages.len(), 2);
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Completed
+    ));
