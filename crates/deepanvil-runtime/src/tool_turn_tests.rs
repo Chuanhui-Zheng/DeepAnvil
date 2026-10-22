@@ -3195,3 +3195,802 @@ fn run_tool_turns_preserves_known_current_result_after_event_io_error() {
             ..
         } if terminal.status == ToolStatus::Completed
     ));
+    assert!(matches!(
+        &conversation.messages[1],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn run_tool_turns_preserves_invalid_input_after_pre_dispatch_event_io_error() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.output_format = OutputFormat::Text;
+    config.tools.max_read_parallel = 1;
+    let mut events = EventFactory::new("tool-turn-invalid-event-error".to_string());
+    let mut sink = EventSink::new(FailSecondFlush::default(), OutputFormat::Text);
+    let mut conversation = Conversation::new();
+    let requests = vec![
+        ToolRequest {
+            id: "invalid-read".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{}"#.to_string()),
+        },
+        ToolRequest {
+            id: "never-run".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf never".to_string()),
+            raw_arguments: Some(r#"{"command":"printf never"}"#.to_string()),
+        },
+    ];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-invalid-event-error".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let error = match run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("event I/O error must remain visible to the caller"),
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("tool event consumer disconnected")
+    );
+    assert_eq!(sampling_state.tool_cursor_position(), 2);
+    assert_eq!(conversation.messages.len(), 2);
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Failed
+            && terminal.started == ToolInvocationStarted::No
+    ));
+    assert!(matches!(
+        &conversation.messages[1],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn run_tool_turns_preserves_readonly_batch_results_after_event_io_error() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("one.txt"), "one\n").expect("write first fixture");
+    std::fs::write(cwd.path().join("two.txt"), "two\n").expect("write second fixture");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.output_format = OutputFormat::Text;
+    config.tools.max_read_parallel = 2;
+    let mut events = EventFactory::new("tool-turn-readonly-event-error".to_string());
+    let mut sink = EventSink::new(FailThirdFlush::default(), OutputFormat::Text);
+    let mut conversation = Conversation::new();
+    let requests = vec![
+        ToolRequest {
+            id: "read-one".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("one.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"one.txt"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "read-two".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("two.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"two.txt"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "never-run".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf never".to_string()),
+            raw_arguments: Some(r#"{"command":"printf never"}"#.to_string()),
+        },
+    ];
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-readonly-event-error".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let error = match run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("event I/O error must remain visible to the caller"),
+    };
+
+    assert!(error.to_string().contains("event consumer disconnected"));
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(conversation.messages.len(), 3);
+    for message in &conversation.messages[..2] {
+        assert!(matches!(
+            message,
+            Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Completed
+        ));
+    }
+    assert!(matches!(
+        &conversation.messages[2],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn run_tool_turns_degrades_history_and_keeps_sibling_running() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("one.txt"), "one\n").expect("write first fixture");
+    std::fs::write(cwd.path().join("two.txt"), "two\n").expect("write second fixture");
+    let (_history, mut history_writer) =
+        history_writer_that_fails_on_append("readonly sibling history failure");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.tools.max_read_parallel = 2;
+    let requests = vec![
+        ToolRequest {
+            id: "read-one".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("one.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"one.txt"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "read-two".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("two.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"two.txt"}"#.to_string()),
+        },
+        ToolRequest {
+            id: "sibling".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            // Portable across the host shells used by the test matrix:
+            // the degraded turn must still run this sibling request.
+            target: Some("echo never".to_string()),
+            raw_arguments: Some(r#"{"command":"echo never"}"#.to_string()),
+        },
+    ];
+    let mut events = EventFactory::new("tool-turn-history-error".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-history-error".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let outcome = run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: Some(&mut history_writer),
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    })
+    .expect("a history append failure must not fail the tool turn");
+
+    // Persistence is degraded, but the batch and its sibling stay live:
+    // the read-only results were recorded in memory and the turn went on
+    // to run the remaining request to completion.
+    assert!(history_writer.is_degraded());
+    assert!(matches!(outcome, ToolTurnOutcome::Continue));
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    terminal: Some(terminal),
+                    ..
+                } => (tool_call_id.as_str(), terminal.status),
+                _ => panic!("expected terminal-aware tool result"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("read-one", ToolStatus::Completed),
+            ("read-two", ToolStatus::Completed),
+            // The sibling is no longer force-cancelled by the persistence
+            // failure: the degraded turn keeps going and runs it.
+            ("sibling", ToolStatus::Completed),
+        ]
+    );
+}
+
+#[test]
+fn tool_turn_closes_unstarted_siblings_on_cancel() {
+    struct CancelHandler {
+        calls: Cell<usize>,
+    }
+
+    impl RuntimeUserInputHandler for CancelHandler {
+        fn request_user_input(
+            &self,
+            _request: &crate::lifecycle::RuntimeUserInputRequest,
+        ) -> io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(None)
+        }
+    }
+
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut events = EventFactory::new("tool-turn-cancel-siblings".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let requests = ["tool-1", "tool-2", "tool-3"]
+        .into_iter()
+        .map(|id| ToolRequest {
+            id: id.to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some("Continue?".to_string()),
+            raw_arguments: Some(
+                r#"{"questions":[{"header":"Confirm","question":"Continue?","options":[{"label":"yes","description":"Continue"},{"label":"no","description":"Stop"}]}]}"#
+                    .to_string(),
+            ),
+        })
+        .collect::<Vec<_>>();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-turn-cancel-siblings".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let handler = CancelHandler {
+        calls: Cell::new(0),
+    };
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::new(None, None),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        Some(&handler),
+        None,
+    );
+
+    let outcome = run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    })
+    .expect("run cancelled tool turn");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(
+        handler.calls.get(),
+        1,
+        "unstarted siblings must not execute"
+    );
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(conversation.messages.len(), 3);
+    for (index, message) in conversation.messages.iter().enumerate() {
+        let Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        } = message
+        else {
+            panic!("expected terminal-aware tool message at {index}")
+        };
+        assert_eq!(tool_call_id, &requests[index].id);
+        assert_eq!(terminal.status, ToolStatus::Cancelled);
+        assert_eq!(
+            terminal.started,
+            if index == 0 {
+                ToolInvocationStarted::Yes
+            } else {
+                ToolInvocationStarted::No
+            }
+        );
+    }
+    assert_one_terminal_event_pair_per_call(&mut sink, &requests);
+}
+
+#[test]
+fn tool_turn_closes_all_pending_calls_when_cancelled_before_dispatch() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut events = EventFactory::new("tool-turn-pre-cancel".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let requests = ["tool-1", "tool-2", "tool-3"]
+        .into_iter()
+        .map(|id| ToolRequest {
+            id: id.to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("sleep 5".to_string()),
+            raw_arguments: Some(r#"{"command":"sleep 5"}"#.to_string()),
+        })
+        .collect::<Vec<_>>();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let task_registry = TaskRegistry::new("tool-turn-pre-cancel".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::new(None, None),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let outcome = run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: unused_child_executor::<io::Sink>,
+        },
+    })
+    .expect("run pre-cancelled tool turn");
+
+    assert!(matches!(
+        outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert_eq!(conversation.messages.len(), 3);
+    for message in &conversation.messages {
+        assert!(matches!(
+            message,
+            Message::Tool {
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Cancelled
+                && terminal.started == ToolInvocationStarted::No
+        ));
+    }
+    assert_one_terminal_event_pair_per_call(&mut sink, &requests);
+    assert!(task_registry.list().is_empty(), "no shell task may start");
+}
+
+fn assert_one_terminal_event_pair_per_call(
+    sink: &mut EventSink<Vec<u8>>,
+    requests: &[ToolRequest],
+) {
+    let emitted = String::from_utf8(sink.writer_mut().clone()).expect("jsonl events");
+    let events = emitted
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for request in requests {
+        for event_type in ["tool.call.requested", "tool.call.completed"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| {
+                        event["type"] == event_type && event["payload"]["id"] == request.id
+                    })
+                    .count(),
+                1,
+                "expected one {event_type} event for {}",
+                request.id
+            );
+        }
+    }
+}
+
+#[test]
+fn sequential_subagents_stop_after_first_child_crosses_budget() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.budget.max_cost_usd_micros = Some(1_000_000);
+    let subagent_request = |id: &str, prompt: &str| ToolRequest {
+        id: id.to_string(),
+        name: ToolName::Subagent,
+        action: ActionKind::Agent,
+        target: Some(prompt.to_string()),
+        raw_arguments: Some(
+            json!({"mode":"sync",
+                "description": prompt,
+                "prompt": prompt
+            })
+            .to_string(),
+        ),
+    };
+    let requests = [
+        subagent_request("child-1", "first child"),
+        subagent_request("child-2", "second child"),
+    ];
+    let mut events = EventFactory::new("sequential-subagent-budget".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("sequential-subagent-budget".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    let policy = policy_for_tool_execution(&config);
+    let step_context = RuntimeStepContext::new(
+        &config,
+        cwd.path(),
+        AgentToolPolicyContext::unrestricted(),
+        0,
+        true,
+        &policy,
+        &instructions,
+        &memory,
+        &mcp_registry,
+        &hooks,
+        &cancel,
+        &task_registry,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let outcome = run_tool_turns(RuntimeToolTurnsContext {
+        step_context,
+        sampling_state: &mut sampling_state,
+        operation: None,
+        io: RuntimeToolTurnsIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        tool_requests: &requests,
+        checkpoint_observer: None,
+        executors: RuntimeToolTurnsExecutors {
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+            batch_child_executor: budget_crossing_child_executor::<io::Sink>,
+        },
+    })
+    .expect("run sequential subagent turns");
+
+    match outcome {
+        ToolTurnOutcome::Return {
+            status,
+            error,
+            terminal: _,
+        } => {
+            assert_eq!(status, RunStatus::Failed);
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("budget stopped"))
+            );
+        }
+        ToolTurnOutcome::Continue => panic!("budget crossing must stop the tool turn"),
+    }
+    assert_eq!(cost_tracker.totals().input_tokens, 10_000_000);
+    assert!(cost_tracker.totals().estimated_cost_usd > 1.0);
+    assert_eq!(conversation.messages.len(), 2);
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        } if tool_call_id == "child-1"
+            && terminal.status == ToolStatus::Completed
+            && terminal.started == ToolInvocationStarted::Yes
+    ));
+    assert!(matches!(
+        &conversation.messages[1],
+        Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        } if tool_call_id == "child-2"
+            && terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::No
+    ));
+    let output = String::from_utf8(sink.writer_mut().clone()).expect("jsonl is utf8");
+    assert_eq!(output.matches("\"type\":\"usage.updated\"").count(), 1);
+    assert_one_terminal_event_pair_per_call(&mut sink, &requests);
+
+    let mut admission_state = RuntimeSamplingRequestState::new();
+    let mut admission_conversation = Conversation::new();
+    let admission_outcome = run_normal_tool_turn(RuntimeNormalToolTurnContext {
+        sampling_state: &mut admission_state,
+        request: RuntimeNormalToolTurnRequest {
+            config: &config,
+            cwd: cwd.path(),
+            tool_request: &requests[1],
+            subagent_depth: 0,
+            emit_deltas: false,
+            goal_mode: false,
+            headless: false,
+            policy: &policy,
+            root_task_id: None,
+            task_id: None,
+            child_budget: None,
+        },
+        io: RuntimeNormalToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut admission_conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        services: RuntimeNormalToolTurnServices {
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &mcp_registry,
+            hooks: &hooks,
+        },
+        runtime: RuntimeNormalToolTurnRuntime {
+            cancel: &cancel,
+            steer_handle: None,
+            task_registry: &task_registry,
+            workflow_ipc: None,
+            workflow_lifecycle_ingress: None,
+            wait_for_background_workflows: true,
+        },
+        interactions: RuntimeNormalToolTurnInteractions {
+            approval_handler: None,
+            permission_handler: None,
+            permission_handler_owned: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            provider_response_ingress: None,
+        },
+        extensions: None,
+        executors: RuntimeNormalToolTurnExecutors {
+            subagent_child_executor: unused_child_executor::<io::Sink>,
+            workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+        },
+    })
+    .expect("reject already exhausted child admission");
+
+    assert!(matches!(
+        admission_outcome.outcome,
+        ToolTurnOutcome::Return {
+            status: RunStatus::Failed,
+            ..
+        }
+    ));
+    assert!(admission_outcome.event_error.is_none());
+    assert!(matches!(
+        admission_conversation.messages.as_slice(),
+        [Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        }] if tool_call_id == "child-2"
+            && terminal.status == ToolStatus::Failed
+            && terminal.started == ToolInvocationStarted::No
+    ));
+}
+
+#[test]
+fn terminal_tool_turn_carries_status_and_optional_error() {
+    match terminal_tool_turn(RunStatus::Failed, Some("tool failed".to_string())) {
+        ToolTurnOutcome::Return {
+            status,
+            error,
+            terminal: _,
+        } => {
+            assert_eq!(status, RunStatus::Failed);
+            assert_eq!(error.as_deref(), Some("tool failed"));
+        }
+        ToolTurnOutcome::Continue => panic!("terminal tool turn must return"),
+    }
+}
+
+// Batch partitioning is owned and tested by BudgetController: the tool
+// turn must not derive shares from the original config independently of
+// the controller's consumed and reserved state.
