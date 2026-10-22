@@ -1612,3 +1612,810 @@ fn an_agent_launched_after_a_finished_turn_starts_its_child_thread() {
     let operation = thread
         .start_turn(
             HostedTurnRequest::new(format!(
+                "subagent async mock_stream_release_marker {}",
+                release_marker.display()
+            )),
+            io::sink(),
+        )
+        .expect("start the agent turn");
+    let deadline = Instant::now() + BACKGROUND_WORK_TIMEOUT;
+    loop {
+        let failed = thread
+            .task_registry()
+            .list()
+            .into_iter()
+            .find(|task| task.status == TaskStatus::Failed);
+        assert!(
+            failed.is_none(),
+            "the agent failed to start: {:?}",
+            failed.and_then(|task| thread.task_registry().get(&task.id)?.error)
+        );
+        if host_handle
+            .agent_registry_snapshot(thread.thread_id())
+            .agents
+            .iter()
+            .any(|agent| !agent.thread_id.is_empty())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never published its child thread"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(&release_marker, b"release").expect("release the agent");
+    assert_eq!(
+        operation
+            .wait_timeout(BACKGROUND_WORK_TIMEOUT)
+            .expect("agent turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_interrupt_does_not_stop_registered_async_subagent_worker() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForCancel {
+        finished: Arc::clone(&finished),
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    let registry = thread.task_registry();
+    let task = registry.create_subagent("durable async child".to_string(), None);
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 5")
+        .spawn()
+        .expect("spawn async worker fixture");
+    let pid = child.id();
+    registry.mark_worker_spawned(&task.id, pid).unwrap();
+    registry.mark_running(&task.id).unwrap();
+
+    let foreground = thread
+        .start_turn(HostedTurnRequest::new("foreground"), io::sink())
+        .expect("start foreground turn");
+    wait_for_call_count(&executor, 1);
+    foreground.interrupt().expect("interrupt foreground turn");
+    assert_eq!(
+        foreground
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("foreground terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    assert!(finished.load(Ordering::Acquire));
+    let background = registry.get(&task.id).expect("async task survives");
+    assert_eq!(background.status, TaskStatus::Running);
+    assert_eq!(background.worker_pid, Some(pid));
+    assert!(child.try_wait().expect("inspect async worker").is_none());
+
+    child.kill().expect("stop async worker fixture");
+    child.wait().expect("reap async worker fixture");
+    registry
+        .fail(&task.id, "test cleanup".to_string())
+        .expect("mark fixture terminal");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn hosted_turn_selects_its_own_workspace_for_reads() {
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+        message: "done".into(),
+        status: RunStatus::Success,
+    }]));
+    let (parent, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    let other = tempfile::tempdir().unwrap();
+    let mut config = test_config(other.path().to_path_buf());
+    config.tools.workspace_read_root = Some(parent.path().canonicalize().unwrap());
+    thread
+        .start_turn_with_config(
+            HostedTurnRequest::new("read in other workspace"),
+            io::sink(),
+            config,
+        )
+        .unwrap()
+        .wait_timeout(TEST_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        *executor.workspace_read_roots.lock().unwrap(),
+        vec![Some(other.path().canonicalize().unwrap())]
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn hosted_turn_uses_per_turn_config_task_id_and_idle_snapshot() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForRelease {
+        gate: gate.clone(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    let initial = thread.snapshot().expect("read idle snapshot");
+    assert_eq!(initial.thread_id(), thread.thread_id());
+    assert_eq!(
+        initial.active_task_id(),
+        Some(format!("{}:task-1", initial.thread_id()).as_str())
+    );
+
+    let mut turn_config = test_config(PathBuf::from("."));
+    turn_config.approval_mode = ApprovalMode::FullAuto;
+    let operation = thread
+        .start_turn_with_config(
+            HostedTurnRequest::new("configured turn").with_task_id("turn-42"),
+            io::sink(),
+            turn_config,
+        )
+        .expect("start configured turn");
+    gate.wait_until_entered();
+    assert_eq!(
+        thread
+            .snapshot()
+            .expect_err("running snapshot must be rejected"),
+        RuntimeHostError::OperationActive {
+            operation_id: operation.id(),
+        }
+    );
+
+    gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("configured turn terminal");
+    assert_eq!(executor.approval_modes(), vec![ApprovalMode::FullAuto]);
+    assert_eq!(executor.task_states()[0].0, "turn-42");
+    assert_eq!(
+        thread
+            .snapshot()
+            .expect("read completed snapshot")
+            .active_task_id(),
+        Some("turn-42")
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn actor_owned_start_preserves_preloaded_session_usage_and_injected_mcp_registry() {
+    let cwd = tempfile::tempdir().unwrap();
+    let transcript_path = cwd.path().join("resume.jsonl");
+    let mut meta = history::create_meta(cwd.path(), "mock", None, "resumed thread");
+    meta.session_id = "actor-resume-session".to_string();
+    let mut meta_json = serde_json::to_value(&meta).expect("serialize session meta");
+    meta_json
+        .as_object_mut()
+        .expect("session meta object")
+        .insert(
+            "type".to_string(),
+            serde_json::Value::String("session.meta".to_string()),
+        );
+    // The file holds the conversation the thread resumes: Esc takes back
+    // what the file holds, so that a later resume agrees with it.
+    let saved_prompt = serde_json::json!({
+        "type": "conversation.message",
+        "id": format!("item_{}", uuid::Uuid::now_v7()),
+        "turn_id": format!("turn_{}", uuid::Uuid::now_v7()),
+        "message": { "role": "user", "content": "resumed prompt" },
+    });
+    std::fs::write(&transcript_path, format!("{meta_json}\n{saved_prompt}\n"))
+        .expect("write resume transcript");
+    let baseline = UsageTotals {
+        input_tokens: 120,
+        output_tokens: 30,
+        cache_tokens: 40,
+        estimated_cost_usd: 0.25,
+        service: Default::default(),
+    };
+    let transcript = SessionTranscript {
+        meta,
+        messages: vec![
+            Message::system("original system".to_string()),
+            Message::user("resumed prompt".to_string()),
+        ],
+        deliveries: Vec::new(),
+        repeat_tool_streak: None,
+        compactions: Vec::new(),
+        summaries: Vec::new(),
+        usage: Some(baseline),
+        plan: None,
+        completion_status: Some("success".to_string()),
+        completion_error: None,
+        next_event_seq: 0,
+        semantic_events: Vec::new(),
+        nested_instructions: Vec::new(),
+        written_instruction_sources: Vec::new(),
+        path: transcript_path,
+    };
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.history_mode = HistoryMode::Resume("actor-resume-session".to_string());
+    config.mcp_servers.push(McpServerConfig {
+        name: "must-not-start".to_string(),
+        command: Some("deepanvil-missing-mcp-command".to_string()),
+        ..Default::default()
+    });
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "ignored title")
+                .with_preloaded(transcript)
+                .with_mcp_registry(McpRegistry::default()),
+        )
+        .expect("start resumed actor thread");
+
+    assert_eq!(thread.thread_id(), "actor-resume-session");
+    assert!(
+        thread
+            .startup_warnings()
+            .iter()
+            .all(|warning| !warning.contains("must-not-start")),
+        "the injected registry must bypass config-time MCP startup: {:?}",
+        thread.startup_warnings()
+    );
+    let snapshot = thread.snapshot().expect("read resumed snapshot");
+    assert_eq!(snapshot.usage_totals(), baseline);
+    assert!(snapshot.messages().iter().any(
+        |message| matches!(message, Message::User { content, .. } if content == "resumed prompt")
+    ));
+    let typed_history = thread
+        .read_surface_history()
+        .expect("read runtime-owned typed history");
+    assert!(typed_history.iter().any(|message| matches!(
+        message,
+        deepanvil_runtime::surface::SurfaceHistoryMessage::User { content, .. }
+            if content.as_str() == "resumed prompt"
+    )));
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("backtrack actor-owned session")
+            .map(|prompt| prompt.text),
+        Some("resumed prompt".to_string())
+    );
+    assert!(
+        !thread
+            .snapshot()
+            .expect("read backtracked snapshot")
+            .messages()
+            .iter()
+            .any(|message| matches!(message, Message::User { .. }))
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn typed_idle_session_commands_mutate_only_actor_owned_state() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "idle mutation")
+        .expect("start runtime thread");
+
+    thread
+        .mutate(RuntimeThreadMutation::SetModel(Some(
+            "deepseek-v4-pro".to_string(),
+        )))
+        .expect("set actor model");
+    thread
+        .mutate(RuntimeThreadMutation::AddPinnedContext(
+            "remember this".to_string(),
+        ))
+        .expect("add pinned context");
+    thread
+        .mutate(RuntimeThreadMutation::ReplaceSkillContext(Some(
+            "skill context".to_string(),
+        )))
+        .expect("replace skill context");
+
+    let snapshot = thread.snapshot().expect("read mutated snapshot");
+    assert!(
+        snapshot
+            .conversation()
+            .internal_context
+            .get(deepanvil_core::conversation::SKILL_CONTEXT_FRAGMENT_ID)
+            .map(|fragment| fragment.content.as_str())
+            .is_some_and(|context| context.contains("skill context"))
+    );
+    assert!(snapshot.messages().iter().any(|message| {
+        matches!(message, Message::User { content, pinned: true, .. } if content == "remember this")
+    }));
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn idle_session_commands_are_rejected_while_operation_owns_thread() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForRelease {
+        gate: gate.clone(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("active turn"), io::sink())
+        .expect("start active turn");
+    gate.wait_until_entered();
+
+    assert_eq!(
+        thread
+            .mutate(RuntimeThreadMutation::AddPinnedContext(
+                "must not race".to_string(),
+            ))
+            .expect_err("running mutation must be rejected"),
+        RuntimeHostError::OperationActive {
+            operation_id: operation.id(),
+        }
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect_err("running backtrack must be rejected"),
+        RuntimeHostError::OperationActive {
+            operation_id: operation.id(),
+        }
+    );
+
+    gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("active turn terminal");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn logical_turn_resume_waits_for_join_and_publishes_one_terminal() {
+    let first_gate = CancelJoinGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForCancelAndRelease {
+            gate: first_gate.clone(),
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let factory_generations = Arc::new(Mutex::new(Vec::new()));
+    let observed_generations = Arc::clone(&factory_generations);
+    let output = RecordingOutput::default();
+    let turn_id = TurnId::new();
+    let operation = thread
+        .start_turn_with_output(
+            HostedTurnRequest::new("one logical turn")
+                .with_turn_id(turn_id.clone())
+                .with_generation_handlers(move |generation, cancel| {
+                    observed_generations
+                        .lock()
+                        .unwrap()
+                        .push((generation, cancel.is_cancelled()));
+                    HostedGenerationHandlers::default()
+                }),
+            output.clone(),
+        )
+        .expect("start logical turn");
+    first_gate.wait_until_entered();
+    let first_generation = operation.initial_generation();
+    assert_eq!(first_generation.operation_id(), operation.id());
+    assert_eq!(first_generation.generation_id().as_u64(), 0);
+    assert_eq!(
+        thread
+            .admit_generation(first_generation)
+            .expect("admit first generation"),
+        GenerationAdmissionResult::Accepted {
+            generation: first_generation,
+        }
+    );
+    assert_eq!(
+        operation.resume().expect("reject uninterrupted resume"),
+        ResumeOperationResult::NotInterrupted {
+            generation: first_generation,
+        }
+    );
+
+    assert_eq!(
+        operation.interrupt().expect("interrupt first generation"),
+        InterruptOperationResult::Requested {
+            generation: first_generation,
+        }
+    );
+    first_gate.wait_until_cancel_seen();
+    assert_eq!(
+        thread
+            .admit_generation(first_generation)
+            .expect("reject cancelled generation"),
+        GenerationAdmissionResult::Rejected {
+            requested: first_generation,
+            active: Some(first_generation),
+        }
+    );
+    assert_eq!(
+        operation.steer("too late").expect("reject cancelled steer"),
+        SteerOperationResult::Rejected {
+            requested_operation_id: operation.id(),
+            active: Some(first_generation),
+        }
+    );
+    assert_eq!(
+        operation.resume().expect("queue resume"),
+        ResumeOperationResult::Queued {
+            generation: first_generation,
+        }
+    );
+    assert_eq!(
+        operation.resume().expect("coalesce duplicate resume"),
+        ResumeOperationResult::AlreadyQueued {
+            generation: first_generation,
+        }
+    );
+    assert_eq!(executor.call_count(), 1);
+    assert!(operation.completion().try_terminal().is_none());
+
+    first_gate.release();
+    wait_for_call_count(&executor, 2);
+    second_gate.wait_until_entered();
+    assert!(first_gate.exited());
+    let second_generation = match thread.state().expect("read resumed state") {
+        RuntimeThreadState::Running { generation, .. } => generation,
+        state => panic!("expected running generation, got {state:?}"),
+    };
+    assert_eq!(second_generation.operation_id(), operation.id());
+    assert_eq!(second_generation.generation_id().as_u64(), 1);
+    assert_eq!(
+        thread
+            .admit_generation(first_generation)
+            .expect("reject replaced generation"),
+        GenerationAdmissionResult::Rejected {
+            requested: first_generation,
+            active: Some(second_generation),
+        }
+    );
+    assert_eq!(
+        thread
+            .admit_generation(second_generation)
+            .expect("admit resumed generation"),
+        GenerationAdmissionResult::Accepted {
+            generation: second_generation,
+        }
+    );
+    assert_eq!(
+        operation
+            .steer("steer resumed generation")
+            .expect("steer resumed generation"),
+        SteerOperationResult::Accepted {
+            generation: second_generation,
+        }
+    );
+
+    second_gate.release();
+    let terminal = operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("logical turn terminal");
+    assert_eq!(terminal.operation_id(), operation.id());
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(operation.completion().try_terminal(), Some(terminal));
+    assert_eq!(
+        thread
+            .admit_generation(second_generation)
+            .expect("reject completed generation"),
+        GenerationAdmissionResult::Rejected {
+            requested: second_generation,
+            active: None,
+        }
+    );
+    assert_eq!(
+        executor.generations(),
+        vec![(first_generation, false), (second_generation, true)]
+    );
+    assert_eq!(executor.turn_ids(), vec![turn_id.clone(), turn_id]);
+    let task_states = executor.task_states();
+    assert_eq!(task_states.len(), 2);
+    assert_eq!(task_states[0].0, task_states[1].0);
+    assert_eq!(task_states[0].1, RuntimeTaskStatus::Running);
+    assert_eq!(task_states[1].1, RuntimeTaskStatus::Running);
+    assert_eq!(executor.cancelled_on_entry(), vec![false, false]);
+    assert_eq!(
+        executor.steer_inputs(),
+        vec![
+            Vec::<String>::new(),
+            vec!["steer resumed generation".to_string()]
+        ]
+    );
+    assert_eq!(
+        *factory_generations.lock().unwrap(),
+        vec![(first_generation, false), (second_generation, false)]
+    );
+    assert_eq!(output.generation_commits(), vec![false, true]);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn actor_owned_steer_is_operation_fenced_and_drained_once() {
+    let first_gate = ManualGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForRelease {
+            gate: first_gate.clone(),
+            status: RunStatus::Success,
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let first = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    first_gate.wait_until_entered();
+    let first_generation = first.initial_generation();
+    assert_eq!(
+        first.steer("steer once").expect("admit steer"),
+        SteerOperationResult::Accepted {
+            generation: first_generation,
+        }
+    );
+    first_gate.release();
+    assert_eq!(
+        first
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("first terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(
+        executor.steer_inputs(),
+        vec![vec!["steer once".to_string()]]
+    );
+
+    let second = thread
+        .start_turn(HostedTurnRequest::new("second"), io::sink())
+        .expect("start second turn");
+    second_gate.wait_until_entered();
+    let second_generation = second.initial_generation();
+    assert_eq!(
+        first.steer("stale steer").expect("reject stale steer"),
+        SteerOperationResult::Rejected {
+            requested_operation_id: first.id(),
+            active: Some(second_generation),
+        }
+    );
+    second_gate.release();
+    second.wait_timeout(TEST_TIMEOUT).expect("second terminal");
+    assert_eq!(executor.steer_inputs().len(), 2);
+    assert!(executor.steer_inputs()[1].is_empty());
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A background agent that finished and still owes the main conversation its
+/// result, as the task tool leaves one it launched without waiting.
+fn finish_background_agent(
+    thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    description: &str,
+) {
+    let registry = thread.task_registry();
+    let agent = registry.create_subagent(description.to_string(), None);
+    registry.mark_subagent_result_pending(&agent.id);
+    registry
+        .complete(&agent.id, format!("{description}: done"))
+        .expect("finish the agent");
+}
+
+/// What an interactive surface does when it attaches: bind the prompt queue
+/// and observe the turns the thread starts on its own.
+fn attach_interactive_surface(thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle) {
+    thread
+        .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List)
+        .expect("bind the prompt queue");
+    thread.set_prompt_queue_event_observer(Arc::new(|_: &EventEnvelope| Ok(())));
+}
+
+#[test]
+fn a_finished_background_agent_wakes_the_idle_main_thread() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForRelease {
+        gate: gate.clone(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    attach_interactive_surface(&thread);
+
+    finish_background_agent(&thread, "survey the crate");
+
+    gate.wait_until_entered();
+    let prompts = executor.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].starts_with("[Background agents finished"),
+        "{prompts:?}"
+    );
+    gate.release();
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+mod alarm_firing {
+    use super::*;
+    use deepanvil_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
+    use deepanvil_runtime::runtime_host::{
+        ALARM_WAKE_PROMPT, AlarmControl, CHILD_RESULTS_WAKE_PROMPT, RuntimeThreadHandle,
+        RuntimeWake,
+    };
+    use deepanvil_runtime::{Alarm, AlarmHold, AlarmStore, alarm_notice};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+    pub(super) const START: i64 = 1_800_000_000_000;
+    pub(super) const MINUTE: i64 = 60_000;
+    const PASS: Duration = Duration::from_millis(50);
+    pub(super) const LIVENESS: Duration = Duration::from_secs(30);
+    pub(super) const AGENT_LIVENESS: Duration = LIVENESS;
+
+    pub(super) struct Provider {
+        requests: Receiver<Request>,
+        _stop: mpsc::Sender<()>,
+    }
+
+    pub(super) struct Request {
+        body: Value,
+        socket: TcpStream,
+    }
+
+    impl Request {
+        fn messages(&self) -> &[Value] {
+            self.body["messages"].as_array().unwrap()
+        }
+
+        pub(super) fn body(&self) -> &Value {
+            &self.body
+        }
+
+        pub(super) fn has_context(&self, text: &str) -> bool {
+            self.messages().iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(text))
+            })
+        }
+
+        fn alarm_notices(&self) -> Vec<&str> {
+            self.messages()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str())
+                .filter(|text| text.starts_with("<alarm id=\""))
+                .collect()
+        }
+
+        pub(super) fn last_tool(&self) -> &str {
+            self.messages()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "tool")
+                .expect("tool response")["content"]
+                .as_str()
+                .unwrap()
+        }
+
+        pub(super) fn last_user(&self) -> &str {
+            self.messages()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        }
+
+        pub(super) fn reply(mut self, response: Value) {
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+            write!(self.socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+
+        pub(super) fn finish(self) {
+            self.reply(
+                json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
+            );
+        }
+
+        pub(super) fn reject(mut self, message: &str) {
+            write!(self.socket, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}", message.len()).unwrap();
+        }
+
+        pub(super) fn call(self, id: &str, name: &str, arguments: Value) {
+            self.reply(json!({"choices": [{
+                "delta": {"reasoning_content": "Call the tool.", "tool_calls": [{
+                    "index": 0, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                }]}, "finish_reason": "tool_calls"
+            }]}));
+        }
+    }
+
+    impl Provider {
+        pub(super) fn new(config: &mut RunConfig) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            config.provider = ProviderKind::DeepSeek;
+            config.api_key = Some("test-only".into());
+            config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            listener.set_nonblocking(true).unwrap();
+            let (requests, received) = mpsc::channel();
+            let (stop, stopped) = mpsc::channel();
+            std::thread::spawn(move || {
+                loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
+                            socket.set_read_timeout(Some(LIVENESS)).unwrap();
+                            let mut reader = BufReader::new(&socket);
+                            let mut length = None;
+                            loop {
+                                let mut line = String::new();
+                                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((key, value)) = line.split_once(':')
+                                    && key.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = Some(value.trim().parse().unwrap());
+                                }
+                            }
+                            let mut body = vec![0; length.unwrap()];
+                            reader.read_exact(&mut body).unwrap();
+                            if requests
+                                .send(Request {
+                                    body: serde_json::from_slice(&body).unwrap(),
+                                    socket,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if !matches!(stopped.recv_timeout(PASS), Err(RecvTimeoutError::Timeout))
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => panic!("accept provider request: {error}"),
+                    }
+                }
+            });
+            Self {
+                requests: received,
+                _stop: stop,
+            }
+        }
+
+        pub(super) fn next(&self) -> Request {
+            self.next_with_timeout(LIVENESS)
+        }
+
+        pub(super) fn next_with_timeout(&self, timeout: Duration) -> Request {
+            self.requests.recv_timeout(timeout).expect("model request")
+        }
+
+        pub(super) fn quiet_for(&self, passes: usize) {
+            for _ in 0..passes {
+                assert!(
+                    matches!(
+                        self.requests.recv_timeout(PASS),
+                        Err(RecvTimeoutError::Timeout)
+                    ),
+                    "unexpected model request"
+                );
+            }
