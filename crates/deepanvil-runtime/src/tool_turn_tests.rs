@@ -1597,3 +1597,802 @@ fn sampling_request_state_builds_and_advances_dispatch_windows() {
         action: ActionKind::Read,
         target: Some("src".to_string()),
         raw_arguments: None,
+    };
+    let third = ToolRequest {
+        id: "tool-3".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("echo hi".to_string()),
+        raw_arguments: None,
+    };
+    let requests = vec![first, second, third];
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+
+    sampling_state.advance_tool_cursor_one(requests.len());
+    let dispatch_window = sampling_state
+        .tool_dispatch_window(&requests, |_, start_index| start_index.saturating_add(99));
+
+    assert_eq!(
+        dispatch_window
+            .tool_requests()
+            .iter()
+            .map(|request| request.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tool-2", "tool-3"]
+    );
+    assert_eq!(dispatch_window.end_index(), 3);
+    sampling_state.advance_tool_cursor_to_window_end(&dispatch_window);
+    assert_eq!(sampling_state.tool_cursor_position(), 3);
+    assert!(sampling_state.current_tool_request(&requests).is_none());
+
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+    sampling_state.advance_tool_cursor_one(requests.len());
+    let stalled_window =
+        sampling_state.tool_dispatch_window(&requests, |_, start_index| start_index);
+
+    assert_eq!(
+        stalled_window
+            .tool_requests()
+            .iter()
+            .map(|request| request.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tool-2"]
+    );
+    assert_eq!(stalled_window.end_index(), 2);
+}
+
+#[test]
+fn sampling_request_state_records_approval_required_normal_tool_result() {
+    let mut conversation = Conversation::new();
+    let sampling_state = RuntimeSamplingRequestState::new();
+    let request = request(
+        ToolName::RequestPermissions,
+        ActionKind::Read,
+        Some("read"),
+        None,
+    );
+    let result = ToolResult::denied(&request, "needs approval");
+
+    let (outcome, _) = sampling_state
+        .record_normal_tool_result(
+            &mut conversation,
+            None,
+            &request,
+            &result,
+            RunStatus::ApprovalRequired,
+            false,
+        )
+        .expect("record approval result");
+
+    match outcome {
+        RuntimeToolResultRecordOutcome::Return { status, error } => {
+            assert_eq!(status, RunStatus::ApprovalRequired);
+            assert_eq!(error.as_deref(), Some("needs approval"));
+        }
+        RuntimeToolResultRecordOutcome::Continue => {
+            panic!("approval-required result must return")
+        }
+    }
+    assert_eq!(conversation.messages.len(), 1);
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-1")
+    );
+}
+
+#[test]
+fn sampling_request_state_returns_subagent_failure_to_the_model() {
+    let mut conversation = Conversation::new();
+    let sampling_state = RuntimeSamplingRequestState::new();
+    let request = request(ToolName::Subagent, ActionKind::Agent, Some("audit"), None);
+    let result = ToolResult::failed(&request, "child failed", None);
+
+    let (outcome, _) = sampling_state
+        .record_normal_tool_result(
+            &mut conversation,
+            None,
+            &request,
+            &result,
+            RunStatus::Failed,
+            false,
+        )
+        .expect("record subagent failure");
+
+    assert!(matches!(outcome, RuntimeToolResultRecordOutcome::Continue));
+    assert_eq!(conversation.messages.len(), 1);
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-1")
+    );
+}
+
+#[test]
+fn sampling_request_state_terminalizes_continuation_ownership_violation() {
+    let mut conversation = Conversation::new();
+    let sampling_state = RuntimeSamplingRequestState::new();
+    let request = request(ToolName::Subagent, ActionKind::Agent, Some("resume"), None);
+    let result = ToolResult::failed_before_start(
+        &request,
+        "continuation task binding mismatch: expected parent-a, found parent-b",
+        None,
+    );
+
+    let (outcome, _) = sampling_state
+        .record_normal_tool_result(
+            &mut conversation,
+            None,
+            &request,
+            &result,
+            RunStatus::Failed,
+            false,
+        )
+        .expect("record ownership failure");
+
+    assert!(matches!(
+        outcome,
+        RuntimeToolResultRecordOutcome::Return {
+            status: RunStatus::Failed,
+            ..
+        }
+    ));
+    assert_eq!(conversation.messages.len(), 1);
+}
+
+#[test]
+fn sampling_request_state_records_cancelled_normal_tool_result_as_terminal() {
+    let mut conversation = Conversation::new();
+    let sampling_state = RuntimeSamplingRequestState::new();
+    let request = request(
+        ToolName::AskUserQuestion,
+        ActionKind::Read,
+        Some("Continue?"),
+        Some(
+            r#"{"questions":[{"header":"Confirm","question":"Continue?","options":[{"label":"yes","description":"Continue"},{"label":"no","description":"Stop"}]}]}"#,
+        ),
+    );
+    let result = ToolResult::cancelled(&request, "user input cancelled", None);
+
+    let (outcome, _) = sampling_state
+        .record_normal_tool_result(
+            &mut conversation,
+            None,
+            &request,
+            &result,
+            RunStatus::Cancelled,
+            false,
+        )
+        .expect("record cancelled result");
+
+    match outcome {
+        RuntimeToolResultRecordOutcome::Return { status, error } => {
+            assert_eq!(status, RunStatus::Cancelled);
+            assert_eq!(error.as_deref(), Some("user input cancelled"));
+        }
+        RuntimeToolResultRecordOutcome::Continue => {
+            panic!("cancelled result must end the tool turn")
+        }
+    }
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            tool_call_id,
+            terminal: Some(terminal),
+            ..
+        } if tool_call_id == "tool-1"
+            && terminal.status == ToolStatus::Cancelled
+            && terminal.started == ToolInvocationStarted::Yes
+    ));
+}
+
+#[test]
+fn sampling_request_state_returns_for_indeterminate_normal_tool_result() {
+    let mut conversation = Conversation::new();
+    let sampling_state = RuntimeSamplingRequestState::new();
+    let request = request(
+        ToolName::AskUserQuestion,
+        ActionKind::Read,
+        Some("Continue?"),
+        Some(
+            r#"{"questions":[{"header":"Confirm","question":"Continue?","options":[{"label":"yes","description":"Continue"},{"label":"no","description":"Stop"}]}]}"#,
+        ),
+    );
+    let result = ToolResult::indeterminate(&request, "interaction channel closed");
+
+    let (outcome, _) = sampling_state
+        .record_normal_tool_result(
+            &mut conversation,
+            None,
+            &request,
+            &result,
+            RunStatus::Failed,
+            false,
+        )
+        .expect("record indeterminate result");
+
+    assert!(matches!(
+        outcome,
+        RuntimeToolResultRecordOutcome::Return {
+            status: RunStatus::Failed,
+            error: Some(ref error),
+        } if error == "interaction channel closed"
+    ));
+    assert!(matches!(
+        &conversation.messages[0],
+        Message::Tool {
+            terminal: Some(terminal),
+            ..
+        } if terminal.status == ToolStatus::Indeterminate
+    ));
+}
+
+#[test]
+fn record_readonly_batch_results_records_each_tool_message_in_order() {
+    let mut conversation = Conversation::new();
+    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
+    let second = ToolRequest {
+        id: "tool-2".to_string(),
+        name: ToolName::ListFiles,
+        action: ActionKind::Read,
+        target: Some("src".to_string()),
+        raw_arguments: None,
+    };
+    let results = vec![
+        ToolResult::completed(&first, "one".to_string(), false),
+        ToolResult::completed(&second, "two".to_string(), false),
+    ];
+
+    record_readonly_batch_results(&mut conversation, None, results, false)
+        .expect("record readonly batch results");
+
+    assert_eq!(conversation.messages.len(), 2);
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-1")
+    );
+    assert!(
+        matches!(&conversation.messages[1], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-2")
+    );
+}
+
+#[test]
+fn record_readonly_batch_results_keeps_live_terminals_after_history_failure() {
+    let (_history, mut writer) =
+        history_writer_that_fails_on_append("readonly batch history failure");
+    let mut conversation = Conversation::new();
+    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
+    let second = ToolRequest {
+        id: "tool-2".to_string(),
+        name: ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("two.txt".to_string()),
+        raw_arguments: None,
+    };
+
+    record_readonly_batch_results(
+        &mut conversation,
+        Some(&mut writer),
+        vec![
+            ToolResult::completed(&first, "one".to_string(), false),
+            ToolResult::completed(&second, "two".to_string(), false),
+        ],
+        true,
+    )
+    .expect("a history append failure must not fail the batch");
+
+    // The writer is degraded but both live results (and their terminals)
+    // stay in the conversation.
+    assert!(writer.is_degraded());
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    terminal: Some(terminal),
+                    ..
+                } => (tool_call_id.as_str(), terminal.status),
+                _ => panic!("expected terminal-aware tool result"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("tool-1", ToolStatus::Completed),
+            ("tool-2", ToolStatus::Completed),
+        ]
+    );
+}
+
+#[test]
+fn run_normal_tool_turn_executes_and_records_tool_result() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("tracked.txt"), "hello\n").expect("write file");
+    std::fs::write(cwd.path().join("other.txt"), "world\n").expect("write file");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut events = EventFactory::new("normal-tool-turn".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let request = request(
+        ToolName::ReadFile,
+        ActionKind::Read,
+        Some("tracked.txt"),
+        Some(json!({ "path": "tracked.txt" }).to_string().as_str()),
+    );
+    let policy = policy_for_tool_execution(&config);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("normal-tool-turn".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+
+    let outcome = run_normal_tool_turn(RuntimeNormalToolTurnContext {
+        sampling_state: &mut sampling_state,
+        request: RuntimeNormalToolTurnRequest {
+            config: &config,
+            cwd: cwd.path(),
+            tool_request: &request,
+            subagent_depth: 0,
+            emit_deltas: false,
+            goal_mode: false,
+            headless: false,
+            policy: &policy,
+            root_task_id: None,
+            task_id: None,
+            child_budget: None,
+        },
+        io: RuntimeNormalToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        services: RuntimeNormalToolTurnServices {
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &registry,
+            hooks: &hooks,
+        },
+        runtime: RuntimeNormalToolTurnRuntime {
+            cancel: &cancel,
+            steer_handle: None,
+            task_registry: &task_registry,
+            workflow_ipc: None,
+            workflow_lifecycle_ingress: None,
+            wait_for_background_workflows: true,
+        },
+        interactions: RuntimeNormalToolTurnInteractions {
+            approval_handler: None,
+            permission_handler: None,
+            permission_handler_owned: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            provider_response_ingress: None,
+        },
+        extensions: None,
+        executors: RuntimeNormalToolTurnExecutors {
+            subagent_child_executor: unused_child_executor::<io::Sink>,
+            workflow_child_executor: unused_child_executor,
+        },
+    })
+    .expect("run normal tool turn");
+
+    assert!(matches!(outcome.outcome, ToolTurnOutcome::Continue));
+    assert!(outcome.event_error.is_none());
+    assert_eq!(conversation.messages.len(), 1);
+    assert!(
+        matches!(&conversation.messages[0], Message::Tool { tool_call_id, content, .. }
+            if tool_call_id == "tool-1" && content.contains("hello"))
+    );
+}
+
+/// Runs one `run_script` call through the normal tool turn in `cwd` and
+/// returns the tool message the model would get and the events emitted.
+fn run_script_turn(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    script: &str,
+) -> (String, Vec<serde_json::Value>) {
+    run_script_turn_recorded_by(config, cwd, script, None)
+}
+
+/// What a turn that keeps a record a surface reads is told of a tool:
+/// each piece of output as the tool writes it, then its result.
+#[derive(Debug, Default)]
+struct RecordedToolOutput {
+    while_running: std::sync::Mutex<Vec<String>>,
+    with_result: std::sync::Mutex<Option<String>>,
+}
+
+impl crate::runtime_surface::RuntimeProviderResponseIngress for RecordedToolOutput {
+    fn commit_response(
+        &self,
+        _response: &mut crate::model_response::RuntimeModelResponse,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn commit_provider_step(
+        &self,
+        _identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        _step: &deepanvil_core::provider_types::ProviderStep,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn commit_tool_results(&self, results: &[ToolResult]) -> io::Result<()> {
+        *self.with_result.lock().unwrap() =
+            results[0].streamed_output.as_deref().map(str::to_string);
+        Ok(())
+    }
+
+    fn commit_tool_output(&self, tool_call_id: &str, chunk: &str) -> io::Result<()> {
+        assert_eq!(tool_call_id, "tool-1");
+        assert!(
+            self.with_result.lock().unwrap().is_none(),
+            "output is recorded before the result"
+        );
+        self.while_running.lock().unwrap().push(chunk.to_string());
+        Ok(())
+    }
+}
+
+fn run_script_turn_recorded_by(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    script: &str,
+    ingress: Option<&dyn crate::runtime_surface::RuntimeProviderResponseIngress>,
+) -> (String, Vec<serde_json::Value>) {
+    let request = request(
+        ToolName::RunScript,
+        ActionKind::Read,
+        None,
+        Some(json!({ "script": script }).to_string().as_str()),
+    );
+    tool_turn_recorded_by(config, cwd, &request, ingress)
+}
+
+/// Runs one tool call as a turn does, with `ingress` standing where the
+/// surface records the turn, and returns the tool message and the events.
+fn tool_turn_recorded_by(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    request: &ToolRequest,
+    ingress: Option<&dyn crate::runtime_surface::RuntimeProviderResponseIngress>,
+) -> (String, Vec<serde_json::Value>) {
+    let mut events = EventFactory::new("run-script-turn".to_string());
+    let mut output = Vec::new();
+    let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+    let mut conversation = Conversation::new();
+    let policy = policy_for_tool_execution(config);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("run-script-turn".to_string());
+    let mut background_workflows = Vec::new();
+    let mut sampling_state = RuntimeSamplingRequestState::new();
+
+    run_normal_tool_turn(RuntimeNormalToolTurnContext {
+        sampling_state: &mut sampling_state,
+        request: RuntimeNormalToolTurnRequest {
+            config,
+            cwd,
+            tool_request: request,
+            subagent_depth: 0,
+            emit_deltas: true,
+            goal_mode: false,
+            headless: false,
+            policy: &policy,
+            root_task_id: None,
+            task_id: None,
+            child_budget: None,
+        },
+        io: RuntimeNormalToolTurnIo {
+            events: &mut events,
+            sink: &mut sink,
+            conversation: &mut conversation,
+            history_writer: None,
+            cost_tracker: &mut cost_tracker,
+            background_workflows: &mut background_workflows,
+        },
+        services: RuntimeNormalToolTurnServices {
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &registry,
+            hooks: &hooks,
+        },
+        runtime: RuntimeNormalToolTurnRuntime {
+            cancel: &cancel,
+            steer_handle: None,
+            task_registry: &task_registry,
+            workflow_ipc: None,
+            workflow_lifecycle_ingress: None,
+            wait_for_background_workflows: true,
+        },
+        interactions: RuntimeNormalToolTurnInteractions {
+            approval_handler: None,
+            permission_handler: None,
+            permission_handler_owned: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            provider_response_ingress: ingress,
+        },
+        extensions: None,
+        executors: RuntimeNormalToolTurnExecutors {
+            subagent_child_executor: unused_child_executor::<io::Sink>,
+            workflow_child_executor: unused_child_executor,
+        },
+    })
+    .expect("run the tool turn");
+
+    let message = match conversation.messages.as_slice() {
+        [Message::Tool { content, .. }] => content.clone(),
+        other => panic!("expected one tool message, got {other:?}"),
+    };
+    drop(sink);
+    (message, parsed_events(output))
+}
+
+fn config_with_scripts_on() -> RunConfig {
+    let mut config = config_with_external(Vec::new());
+    // Plan is the mode that allows the least: a script must run in it.
+    config.approval_mode = ApprovalMode::Plan;
+    config.tools.script.enabled = true;
+    config
+}
+
+fn output_deltas(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .filter(|event| event["type"] == "tool.output.delta")
+        .filter_map(|event| event["payload"]["chunk"].as_str())
+        .collect()
+}
+
+#[test]
+fn run_script_reads_a_real_file_and_returns_only_what_the_script_computed() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("notes.txt"), "alpha\nbeta marker\ngamma\n")
+        .expect("write file");
+
+    let (message, events) = run_script_turn(
+        &config_with_scripts_on(),
+        cwd.path(),
+        r#"const text = await tools.read_file({ path: "notes.txt" });
+               return text.includes("beta marker") ? "found it" : "not there";"#,
+    );
+
+    assert_eq!(message, "found it");
+    let deltas = output_deltas(&events);
+    assert!(
+        deltas.contains(r#"  1   read_file {"path":"notes.txt"} · ok · "#),
+        "{deltas}"
+    );
+    assert!(
+        deltas.contains("          alpha"),
+        "the result is previewed: {deltas}"
+    );
+    let last = deltas.lines().last().expect("a last line");
+    assert!(
+        last.starts_with("1 tool call · ") && last.ends_with("ms"),
+        "{last}"
+    );
+}
+
+/// A command's output is recorded while the command runs, so a surface
+/// that shows a turn from its record shows the output before the result.
+#[cfg(unix)]
+#[test]
+fn a_commands_output_is_recorded_while_it_runs() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let command = "printf 'one\\n'; sleep 1; printf 'two\\n'";
+    let request = request(
+        ToolName::Bash,
+        ActionKind::Shell,
+        Some(command),
+        Some(json!({ "command": command }).to_string().as_str()),
+    );
+    let recorded = RecordedToolOutput::default();
+
+    let (message, events) =
+        tool_turn_recorded_by(&config, cwd.path(), &request, Some(&recorded));
+
+    assert!(
+        message.contains("one") && message.contains("two"),
+        "{message}"
+    );
+    // What was written a second apart was recorded apart, each piece
+    // before the result.
+    let while_running = recorded.while_running.lock().unwrap().clone();
+    assert!(while_running.len() >= 2, "{while_running:?}");
+    assert!(while_running[0].contains("one") && !while_running[0].contains("two"));
+    assert_eq!(while_running.concat(), output_deltas(&events));
+}
+
+#[test]
+fn run_script_records_each_batch_of_calls_as_it_ends() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(cwd.path().join(name), format!("in {name}\n")).expect("write file");
+    }
+    let recorded = RecordedToolOutput::default();
+
+    let (message, events) = run_script_turn_recorded_by(
+        &config_with_scripts_on(),
+        cwd.path(),
+        r#"const [a, b] = await Promise.all([
+                 tools.read_file({ path: "a.txt" }),
+                 tools.read_file({ path: "b.txt" }),
+               ]);
+               const c = await tools.read_file({ path: "c.txt" });
+               return [a, b, c].join("").length;"#,
+        Some(&recorded),
+    );
+
+    assert_eq!(message, "27");
+    let while_running = recorded.while_running.lock().unwrap().clone();
+    // One piece for each batch: the two calls started together, then the
+    // third.
+    assert_eq!(while_running.len(), 2, "{while_running:?}");
+    assert!(
+        while_running[0].contains(r#"  1 ┬ read_file {"path":"a.txt"}"#)
+            && while_running[0].contains(r#"  2 └ read_file {"path":"b.txt"}"#)
+            && !while_running[0].contains("c.txt"),
+        "{}",
+        while_running[0]
+    );
+    assert!(
+        while_running[1].contains(r#"  3   read_file {"path":"c.txt"}"#),
+        "{}",
+        while_running[1]
+    );
+    // The result holds all of it, so whatever was recorded while the
+    // script ran is its start, and only the run's last line is left.
+    let with_result = recorded
+        .with_result
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the result carries what the script wrote");
+    let rest = with_result
+        .strip_prefix(while_running.concat().as_str())
+        .expect("what was recorded while running starts the whole");
+    assert!(
+        rest.starts_with("3 tool calls · ")
+            && rest.ends_with("ms\n")
+            && rest.lines().count() == 1,
+        "{rest}"
+    );
+    // The stream a client reads carries the same text.
+    assert_eq!(output_deltas(&events), with_result);
+}
+
+#[test]
+fn run_script_says_when_it_is_turned_off() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_scripts_on();
+    config.tools.script.enabled = false;
+
+    let (message, _) = run_script_turn(&config, cwd.path(), "return 1;");
+
+    assert!(
+        message.contains("run_script is turned off") && message.contains("tools.script"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_script_cannot_write_or_read_outside_the_workspace() {
+    let parent = tempfile::tempdir().expect("parent");
+    let cwd = parent.path().join("workspace");
+    std::fs::create_dir(&cwd).expect("workspace");
+    let outside = parent.path().join("outside.txt");
+    std::fs::write(&outside, "private").expect("write outside file");
+
+    let (message, _) = run_script_turn(
+        &config_with_scripts_on(),
+        &cwd,
+        &format!(
+            r#"const seen = {{ write: typeof tools.write_file, shell: typeof tools.bash }};
+                   try {{ seen.outside = await tools.read_file({{ path: {path} }}); }}
+                   catch (error) {{ seen.outside = "refused"; }}
+                   return seen;"#,
+            path = json!(outside.display().to_string())
+        ),
+    );
+
+    let seen: serde_json::Value = serde_json::from_str(&message).expect("the script's JSON");
+    assert_eq!(
+        seen,
+        json!({ "write": "undefined", "shell": "undefined", "outside": "refused" })
+    );
+}
+
+#[test]
+fn a_long_script_result_is_cut_like_any_tool_output() {
+    let cwd = tempfile::tempdir().expect("cwd");
+
+    let (message, _) = run_script_turn(
+        &config_with_scripts_on(),
+        cwd.path(),
+        r#"return "x".repeat(200000);"#,
+    );
+
+    assert!(
+        message.len() < 20_000,
+        "{} bytes reached the model",
+        message.len()
+    );
+    assert!(message.contains("[output truncated]"), "the cut is marked");
+}
+
+#[test]
+fn a_script_stops_at_its_tool_call_limit_and_can_still_answer() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    std::fs::write(cwd.path().join("a.txt"), "a").expect("write file");
+    let mut config = config_with_scripts_on();
+    config.tools.script.max_tool_calls = 2;
+
+    let (message, events) = run_script_turn(
+        &config,
+        cwd.path(),
+        r#"let read = 0; let refused = "";
+               for (let i = 0; i < 5; i += 1) {
+                 try { await tools.read_file({ path: "a.txt" }); read += 1; }
+                 catch (error) { refused = error.message; }
+               }
+               return `${read} read; ${refused}`;"#,
+    );
+
+    assert_eq!(
+        message,
+        "2 read; the script reached its limit of 2 tool calls"
+    );
+    let deltas = output_deltas(&events);
+    let last = deltas.lines().last().expect("a last line");
+    assert!(
+        last.starts_with("2 tool calls · ") && last.ends_with("ms"),
+        "{last}"
+    );
+}
+
+#[test]
+fn run_normal_tool_turn_preserves_root_task_cancellation_scope() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = config_with_external(Vec::new());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let request = ToolRequest {
+        id: "scoped-child".to_string(),
+        name: ToolName::Subagent,
+        action: ActionKind::Agent,
+        target: Some("inspect cancellation scope".to_string()),
+        raw_arguments: Some(
+            json!({
+                "description": "inspect cancellation scope",
+                "prompt": "inspect cancellation scope",
+                "mode": "sync"
+            })
+            .to_string(),
+        ),
+    };
+    let policy = policy_for_tool_execution(&config);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("root-task-scope".to_string());
+    let root = task_registry.create_main_session("selected root".to_string());
+    task_registry
+        .mark_running(&root.id)
+        .expect("start root task");
+    let unrelated = task_registry.create_main_session("unrelated branch".to_string());
+    task_registry
