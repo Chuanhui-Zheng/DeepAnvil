@@ -805,3 +805,810 @@ fn actor_owned_events_keep_one_contiguous_sequence_across_operations() {
     let executor = Arc::new(ScriptedExecutor::new([
         TestBehavior::EmitEvent {
             message: "first operation".to_string(),
+            status: RunStatus::Success,
+        },
+        TestBehavior::EmitEvent {
+            message: "second operation".to_string(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+    let writer = SharedWriter::default();
+
+    let first = thread
+        .start_turn(HostedTurnRequest::new("first"), writer.clone())
+        .expect("start first operation");
+    assert_eq!(
+        first
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("first terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    let second = thread
+        .start_turn(HostedTurnRequest::new("second"), writer.clone())
+        .expect("start second operation");
+    assert_eq!(
+        second
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("second terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let events = writer.json_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["seq"], 0);
+    assert_eq!(events[1]["seq"], 1);
+    assert_eq!(events[0]["run_id"], events[1]["run_id"]);
+    assert!(
+        events[0]["run_id"]
+            .as_str()
+            .is_some_and(|run_id| !run_id.is_empty())
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn recorded_event_sequence_is_reserved_once_and_restored_across_resume() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::EmitEvent {
+                message: "first recorded event".to_string(),
+                status: RunStatus::Success,
+            },
+            TestBehavior::EmitEvent {
+                message: "second recorded event".to_string(),
+                status: RunStatus::Success,
+            },
+        ]));
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "record durable event sequence")
+            .expect("start recorded thread");
+        let thread_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let output = SharedWriter::default();
+
+        for prompt in ["first", "second"] {
+            let operation = thread
+                .start_turn(
+                    HostedTurnRequest::new(prompt),
+                    ReservationCheckingWriter::new(
+                        output.clone(),
+                        thread_id.clone(),
+                        EVENT_SEQUENCE_RESERVATION_SIZE,
+                    ),
+                )
+                .expect("start recorded turn");
+            assert_eq!(
+                operation
+                    .wait_timeout(TEST_TIMEOUT)
+                    .expect("recorded terminal")
+                    .outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+        }
+
+        let events = output.json_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 0);
+        assert_eq!(events[1]["seq"], 1);
+        assert!(events.iter().all(|event| event["run_id"] == thread_id));
+        let transcript = history::load_session(&thread_id).expect("load recorded transcript");
+        assert_eq!(transcript.next_event_seq, EVENT_SEQUENCE_RESERVATION_SIZE);
+        assert_eq!(event_sequence_reservation_count(&transcript), 1);
+        assert_eq!(semantic_event_records(&transcript), events);
+        host.shutdown().expect("shutdown first runtime host");
+
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+            message: "event after process resume".to_string(),
+            status: RunStatus::Success,
+        }]));
+        let host = RuntimeHost::start_with_executor(executor).expect("restart runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Resume(thread_id.clone());
+        let resumed = host
+            .start_thread(config, "resume durable event sequence")
+            .expect("resume recorded thread");
+        assert_eq!(resumed.thread_id(), thread_id);
+        let resumed_output = SharedWriter::default();
+        let operation = resumed
+            .start_turn(
+                HostedTurnRequest::new("resume"),
+                ReservationCheckingWriter::new(
+                    resumed_output.clone(),
+                    thread_id.clone(),
+                    EVENT_SEQUENCE_RESERVATION_SIZE * 2,
+                ),
+            )
+            .expect("start resumed turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("resumed terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let events = resumed_output.json_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["seq"], EVENT_SEQUENCE_RESERVATION_SIZE);
+        assert_eq!(events[0]["run_id"], thread_id);
+        let transcript = history::load_session(&thread_id).expect("reload resumed transcript");
+        assert_eq!(
+            transcript.next_event_seq,
+            EVENT_SEQUENCE_RESERVATION_SIZE * 2
+        );
+        assert_eq!(event_sequence_reservation_count(&transcript), 2);
+        let journal = semantic_event_records(&transcript);
+        assert_eq!(journal.len(), 3);
+        assert_eq!(journal[2], events[0]);
+
+        host.shutdown().expect("shutdown resumed runtime host");
+    });
+}
+
+#[test]
+fn recorded_semantic_envelope_is_durable_before_output_delivery() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+            message: "durable before visible".to_string(),
+            status: RunStatus::Success,
+        }]));
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "semantic event durability")
+            .expect("start recorded thread");
+        let thread_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let output = SharedWriter::default();
+
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("journal this event"),
+                SemanticJournalCheckingWriter::new(
+                    output.clone(),
+                    thread_id.clone(),
+                    0,
+                    "durable before visible",
+                ),
+            )
+            .expect("start recorded turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("recorded terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let output_events = output.json_events();
+        assert_eq!(output_events.len(), 1);
+        let transcript = history::load_session(&thread_id).expect("load recorded transcript");
+        let semantic_events = semantic_event_records(&transcript);
+        assert_eq!(semantic_events.len(), 1);
+        assert_eq!(semantic_events[0], output_events[0]);
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn recorded_transient_deltas_do_not_enter_the_semantic_journal() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::EmitSemanticAndTransient {
+                message: "only semantic terminal".to_string(),
+                status: RunStatus::Success,
+            },
+        ]));
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "transient journal exclusion")
+            .expect("start recorded thread");
+        let thread_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let output = SharedWriter::default();
+
+        let operation = thread
+            .start_turn(HostedTurnRequest::new("stream then finish"), output.clone())
+            .expect("start recorded turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("recorded terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let output_events = output.json_events();
+        assert_eq!(output_events.len(), 4);
+        assert_eq!(output_events[0]["type"], "assistant.reasoning.delta");
+        assert_eq!(output_events[1]["type"], "assistant.message.delta");
+        assert_eq!(output_events[2]["type"], "tool.output.delta");
+        assert_eq!(output_events[3]["type"], "error");
+        let transcript = history::load_session(&thread_id).expect("load recorded transcript");
+        assert_eq!(
+            semantic_event_records(&transcript),
+            [output_events[3].clone()]
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn forked_event_sequence_resets_for_the_new_thread_identity() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let parent_writer = history::SessionWriter::start(
+            cwd.path(),
+            "mock",
+            None,
+            "parent with reserved sequence",
+        )
+        .expect("start parent transcript");
+        parent_writer
+            .reserve_through(EVENT_SEQUENCE_RESERVATION_SIZE)
+            .expect("reserve parent event sequence");
+        let parent = history::load_session("latest").expect("load parent transcript");
+        let parent_id = parent.meta.session_id;
+
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+            message: "first fork event".to_string(),
+            status: RunStatus::Success,
+        }]));
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Fork(parent_id.clone());
+        let fork = host
+            .start_thread(config, "fork durable event sequence")
+            .expect("start forked thread");
+        let fork_id = fork.session_id().expect("forked session id").to_string();
+        assert_ne!(fork_id, parent_id);
+        let output = SharedWriter::default();
+        let operation = fork
+            .start_turn(
+                HostedTurnRequest::new("fork"),
+                ReservationCheckingWriter::new(
+                    output.clone(),
+                    fork_id.clone(),
+                    EVENT_SEQUENCE_RESERVATION_SIZE,
+                ),
+            )
+            .expect("start fork turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("fork terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let events = output.json_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["seq"], 0);
+        assert_eq!(events[0]["run_id"], fork_id);
+        let fork_transcript = history::load_session(&fork_id).expect("load fork transcript");
+        assert_eq!(
+            fork_transcript.next_event_seq,
+            EVENT_SEQUENCE_RESERVATION_SIZE
+        );
+        assert_eq!(event_sequence_reservation_count(&fork_transcript), 1);
+        assert_eq!(semantic_event_records(&fork_transcript), events);
+        assert_eq!(
+            history::load_session(&parent_id)
+                .expect("reload parent transcript")
+                .next_event_seq,
+            EVENT_SEQUENCE_RESERVATION_SIZE
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn legacy_recorded_thread_without_reservation_starts_at_zero() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let _legacy_writer =
+            history::SessionWriter::start(cwd.path(), "mock", None, "legacy transcript")
+                .expect("start legacy transcript");
+        let legacy = history::load_session("latest").expect("load legacy transcript");
+        assert_eq!(legacy.next_event_seq, 0);
+        assert!(semantic_event_records(&legacy).is_empty());
+        let thread_id = legacy.meta.session_id;
+
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+            message: "first legacy event".to_string(),
+            status: RunStatus::Success,
+        }]));
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Resume(thread_id.clone());
+        let thread = host
+            .start_thread(config, "resume legacy transcript")
+            .expect("resume legacy thread");
+        let output = SharedWriter::default();
+        let operation = thread
+            .start_turn(HostedTurnRequest::new("legacy"), output.clone())
+            .expect("start legacy turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("legacy terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let events = output.json_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["seq"], 0);
+        assert_eq!(events[0]["run_id"], thread_id);
+        let transcript = history::load_session(&thread_id).expect("reload legacy transcript");
+        assert_eq!(transcript.next_event_seq, EVENT_SEQUENCE_RESERVATION_SIZE);
+        assert_eq!(event_sequence_reservation_count(&transcript), 1);
+        assert_eq!(semantic_event_records(&transcript), events);
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn headless_session_envelope_owns_events_and_hooks_once_in_order() {
+    let cwd = tempfile::tempdir().unwrap();
+    let hook_log = cwd.path().join("session-hooks.log");
+    let quoted_hook_log = format!(
+        "'{}'",
+        hook_log.display().to_string().replace('\'', "'\\''")
+    );
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.hooks = vec![
+        HookConfig {
+            event: HookEvent::SessionStart,
+            command: format!("printf 'session_start\\n' >> {quoted_hook_log}"),
+            tool: None,
+        },
+        HookConfig {
+            event: HookEvent::SessionEnd,
+            command: format!("printf 'session_end\\n' >> {quoted_hook_log}"),
+            tool: None,
+        },
+    ];
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+        message: "turn event".to_string(),
+        status: RunStatus::Success,
+    }]));
+    let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+    let thread = host
+        .start_thread(config, "headless session")
+        .expect("start runtime thread");
+    let writer = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::headless_session("inspect repo"),
+            writer.clone(),
+        )
+        .expect("start headless session");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("headless terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let events = writer.json_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["session.started", "error", "session.completed"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event["run_id"] == events[0]["run_id"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(hook_log).expect("session hook log"),
+        "session_start\nsession_end\n"
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn headless_session_writer_failure_is_typed_before_turn_execution() {
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+        message: "must not execute".to_string(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::headless_session("inspect repo"),
+            DisconnectedWriter,
+        )
+        .expect("start failing headless session");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("writer failure terminal")
+            .outcome(),
+        &OperationOutcome::ExecutionFailed {
+            kind: io::ErrorKind::BrokenPipe,
+            message: "event subscriber disconnected".to_string(),
+        }
+    );
+    assert_eq!(executor.call_count(), 0);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn goal_tools_require_persistent_session_before_turn_execution() {
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+        message: "must not execute".to_string(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    assert!(thread.session_id().is_none());
+
+    let result = thread.start_turn(
+        HostedTurnRequest::new("goal").with_goal_tools(true),
+        SharedWriter::default(),
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(operation) => {
+            let terminal = operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("unexpected goal turn terminal");
+            host.shutdown().expect("shutdown runtime host");
+            panic!("goal tools without a persistent session reached the executor: {terminal:?}");
+        }
+    };
+
+    assert!(
+        matches!(
+            &error,
+            RuntimeHostError::ThreadStartFailed { message }
+                if message.contains("goal tools") && message.contains("persistent session")
+        ),
+        "unexpected admission error: {error:?}"
+    );
+    assert_eq!(executor.call_count(), 0);
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn host_shutdown_joins_headless_session_before_terminal_completion() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForCancel {
+        finished: Arc::clone(&finished),
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+    let writer = SharedWriter::default();
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::headless_session("long headless session"),
+            writer.clone(),
+        )
+        .expect("start headless session");
+
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(finished.load(Ordering::Acquire));
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("shutdown terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    let events = writer.json_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["session.started", "session.completed"]
+    );
+    assert_eq!(events[1]["payload"]["status"], "cancelled");
+    assert_eq!(events[0]["seq"], 0);
+    assert_eq!(events[1]["seq"], 1);
+}
+
+#[test]
+fn operation_completion_is_independent_of_handle_lifetime() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForRelease {
+        gate: gate.clone(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("inspect repo"), io::sink())
+        .expect("start turn");
+    gate.wait_until_entered();
+    let operation_id = operation.id();
+    let completion = operation.completion();
+    drop(operation);
+    drop(thread);
+
+    gate.release();
+    let terminal = completion
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("operation terminal");
+    assert_eq!(terminal.operation_id(), operation_id);
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn concurrent_start_is_rejected_without_replacing_active_operation() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForRelease {
+        gate: gate.clone(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let active = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    gate.wait_until_entered();
+
+    let error = thread
+        .start_turn(HostedTurnRequest::new("second"), io::sink())
+        .expect_err("second turn must be rejected");
+    assert_eq!(
+        error,
+        RuntimeHostError::OperationActive {
+            operation_id: active.id(),
+        }
+    );
+    assert_eq!(executor.call_count(), 1);
+
+    gate.release();
+    assert_eq!(
+        active
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("first operation terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn stale_interrupt_cannot_cancel_a_newer_operation() {
+    let first_finished = Arc::new(AtomicBool::new(false));
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForCancel {
+            finished: Arc::clone(&first_finished),
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+
+    let first = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    assert_eq!(
+        thread
+            .interrupt_operation(first.id())
+            .expect("interrupt first operation"),
+        InterruptOperationResult::Requested {
+            generation: first.initial_generation(),
+        }
+    );
+    assert_eq!(
+        first
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("cancelled first terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    assert!(first_finished.load(Ordering::Acquire));
+
+    let second = thread
+        .start_turn(HostedTurnRequest::new("second"), io::sink())
+        .expect("start second turn");
+    second_gate.wait_until_entered();
+    assert_eq!(
+        thread
+            .interrupt_operation(first.id())
+            .expect("reject stale interrupt"),
+        InterruptOperationResult::Stale {
+            requested_operation_id: first.id(),
+            active: second.initial_generation(),
+        }
+    );
+    assert!(second.completion().try_terminal().is_none());
+
+    second_gate.release();
+    assert_eq!(
+        second
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("second operation terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn interrupt_waits_for_sync_subagent_cleanup_before_accepting_next_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "sync subagent interrupt")
+        .expect("start runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("subagent mock_stream_delay_ms 5000")
+                .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("start sync subagent turn");
+
+    assert_eq!(
+        operation.interrupt().expect("interrupt sync subagent"),
+        InterruptOperationResult::Requested {
+            generation: operation.initial_generation(),
+        }
+    );
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("cancelled sync subagent terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    assert_eq!(observer.count(EventType::SubagentStarted), 0);
+    assert_eq!(observer.count(EventType::SubagentCompleted), 0);
+    let next = thread
+        .start_turn(HostedTurnRequest::new("mock_usage"), io::sink())
+        .expect("accept next turn after sync child join");
+    assert_eq!(
+        next.wait_timeout(TEST_TIMEOUT)
+            .expect("next turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn parent_waits_for_async_agent_while_child_thread_remains_addressable() {
+    let cwd = tempfile::tempdir().unwrap();
+    let release_marker = cwd.path().join("release-async-agent");
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let thread = host
+        .start_thread(config, "async agent thread")
+        .expect("start runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!(
+                "subagent async mock_stream_release_marker {}",
+                release_marker.display()
+            ))
+            .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("start parent turn");
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let registry_agent = loop {
+        let registry = host_handle.agent_registry_snapshot(thread.thread_id());
+        if let Some(agent) = registry
+            .agents
+            .into_iter()
+            .find(|agent| !agent.thread_id.is_empty())
+        {
+            break agent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "launched child never published its thread binding"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let child_thread_id = registry_agent.thread_id.clone();
+    assert_ne!(child_thread_id, thread.thread_id());
+    assert!(
+        host_handle.resolve_live_thread(&child_thread_id).is_ok(),
+        "child thread must remain live while the parent waits"
+    );
+    std::fs::write(&release_marker, b"release").expect("release async child");
+    let parent_completion_timeout = if cfg!(windows) {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(10)
+    };
+    assert_eq!(
+        operation
+            .wait_timeout(parent_completion_timeout)
+            .expect("parent turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn an_agent_launched_after_a_finished_turn_starts_its_child_thread() {
+    let cwd = tempfile::tempdir().unwrap();
+    let release_marker = cwd.path().join("release-async-agent");
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let thread = host
+        .start_thread(config, "agent after a finished turn")
+        .expect("start runtime thread");
+    // A finished user turn leaves a completed main-session task in the
+    // session's registry, which the agent's child thread shares.
+    let first = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_usage").with_task_description("first turn"),
+            io::sink(),
+        )
+        .expect("start the first turn");
+    assert_eq!(
+        first
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("first turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    // A queued prompt or a background-agent wake starts its turn without a
+    // surface operation, so its async agent runs on a child thread.
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!(
