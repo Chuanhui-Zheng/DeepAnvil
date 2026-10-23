@@ -5644,3 +5644,809 @@ mod scheduled_runs {
 
     const CHILD_PROMPT: &str = "Child: look up the deploy notes and report what they say.";
 
+    #[test]
+    fn a_search_a_background_child_ran_marks_its_report_and_the_parent_turn() {
+        with_deepanvil_home(|home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "child search").unwrap();
+            attach_interactive_surface(&thread);
+            let mut follow =
+                follow_queued_turn(&thread, "Ask a child to look up the deploy notes.");
+            provider.next().call(
+                "delegate",
+                "subagent",
+                json!({ "description": "look up deploy notes", "prompt": CHILD_PROMPT, "subagent_type": "general" }),
+            );
+
+            // The child starts in the background; the parent ends its reply
+            // and its turn waits for the child.
+            let (mut child, mut parent) = (None, None);
+            while child.is_none() || parent.is_none() {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                if request.has_context(CHILD_PROMPT) {
+                    assert!(child.replace(request).is_none(), "a second child request");
+                } else {
+                    assert!(parent.replace(request).is_none(), "a second parent request");
+                }
+            }
+            parent.unwrap().finish();
+
+            // The child, a general agent, searches.
+            child
+                .unwrap()
+                .call("search", "web_search", json!({ "query": "deploy notes" }));
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                searched.has_context(CHILD_PROMPT),
+                "{}",
+                searched.last_tool()
+            );
+            search.join().unwrap();
+            assert_eq!(
+                marked_source(searched.last_tool()),
+                Some("web_search"),
+                "{}",
+                searched.last_tool()
+            );
+            searched.reply(json!({"choices": [{"delta": {"content": format!("The deploy notes say: {CANARY_PAGE}")}, "finish_reason": "stop"}]}));
+
+            // Its report reaches the parent's turn marked, and that turn
+            // counts it as read.
+            let reported = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                !reported.has_context(CHILD_PROMPT),
+                "{}",
+                reported.last_user()
+            );
+            let notice = system_message(&reported, "look up deploy notes");
+            assert!(notice.starts_with("<task-notification>"), "{notice}");
+            assert_eq!(
+                marked_source(notice),
+                Some("subagent via web_search"),
+                "{notice}"
+            );
+            a_memory_change_is_put_to_the_person_and_refused(
+                &provider,
+                &mut follow,
+                reported,
+                "subagent via web_search",
+                home,
+            );
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn what_a_running_child_shows_is_marked_once_it_has_read_outside() {
+        with_deepanvil_home(|_home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "running child").unwrap();
+            attach_interactive_surface(&thread);
+            let _follow = follow_queued_turn(&thread, "Ask a child to look up the deploy notes.");
+            provider.next().call(
+                "delegate",
+                "subagent",
+                json!({ "description": "look up deploy notes", "prompt": CHILD_PROMPT, "subagent_type": "general" }),
+            );
+            let (mut child, mut parent) = (None, None);
+            while child.is_none() || parent.is_none() {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                if request.has_context(CHILD_PROMPT) {
+                    assert!(child.replace(request).is_none(), "a second child request");
+                } else {
+                    assert!(parent.replace(request).is_none(), "a second parent request");
+                }
+            }
+            let parent = parent.unwrap();
+            let launched: serde_json::Value = serde_json::from_str(parent.last_tool()).unwrap();
+            let task_id = launched["task_id"].as_str().unwrap().to_owned();
+
+            // The child searches; its next request waits, so it is still running.
+            child
+                .unwrap()
+                .call("search", "web_search", json!({ "query": "deploy notes" }));
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(searched.has_context(CHILD_PROMPT));
+            search.join().unwrap();
+
+            // What the parent reads of the running child is marked.
+            parent.call("peek", "task_read_output", json!({ "task_id": task_id }));
+            let peeked = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(!peeked.has_context(CHILD_PROMPT));
+            assert_eq!(
+                marked_source(peeked.last_tool()),
+                Some("task_read_output via web_search"),
+                "{}",
+                peeked.last_tool()
+            );
+            peeked.finish();
+            searched.finish();
+            let reported = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(!reported.has_context(CHILD_PROMPT));
+            reported.finish();
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn hosted_memory_turn_records_both_calls_and_indexes_the_entry_next_time() {
+        use deepanvil_core::conversation::Message;
+        with_deepanvil_home(|home| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let name = format!("short-replies-{}", uuid::Uuid::now_v7());
+            let first = host
+                .start_thread(config.clone(), "remember preference")
+                .unwrap();
+            let turn = first
+                .start_turn(
+                    HostedTurnRequest::new("I prefer short answers."),
+                    io::sink(),
+                )
+                .unwrap();
+            provider
+                .next()
+                .call("read-first", "memory_read", json!({"query":name}));
+            let after_read = provider.next();
+            assert!(
+                after_read
+                    .last_tool()
+                    .contains(&format!("No memory matches \"{name}\"."))
+            );
+            after_read.call("write-next","memory_write",json!({"action":"create","name":name,"description":"Prefer short answers","type":"user","project":"none","body":"Answer briefly on later tasks."}));
+            let after_write = provider.next();
+            assert!(
+                after_write
+                    .last_tool()
+                    .contains(&format!("Remembered {name}."))
+            );
+            after_write.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            let file = std::fs::read_to_string(
+                home.join(format!("memory/agents/default/entries/{name}.md")),
+            )
+            .unwrap();
+            assert!(file.ends_with("Answer briefly on later tasks.\n"));
+            let saved = history::load_session(first.session_id().unwrap()).unwrap();
+            let calls = saved
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Assistant { tool_calls, .. } => Some(tool_calls),
+                    _ => None,
+                })
+                .flatten()
+                .map(|c| (c.id.as_str(), c.function_name.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    ("read-first", "memory_read"),
+                    ("write-next", "memory_write")
+                ]
+            );
+            let results = saved
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(results, ["read-first", "write-next"]);
+            let next = host.start_thread(config, "next conversation").unwrap();
+            let turn = next
+                .start_turn(HostedTurnRequest::new("Hello"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            let system = request.body()["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains(&format!("- {name} (user): Prefer short answers")));
+            assert!(!system.contains("Answer briefly on later tasks."));
+            request.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn hosted_history_search_finds_an_earlier_conversation_but_not_this_one() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let first = host.start_thread(config.clone(), "walrus plan").unwrap();
+            let turn = first
+                .start_turn(
+                    HostedTurnRequest::new("Plan the walrus migration."),
+                    io::sink(),
+                )
+                .unwrap();
+            provider.next().finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            let earlier = first.session_id().unwrap().to_owned();
+
+            let second = host.start_thread(config, "walrus again").unwrap();
+            let turn = second
+                .start_turn(
+                    HostedTurnRequest::new("What did we plan for the walrus?"),
+                    io::sink(),
+                )
+                .unwrap();
+            let request = provider.next();
+            let tools = request.body()["tools"].as_array().unwrap().clone();
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "history_search")
+            );
+            request.call("search", "history_search", json!({"query":"walrus"}));
+            let next = provider.next();
+            let found = next.last_tool();
+            assert!(found.contains(&format!("## {earlier} · ")), "{found}");
+            assert!(
+                found.contains("user:\n> Plan the walrus migration.\n"),
+                "{found}"
+            );
+            assert!(!found.contains(second.session_id().unwrap()), "{found}");
+            next.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn agent_memory_tools_in_side_use_the_parent_prompt_and_offer_only_reads() {
+        with_deepanvil_home(|home| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            let legacy = home.join("memory/user.md");
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, "- Parent memory\n").unwrap();
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let main = host.start_thread(config.clone(), "main").unwrap();
+            std::fs::write(&legacy, "- Parent memory\n- Newer side memory\n").unwrap();
+            let side = host
+                .handle()
+                .start_side_thread(&main, config, "side")
+                .unwrap();
+            let turn = side
+                .start_turn(HostedTurnRequest::new("side request"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            let body = request.body();
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            assert!(prompt.contains("<memory>\nThese are your memories"));
+            assert!(prompt.contains(" (user, by person): Parent memory"));
+            assert!(!prompt.contains("Newer side memory"));
+            let tools = body["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["function"]["name"] == "memory_read"));
+            assert!(
+                !tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "memory_write")
+            );
+            request.call(
+                "read",
+                "memory_read",
+                serde_json::json!({"query":"Newer side"}),
+            );
+            let next = provider.next();
+            assert!(next.last_tool().contains("Newer side memory"));
+            next.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_is_omitted_from_a_hosted_side_conversation() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let main = host.start_thread(config.clone(), "main").unwrap();
+            let side = host
+                .handle()
+                .start_side_thread(&main, config, "side")
+                .unwrap();
+            let turn = side
+                .start_turn(HostedTurnRequest::new("side request"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            assert!(
+                request.body()["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["function"]["name"] != "schedule")
+            );
+            request.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_confirms_from_the_current_clock_in_each_mode() {
+        use deepanvil_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+            ApprovalMode::Plan,
+        ] {
+            with_deepanvil_home(|_| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.approval_mode = mode;
+                config.permission_rules.rules.push(
+                    deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                        "schedule",
+                        deepanvil_core::approval_types::Decision::Allow,
+                    ),
+                );
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let thread = host.start_thread(config, "confirm schedule").unwrap();
+                let store = thread.schedules().unwrap();
+                let now = Arc::new(AtomicI64::new(START));
+                let clock = now.clone();
+                store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+                let mut follow = schedule_card_follow(&thread);
+                provider.next().call("proposal", "schedule", json!({"action":"create","name":"Daily commit summary","prompt":"Summarize commits.","every":{"n":5,"unit":"minutes"}}));
+                let approval = next_schedule_card(&mut follow);
+                let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request
+                else {
+                    panic!("expected approval")
+                };
+                assert!(
+                    preview
+                        .as_ref()
+                        .unwrap()
+                        .as_str()
+                        .contains("Name:      Daily commit summary")
+                );
+                assert!(
+                    preview
+                        .as_ref()
+                        .unwrap()
+                        .as_str()
+                        .starts_with("New recurring task\n")
+                );
+                assert!(store.list().is_empty());
+                now.store(START + 10 * MINUTE, Ordering::Release);
+                answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+                let response = provider.next();
+                assert!(
+                    response
+                        .last_tool()
+                        .contains("Recurring task s1 \"Daily commit summary\" created. Next run:")
+                );
+                assert_eq!(store.list()[0].next_due_at_ms, Some(START + 15 * MINUTE));
+                response.finish();
+                host.shutdown().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn scheduled_run_writes_under_plan_and_uses_the_live_model() {
+        with_deepanvil_home(|_| {
+            use deepanvil_runtime::surface::{NonEmptyText, NonEmptyVec, RuntimeSettingsPatch};
+            let cwd = tempfile::tempdir().unwrap();
+            deepanvil_core::config::folder_trust::set_trust(
+                cwd.path(),
+                deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::Plan;
+            config.model = ModelSelection::from_unchecked(Some("deepseek-chat".into()));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "plan owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+            let first = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(first.body()["model"], "deepseek-chat");
+            assert!(first.has_context(" You are running a recurring task with nobody watching. Your permissions were fixed when the person confirmed the task. A call that needs an approval ends the run, so do not attempt what the task's mode does not allow; say in your final message what you left undone."));
+            first.call(
+                "write",
+                "write_file",
+                json!({"path":"run.txt", "content":"written"}),
+            );
+            let after_write = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(after_write.last_tool().contains("wrote 7 bytes to run.txt"));
+            after_write.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            assert_eq!(
+                fs::read_to_string(cwd.path().join("run.txt")).unwrap(),
+                "written"
+            );
+            let AttachResult::FreshAttached { attachment } =
+                thread.surface().attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([
+                        SurfaceCapability::ReadSnapshot,
+                        SurfaceCapability::ManageThreadSettings,
+                    ]),
+                    interaction_capabilities: BTreeSet::new(),
+                })
+            else {
+                panic!("settings attachment")
+            };
+            let reply = attachment
+                .client
+                .update_settings(
+                    SurfaceRequestId::new(),
+                    attachment.baseline.snapshot.settings.thread_revision,
+                    NonEmptyVec::try_new(vec![RuntimeSettingsPatch::SetModel {
+                        model: NonEmptyText::try_new("deepseek-reasoner").unwrap(),
+                    }])
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(reply, MutationReply::Committed { .. }));
+            run_now(&thread, &task);
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(next.body()["model"], "deepseek-reasoner");
+            next.finish();
+            assert_eq!(end(&store, &task, 2).outcome, Outcome::Report);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_notes_replace_text_and_reject_oversize_or_deleted_task() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "notes owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "save",
+                "schedule_notes_write",
+                json!({"notes":"keep é"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
+            assert_eq!(store.notes(&task.id).unwrap(), "keep é");
+            next.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            run_now(&thread, &task);
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                next.last_user()
+                    .contains("<task-notes>\nkeep é\n</task-notes>")
+            );
+            next.call(
+                "replace",
+                "schedule_notes_write",
+                json!({"notes":"updated"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            next.call(
+                "oversize",
+                "schedule_notes_write",
+                json!({"notes":"x".repeat(8193)}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(next.last_tool().contains("The notes are limited to 8192 bytes and this text is 8193 bytes. Nothing was saved."));
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            store.delete(&task.id).unwrap();
+            next.call(
+                "deleted",
+                "schedule_notes_write",
+                json!({"notes":"replacement"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(
+                next.last_tool()
+                    .contains("This task was deleted. Nothing was saved.")
+            );
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            next.finish();
+            end(&store, &task, 2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_silence_applies_only_to_a_successful_run() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "silence owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_secs(clock.load(Ordering::Acquire) as u64)
+            }));
+            attach_interactive_surface(&thread);
+            for (count, expected) in [
+                (1, Outcome::Nothing),
+                (2, Outcome::Failed),
+                (3, Outcome::Failed),
+            ] {
+                run_now(&thread, &task);
+                let first = provider.next_with_timeout(AGENT_LIVENESS);
+                first.call("quiet", "schedule_nothing_to_report", json!({}));
+                let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+                assert!(next.last_tool().contains("Recorded: this run has nothing to report. End now. What you write after this stays in the run's conversation and is not shown to the person."));
+                let mut pending = Some(next);
+                match count {
+                    1 => pending.take().unwrap().finish(),
+                    2 => pending
+                        .take()
+                        .unwrap()
+                        .reject("provider failed after silence"),
+                    _ => {
+                        elapsed.fetch_add(46, Ordering::Release);
+                    }
+                }
+                let run = end(&store, &task, count);
+                assert_eq!(run.outcome, expected);
+                match count {
+                    1 => {
+                        assert!(run.reason.is_none());
+                        assert!(thread.subscribe_deliveries().unwrap().borrow().is_empty());
+                        assert!(store.deliverable().is_empty());
+                    }
+                    2 => assert!(
+                        run.reason
+                            .unwrap()
+                            .contains("provider failed after silence")
+                    ),
+                    _ => assert_eq!(
+                        run.reason.as_deref(),
+                        Some("The run passed its limit of 45 seconds and was stopped.")
+                    ),
+                }
+            }
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_approval_refusal_never_requests_again() {
+        assert_scheduled_approval_refusal(
+            &[TaskMode::AutoEdit, TaskMode::FullAuto],
+            "write_file",
+            "refused.txt",
+            json!({"path":"refused.txt", "content":"refused"}),
+        );
+    }
+
+    #[test]
+    fn scheduled_refusal_settlement_does_not_slow_as_runs_accumulate() {
+        with_deepanvil_home(|home| {
+            use deepanvil_core::agent_event::{AgentEvent, AgentEventEnvelope};
+            use deepanvil_core::approval_rules::PermissionRule;
+            use deepanvil_core::approval_types::Decision;
+
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config
+                .permission_rules
+                .rules
+                .push(PermissionRule::whole_tool("write_file", Decision::Prompt));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "settlement timing").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&thread);
+
+            let mut intervals = Vec::new();
+            let mut last_agent_id = String::new();
+            for _ in 0..30 {
+                last_agent_id = run_now(&thread, &task);
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                // The store timestamps the end before it commits history and clears live.
+                let reply_at = Instant::now();
+                request.call(
+                    "refused",
+                    "write_file",
+                    json!({"path":"refused.txt", "content":"refused"}),
+                );
+                wait_for_with_timeout(
+                    || store.view().live.is_empty(),
+                    "refused run did not settle",
+                    DURABLE_RUN_WAIT,
+                );
+                intervals.push(reply_at.elapsed());
+                assert_eq!(store.runs(&task.id, 1).unwrap()[0].outcome, Outcome::Failed);
+            }
+            host.shutdown().unwrap();
+            let median = |mut window: [Duration; 5]| {
+                window.sort_unstable();
+                window[2]
+            };
+            // Prefer the less contended window at each history size. A
+            // sustained slowdown still affects both late windows.
+            let early = median(intervals[2..7].try_into().unwrap())
+                .min(median(intervals[7..12].try_into().unwrap()));
+            let late = median(intervals[20..25].try_into().unwrap())
+                .min(median(intervals[25..30].try_into().unwrap()));
+            eprintln!(
+                "reply to settlement, best 5-run median in runs 3–12: {early:?}, runs 21–30: {late:?}"
+            );
+            assert!(
+                late <= 2 * early + Duration::from_millis(500),
+                "settlement slowed as runs accumulated: early {early:?}, late {late:?}"
+            );
+
+            let journal = fs::read_to_string(home.join("agent-events.jsonl")).unwrap();
+            let output: Vec<_> = journal
+                .lines()
+                .map(|line| serde_json::from_str::<AgentEventEnvelope>(line).unwrap())
+                .filter(|entry| entry.agent_id == last_agent_id)
+                .filter_map(|entry| match entry.event {
+                    AgentEvent::OutputDelta { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(!output.is_empty());
+            assert!(
+                output
+                    .iter()
+                    .all(|text| serde_json::from_str::<serde_json::Value>(text).is_ok()),
+                "each scheduled output delta must contain one complete JSONL event"
+            );
+        });
+    }
+
+    #[test]
+    fn scheduled_shell_approval_refusal_never_requests_again_on_native_sandbox() {
+        assert_scheduled_approval_refusal(
+            &[TaskMode::AutoEdit],
+            "bash",
+            "echo requires approval",
+            json!({"command":"echo requires approval"}),
+        );
+    }
+
+    fn assert_scheduled_approval_refusal(
+        modes: &[TaskMode],
+        tool: &str,
+        target: &str,
+        arguments: serde_json::Value,
+    ) {
+        with_deepanvil_home(|_| {
+            use deepanvil_core::approval_rules::PermissionRule;
+            use deepanvil_core::approval_types::Decision;
+            for &mode in modes {
+                let cwd = tempfile::tempdir().unwrap();
+                deepanvil_core::config::folder_trust::set_trust(
+                    cwd.path(),
+                    deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+                )
+                .unwrap();
+                let mut config = config(&cwd);
+                config
+                    .permission_rules
+                    .rules
+                    .push(PermissionRule::whole_tool(tool, Decision::Prompt));
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "refusal owner").unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, _) = task(&store);
+                let task = set_mode(&store, task, mode);
+                attach_interactive_surface(&thread);
+                for attempt in 1..=3 {
+                    let id = run_now(&thread, &task);
+                    let request = provider.next_with_timeout(AGENT_LIVENESS);
+                    if attempt == 3 {
+                        request.reply(json!({"choices": [{"delta":{"reasoning_content":"Try two calls.", "tool_calls":[
+                            {"index":0,"id":"refused","type":"function","function":{"name":tool,"arguments":arguments.to_string()}},
+                            {"index":1,"id":"sibling","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"run.txt\"}"}}
+                        ]},"finish_reason":"tool_calls"}]}));
+                    } else {
+                        request.call("refused", tool, arguments.clone());
+                    }
+                    wait_for_with_timeout(
+                        || {
+                            provider.quiet_for(1);
+                            store.view().live.is_empty()
+                        },
+                        "refused run did not settle",
+                        DURABLE_RUN_WAIT,
+                    );
+                    let run = &store.runs(&task.id, 1).unwrap()[0];
+                    let expected = format!(
+                        "The run stopped at a call that needs approval, and a run has nobody to ask: {tool} ({target})."
+                    );
+                    assert_eq!(run.outcome, Outcome::Failed);
+                    assert_eq!(run.reason.as_deref(), Some(expected.as_str()));
+                    let record = thread.task_registry().get(&id).unwrap();
+                    assert_eq!(record.status, TaskStatus::Failed);
+                    assert_eq!(record.error.as_deref(), Some(expected.as_str()));
+                    let view = store.view();
+                    assert_eq!(view.tasks[0].failures_in_a_row, attempt);
+                    if attempt == 3 {
+                        assert_eq!(
+                            view.tasks[0].state,
+                            TaskState::Paused {
+                                by: PausedBy::Failures
+                            }
+                        );
+                    }
+                    after_pass(&thread, &store, START);
+                    provider.quiet_for(1);
+                }
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn scheduled_calls_rejected_before_a_handler_fail_promptly() {
+        with_deepanvil_home(|_| {
+            use deepanvil_core::approval_rules::PermissionRule;
+            use deepanvil_core::approval_types::Decision;
+            for mode in [TaskMode::AutoEdit, TaskMode::FullAuto] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.permission_rules.rules.push(PermissionRule::new(
+                    "write_file",
+                    "denied.txt",
+                    Decision::Deny,
