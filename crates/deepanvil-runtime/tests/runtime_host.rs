@@ -4032,3 +4032,809 @@ mod scheduled_runs {
     }
 
     fn answer_schedule_card(
+        follow: &deepanvil_runtime::runtime_host::QueueSurfaceFollow,
+        approval: deepanvil_runtime::surface::SurfaceInteractionView,
+        decision: deepanvil_runtime::surface::SurfaceAllowDeny,
+    ) {
+        assert!(matches!(
+            follow
+                .client
+                .respond_interaction_by_id(
+                    SurfaceRequestId::new(),
+                    approval.interaction_id,
+                    deepanvil_runtime::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision
+                    }
+                )
+                .unwrap(),
+            MutationReply::Committed { .. }
+        ));
+    }
+
+    fn compact_attachment(
+        thread: &RuntimeThreadHandle,
+    ) -> deepanvil_runtime::surface::FreshSurfaceAttachment {
+        let AttachResult::FreshAttached { attachment } =
+            thread.surface().attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([
+                    SurfaceCapability::ReadSnapshot,
+                    SurfaceCapability::SubmitOperation,
+                    SurfaceCapability::ControlBoundOperation,
+                ]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("attach for manual compaction");
+        };
+        attachment
+    }
+
+    fn compact(thread: &RuntimeThreadHandle) {
+        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(
+            queue.items.is_empty() && !queue.paused,
+            "prompt queue must be empty and unpaused before compaction: {queue:?}"
+        );
+        let attachment = compact_attachment(thread);
+        let MutationReply::Committed { value, .. } = attachment
+            .client
+            .manual_compact(
+                SurfaceRequestId::new(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .unwrap()
+        else {
+            panic!("manual compaction was rejected");
+        };
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(SurfaceRequestId::new(), value.operation_id)
+            .unwrap();
+        let WaitOperationTerminalResult::Terminal { value } = terminal else {
+            panic!("manual compaction did not reach a terminal");
+        };
+        assert!(
+            matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. }),
+            "manual compaction must succeed: {:?}",
+            value.terminal
+        );
+    }
+
+    fn reply_with_usage(request: super::alarm_firing::Request) {
+        request.reply(
+            json!({"choices": [{"delta": {"content": "usage reply"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 123, "completion_tokens": 10, "total_tokens": 133}}),
+        );
+    }
+
+    fn usage_turn(thread: &RuntimeThreadHandle, provider: &Provider, kept: &[&str]) {
+        let follow = follow_queued_turn(thread, "reply after manual compaction");
+        let request = provider.next();
+        let messages = request.body()["messages"].as_array().unwrap();
+        for id in kept {
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m["role"] == "tool" && m["tool_call_id"] == *id)
+            );
+            assert!(messages.iter().any(|m| {
+                m["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| calls.iter().any(|call| call["id"] == *id))
+            }));
+        }
+        reply_with_usage(request);
+        let terminal = follow
+            .client
+            .wait_operation_terminal(SurfaceRequestId::new(), follow.operation)
+            .unwrap();
+        assert!(
+            matches!(terminal, WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. }))
+        );
+        assert_eq!(surface_snapshot(thread).context.used_tokens, 123);
+    }
+
+    fn saved_batches(thread: &RuntimeThreadHandle) -> Vec<serde_json::Value> {
+        fs::read_to_string(transcript(thread).path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|r| r["type"] == "runtime.surface_commit.prepared")
+            .map(|r| r["batch"]["events"].clone())
+            .collect()
+    }
+
+    fn manual_compaction_case(case: &str) {
+        use deepanvil_runtime::surface::{SurfaceAllowDeny, SurfaceItem, SurfaceToolResultKind};
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            fs::write(cwd.path().join("kept.txt"), "kept contents").unwrap();
+            let mut config = config(&cwd);
+            if case == "denied" {
+                config.permission_rules.rules.push(
+                    deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                        "edit",
+                        deepanvil_core::approval_types::Decision::Prompt,
+                    ),
+                );
+            }
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config.clone(), case).unwrap();
+            let alarm = (case == "alarm").then(|| {
+                let store = thread.alarms().unwrap();
+                (
+                    store.clone(),
+                    store
+                        .set(store.now_ms() + 60 * MINUTE, "pending alarm")
+                        .unwrap(),
+                )
+            });
+            if case == "agent" {
+                finish_background_agent(&thread, "kept agent result");
+            }
+            let mut follow = schedule_card_follow(&thread);
+            let call = |id, name, arguments: serde_json::Value, index| {
+                json!({
+                    "index": index, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            };
+            let (kept, kind) = match case {
+                "text" | "alarm" | "agent" => (vec![], SurfaceToolResultKind::Success),
+                "multiple" => (vec!["kept-1", "kept-2"], SurfaceToolResultKind::Success),
+                "failed" => (vec!["kept-1"], SurfaceToolResultKind::Failed),
+                "denied" => (vec!["kept-1"], SurfaceToolResultKind::Denied),
+                _ => (vec!["kept-1"], SurfaceToolResultKind::Success),
+            };
+            let request = provider.next();
+            if case == "agent" {
+                match follow.wake {
+                    Some(RuntimeWake::ChildResults) => {
+                        // The provider request keeps the wake active while we
+                        // remove the fallback prompt, leaving just one seed turn.
+                        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+                        let [pending] = queue.items.as_slice() else {
+                            panic!("expected the fallback prompt behind the agent wake: {queue:?}");
+                        };
+                        assert_eq!(pending.input.text, SCHEDULE_SEED_PROMPT);
+                        thread
+                            .prompt_queue(PromptQueueAction::Delete {
+                                expected_revision: queue.revision,
+                                id: pending.id.clone(),
+                            })
+                            .unwrap();
+                    }
+                    None => assert_eq!(request.last_user(), SCHEDULE_SEED_PROMPT),
+                    Some(RuntimeWake::Alarm) => panic!("unexpected alarm wake in the agent case"),
+                    Some(RuntimeWake::WorkflowResult) => {
+                        panic!("unexpected workflow wake in the agent case")
+                    }
+                }
+                assert!(
+                    request
+                        .body()
+                        .to_string()
+                        .contains("kept agent result: done")
+                );
+            }
+            if kept.is_empty() {
+                request.finish();
+            } else {
+                match case {
+                    "multiple" => request.reply(json!({"choices": [{"delta": {
+                        "reasoning_content": "Read twice.", "tool_calls": [
+                            call("kept-1", "read_file", json!({"path":"kept.txt"}), 0),
+                            call("kept-2", "read_file", json!({"path":"kept.txt"}), 1)
+                        ]}, "finish_reason": "tool_calls"}]})),
+                    "failed" => request.call("kept-1", "read_file", json!({"path":"missing.txt"})),
+                    "denied" => request.call("kept-1", "edit", json!({"path":"kept.txt", "old_text":"kept", "new_text":"changed"})),
+                    "schedule" => request.call("kept-1", "schedule", json!({"action":"create", "name":"Kept card", "prompt":"Count commits.", "every":{"n":1,"unit":"days"}})),
+                    _ => request.call("kept-1", "read_file", json!({"path":"kept.txt"})),
+                }
+                if matches!(case, "schedule" | "denied") {
+                    let card = next_schedule_card(&mut follow);
+                    answer_schedule_card(
+                        &follow,
+                        card,
+                        if case == "denied" {
+                            SurfaceAllowDeny::Deny
+                        } else {
+                            SurfaceAllowDeny::Allow
+                        },
+                    );
+                }
+                if case != "denied" {
+                    provider.next().finish();
+                }
+            }
+            let terminal = follow
+                .client
+                .wait_operation_terminal(SurfaceRequestId::new(), follow.operation.clone())
+                .unwrap();
+            let WaitOperationTerminalResult::Terminal { value } = terminal else {
+                panic!("seed turn did not settle");
+            };
+            if case != "denied" {
+                assert!(matches!(
+                    value.terminal,
+                    SurfaceOperationTerminal::Succeeded { .. }
+                ));
+            }
+            let client = follow.client.clone();
+            drop(follow);
+            thread.detach_prompt_queue_surface();
+            let _ = thread.surface().detach(
+                &client,
+                deepanvil_runtime::surface::DetachRequest {
+                    request_id: SurfaceRequestId::new(),
+                },
+            );
+            super::alarm_firing::idle(&thread);
+            let before = surface_snapshot(&thread);
+            if case == "agent" {
+                assert_eq!(
+                    before
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item, SurfaceItem::UserMessage { .. }))
+                        .count(),
+                    1,
+                    "the agent result must seed exactly one turn"
+                );
+            }
+            for id in &kept {
+                assert!(
+                    before.items.iter().any(|item| matches!(item,
+                    SurfaceItem::ToolResultMessage { tool_call_id, terminal, .. }
+                    if tool_call_id.as_str() == *id && terminal.kind == kind)),
+                    "missing result {id} of kind {kind:?}: {:?}",
+                    before.tools
+                );
+            }
+            if case == "schedule" {
+                assert_eq!(thread.schedules().unwrap().list()[0].name, "Kept card");
+            }
+            compact(&thread);
+            if case == "text" {
+                usage_turn(&thread, &provider, &kept);
+            }
+            let saved = saved_batches(&thread);
+            let receipt = saved
+                .iter()
+                .position(|batch| {
+                    batch.as_array().unwrap().iter().any(|entry| {
+                        entry["event"]["Context"]["compaction"]["Completed"]["status_text"]
+                            == "compacted context manually"
+                    })
+                })
+                .expect("manual receipt");
+            let completion = saved[receipt].as_array().unwrap();
+            assert_eq!(completion.len(), 1, "completion changes no item");
+            let context = &completion[0]["event"]["Context"];
+            assert_eq!(context["compaction"]["Completed"]["reason"], "Automatic");
+            let idle = saved[receipt + 1].as_array().unwrap();
+            assert_eq!(idle.len(), 1);
+            assert_eq!(idle[0]["event"]["Context"]["compaction"], "Idle");
+            assert_eq!(
+                idle[0]["event"]["Context"]["window_id"],
+                context["window_id"]
+            );
+            if let Some((store, alarm)) = alarm {
+                assert!(store.list().contains(&alarm));
+            }
+            let id = thread.session_id().unwrap().to_owned();
+            host.shutdown().unwrap();
+            config.history_mode = HistoryMode::Resume(id);
+            let host = RuntimeHost::start().unwrap();
+            let reopened = host
+                .start_thread(config, "reopen compacted conversation")
+                .unwrap();
+            let after = surface_snapshot(&reopened);
+            assert!(
+                after.items.starts_with(&before.items),
+                "reopen must retain original rows in order"
+            );
+            if case != "text" {
+                assert_eq!(before.items, after.items);
+                assert_eq!(before.transcript_positions, after.transcript_positions);
+                usage_turn(&reopened, &provider, &kept);
+            }
+            let saved = saved_batches(&reopened);
+            assert!(
+                !saved[receipt + 1..].iter().any(|batch| batch
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| !entry["event"]["Context"]["compaction"]["Completed"].is_null())),
+                "ordinary updates must not repeat the compaction receipt"
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn s80_manual_compaction_text_usage() {
+        manual_compaction_case("text");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_one_result() {
+        manual_compaction_case("one");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_multiple_results() {
+        manual_compaction_case("multiple");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_failed_result() {
+        manual_compaction_case("failed");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_refused_result() {
+        manual_compaction_case("denied");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_schedule_card() {
+        manual_compaction_case("schedule");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_pending_alarm() {
+        manual_compaction_case("alarm");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_agent_result() {
+        manual_compaction_case("agent");
+    }
+
+    fn materialize_legacy_compaction_fixture(fixture: &str, workspace: &std::path::Path) -> String {
+        use serde::{Deserialize, Serialize};
+        use serde_json::value::RawValue;
+        use sha2::{Digest, Sha256};
+
+        #[derive(Deserialize)]
+        struct PreparedBatch<'a> {
+            #[serde(borrow)]
+            batch: &'a RawValue,
+        }
+
+        #[derive(Deserialize)]
+        struct Batch<'a> {
+            batch_digest: [u8; 32],
+            event_count: u32,
+            #[serde(borrow)]
+            commit_class: &'a RawValue,
+            #[serde(borrow)]
+            events: Vec<Event<'a>>,
+        }
+
+        #[derive(Deserialize, Serialize)]
+        struct Event<'a> {
+            #[serde(skip_deserializing)]
+            version: u8,
+            #[serde(borrow)]
+            scope: &'a RawValue,
+            #[serde(borrow)]
+            event: &'a RawValue,
+        }
+
+        #[derive(Serialize)]
+        struct BatchDigest<'a> {
+            version: u8,
+            event_digests: Vec<[u8; 32]>,
+            event_count: u32,
+            commit_class: &'a RawValue,
+        }
+
+        let placeholder = "S80_FIXTURE_WORKSPACE";
+        let workspace = serde_json::to_string(workspace).unwrap();
+        let workspace = &workspace[1..workspace.len() - 1];
+        let mut materialized = fixture.replace(placeholder, workspace);
+        // Three prepared batches contain paths. These fixture events use the V1
+        // canonical JSON directly, so keep the recorded key order when rehashing.
+        let mut rehashed = 0;
+        for line in fixture.lines().filter(|line| {
+            line.starts_with(r#"{"type":"runtime.surface_commit.prepared","#)
+                && line.contains(placeholder)
+        }) {
+            let line = line.replace(placeholder, workspace);
+            let record: PreparedBatch<'_> = serde_json::from_str(&line).unwrap();
+            let batch: Batch<'_> = serde_json::from_str(record.batch.get()).unwrap();
+            let event_digests = batch
+                .events
+                .into_iter()
+                .map(|event| {
+                    let canonical = Event {
+                        version: 1,
+                        ..event
+                    };
+                    Sha256::digest(serde_json::to_vec(&canonical).unwrap()).into()
+                })
+                .collect();
+            let canonical = BatchDigest {
+                version: 1,
+                event_digests,
+                event_count: batch.event_count,
+                commit_class: batch.commit_class,
+            };
+            let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&canonical).unwrap()).into();
+            let old = serde_json::to_string(&batch.batch_digest).unwrap();
+            let new = serde_json::to_string(&digest).unwrap();
+            // The prepared record has both a header and an embedded batch.
+            // The matching committed record carries the same digest.
+            assert_eq!(materialized.matches(&old).count(), 3);
+            materialized = materialized.replace(&old, &new);
+            rehashed += 1;
+        }
+        assert_eq!(rehashed, 3);
+        materialized
+    }
+
+    #[test]
+    fn s80_legacy_completed_manual_can_take_usage_and_compact_again() {
+        with_deepanvil_home(|home| {
+            // The fixture was recorded by the pre-S80 hosted path. It has a
+            // committed Manual completion with an exact rebuild, but no Idle.
+            let fixture = zstd::decode_all(
+                &include_bytes!("fixtures/manual-compaction-before-s80.jsonl.zst")[..],
+            )
+            .unwrap();
+            let fixture = String::from_utf8(fixture).unwrap();
+            assert!(!fixture.contains("/Users/"));
+            let meta: serde_json::Value =
+                serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+            let id = meta["session_id"].as_str().unwrap().to_owned();
+            let cwd = tempfile::tempdir().unwrap();
+            let fixture = materialize_legacy_compaction_fixture(&fixture, cwd.path());
+            let sessions = home.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(sessions.join(format!("{id}.jsonl")), fixture).unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            config.history_mode = HistoryMode::Resume(id);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "legacy completed manual compaction")
+                .unwrap();
+            let batches = saved_batches(&thread);
+            assert!(
+                batches
+                    .iter()
+                    .any(|batch| batch.as_array().unwrap().iter().any(
+                        |entry| entry["event"]["Context"]["compaction"]["Completed"]["reason"]
+                            == "Manual"
+                    ))
+            );
+            usage_turn(&thread, &provider, &[]);
+            assert_eq!(
+                surface_snapshot(&thread).context.compaction,
+                CompactionState::Idle
+            );
+            let before = surface_snapshot(&thread);
+            compact(&thread);
+            assert_eq!(surface_snapshot(&thread).items, before.items);
+            host.shutdown().unwrap();
+        });
+    }
+
+    fn schedule_card_saves_committed_call(
+        decision: Option<deepanvil_runtime::surface::SurfaceAllowDeny>,
+    ) {
+        use deepanvil_runtime::surface::SurfaceAllowDeny;
+
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut run_config = config(&cwd);
+            let provider = Provider::new(&mut run_config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(run_config.clone(), "save a schedule card")
+                .unwrap();
+            let id = thread.session_id().unwrap().to_owned();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call(
+                "proposal",
+                "schedule",
+                json!({
+                    "action":"create", "name":"Daily digest", "prompt":"Count commits.",
+                    "every":{"n":1,"unit":"days"}
+                }),
+            );
+            let approval = next_schedule_card(&mut follow);
+            if let Some(decision) = decision {
+                answer_schedule_card(&follow, approval, decision);
+                provider.next().finish();
+            }
+            host.shutdown().unwrap();
+
+            let transcript = history::load_session(&id).unwrap();
+            let contents = fs::read_to_string(transcript.path).unwrap();
+            let events: Vec<_> = contents
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .flat_map(|record| {
+                    record["batch"]["events"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            let call = events
+                .iter()
+                .find(|entry| {
+                    entry["event"]["Tool"]["Requested"]["request"]["tool_call_id"] == "proposal"
+                })
+                .expect("committed schedule call");
+            let saved = events
+                .iter()
+                .find_map(|entry| {
+                    entry["event"]["Interaction"]["Requested"]["interaction"].as_object()
+                })
+                .expect("saved approval");
+            let committed = &call["event"]["Tool"]["Requested"]["request"];
+            let saved_approval = &saved["request"]["ToolApproval"];
+            assert_eq!(saved_approval["tool"], *committed);
+            assert_eq!(saved["fence"], call["scope"]["Generation"]["fence"]);
+            assert_eq!(
+                saved_approval["authority"]["operation_id"],
+                saved["fence"]["operation_id"]
+            );
+            assert_eq!(
+                saved_approval["authority"]["artifact_generation"],
+                committed["arguments_digest"]
+            );
+            assert!(
+                saved_approval["preview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Name:      Daily digest")
+            );
+
+            run_config.history_mode = HistoryMode::Resume(id.clone());
+            let host = RuntimeHost::start().unwrap();
+            let reopened = host
+                .start_thread(run_config, "reopen the schedule card")
+                .unwrap();
+            assert_eq!(reopened.session_id(), Some(id.as_str()));
+            let tasks = reopened.schedules().unwrap().list();
+            if decision == Some(SurfaceAllowDeny::Allow) {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].name, "Daily digest");
+            } else {
+                assert!(tasks.is_empty());
+            }
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_confirmed() {
+        schedule_card_saves_committed_call(Some(deepanvil_runtime::surface::SurfaceAllowDeny::Allow));
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_refused() {
+        schedule_card_saves_committed_call(Some(deepanvil_runtime::surface::SurfaceAllowDeny::Deny));
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_closed_unanswered() {
+        schedule_card_saves_committed_call(None);
+    }
+
+    #[test]
+    fn schedule_card_serializes_proposals_handles_refusal_and_rechecks_revision() {
+        use deepanvil_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "two schedule proposals").unwrap();
+            let store = thread.schedules().unwrap();
+            let (existing, _) = task(&store);
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().reply(json!({"choices":[{"delta":{"reasoning_content":"Propose both.","tool_calls":[
+                {"index": 0,"id":"schedule-first","type":"function","function":{"name":"schedule","arguments":json!({"action":"create","name":"Draft report","prompt":"Report progress","every":{"n":1,"unit":"days"}}).to_string()}},
+                {"index": 1,"id":"schedule-second","type":"function","function":{"name":"schedule","arguments":json!({"action":"update","id":existing.id,"prompt":"Read commit messages."}).to_string()}}
+            ]},"finish_reason":"tool_calls"}]}));
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
+                panic!("expected first approval")
+            };
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Name:      Draft report")
+            );
+            assert_eq!(store.list().len(), 1);
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Deny);
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
+                panic!("expected second approval")
+            };
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains(&format!("Name:      {}", existing.name))
+            );
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Each run is given (changed):")
+            );
+            let changed = store.pause(&existing.id, PausedBy::Person).unwrap();
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert!(response.body()["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "tool" && message["content"].as_str().is_some_and(|content| {
+                    content.contains("The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.")
+                })
+            }));
+            let stale = ScheduleError::Stale {
+                id: existing.id,
+                revision: existing.revision + 1,
+            }
+            .to_string();
+            assert!(
+                response.last_tool().contains(&stale),
+                "{}",
+                response.last_tool()
+            );
+            assert_eq!(store.list(), [changed]);
+            response.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_cancellation_leaves_the_store_empty() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "cancel a schedule proposal")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"}}));
+            let approval = next_schedule_card(&mut follow);
+            let completion = thread
+                .interrupt_followed_operation(follow.operation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                completion.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Cancelled)
+            );
+            let response = follow.client.respond_interaction_by_id(
+                SurfaceRequestId::new(),
+                approval.interaction_id,
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: deepanvil_runtime::surface::SurfaceAllowDeny::Allow,
+                },
+            );
+            assert!(!matches!(response, Ok(MutationReply::Committed { .. })));
+            assert!(store.list().is_empty());
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_updates_a_paused_task_and_unpins_its_model() {
+        use deepanvil_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "unpin a task model").unwrap();
+            let store = thread.schedules().unwrap();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"},"model":"custom-model"}));
+            let approval = next_schedule_card(&mut follow);
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert_eq!(store.list()[0].model.as_deref(), Some("custom-model"));
+            store.pause("s1", PausedBy::Person).unwrap();
+            response.call(
+                "update",
+                "schedule",
+                json!({"action":"update","id":"s1","name":"Revised report","model":null}),
+            );
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
+                panic!("expected update card");
+            };
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Name:      Revised report (was: Report)")
+            );
+            let preview = preview.as_ref().unwrap().as_str();
+            assert!(preview.contains("Next runs: none while the task is paused"));
+            assert!(preview.contains("Model:     the conversation's model at the time of each run (was: custom-model (pinned))"));
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert!(
+                response
+                    .last_tool()
+                    .contains("Recurring task s1 \"Revised report\" updated. It is paused.")
+            );
+            assert!(store.list()[0].model.is_none());
+            response.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_without_a_recipient_is_a_tool_failure_and_deny_rules_need_no_card() {
+        for deny in [false, true] {
+            with_deepanvil_home(|_| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                if deny {
+                    config.permission_rules.rules.push(
+                        deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                            "schedule",
+                            deepanvil_core::approval_types::Decision::Deny,
+                        ),
+                    );
+                }
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let thread = host.start_thread(config, "no schedule recipient").unwrap();
+                let store = thread.schedules().unwrap();
+                let turn = thread
+                    .start_turn(HostedTurnRequest::new("create a schedule"), io::sink())
+                    .unwrap();
+                provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"}}));
+                let response = provider.next();
+                if deny {
+                    assert!(
+                        response.last_tool().to_lowercase().contains("den"),
+                        "{}",
+                        response.last_tool()
+                    );
+                } else {
+                    assert!(response.last_tool().contains("A recurring task needs the person's confirmation, and nobody can be asked here."), "{}", response.last_tool());
+                }
+                assert!(store.list().is_empty());
+                response.finish();
+                assert_eq!(
+                    turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                    &OperationOutcome::Completed(RunStatus::Success)
+                );
+                host.shutdown().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_write_without_requesting_approval_in_plan_and_suggest() {
+        for mode in [ApprovalMode::Plan, ApprovalMode::Suggest] {
+            with_deepanvil_home(|home| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.agent_memory = true;
+                config.approval_mode = mode;
+                config.startup_approval_mode = Some(mode);
+                let name = format!("language-{}", uuid::Uuid::now_v7());
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let main = host.start_thread(config, "memory permissions").unwrap();
+                let turn = main
+                    .start_turn(HostedTurnRequest::new("remember"), io::sink())
