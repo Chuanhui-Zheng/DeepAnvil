@@ -3226,3 +3226,809 @@ mod alarm_firing {
         let _home = lock_deepanvil_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "follow reason").unwrap();
+        let (_, now, alarm) = arm(&thread);
+        let (follows, received) = mpsc::channel();
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        provider.next().finish();
+        idle(&thread);
+        let surface = thread.surface();
+        let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) else {
+            panic!("attach snapshot");
+        };
+        use deepanvil_runtime::surface::{SurfaceItem, SurfaceResolvedInputFact, SurfaceUserInputState};
+        assert!(attachment.baseline.snapshot.items.iter().any(|item| matches!(item, SurfaceItem::UserMessage {
+            input: SurfaceUserInputState::Resolved { fact: SurfaceResolvedInputFact::Replayable { input, .. } }, ..
+        } if input.canonical_text.as_str() == ALARM_WAKE_PROMPT)));
+        assert!(
+            !attachment
+                .baseline
+                .snapshot
+                .items
+                .iter()
+                .any(|item| matches!(item, SurfaceItem::SystemMessage { .. }))
+        );
+        drop(follow);
+        finish_background_agent(&thread, "survey the crate");
+        let follow = received.recv_timeout(AGENT_LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::ChildResults));
+        provider.next_with_timeout(AGENT_LIVENESS).finish();
+        idle(&thread);
+        drop(follow);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text("queued message"),
+            })
+            .unwrap();
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, None);
+        provider.next().finish();
+        idle(&thread);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_due_during_the_last_answer_wakes_after_the_turn() {
+        let _home = lock_deepanvil_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "last answer").unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("last answer"), io::sink())
+            .unwrap();
+        let request = provider.next();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert!(!thread.snapshot().unwrap().messages().iter().any(
+            |m| matches!(m, Message::System { content, .. } if content.starts_with("<alarm id=\""))
+        ));
+        assert_eq!(store.due(), [alarm.clone()]);
+        attach_interactive_surface(&thread);
+        let wake = provider.next();
+        assert_opening(&wake, &alarm, ALARM_WAKE_PROMPT);
+        wake.finish();
+        idle(&thread);
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_notice_stays_in_the_models_history_after_a_resume() {
+        let _home = lock_deepanvil_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config.clone(), "keep alarm notice")
+            .unwrap();
+        let (_, now, alarm) = arm(&thread);
+        attach_interactive_surface(&thread);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let wake = provider.next();
+        assert_opening(&wake, &alarm, ALARM_WAKE_PROMPT);
+        wake.finish();
+        idle(&thread);
+        let id = thread.session_id().unwrap().to_owned();
+        host.shutdown().unwrap();
+        for interactive in [false, true] {
+            config.history_mode = HistoryMode::Resume(id.clone());
+            config.alarms.interactive = interactive;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config.clone(), "read saved notice")
+                .unwrap();
+            let turn = thread
+                .start_turn(HostedTurnRequest::new("what happened?"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            assert_eq!(request.last_user(), "what happened?");
+            let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+            assert_eq!(request.alarm_notices(), [notice.as_str()]);
+            let alarm_index = request
+                .messages()
+                .iter()
+                .position(|m| m["content"] == notice)
+                .unwrap();
+            let wake_index = request
+                .messages()
+                .iter()
+                .position(|m| m["content"] == ALARM_WAKE_PROMPT)
+                .unwrap();
+            assert!(alarm_index < wake_index);
+            request.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            host.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_turn_that_stops_before_its_request_keeps_the_notice_for_the_next_one() {
+        let _home = lock_deepanvil_home();
+        use deepanvil_platform::shell::{ShellKind, ShellResolver};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let shell = ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap();
+        config.hooks.push(HookConfig {
+            event: HookEvent::PreModelCall,
+            command: match shell.kind() {
+                ShellKind::Posix | ShellKind::GitBash => {
+                    "if [ ! -f allow-model ]; then echo stopped > wake-hook-ran; exit 1; fi"
+                }
+                ShellKind::PowerShell(_) => {
+                    "if (-not (Test-Path allow-model)) { 'stopped' > wake-hook-ran; exit 1 }"
+                }
+                ShellKind::Cmd => {
+                    "if not exist allow-model (echo stopped > wake-hook-ran & exit /b 1)"
+                }
+            }
+            .into(),
+            tool: None,
+        });
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "stop the alarm wake").unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let (follows, received) = mpsc::channel();
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let mut follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        let deadline = Instant::now() + LIVENESS;
+        let terminal = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let item = follow
+                .subscription
+                .recv_timeout(remaining)
+                .expect("wake terminal");
+            if let SurfaceSubscriptionItem::Batch { batch } = item
+                && let Some(terminal) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|event| match &event.event {
+                            SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                if record.operation_id == follow.operation =>
+                            {
+                                Some(record.terminal.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                break terminal;
+            }
+        };
+        assert!(
+            matches!(terminal, SurfaceOperationTerminal::Failed { .. }),
+            "{terminal:?}"
+        );
+        assert!(cwd.path().join("wake-hook-ran").is_file());
+        idle(&thread);
+        provider.quiet_for(1);
+        assert!(store.list().is_empty(), "drained alarm is still pending");
+        let saved = transcript(&thread);
+        let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::System { content, .. } if content == &notice)
+                })
+                .count(),
+            1
+        );
+        assert_eq!(saved_alarms(&saved).last().unwrap()["alarms"], json!([]));
+
+        // Observe an actual idle pass after the two-second wake backoff.
+        observe_due_alarm_pass(
+            &thread,
+            &store,
+            alarm.due_at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(
+            matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "alarm woke again"
+        );
+
+        fs::write(cwd.path().join("allow-model"), "").unwrap();
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("what happened?"), io::sink())
+            .unwrap();
+        let request = provider.next();
+        assert_eq!(request.last_user(), "what happened?");
+        assert_eq!(request.alarm_notices(), [notice.as_str()]);
+        let messages = request.messages();
+        let notice_index = messages
+            .iter()
+            .position(|m| m["content"] == notice)
+            .unwrap();
+        let wake_index = messages
+            .iter()
+            .position(|m| m["content"] == ALARM_WAKE_PROMPT)
+            .unwrap();
+        assert!(notice_index < wake_index);
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        host.shutdown().unwrap();
+    }
+}
+
+mod scheduled_runs {
+    use super::alarm_firing::{
+        AGENT_LIVENESS, LIVENESS, MINUTE, Provider, START, config, idle, transcript, wait_for,
+        wait_for_with_timeout,
+    };
+    use super::*;
+    use deepanvil_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
+    use deepanvil_runtime::runtime_host::{RuntimeThreadHandle, RuntimeWake, ScheduleControl};
+    use deepanvil_runtime::schedules::{
+        Outcome, PausedBy, Rule, RunNowOutcome, RunRecord, ScheduleError, ScheduleStore, Task,
+        TaskDraft, TaskMode, TaskState, Unit,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::mpsc;
+
+    const INTERVAL: i64 = 5 * MINUTE;
+    const SCHEDULE_SEED_PROMPT: &str = "schedule my work";
+    // Hosted recorded turns sync tool results and terminal events before proceeding.
+    const DURABLE_RUN_WAIT: Duration = Duration::from_secs(30);
+
+    fn task(store: &ScheduleStore) -> (Task, Arc<AtomicI64>) {
+        let now = Arc::new(AtomicI64::new(START));
+        let clock = now.clone();
+        let (read, reads) = mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            let _ = read.send(());
+            clock.load(Ordering::Acquire)
+        }));
+        // The step from the real time to `START` looks to the owner like a
+        // machine that slept: a run that is live as the owner sees it is
+        // stopped and made up for by another. No run is live before this
+        // returns, so the owner sees the step here.
+        reads.recv_timeout(LIVENESS).expect("schedule pass");
+        let draft = TaskDraft {
+            name: "Daily commit summary".into(),
+            rule: Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+            prompt: "Summarise yesterday's commits.".into(),
+            mode: TaskMode::AutoEdit,
+            model: None,
+            run_limit_secs: Some(45),
+            failure_limit: None,
+        };
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+            .unwrap();
+        (task, now)
+    }
+
+    fn end(store: &ScheduleStore, task: &Task, count: usize) -> RunRecord {
+        wait_for_with_timeout(
+            || store.runs(&task.id, 10).unwrap().len() == count && store.view().live.is_empty(),
+            "schedule did not settle",
+            DURABLE_RUN_WAIT,
+        );
+        store.runs(&task.id, 10).unwrap().remove(0)
+    }
+
+    fn after_pass(thread: &RuntimeThreadHandle, store: &ScheduleStore, now: i64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            let _ = tx.send(());
+            now
+        }));
+        rx.recv_timeout(LIVENESS).expect("schedule pass");
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+    }
+
+    fn surface_snapshot(
+        thread: &RuntimeThreadHandle,
+    ) -> Arc<deepanvil_runtime::surface::SurfaceSnapshot> {
+        let AttachResult::FreshAttached { attachment } =
+            thread.surface().attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("could not attach to inspect the main surface");
+        };
+        attachment.baseline.snapshot
+    }
+
+    fn run_now(thread: &RuntimeThreadHandle, task: &Task) -> String {
+        thread
+            .schedule_control(ScheduleControl::RunNow {
+                id: task.id.clone(),
+            })
+            .unwrap()
+            .live[0]
+            .agent_task_id
+            .clone()
+    }
+
+    fn set_mode(store: &ScheduleStore, task: Task, mode: TaskMode) -> Task {
+        let draft = TaskDraft {
+            name: task.name,
+            rule: task.rule,
+            prompt: task.prompt,
+            mode,
+            model: task.model,
+            run_limit_secs: Some(task.run_limit_secs),
+            failure_limit: Some(task.failure_limit),
+        };
+        store
+            .commit(
+                store
+                    .normalize(Some(&task.id), draft, &chrono::Local)
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn background_command() -> &'static str {
+        use deepanvil_platform::shell::{ShellKind, ShellResolver};
+        match ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap()
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => "read -r release",
+            ShellKind::PowerShell(_) => "$null = [Console]::ReadLine()",
+            ShellKind::Cmd => "set /p release=",
+        }
+    }
+
+    #[cfg(unix)]
+    fn platform_process_exists(pid: u32) -> bool {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[cfg(windows)]
+    fn platform_process_exists(pid: u32) -> bool {
+        let output = std::process::Command::new("tasklist.exe")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .is_some_and(|field| field.trim_matches('"').parse::<u32>() == Ok(pid))
+        })
+    }
+
+    fn launch_background(
+        provider: &Provider,
+        request: super::alarm_firing::Request,
+    ) -> (super::alarm_firing::Request, String) {
+        request.call(
+            "background",
+            "bash",
+            json!({"command": background_command(), "lifetime": "task", "yield_time_ms": 10}),
+        );
+        let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+        let result: serde_json::Value = serde_json::from_str(next.last_tool())
+            .unwrap_or_else(|error| panic!("bash result: {error}: {}", next.last_tool()));
+        assert_eq!(result["state"], "running", "{result}");
+        assert_eq!(result["return_reason"], "yield_elapsed", "{result}");
+        let task_id = result["task_id"].as_str().unwrap().to_owned();
+        (next, task_id)
+    }
+
+    fn saved_run(thread: &RuntimeThreadHandle, task: &Task, run_id: &str) -> serde_json::Value {
+        let dir = deepanvil_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &task.id)
+            .unwrap();
+        fs::read_to_string(dir.join("runs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["run_id"] == run_id)
+            .expect("saved run line")
+    }
+
+    #[derive(Clone, Copy)]
+    enum BackgroundRunEnd {
+        Finish,
+        Fail,
+        TimeLimit,
+        Person,
+        Refusal,
+        Wake,
+        Leave,
+    }
+
+    fn assert_scheduled_background_stops(ending: BackgroundRunEnd) {
+        use deepanvil_core::approval_rules::PermissionRule;
+        use deepanvil_core::approval_types::Decision;
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config
+                .permission_rules
+                .rules
+                .push(PermissionRule::whole_tool("write_file", Decision::Prompt));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "scheduled background commands")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_millis(clock.load(Ordering::Acquire) as u64)
+            }));
+            store.set_sleep_counting_clock(Arc::new(|| None));
+            after_pass(&owner, &store, START);
+            attach_interactive_surface(&owner);
+            run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let has_instructions = request.has_context("Anything you start in the background is stopped when you end, so wait for what you need.");
+            let (request, task_id) = launch_background(&provider, request);
+            let registry = owner.task_registry();
+            let shell = registry.get(&task_id).unwrap();
+            let pid = shell.worker_pid.expect("shell PID");
+            assert_eq!(shell.status, TaskStatus::Running);
+            assert!(platform_process_exists(pid));
+            // Hold the provider socket open while a control or a clock stops the run.
+            let held = match ending {
+                BackgroundRunEnd::Finish => {
+                    request.finish();
+                    None
+                }
+                BackgroundRunEnd::Fail => {
+                    request.reject("provider failed after starting a command");
+                    None
+                }
+                BackgroundRunEnd::Refusal => {
+                    request.call(
+                        "refused",
+                        "write_file",
+                        json!({"path": "refused", "content": "refused"}),
+                    );
+                    None
+                }
+                BackgroundRunEnd::TimeLimit => {
+                    elapsed.store(45_000, Ordering::Release);
+                    after_pass(&owner, &store, START + 45_000);
+                    Some(request)
+                }
+                BackgroundRunEnd::Person => {
+                    let run_id = store.view().live[0].run_id.clone();
+                    owner
+                        .schedule_control(ScheduleControl::StopRun { run_id })
+                        .unwrap();
+                    Some(request)
+                }
+                BackgroundRunEnd::Wake => {
+                    owner.detach_prompt_queue_surface();
+                    after_pass(&owner, &store, START + 2 * MINUTE);
+                    Some(request)
+                }
+                BackgroundRunEnd::Leave => {
+                    owner.schedule_control(ScheduleControl::Leave).unwrap();
+                    Some(request)
+                }
+            };
+            let record = end(&store, &task, 1);
+            drop(held);
+            assert_background_stopped(&owner, &task, &record, &task_id, pid);
+            match ending {
+                BackgroundRunEnd::Finish => assert_eq!(record.outcome, Outcome::Report),
+                BackgroundRunEnd::Fail => assert!(
+                    record
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("provider failed after starting a command")
+                ),
+                BackgroundRunEnd::Refusal => assert!(
+                    record
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("The run stopped at a call that needs approval")
+                ),
+                BackgroundRunEnd::TimeLimit => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The run passed its limit of 45 seconds and was stopped.")
+                ),
+                BackgroundRunEnd::Person => {
+                    assert_eq!(record.reason.as_deref(), Some("Stopped by you"))
+                }
+                BackgroundRunEnd::Wake => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The machine slept or the system time jumped forward 2 min")
+                ),
+                BackgroundRunEnd::Leave => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The conversation was closed during the run")
+                ),
+            }
+            assert!(has_instructions);
+            host.shutdown().unwrap();
+        });
+    }
+
+    fn assert_background_stopped(
+        owner: &RuntimeThreadHandle,
+        task: &Task,
+        record: &RunRecord,
+        task_id: &str,
+        pid: u32,
+    ) {
+        assert_eq!(
+            saved_run(owner, task, &record.run_id)["background_stopped"],
+            1
+        );
+        assert_eq!(
+            owner.task_registry().get(task_id).unwrap().status,
+            TaskStatus::Stopped
+        );
+        assert!(!platform_process_exists(pid));
+    }
+
+    #[test]
+    fn scheduled_background_stops_after_success() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Finish);
+    }
+
+    #[test]
+    fn scheduled_background_stops_after_provider_failure() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Fail);
+    }
+
+    #[test]
+    fn scheduled_background_stops_at_time_limit() {
+        assert_scheduled_background_stops(BackgroundRunEnd::TimeLimit);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_person_stop() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Person);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_refusal() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Refusal);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_wake() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Wake);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_leaving() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Leave);
+    }
+
+    #[test]
+    fn scheduled_background_count_is_absent_when_there_is_nothing_to_stop() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "no scheduled background commands")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&owner);
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            let record = end(&store, &task, 1);
+            assert!(
+                saved_run(&owner, &task, &record.run_id)
+                    .get("background_stopped")
+                    .is_none()
+            );
+
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "completed",
+                "bash",
+                json!({"command": "exit 0", "lifetime": "task"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            let result: serde_json::Value = serde_json::from_str(next.last_tool()).unwrap();
+            assert_eq!(result["state"], "completed", "{result}");
+            next.finish();
+            let record = end(&store, &task, 2);
+            assert!(
+                saved_run(&owner, &task, &record.run_id)
+                    .get("background_stopped")
+                    .is_none()
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_background_cleanup_leaves_ordinary_agents_commands_running() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.execution_profile = deepanvil_core::capability::ExecutionProfile::TrustedHost;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "ordinary background commands")
+                .unwrap();
+            let turn = owner
+                .start_turn(
+                    HostedTurnRequest::new("Start an ordinary agent"),
+                    io::sink(),
+                )
+                .unwrap();
+            provider.next().call("ordinary", "subagent", json!({
+                "description": "ordinary child", "prompt": "Start a background command", "mode": "sync"
+            }));
+            let (request, task_id) =
+                launch_background(&provider, provider.next_with_timeout(AGENT_LIVENESS));
+            let registry = owner.task_registry();
+            let pid = registry.get(&task_id).unwrap().worker_pid.unwrap();
+            request.finish();
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            assert_eq!(registry.get(&task_id).unwrap().status, TaskStatus::Running);
+            assert!(platform_process_exists(pid));
+            registry.request_stop(&task_id).unwrap();
+            wait_for(
+                || registry.get(&task_id).unwrap().status == TaskStatus::Stopped,
+                "ordinary background command did not stop during teardown",
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_run_rejects_workspace_lifetime_before_starting_bash() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "workspace lifetime owner")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&owner);
+            let agent_id = run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let agent = owner.task_registry().get(&agent_id).unwrap();
+            let child = host
+                .handle()
+                .resolve_live_thread(&agent.subagent_child_thread_id.unwrap())
+                .unwrap();
+            request.call(
+                "workspace-service",
+                "bash",
+                json!({"command": "touch workspace-service-started", "lifetime": "workspace"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            let result = next.last_tool().to_owned();
+            let workspace_task_exists = child
+                .task_registry()
+                .list()
+                .iter()
+                .any(|task| task.lifetime == deepanvil_runtime::tasks::TaskLifetime::Workspace);
+            next.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            host.shutdown().unwrap();
+            assert!(
+                result.contains("a scheduled run cannot keep a service running after it ends")
+                    && result.contains(r#"lifetime: "task""#),
+                "unexpected bash result: {result}"
+            );
+            assert!(!workspace_task_exists);
+            assert!(!cwd.path().join("workspace-service-started").exists());
+        });
+    }
+
+    fn schedule_card_follow(
+        thread: &RuntimeThreadHandle,
+    ) -> deepanvil_runtime::runtime_host::QueueSurfaceFollow {
+        follow_queued_turn(thread, SCHEDULE_SEED_PROMPT)
+    }
+
+    fn follow_queued_turn(
+        thread: &RuntimeThreadHandle,
+        prompt: &str,
+    ) -> deepanvil_runtime::runtime_host::QueueSurfaceFollow {
+        let (sender, follows) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), sender);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text(prompt),
+            })
+            .unwrap();
+        follows.recv_timeout(LIVENESS).unwrap()
+    }
+
+    fn next_schedule_card(
+        follow: &mut deepanvil_runtime::runtime_host::QueueSurfaceFollow,
+    ) -> deepanvil_runtime::surface::SurfaceInteractionView {
+        use deepanvil_runtime::surface::InteractionPatch;
+        let deadline = Instant::now() + LIVENESS;
+        loop {
+            if let SurfaceSubscriptionItem::Batch { batch } = follow
+                .subscription
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("pending schedule approval")
+                && let Some(approval) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|entry| match &entry.event {
+                            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                                interaction,
+                            }) if interaction.kind == SurfaceInteractionKind::ToolApproval => {
+                                Some(interaction.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                return approval;
+            }
+        }
+    }
+
+    fn answer_schedule_card(
