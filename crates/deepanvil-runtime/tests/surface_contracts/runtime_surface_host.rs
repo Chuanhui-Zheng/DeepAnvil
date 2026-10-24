@@ -1566,3 +1566,787 @@ fn restarted_runtime_terminalizes_an_inflight_typed_workflow_and_its_task() {
     let output = match attachment
         .client
         .workflow_control(
+            SurfaceRequestId::new(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("restart-running").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("typed workflow launch")
+    {
+        MutationReply::Committed { value, .. } => value,
+        _ => panic!("workflow launch must commit"),
+    };
+    let operation_id = output.operation_id.clone().expect("workflow operation");
+    let session_id = thread.thread_id().to_string();
+    host.shutdown().expect("shutdown runtime host");
+
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("saved workflow session");
+    config.history_mode = HistoryMode::Resume(session_id);
+    let restarted_host = RuntimeHost::start().expect("restarted runtime host");
+    let restarted = restarted_host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "recovered running workflow")
+                .with_preloaded(transcript),
+        )
+        .expect("restarted typed thread");
+    let recovered = match restarted.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("restarted snapshot attachment failed"),
+    };
+    assert!(recovered.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(OperationTerminal::Shutdown {
+                    reason: SurfaceShutdownReason::HostShutdown
+                })
+            )
+    }));
+    assert!(
+        recovered
+            .background_operations
+            .iter()
+            .all(|operation| operation.operation_id != operation_id)
+    );
+    assert!(recovered.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id == output.workflow.workflow_run_id
+            && !matches!(
+                workflow.status,
+                deepanvil_runtime::surface::SurfaceWorkflowStatus::Running
+                    | deepanvil_runtime::surface::SurfaceWorkflowStatus::AsyncLaunched
+            )
+    }));
+    assert!(recovered.tasks.iter().any(|task| {
+        task.task_id == output.workflow.task_id
+            && !matches!(
+                task.status,
+                deepanvil_runtime::surface::SurfaceTaskStatus::Running
+                    | deepanvil_runtime::surface::SurfaceTaskStatus::Queued
+            )
+    }));
+    restarted_host.shutdown().expect("shutdown restarted host");
+}
+
+#[test]
+fn cold_owner_takeover_reconciles_crashed_workflow_task_and_operation() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("crash-running.js"),
+        "export const meta = { name: 'crash-running', description: 'crash running', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 3000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let fixture_output = home.path().join("workflow-crash-fixture.json");
+    let status = workflow_crash_fixture_command()
+        .env("DEEPANVIL_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_HOME", home.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_CWD", cwd.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_OUTPUT", &fixture_output)
+        .status()
+        .expect("run workflow crash fixture");
+    assert!(status.success(), "workflow crash fixture failed: {status}");
+    let identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture_output).expect("workflow crash fixture output"))
+            .expect("workflow crash fixture identity");
+    let session_id = identity["session_id"]
+        .as_str()
+        .expect("fixture session id")
+        .to_string();
+    let operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+        *uuid::Uuid::parse_str(
+            identity["operation_id"]
+                .as_str()
+                .expect("fixture operation id"),
+        )
+        .expect("operation UUID")
+        .as_bytes(),
+    )
+    .expect("surface operation id");
+    let workflow_run_id = identity["workflow_run_id"]
+        .as_str()
+        .expect("fixture workflow run id");
+    let task_id = identity["task_id"].as_str().expect("fixture task id");
+
+    let _home = DeepAnvilHomeGuard::at(home.path());
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("crashed workflow session");
+    wait_for_crashed_owner_lease(&transcript.path);
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Resume(session_id);
+    let host = RuntimeHost::start().expect("takeover runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "take over crashed workflow")
+                .with_preloaded(transcript),
+        )
+        .expect("take over crashed workflow thread");
+    let recovered = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("takeover snapshot attachment failed"),
+    };
+    assert!(recovered.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(OperationTerminal::AbortedByRuntimeRestart { .. })
+            )
+    }));
+    assert!(recovered.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id.as_str() == workflow_run_id
+            && workflow.status == deepanvil_runtime::surface::SurfaceWorkflowStatus::Stopped
+            && workflow.result.is_some()
+    }));
+    assert!(recovered.tasks.iter().any(|task| {
+        task.task_id.as_str() == task_id
+            && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::Stopped
+    }));
+    host.shutdown().expect("shutdown takeover host");
+}
+
+#[test]
+fn cold_owner_takeover_settles_workflow_when_task_exists_but_run_state_is_missing() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("crash-running.js"),
+        "export const meta = { name: 'crash-running', description: 'crash running', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 3000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let fixture_output = home.path().join("workflow-missing-state-fixture.json");
+    let status = workflow_crash_fixture_command()
+        .env("DEEPANVIL_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_HOME", home.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_CWD", cwd.path())
+        .env("DEEPANVIL_WORKFLOW_CRASH_OUTPUT", &fixture_output)
+        .status()
+        .expect("run workflow crash fixture");
+    assert!(status.success(), "workflow crash fixture failed: {status}");
+    let identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture_output).expect("workflow crash fixture output"))
+            .expect("workflow crash fixture identity");
+    let session_id = identity["session_id"]
+        .as_str()
+        .expect("fixture session id")
+        .to_string();
+    let operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+        *uuid::Uuid::parse_str(
+            identity["operation_id"]
+                .as_str()
+                .expect("fixture operation id"),
+        )
+        .expect("operation UUID")
+        .as_bytes(),
+    )
+    .expect("surface operation id");
+    let workflow_run_id = identity["workflow_run_id"]
+        .as_str()
+        .expect("fixture workflow run id");
+    let task_id = identity["task_id"].as_str().expect("fixture task id");
+    let run_state_path = cwd
+        .path()
+        .join(".deepanvil")
+        .join("workflow-sessions")
+        .join(&session_id)
+        .join("workflow-runs")
+        .join(workflow_run_id)
+        .join("state.json");
+    let worker_path = run_state_path
+        .parent()
+        .expect("workflow run directory")
+        .join("worker.json");
+    fs::remove_file(&run_state_path)
+        .expect("simulate crash after TaskRegistry persistence but before run state creation");
+
+    let _home = DeepAnvilHomeGuard::at(home.path());
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("crashed workflow session");
+    wait_for_crashed_owner_lease(&transcript.path);
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Resume(session_id);
+    let host = RuntimeHost::start().expect("takeover runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "settle missing workflow state")
+                .with_preloaded(transcript),
+        )
+        .expect("missing workflow state must not block takeover");
+    let recovered = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("takeover snapshot attachment failed"),
+    };
+    assert!(recovered.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(OperationTerminal::AbortedByRuntimeRestart { .. })
+            )
+    }));
+    assert!(recovered.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id.as_str() == workflow_run_id
+            && workflow.status == deepanvil_runtime::surface::SurfaceWorkflowStatus::Stopped
+    }));
+    assert!(recovered.tasks.iter().any(|task| {
+        task.task_id.as_str() == task_id
+            && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::Stopped
+    }));
+    let worker: serde_json::Value =
+        serde_json::from_slice(&fs::read(worker_path).expect("workflow worker record"))
+            .expect("workflow worker JSON");
+    assert_eq!(
+        worker["active"], false,
+        "cold takeover must retire stale durable worker ownership"
+    );
+    host.shutdown().expect("shutdown takeover host");
+}
+
+#[test]
+fn cold_owner_takeover_preserves_durable_workflow_success_before_projection() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("crash-running.js"),
+        "export const meta = { name: 'crash-running', description: 'crash running', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 30000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let fixture_output = home
+        .path()
+        .join("workflow-completed-before-projection.json");
+    let mut fixture = HeldFixture(
+        workflow_crash_fixture_command()
+            .env("DEEPANVIL_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("DEEPANVIL_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_HOME", home.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_CWD", cwd.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_OUTPUT", &fixture_output)
+            .spawn()
+            .expect("spawn held workflow fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture_output.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "held workflow fixture must publish its durable identity"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture_output).expect("held workflow fixture output"))
+            .expect("held workflow fixture identity");
+    let session_id = identity["session_id"]
+        .as_str()
+        .expect("fixture session id")
+        .to_string();
+    let operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+        *uuid::Uuid::parse_str(
+            identity["operation_id"]
+                .as_str()
+                .expect("fixture operation id"),
+        )
+        .expect("operation UUID")
+        .as_bytes(),
+    )
+    .expect("surface operation id");
+    let workflow_run_id = identity["workflow_run_id"]
+        .as_str()
+        .expect("fixture workflow run id");
+    let task_id = identity["task_id"]
+        .as_str()
+        .expect("fixture task id")
+        .to_string();
+    let run_state_path = cwd
+        .path()
+        .join(".deepanvil")
+        .join("workflow-sessions")
+        .join(&session_id)
+        .join("workflow-runs")
+        .join(workflow_run_id)
+        .join("state.json");
+    let mut run_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run_state_path).expect("active workflow run state"))
+            .expect("workflow run state JSON");
+    run_state["status"] = serde_json::Value::String("completed".to_string());
+    run_state["finalSummary"] = serde_json::Value::String("durable workflow result".to_string());
+    run_state["error"] = serde_json::Value::Null;
+    fixture.0.kill().expect("crash held workflow fixture");
+    fixture.0.wait().expect("reap held workflow fixture");
+    fs::write(
+        &run_state_path,
+        serde_json::to_vec_pretty(&run_state).expect("serialize durable workflow outcome"),
+    )
+    .expect("persist workflow outcome before TaskRegistry projection");
+
+    let _home = DeepAnvilHomeGuard::at(home.path());
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("crashed workflow session");
+    wait_for_crashed_owner_lease(&transcript.path);
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Resume(session_id);
+    let host = RuntimeHost::start().expect("takeover runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "recover durable workflow result")
+                .with_preloaded(transcript),
+        )
+        .expect("recover durable workflow result thread");
+    let recovered = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("takeover snapshot attachment failed"),
+    };
+    assert!(
+        recovered.operation_history.iter().any(|operation| {
+            operation.operation_id == operation_id
+                && matches!(
+                    operation.terminal.as_ref().map(|record| &record.terminal),
+                    Some(OperationTerminal::Succeeded { .. })
+                )
+        }),
+        "durable workflow success was not projected into its operation"
+    );
+    assert!(recovered.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id.as_str() == workflow_run_id
+            && workflow.status == deepanvil_runtime::surface::SurfaceWorkflowStatus::Completed
+            && workflow
+                .result
+                .as_ref()
+                .is_some_and(|result| result.content.as_str() == "durable workflow result")
+    }));
+    assert!(recovered.tasks.iter().any(|task| {
+        task.task_id.as_str() == task_id
+            && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::Completed
+    }));
+    let worker_path = run_state_path
+        .parent()
+        .expect("run directory")
+        .join("worker.json");
+    let worker: serde_json::Value =
+        serde_json::from_slice(&fs::read(worker_path).expect("workflow worker record"))
+            .expect("workflow worker JSON");
+    assert_eq!(worker["active"], false);
+    host.shutdown().expect("shutdown takeover host");
+}
+
+#[test]
+fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("crash-running.js"),
+        "export const meta = { name: 'crash-running', description: 'crash running', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 30000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let fixture_output = home.path().join("workflow-launch-surface-identity.json");
+    let mut fixture = HeldFixture(
+        workflow_crash_fixture_command()
+            .env("DEEPANVIL_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("DEEPANVIL_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_HOME", home.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_CWD", cwd.path())
+            .env("DEEPANVIL_WORKFLOW_CRASH_OUTPUT", &fixture_output)
+            .spawn()
+            .expect("spawn held workflow fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture_output.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "held workflow fixture must publish its durable identity"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&fixture_output).expect("workflow fixture identity"))
+            .expect("workflow fixture identity JSON");
+    let session_id = identity["session_id"].as_str().unwrap().to_string();
+    let task_id = identity["task_id"].as_str().unwrap();
+    let request_id = SurfaceRequestId::try_from_bytes(
+        *uuid::Uuid::parse_str(identity["request_id"].as_str().unwrap())
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+        *uuid::Uuid::parse_str(identity["operation_id"].as_str().unwrap())
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let tasks_path = home
+        .path()
+        .join("task-sessions")
+        .join(&session_id)
+        .join("tasks.json");
+    let mut tasks: serde_json::Value =
+        serde_json::from_slice(&fs::read(&tasks_path).expect("activation task store"))
+            .expect("activation task store JSON");
+    tasks
+        .as_object_mut()
+        .expect("task store object")
+        .remove(task_id);
+    fs::write(
+        &tasks_path,
+        serde_json::to_vec_pretty(&tasks).expect("serialize activation store gap"),
+    )
+    .expect("remove activation-only workflow input");
+    fixture.0.kill().expect("crash held workflow fixture");
+    fixture.0.wait().expect("reap held workflow fixture");
+
+    let _home = DeepAnvilHomeGuard::at(home.path());
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("crashed workflow session");
+    wait_for_crashed_owner_lease(&transcript.path);
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Resume(session_id);
+    let host = RuntimeHost::start().expect("takeover runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(config, "replay surface-owned workflow identity")
+                .with_preloaded(transcript),
+        )
+        .expect("take over workflow thread");
+    let attachment = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("takeover attachment failed"),
+    };
+    let replay = attachment
+        .client
+        .workflow_control(
+            request_id,
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("crash-running").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("replay surface-owned launch");
+    assert!(matches!(
+        replay,
+        MutationReply::Committed { mutation, value }
+            if mutation.disposition == MutationDisposition::AlreadyApplied
+                && value.operation_id == Some(operation_id)
+    ));
+    host.shutdown().expect("shutdown takeover host");
+}
+
+fn workflow_crash_fixture_command() -> Command {
+    // Keep the fixture's diagnostics on its explicit stdio. On Windows the
+    // test's original capture handles must not also enter as extra handles.
+    deepanvil_platform::process::clear_current_process_std_handle_inheritance();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "runtime_surface_host::typed_workflow_crash_fixture", "--nocapture"])
+        .env("DEEPANVIL_WORKFLOW_CRASH_FIXTURE", "1");
+    command
+}
+
+#[test]
+fn typed_workflow_crash_fixture() {
+    if std::env::var_os("DEEPANVIL_WORKFLOW_CRASH_FIXTURE").is_none() {
+        return;
+    }
+    let home = std::path::PathBuf::from(
+        std::env::var_os("DEEPANVIL_WORKFLOW_CRASH_HOME").expect("fixture DEEPANVIL_HOME"),
+    );
+    let cwd =
+        std::path::PathBuf::from(std::env::var_os("DEEPANVIL_WORKFLOW_CRASH_CWD").expect("fixture cwd"));
+    let output_path = std::path::PathBuf::from(
+        std::env::var_os("DEEPANVIL_WORKFLOW_CRASH_OUTPUT").expect("fixture output"),
+    );
+    let _deepanvil_home = deepanvil_core::home::TestDeepAnvilHomeGuard::clear();
+    unsafe { std::env::set_var("DEEPANVIL_HOME", &home) };
+    let mut config = test_config(cwd);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("fixture runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread(config, "crash workflow fixture")
+        .expect("fixture typed thread");
+    let attachment = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("fixture attachment failed"),
+    };
+    let launch_request_id = SurfaceRequestId::new();
+    let output = match attachment
+        .client
+        .workflow_control(
+            launch_request_id.clone(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("crash-running").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("fixture workflow launch")
+    {
+        MutationReply::Committed { value, .. } => value,
+        _ => panic!("fixture workflow launch must commit"),
+    };
+    #[cfg(unix)]
+    if std::env::var_os("DEEPANVIL_WORKFLOW_HOLD_FIXTURE").is_some() {
+        leave_a_child_between_fork_and_exec();
+    }
+    // The test reads the identity as soon as the file exists, so it must
+    // appear whole.
+    deepanvil_platform::fs::atomic_write(
+        &output_path,
+        &serde_json::to_vec(&serde_json::json!({
+            "session_id": thread.thread_id(),
+            "request_id": uuid::Uuid::from_bytes(*launch_request_id.as_bytes()).to_string(),
+            "operation_id": uuid::Uuid::from_bytes(
+                *output.operation_id.expect("fixture operation").as_bytes()
+            )
+            .to_string(),
+            "workflow_run_id": output.workflow.workflow_run_id.as_str(),
+            "task_id": output.workflow.task_id.as_str(),
+        }))
+        .expect("serialize fixture identity"),
+        deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+    )
+    .expect("write fixture identity");
+    if std::env::var_os("DEEPANVIL_WORKFLOW_HOLD_FIXTURE").is_some() {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    std::process::exit(0);
+}
+
+/// Kills a held crash fixture however the test ends. Left running after a
+/// failed assertion, it would hold the test's output pipes open and keep
+/// writing into a deleted home.
+struct HeldFixture(std::process::Child);
+
+impl Drop for HeldFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Leave a child of this process between fork and exec, as the owner's own
+/// launch of the workflow host can be at the moment the owner is killed. Until
+/// it execs, that child holds the lock behind the surface owner lease
+/// (issue #119). Its stdout and stderr are separate from the test capture.
+#[cfg(unix)]
+fn leave_a_child_between_fork_and_exec() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let (mut forked, signal) = std::io::pipe().expect("fork signal pipe");
+    let mut child = Command::new("true");
+    child
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: write and sleep are async-signal-safe, and the pipe stays open
+    // in the forked child until it execs.
+    unsafe {
+        child.pre_exec(move || {
+            let _ = libc::write(signal.as_raw_fd(), b"f".as_ptr().cast(), 1);
+            libc::sleep(1);
+            Ok(())
+        });
+    }
+    std::thread::spawn(move || {
+        let _ = child.status();
+    });
+    forked
+        .read_exact(&mut [0; 1])
+        .expect("the child has been forked");
+}
+
+/// Wait until a crashed owner's surface lease is released. The lease is an
+/// exclusive lock on the session's `surface-owner.lock`, and a child the owner
+/// forked shortly before it died holds that lock until the child execs, so the
+/// owner's exit is not yet the release (issue #119). Taking the lock is.
+fn wait_for_crashed_owner_lease(session_path: &std::path::Path) {
+    let lock_path = session_path.with_extension("surface-owner.lock");
+    let (released, release) = mpsc::channel();
+    std::thread::spawn(move || {
+        let lock = deepanvil_platform::fs::ExclusiveFileLock::acquire(&lock_path).map(drop);
+        let _ = released.send(lock);
+    });
+    release
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the crashed owner's surface lease must be released")
+        .expect("lock the released surface lease");
+}
+
+fn test_config(cwd: std::path::PathBuf) -> RunConfig {
+    RunConfig {
+        app_version: "test".to_string(),
+        prompt: String::new(),
+        cwd: Some(cwd),
+        output_format: OutputFormat::Jsonl,
+        approval_mode: ApprovalMode::Suggest,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::parse(None).expect("default model"),
+        model_runtime: ModelRuntimeConfig::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode: HistoryMode::Record,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: HashMap::new(),
+        runtime_workspace_roots: None,
+        permission_rules: Default::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig::default(),
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::default(),
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
+
+fn ephemeral_one_shot_intent(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    text: &str,
+) -> OperationRequestIntent {
+    OperationRequestIntent {
+        correlation: OperationIngressCorrelation::TuiUser,
+        kind: OperationKind::UserTurn,
+        input: Some(SurfaceInputRequest {
+            blocks: deepanvil_runtime::surface::NonEmptyVec::try_new(vec![
+                SurfaceInputRequestBlock::Text {
+                    text: DisplayText::new(text),
+                },
+            ])
+            .expect("one-shot input"),
+            typed: None,
+        }),
+        replayability: ReplayabilityRequest::NonReplayable {
+            reason: NonReplayableReason::HistoryDisabled,
+        },
+        settings_preparation: OperationSettingsPreparation::UseCurrent {
+            expected_settings_revision: snapshot.settings.thread_revision,
+            expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+        },
+    }
+}
+
+fn directory_tree_has_files(path: &std::path::Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        path.is_file() || (path.is_dir() && directory_tree_has_files(&path))
+    })
+}
