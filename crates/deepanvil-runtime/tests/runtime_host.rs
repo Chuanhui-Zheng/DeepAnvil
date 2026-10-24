@@ -10480,3 +10480,809 @@ fn goal_controller_trace_equivalence() {
             thread
                 .start_turn(
                     HostedTurnRequest::new("start goal")
+                        .with_operation_kind(HostedOperationKind::GoalRun)
+                        .with_goal_tools(true)
+                        .with_goal_usage_tracking(true)
+                        .with_event_observer(observer.clone()),
+                    io::sink(),
+                )
+                .expect("start goal run"),
+        );
+        gate.wait_until_entered();
+
+        let pause_operation = Arc::clone(&operation);
+        let pause = std::thread::spawn(move || pause_operation.pause_goal());
+        gate.wait_until_cancel_seen();
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::User,
+                ..
+            }
+        ));
+        assert!(
+            !pause.is_finished(),
+            "pause returned before generation join"
+        );
+        assert!(operation.wait_timeout(Duration::from_millis(20)).is_none());
+
+        gate.release();
+        assert!(matches!(
+            pause.join().unwrap().unwrap(),
+            deepanvil_runtime::runtime_host::PauseGoalRunResult::Requested { .. }
+        ));
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("paused goal run terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Cancelled)
+        );
+        assert!(gate.exited());
+
+        let record = runtime.read(&session_id).unwrap().unwrap();
+        assert_eq!(record.usage.charged_input_tokens, 40);
+        assert_eq!(record.usage.output_tokens, 10);
+        assert!(record.current_run.is_none());
+        let store = deepanvil_runtime::goal_store::GoalStore::open(home.join("goals.sqlite3")).unwrap();
+        let audit = store.audit_snapshot(&goal.goal_id).unwrap();
+        assert_eq!(audit.outer_turns, 1);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert_eq!(audit.usage_events, 1);
+        assert_eq!(observer.count(EventType::GoalTransitioned), 1);
+        assert_eq!(observer.count(EventType::GoalPaused), 1);
+
+        let resumed_at = chrono::Utc::now().timestamp() + 1;
+        assert!(matches!(
+            runtime
+                .resume(
+                    &session_id,
+                    deepanvil_core::goal_runtime::GoalTurnOrigin::Resume,
+                    resumed_at,
+                )
+                .unwrap(),
+            deepanvil_core::goal_runtime::GoalNextAction::Continue {
+                reason: deepanvil_core::goal_runtime::GoalContinuationReason::Resume,
+            }
+        ));
+        runtime
+            .begin_outer_turn(
+                &session_id,
+                deepanvil_core::goal_runtime::GoalTurnOrigin::Resume,
+                "goal-controller-verification",
+                resumed_at + 1,
+            )
+            .unwrap();
+        let intent = deepanvil_core::goal_runtime::GoalUpdateIntent {
+            intent_id: deepanvil_core::goal_runtime::IntentId::new(),
+            requested_state: deepanvil_core::goal_runtime::GoalRequestedState::Complete,
+            reason: "controller trace verified".to_string(),
+            evidence: vec![deepanvil_core::goal_runtime::EvidenceItem::observation(
+                "pause and resume state persisted",
+            )],
+            blocker: None,
+        };
+        assert!(matches!(
+            runtime
+                .submit_intent(&session_id, intent, resumed_at + 2)
+                .unwrap(),
+            deepanvil_core::goal_runtime::GoalUpdateAck::DeferredToTurnEnd { .. }
+        ));
+        assert!(matches!(
+            runtime
+                .finish_outer_turn(
+                    &session_id,
+                    deepanvil_core::goal_runtime::GoalTurnStatus::Success,
+                    deepanvil_runtime::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    deepanvil_core::goal_runtime::GoalUsage::default(),
+                    1,
+                    1,
+                    None,
+                    resumed_at + 3,
+                )
+                .unwrap(),
+            deepanvil_core::goal_runtime::GoalNextAction::Verify { .. }
+        ));
+        assert!(matches!(
+            runtime
+                .verify(
+                    &session_id,
+                    deepanvil_core::goal_runtime::GoalVerificationResult::Achieved {
+                        evidence: vec![deepanvil_core::goal_runtime::EvidenceItem::observation(
+                            "controller trace terminalized",
+                        )],
+                    },
+                    resumed_at + 4,
+                )
+                .unwrap(),
+            deepanvil_core::goal_runtime::GoalNextAction::Complete { .. }
+        ));
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Complete { .. }
+        ));
+        let final_audit = store.audit_snapshot(&goal.goal_id).unwrap();
+        assert_eq!(final_audit.outer_turns, 2);
+        assert_eq!(final_audit.intents, 1);
+        assert_eq!(final_audit.in_flight_runs, 0);
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn interrupting_active_goal_run_persists_user_pause_before_cancellation() {
+    with_deepanvil_home(|home| {
+        let gate = CancelJoinGate::new();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::RecordUsageThenWaitForCancelAndRelease {
+                gate: gate.clone(),
+                input_tokens: 18,
+                output_tokens: 7,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "interrupt goal run").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        let goal = runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "interrupt safely".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                io::sink(),
+            )
+            .unwrap();
+        gate.wait_until_entered();
+
+        assert!(matches!(
+            operation.interrupt().unwrap(),
+            InterruptOperationResult::Requested { .. }
+        ));
+        gate.wait_until_cancel_seen();
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::User,
+                ..
+            }
+        ));
+        gate.release();
+        assert_eq!(
+            operation.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Cancelled)
+        );
+
+        let record = runtime.read(&session_id).unwrap().unwrap();
+        assert_eq!(record.usage.charged_tokens(), 25);
+        assert!(record.current_run.is_none());
+        let store = deepanvil_runtime::goal_store::GoalStore::open(home.join("goals.sqlite3")).unwrap();
+        assert_eq!(
+            store.audit_snapshot(&goal.goal_id).unwrap().in_flight_runs,
+            0
+        );
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn panicking_goal_run_settles_outer_turn_and_fails_closed_to_paused() {
+    with_deepanvil_home(|home| {
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::Panic]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "panicking goal run").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        let goal = runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "survive a panic".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                io::sink(),
+            )
+            .unwrap();
+        let terminal = operation.wait_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            terminal.outcome(),
+            OperationOutcome::Panicked { message } if message.contains("scripted operation panic")
+        ));
+
+        let record = runtime.read(&session_id).unwrap().unwrap();
+        assert!(
+            record.current_run.is_none(),
+            "panicked Goal turn left its run open: {:?}",
+            record.current_run
+        );
+        assert!(
+            matches!(
+                record.state,
+                deepanvil_core::goal_runtime::GoalState::Paused {
+                    reason: deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure,
+                    ..
+                }
+            ),
+            "panicked Goal run did not fail closed to paused: {:?}",
+            record.state
+        );
+        let store = deepanvil_runtime::goal_store::GoalStore::open(home.join("goals.sqlite3")).unwrap();
+        assert_eq!(
+            store.audit_snapshot(&goal.goal_id).unwrap().in_flight_runs,
+            0,
+            "panicked Goal turn left an in-flight run behind"
+        );
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn failing_goal_run_settles_outer_turn_and_fails_closed_to_paused() {
+    with_deepanvil_home(|home| {
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+            message: "failing goal turn".to_string(),
+            status: RunStatus::Failed,
+        }]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "failing goal run").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        let goal = runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "fail closed".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                io::sink(),
+            )
+            .unwrap();
+        assert_eq!(
+            operation.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Failed)
+        );
+
+        let record = runtime.read(&session_id).unwrap().unwrap();
+        assert!(
+            record.current_run.is_none(),
+            "failed Goal turn left its run open: {:?}",
+            record.current_run
+        );
+        assert!(
+            matches!(
+                record.state,
+                deepanvil_core::goal_runtime::GoalState::Paused { .. }
+            ),
+            "failed Goal run did not fail closed to paused: {:?}",
+            record.state
+        );
+        let store = deepanvil_runtime::goal_store::GoalStore::open(home.join("goals.sqlite3")).unwrap();
+        assert_eq!(
+            store.audit_snapshot(&goal.goal_id).unwrap().in_flight_runs,
+            0,
+            "failed Goal turn left an in-flight run behind"
+        );
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn shutting_down_active_goal_run_persists_pause_before_cancel_and_join() {
+    with_deepanvil_home(|home| {
+        let gate = CancelJoinGate::new();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::RecordUsageThenWaitForCancelAndRelease {
+                gate: gate.clone(),
+                input_tokens: 12,
+                output_tokens: 3,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "shutdown goal run").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        let goal = runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "shutdown safely".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                io::sink(),
+            )
+            .unwrap();
+        gate.wait_until_entered();
+
+        let shutdown = std::thread::spawn(move || host.shutdown());
+        gate.wait_until_cancel_seen();
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::User,
+                ..
+            }
+        ));
+        assert!(!shutdown.is_finished());
+        gate.release();
+        shutdown.join().unwrap().unwrap();
+
+        assert_eq!(
+            operation.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Cancelled)
+        );
+        let store = deepanvil_runtime::goal_store::GoalStore::open(home.join("goals.sqlite3")).unwrap();
+        let record = store.get_by_session(&session_id).unwrap().unwrap();
+        assert_eq!(record.usage.charged_tokens(), 15);
+        assert!(record.current_run.is_none());
+        assert_eq!(
+            store.audit_snapshot(&goal.goal_id).unwrap().in_flight_runs,
+            0
+        );
+    });
+}
+
+#[test]
+fn first_runtime_owner_recovers_stale_run_and_publishes_semantic_event() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "recover stale goal").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let store = deepanvil_runtime::goal_store::GoalStore::load_default().unwrap();
+        let goal = store
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "recover without self-driving".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+        let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::new();
+        store
+            .begin_run(deepanvil_runtime::goal_store::BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                started_at: 2,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(deepanvil_runtime::goal_store::BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                outer_turn_id: outer_turn_id.clone(),
+                origin: deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                provider_turn_id: "stale-provider-turn".to_string(),
+                started_at: 3,
+            })
+            .unwrap();
+
+        let runtime = thread.goal_runtime().expect("open first runtime owner");
+        let recovered = runtime.read(&session_id).unwrap().unwrap();
+        assert!(matches!(
+            recovered.state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::Recovery,
+                ..
+            }
+        ));
+        assert!(recovered.current_run.is_none());
+        assert_eq!(store.in_flight_run_count().unwrap(), 0);
+
+        let transcript = history::load_session(&session_id).unwrap();
+        let events = semantic_event_records(&transcript);
+        let recovery = events
+            .iter()
+            .find(|event| event["type"] == "goal.recovered")
+            .expect("durable goal.recovered event");
+        assert_eq!(recovery["payload"]["goal_id"], goal.goal_id.as_str());
+        assert_eq!(recovery["payload"]["stale_goal_run_id"], run_id.as_str());
+        assert_eq!(recovery["payload"]["outer_turn_id"], outer_turn_id.as_str());
+        assert_eq!(recovery["payload"]["discarded_continuation"], true);
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn goal_run_rejects_automatic_continuation_in_plan_mode() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::RecordUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            status: RunStatus::Success,
+        }]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.approval_mode = ApprovalMode::Plan;
+        let thread = host.start_thread(config, "plan-mode goal").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "do not auto-run in plan mode".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let observer = Arc::new(RecordingEventObserver::default());
+
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("plan only")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            operation.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(executor.call_count(), 1);
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::User,
+                ..
+            }
+        ));
+        assert!(observer.events().iter().any(|event| {
+            event.event_type == EventType::GoalContinuationRejected
+                && event.payload["reason"] == "plan_mode"
+        }));
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn goal_run_persists_late_user_input_and_yields_continuation() {
+    with_deepanvil_home(|_home| {
+        let gate = ManualGate::new();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                gate: gate.clone(),
+                status: RunStatus::Success,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host.start_thread(config, "queued-input goal").unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "yield to user input".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let observer = Arc::new(RecordingEventObserver::default());
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .unwrap();
+        gate.wait_until_entered();
+        assert!(matches!(
+            operation.steer("late user constraint").unwrap(),
+            SteerOperationResult::Accepted { .. }
+        ));
+        gate.release();
+
+        assert_eq!(
+            operation.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(executor.call_count(), 1);
+        assert!(matches!(
+            runtime.read(&session_id).unwrap().unwrap().state,
+            deepanvil_core::goal_runtime::GoalState::Paused {
+                reason: deepanvil_core::goal_runtime::GoalPauseReason::User,
+                ..
+            }
+        ));
+        let snapshot = thread.snapshot().unwrap();
+        assert!(snapshot.messages().iter().any(
+            |message| matches!(message, Message::User { content, .. } if content == "late user constraint")
+        ));
+        assert!(
+            snapshot
+                .conversation()
+                .internal_context
+                .get(deepanvil_core::conversation::GOAL_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+        assert!(observer.events().iter().any(|event| {
+            event.event_type == EventType::GoalContinuationRejected
+                && event.payload["reason"] == "queued_user_input"
+        }));
+
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn turn_without_goal_usage_tracking_does_not_account() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::RecordUsage {
+            input_tokens: 200,
+            output_tokens: 100,
+            status: RunStatus::Success,
+        }]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "no accounting test")
+            .expect("start runtime thread");
+        let session_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let store = deepanvil_runtime::goal_store::GoalStore::load_default().unwrap();
+        store
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "do not account".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+
+        let writer = SharedWriter::default();
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("turn"), writer.clone())
+            .expect("start turn");
+        assert_eq!(
+            turn.wait_timeout(TEST_TIMEOUT).expect("terminal").outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(
+            store
+                .project_thread_goal(&session_id)
+                .unwrap()
+                .unwrap()
+                .tokens_used,
+            0
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn failed_goal_generation_stalls_active_goal_and_clears_context() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([TestBehavior::RecordUsage {
+            input_tokens: 200,
+            output_tokens: 100,
+            status: RunStatus::Failed,
+        }]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "failed goal generation")
+            .expect("start runtime thread");
+        let session_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let store = deepanvil_runtime::goal_store::GoalStore::load_default().unwrap();
+        store
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "fail once and stop".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("goal turn")
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                SharedWriter::default(),
+            )
+            .expect("start goal turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("failed goal terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Failed)
+        );
+        assert_eq!(
+            store
+                .project_thread_goal(&session_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            deepanvil_core::goal_types::ThreadGoalStatus::Paused
+        );
+        assert!(
+            thread
+                .snapshot()
+                .expect("failed goal snapshot")
+                .conversation()
+                .internal_context
+                .get(deepanvil_core::conversation::GOAL_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn applied_idle_rewind_emits_one_session_rewind_stream_event() {
+    with_deepanvil_home(|_home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "rewind stream event")
+            .expect("start recorded runtime thread");
+        let session_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+
+        // One recorded turn leaves a rewindable user message in the transcript.
+        let operation = thread
+            .start_turn(HostedTurnRequest::new("first prompt"), io::sink())
+            .expect("start recorded turn");
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("recorded terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+
+        let target = thread
+            .list_rewind_checkpoints()
+            .expect("list rewind checkpoints")
+            .last()
+            .expect("recorded turn leaves a rewindable user message")
+            .message_id
+            .clone();
+
+        let observer = Arc::new(RecordingEventObserver::default());
+        thread.set_prompt_queue_event_observer(observer.clone());
+
+        // A failed rewind does not apply anything, so it must stay silent.
+        assert!(
+            thread
+                .rewind_checkpoint(
+                    "item_missing",
+                    deepanvil_core::rewind::RewindMode::Conversation,
+                    false,
+                )
+                .is_err()
+        );
+        assert_eq!(observer.count(EventType::SessionRewind), 0);
+
+        // A dry run plans without applying, so it must stay silent.
+        let dry_run = thread
+            .rewind_checkpoint(&target, deepanvil_core::rewind::RewindMode::Conversation, true)
+            .expect("dry-run rewind");
+        assert!(dry_run.report.dry_run);
+        assert_eq!(observer.count(EventType::SessionRewind), 0);
+
+        let messages_before_rewind = history::load_session(&session_id)
+            .expect("load pre-rewind transcript")
+            .messages
+            .len();
+        let applied = thread
+            .rewind_checkpoint(&target, deepanvil_core::rewind::RewindMode::Conversation, false)
+            .expect("applied rewind");
+        assert!(!applied.report.dry_run);
+        assert_eq!(observer.count(EventType::SessionRewind), 1);
+
+        let events = observer.events();
+        let event = events
+            .iter()
+            .find(|event| event.event_type == EventType::SessionRewind)
+            .expect("applied rewind publishes the stream event");
+        assert_eq!(event.run_id, thread.thread_id());
+        assert_eq!(event.payload["session_id"], session_id);
+        assert_eq!(event.payload["target_message_id"], target);
+        assert_eq!(event.payload["mode"], "conversation");
+        assert_eq!(event.payload["dry_run"], false);
+        assert_eq!(event.payload["conversation"]["kind"], "truncate");
+        assert_eq!(event.payload["files"]["changed"], 0);
+        assert!(event.payload["duration_ms"].as_u64().is_some());
+        assert!(!event.payload["rewind_id"].is_null());
+
+        // The event is a stream event, not a semantic one: it is journaled for
+        // audit but a resumed session never replays it as a conversation
+        // message (only model.response.completed is reconstructed). The fold
+        // still truncates the conversation through the session.rewind record.
+        let transcript = history::load_session(&session_id).expect("load recorded transcript");
+        let journaled = transcript
+            .semantic_events
+            .iter()
+            .find(|event| event.event_type == EventType::SessionRewind)
+            .expect("applied rewind is journaled for audit");
+        assert_eq!(journaled.payload["target_message_id"], target);
+        assert!(
+            transcript.messages.len() < messages_before_rewind,
+            "the conversation rewind truncates the recorded messages"
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;
