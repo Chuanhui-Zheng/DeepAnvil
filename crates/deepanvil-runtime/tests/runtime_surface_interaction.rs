@@ -839,3 +839,844 @@ impl ThreadOperationExecutor for CrossKindReuseExecutor {
 }
 
 impl ThreadOperationExecutor for UserInputExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let answer = generation
+            .user_input_handler()
+            .expect("runtime installs a user-input broker for typed foreground generations")
+            .request_user_input(&RuntimeUserInputRequest {
+                id: "input-1".to_string(),
+                questions: vec![RuntimeUserInputQuestion {
+                    id: "question-1".to_string(),
+                    header: "Confirm".to_string(),
+                    question: "Ship this change?".to_string(),
+                    options: vec![
+                        RuntimeUserInputOption {
+                            label: "yes".to_string(),
+                            description: "Ship the change".to_string(),
+                            preview: None,
+                        },
+                        RuntimeUserInputOption {
+                            label: "no".to_string(),
+                            description: "Keep working".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                }],
+            })?;
+        let status = if answer.is_some() {
+            RunStatus::Success
+        } else {
+            RunStatus::Cancelled
+        };
+        self.answer_tx.send(user_input_text(answer)).unwrap();
+        thread.lifecycle_mut().finish_task(status.clone());
+        Ok(status.into())
+    }
+}
+
+#[test]
+fn provider_response_commits_tool_request_before_approval_can_publish() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (resolution_tx, resolution_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ToolApprovalExecutor { resolution_tx }))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned tool approval",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "approve exact effect"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::ToolApproval,
+        "effect-1",
+    );
+    assert!(resolution_rx.try_recv().is_err());
+    assert!(matches!(
+        interaction.request,
+        SurfaceInteractionRequest::ToolApproval { ref tool, .. }
+            if tool.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap()
+                && tool.target.as_ref().map(DisplayText::as_str) == Some("printf owned")
+    ));
+
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id,
+                SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: SurfaceAllowDeny::Allow,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        resolution_rx.recv_timeout(TEST_TIMEOUT).unwrap().decision,
+        ApprovalDecision::Allow
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn tool_completion_and_result_item_commit_before_operation_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(ToolCompletionExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned tool completion",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "complete exact tool"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    let tool = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap())
+        .expect("completed tool remains projected");
+    let result = tool.result.as_ref().expect("tool terminal is durable");
+    assert_eq!(
+        result.output.as_ref().map(DisplayText::as_str),
+        Some("owned output")
+    );
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::ToolResultMessage {
+            tool_call_id,
+            content,
+            terminal,
+            ..
+        } if tool_call_id == &result.tool_call_id
+            && content.as_str() == "owned output"
+            && terminal == &result.terminal
+    )));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn assistant_streams_are_durable_and_complete_into_exact_items() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(AssistantStreamingExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned assistant streams",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "stream exact assistant facts",
+                ),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    assert_eq!(snapshot.assistant_streams.len(), 2);
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Message
+            && stream.text.as_str() == "hello"
+            && stream.next_offset == ByteOffset::new(5)
+            && stream.state == SurfaceAssistantStreamState::Completed
+    }));
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Reasoning
+            && stream.text.as_str() == "think"
+            && stream.next_offset == ByteOffset::new(5)
+            && stream.state == SurfaceAssistantStreamState::Completed
+    }));
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantMessage { text, .. } if text.as_str() == "hello"
+    )));
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantReasoning { summary, content, .. }
+            if summary.as_str().is_empty() && content.as_str() == "think"
+    )));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_proposed_plan_streams_on_its_own_channel_and_completes_with_the_message() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(ProposedPlanStreamingExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "stream a proposed plan",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "propose a plan"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    // The reply streams as the message and the plan the response completes
+    // into, so a client keeps the plan where it streamed instead of seeing
+    // the raw reply discarded and rebuilt at completion.
+    let snapshot = fresh_snapshot(&surface);
+    let streams = snapshot
+        .assistant_streams
+        .iter()
+        .map(|stream| (stream.channel, stream.text.as_str(), stream.state))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        streams,
+        [
+            (
+                AssistantChannel::Message,
+                "Preface\n\nPostscript",
+                SurfaceAssistantStreamState::Completed
+            ),
+            (
+                AssistantChannel::Plan,
+                "# Plan\n- inspect\n",
+                SurfaceAssistantStreamState::Completed
+            ),
+        ]
+    );
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantMessage { text, .. } if text.as_str() == "Preface\n\nPostscript"
+    )));
+    // The plan item records where the plan sat, so a resumed transcript can
+    // put it back between "Preface" and "Postscript".
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantPlan { text, message_offset, .. }
+            if text.as_str() == "# Plan\n- inspect\n"
+                && *message_offset == Some(deepanvil_runtime::surface::ByteOffset::new("Preface\n".len() as u64))
+    )));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn provider_recovery_discards_superseded_stream_before_completing_response() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(RecoveredAssistantStreamingExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "replace superseded assistant stream",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "recover empty provider response",
+                ),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Reasoning
+            && stream.text.as_str() == "first attempt thinking"
+            && stream.state == SurfaceAssistantStreamState::Discarded
+    }));
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Message
+            && stream.text.as_str() == "recovered"
+            && stream.state == SurfaceAssistantStreamState::Completed
+    }));
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantReasoning { summary, content, .. }
+            if summary.as_str().is_empty() && content.as_str() == "retry thinking"
+    )));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn truncated_provider_attempt_is_discarded_and_retried_with_new_response_identity() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry truncated provider attempt",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let prompt = format!("mock_stream_closed_once {}", uuid::Uuid::new_v4());
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, &prompt),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id.clone())
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Reasoning
+            && stream.text.as_str() == "Mock truncated attempt emitted partial reasoning."
+            && stream.state == SurfaceAssistantStreamState::Discarded
+    }));
+    assert!(snapshot.assistant_streams.iter().any(|stream| {
+        stream.channel == AssistantChannel::Message
+            && stream
+                .text
+                .as_str()
+                .contains("Mock runtime completed after truncated stream recovery")
+            && stream.state == SurfaceAssistantStreamState::Completed
+    }));
+    assert!(!snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::AssistantReasoning { summary, content, .. }
+            if summary.as_str().contains("truncated attempt")
+                || content.as_str().contains("truncated attempt")
+    )));
+    let usage = snapshot
+        .operation_history
+        .last()
+        .and_then(|operation| operation.terminal.as_ref())
+        .map(|terminal| terminal.usage.clone())
+        .expect("completed operation keeps merged provider usage");
+    assert_eq!(usage.input_tokens, 204);
+    assert_eq!(usage.output_tokens, 36);
+    assert_eq!(usage.cache_tokens, 19);
+    assert_eq!(snapshot.context.used_tokens, 103);
+
+    // The terminal wait leaves retry updates unread, so the clear supersedes the queued wait.
+    let mut retry_states = Vec::new();
+    while let Some(item) = subscription.try_recv() {
+        if let SurfaceSubscriptionItem::ProviderRetry {
+            operation_id,
+            retry,
+        } = item
+        {
+            retry_states.push((operation_id, retry));
+        }
+    }
+    assert_eq!(retry_states, [(operation_id, None)]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_session_with_retries_is_readable_by_the_previous_reader() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "record provider retry session",
+        )
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    let attachment = fresh_interaction_attachment(&thread.surface());
+    let prompt = format!("mock_stream_closed_once {}", uuid::Uuid::new_v4());
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, &prompt),
+            )
+            .unwrap(),
+    );
+    committed_value(
+        attachment
+            .client
+            .admit_reserved(
+                request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), reserved.operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown().unwrap();
+
+    // Closed enums from the 0.5.23 reader at 11d90cee.
+    let variants: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/session-0.5.23-variants.json")).unwrap();
+    let assert_known = |inventory: &str, variant: &str| {
+        assert!(
+            variants[inventory]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|known| known == variant),
+            "DeepAnvil 0.5.23 cannot read {inventory} variant {variant}"
+        );
+    };
+    let transcript = deepanvil_runtime::history::load_session(&session_id).unwrap();
+    let raw = std::fs::read_to_string(transcript.path).unwrap();
+    let mut saw_surface_batch = false;
+    for line in raw.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let record_type = record["type"].as_str().unwrap();
+        assert_known("record_types", record_type);
+        if record_type == "event.semantic" {
+            assert_known(
+                "semantic_event_types",
+                record["event"]["type"].as_str().unwrap(),
+            );
+        }
+        if let Some(events) = record["batch"]["events"].as_array() {
+            saw_surface_batch = true;
+            for envelope in events {
+                for variant in envelope["event"].as_object().unwrap().keys() {
+                    assert_known("surface_event_variants", variant);
+                }
+            }
+        }
+    }
+    assert!(saw_surface_batch);
+}
+
+#[test]
+fn exhausted_truncated_provider_retries_keep_usage_in_the_failed_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "account exhausted truncated provider retries",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let prompt = format!("mock_stream_closed_always {}", uuid::Uuid::new_v4());
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, &prompt),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    assert_eq!(
+        snapshot
+            .assistant_streams
+            .iter()
+            .filter(|stream| {
+                stream.channel == AssistantChannel::Reasoning
+                    && stream.text.as_str() == "Mock truncated attempt emitted partial reasoning."
+                    && stream.state == SurfaceAssistantStreamState::Discarded
+            })
+            .count(),
+        2
+    );
+    let terminal = snapshot
+        .operation_history
+        .last()
+        .and_then(|operation| operation.terminal.as_ref())
+        .expect("failed operation has a terminal record");
+    assert!(matches!(
+        terminal.terminal,
+        OperationTerminal::Failed {
+            class: FailureClass::Provider,
+            ..
+        }
+    ));
+    assert_eq!(terminal.usage.input_tokens, 202);
+    assert_eq!(terminal.usage.output_tokens, 34);
+    assert_eq!(terminal.usage.cache_tokens, 18);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn failed_generation_discards_open_assistant_stream_before_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(AbandonedAssistantStreamExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "discard abandoned assistant stream",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "fail after a partial response",
+                ),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    assert_eq!(snapshot.assistant_streams.len(), 1);
+    assert_eq!(
+        snapshot.assistant_streams[0].state,
+        SurfaceAssistantStreamState::Discarded
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn cold_recovery_discards_durable_partial_assistant_stream() {
+    if std::env::var_os(ASSISTANT_STREAM_RESTART_CHILD).is_some() {
+        run_assistant_stream_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cold_recovery_discards_durable_partial_assistant_stream")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(ASSISTANT_STREAM_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start partial assistant restart fixture");
+        assert!(status.success(), "partial assistant restart child failed");
+        let thread_id: String = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-assistant-stream-restart.json")).unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover partial assistant stream",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        assert_eq!(snapshot.assistant_streams.len(), 2);
+        assert!(snapshot.assistant_streams.iter().any(|stream| {
+            stream.channel == AssistantChannel::Message
+                && stream.text.as_str() == "restart-partial"
+                && stream.state == SurfaceAssistantStreamState::Discarded
+        }));
+        assert!(snapshot.assistant_streams.iter().any(|stream| {
+            stream.channel == AssistantChannel::Reasoning
+                && stream.text.as_str() == "<redacted> "
+                && stream.state == SurfaceAssistantStreamState::Discarded
+        }));
+        assert!(
+            snapshot
+                .assistant_streams
+                .iter()
+                .all(|stream| !stream.text.as_str().contains("opaquevalue1234567890")),
+            "restart must not recover a raw partial secret"
+        );
+        assert!(
+            snapshot
+                .operation_history
+                .iter()
+                .any(|operation| operation.terminal.is_some())
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn failed_tool_completion_preserves_exact_terminal_facts() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(FailedToolCompletionExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned failed tool completion",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "fail exact tool"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    let result = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap())
+        .and_then(|tool| tool.result.as_ref())
+        .expect("failed tool terminal is durable");
+    assert!(matches!(
+        result.terminal.kind,
+        SurfaceToolResultKind::Failed
+    ));
+    assert_eq!(
+        result.error.as_ref().map(DisplayText::as_str),
+        Some("effect failed")
+    );
+    assert_eq!(result.exit_code, Some(17));
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        SurfaceItem::ToolResultMessage {
+            tool_call_id,
+            content,
+            terminal,
+            ..
+        } if tool_call_id == &result.tool_call_id
+            && content.as_str() == "effect failed"
+            && terminal == &result.terminal
+    )));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn tool_completion_rejects_uncommitted_tool_identity() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(WrongToolCompletionExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reject wrong tool completion",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "reject wrong tool"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    let tool = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap())
+        .expect("provider tool request remains durable");
+    assert!(tool.result.is_none());
+    assert!(!snapshot.tools.iter().any(|tool| {
+        tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-other").unwrap()
+    }));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn non_shell_completion_drops_generic_core_exit_code() {
