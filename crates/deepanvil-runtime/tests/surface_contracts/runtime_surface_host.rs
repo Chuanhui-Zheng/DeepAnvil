@@ -782,3 +782,787 @@ impl WorkflowLaunchFixture {
         }
         let mut config = test_config(cwd.path().to_path_buf());
         configure(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .surface_handle()
+            .start_thread(config, "refused workflow launch")
+            .unwrap();
+        let attachment = Self::attach(&thread);
+        Self {
+            host,
+            thread,
+            attachment,
+            _cwd: cwd,
+            _home_guard: home_guard,
+            _home: home,
+        }
+    }
+
+    fn add_script(&self, id: &str, source: &str) {
+        fs::write(self._cwd.path().join(".deepanvil/workflows").join(id), source).unwrap();
+    }
+
+    fn attach(thread: &RuntimeSurfaceThreadHandle) -> FreshSurfaceAttachment {
+        match thread.surface().attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::ManageWorkflow,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("workflow attachment failed"),
+        }
+    }
+
+    fn launch(
+        &self,
+        name: &str,
+        revision: WorkflowCatalogRevision,
+        args: Vec<(NonEmptyText, DisplayText)>,
+    ) -> MutationReply<WorkflowControlOutput> {
+        self.attachment
+            .client
+            .workflow_control(
+                SurfaceRequestId::new(),
+                WorkflowControlAction::Launch {
+                    catalog_entry_id: SurfaceCatalogEntryId::try_new(name).unwrap(),
+                    observed_catalog_revision: revision,
+                    args,
+                    parent: None,
+                },
+            )
+            .expect("launch returns a typed reply")
+    }
+
+    fn snapshot(&self) -> Arc<SurfaceSnapshot> {
+        Self::attach(&self.thread).baseline.snapshot
+    }
+
+    fn assert_nothing_launched(before: &SurfaceSnapshot, after: &SurfaceSnapshot) {
+        assert!(after.tasks == before.tasks);
+        assert!(after.workflows == before.workflows);
+        assert!(after.queued_operations == before.queued_operations);
+        assert!(after.operation_history == before.operation_history);
+        assert!(after.foreground_operation == before.foreground_operation);
+    }
+
+    fn shutdown(self) {
+        self.host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn typed_workflow_launch_blank_meta_name_is_invalid_input() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |_| {});
+    for name in ["", "   "] {
+        fixture.add_script(
+            "blank.js",
+            &format!("export const meta = {{ name: '{name}', description: 'blank name', phases: ['main'] }};\nexport default await phase('main', async () => 'done');"),
+        );
+        let before = fixture.snapshot();
+        let reply = fixture.launch(
+            "blank",
+            WorkflowCatalogRevision::try_new(1).unwrap(),
+            vec![],
+        );
+        let MutationReply::Uncommitted {
+            mutation: UncommittedMutation::Invalid { error, .. },
+        } = reply
+        else {
+            panic!("expected invalid launch for blank meta name");
+        };
+        assert_eq!(error.error().code, SurfaceMutationErrorCode::InvalidInput);
+        assert_eq!(
+            error.error().message.as_str(),
+            "workflow script `blank` has an empty `name` in `export const meta`"
+        );
+        WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    }
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_unknown_name_preserves_cause_and_runtime_health() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |_| {});
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "missing-workflow",
+        WorkflowCatalogRevision::try_new(1).unwrap(),
+        vec![],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Invalid { target, error, .. },
+    } = reply
+    else {
+        panic!("expected invalid launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(
+        error.error().code,
+        SurfaceMutationErrorCode::UnknownWorkflow
+    );
+    assert_eq!(
+        error.error().message.as_str(),
+        "workflow script `missing-workflow` not found"
+    );
+    assert_eq!(error.error().winning_request_id, None);
+    assert_eq!(error.error().current_revision, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    if deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        assert!(matches!(
+            fixture.launch(
+                "probe",
+                WorkflowCatalogRevision::try_new(1).unwrap(),
+                vec![(
+                    NonEmptyText::try_new("label").unwrap(),
+                    DisplayText::new(r#""ok""#)
+                )],
+            ),
+            MutationReply::Committed { .. }
+        ));
+    }
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_untrusted_workspace_preserves_trust_advice() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Untrusted, |_| {});
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "probe",
+        WorkflowCatalogRevision::try_new(1).unwrap(),
+        vec![],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Invalid { target, error, .. },
+    } = reply
+    else {
+        panic!("expected invalid launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(
+        error.error().code,
+        SurfaceMutationErrorCode::UnknownWorkflow
+    );
+    assert!(error.error().message.as_str().contains("not trusted"));
+    assert!(error.error().message.as_str().contains(&format!(
+        "{} trust add",
+        deepanvil_core::brand::launched_command_name()
+    )));
+    assert_eq!(error.error().winning_request_id, None);
+    assert_eq!(error.error().current_revision, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_disabled_explains_illegal_state() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |config| {
+        config.workflows.enabled = false
+    });
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "probe",
+        WorkflowCatalogRevision::try_new(1).unwrap(),
+        vec![],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Invalid { target, error, .. },
+    } = reply
+    else {
+        panic!("expected invalid launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(error.error().code, SurfaceMutationErrorCode::IllegalState);
+    assert_eq!(error.error().message.as_str(), "workflows are disabled");
+    assert_eq!(error.error().winning_request_id, None);
+    assert_eq!(error.error().current_revision, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_non_json_argument_names_invalid_input() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |_| {});
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "probe",
+        WorkflowCatalogRevision::try_new(1).unwrap(),
+        vec![(
+            NonEmptyText::try_new("label").unwrap(),
+            DisplayText::new("not json"),
+        )],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Invalid { target, error, .. },
+    } = reply
+    else {
+        panic!("expected invalid launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(error.error().code, SurfaceMutationErrorCode::InvalidInput);
+    assert!(
+        error
+            .error()
+            .message
+            .as_str()
+            .starts_with("workflow argument `label` is not valid JSON: ")
+    );
+    assert_eq!(error.error().winning_request_id, None);
+    assert_eq!(error.error().current_revision, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_missing_required_argument_preserves_validator_cause() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |_| {});
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "probe",
+        WorkflowCatalogRevision::try_new(1).unwrap(),
+        vec![],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Invalid { target, error, .. },
+    } = reply
+    else {
+        panic!("expected invalid launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(error.error().code, SurfaceMutationErrorCode::InvalidInput);
+    assert_eq!(
+        error.error().message.as_str(),
+        "missing required workflow arg `label`"
+    );
+    assert_eq!(error.error().winning_request_id, None);
+    assert_eq!(error.error().current_revision, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_stale_catalog_revision_is_a_stale_reply() {
+    let fixture = WorkflowLaunchFixture::new(WorkflowWorkspaceTrust::Trusted, |_| {});
+    let before = fixture.snapshot();
+    let reply = fixture.launch(
+        "probe",
+        WorkflowCatalogRevision::try_new(2).unwrap(),
+        vec![],
+    );
+    let MutationReply::Uncommitted {
+        mutation: UncommittedMutation::Stale { target, error, .. },
+    } = reply
+    else {
+        panic!("expected stale launch");
+    };
+    assert_eq!(
+        target,
+        Some(MutationTarget::Thread {
+            thread_id: before.thread.thread_id.clone()
+        })
+    );
+    assert_eq!(error.error().code, SurfaceMutationErrorCode::StaleRevision);
+    assert_eq!(
+        error.error().message.as_str(),
+        "workflow catalog revision 2 is stale; the current revision is 1"
+    );
+    assert_eq!(
+        error.error().current_revision,
+        Some(SurfaceMutationRevision::WorkflowCatalog {
+            revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+        })
+    );
+    assert_eq!(error.error().winning_request_id, None);
+    WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
+    fixture.shutdown();
+}
+
+#[test]
+fn typed_workflow_launch_commits_task_workflow_and_operation_before_returning() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("typed-launch.js"),
+        "export const meta = { name: 'typed-launch', description: 'typed launch', phases: ['main'] };\nexport const args = { label: { type: 'string', required: true }, count: { type: 'number', required: true }, enabled: { type: 'boolean', required: true }, payload: { type: 'json', required: true } };\nexport default await phase('main', async () => agent('inspect repo'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let _home = DeepAnvilHomeGuard::at(home.path());
+
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let restart_config = config.clone();
+    let host = RuntimeHost::start().expect("runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread(config, "typed workflow launch")
+        .expect("typed thread");
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::SubmitOperation,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("unexpected attachment result"),
+    };
+
+    let launch_request_id = SurfaceRequestId::new();
+    let output = match attachment
+        .client
+        .workflow_control(
+            launch_request_id.clone(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("typed-launch").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: vec![
+                    (
+                        NonEmptyText::try_new("label").unwrap(),
+                        DisplayText::new(r#""alpha""#),
+                    ),
+                    (
+                        NonEmptyText::try_new("count").unwrap(),
+                        DisplayText::new("2"),
+                    ),
+                    (
+                        NonEmptyText::try_new("enabled").unwrap(),
+                        DisplayText::new("true"),
+                    ),
+                    (
+                        NonEmptyText::try_new("payload").unwrap(),
+                        DisplayText::new("null"),
+                    ),
+                ],
+                parent: None,
+            },
+        )
+        .expect("typed workflow launch")
+    {
+        MutationReply::Committed { value, .. } => value,
+        _ => panic!("workflow launch must be durable before returning"),
+    };
+    let operation_id = output
+        .operation_id
+        .as_ref()
+        .expect("standalone workflow owns an operation");
+    let replay = attachment
+        .client
+        .workflow_control(
+            launch_request_id.clone(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("typed-launch").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: vec![
+                    (
+                        NonEmptyText::try_new("label").unwrap(),
+                        DisplayText::new(r#""alpha""#),
+                    ),
+                    (
+                        NonEmptyText::try_new("count").unwrap(),
+                        DisplayText::new("2"),
+                    ),
+                    (
+                        NonEmptyText::try_new("enabled").unwrap(),
+                        DisplayText::new("true"),
+                    ),
+                    (
+                        NonEmptyText::try_new("payload").unwrap(),
+                        DisplayText::new("null"),
+                    ),
+                ],
+                parent: None,
+            },
+        )
+        .expect("replay typed workflow launch");
+    match replay {
+        MutationReply::Committed { mutation, value } => {
+            assert_eq!(
+                mutation.disposition,
+                MutationDisposition::AlreadyApplied,
+                "same request id must not launch a second workflow"
+            );
+            assert_eq!(value.operation_id.as_ref(), Some(operation_id));
+            assert_eq!(
+                value.workflow.workflow_run_id,
+                output.workflow.workflow_run_id
+            );
+        }
+        _ => panic!("same workflow request must replay the committed launch"),
+    }
+    let conflicting_replay = attachment
+        .client
+        .workflow_control(
+            launch_request_id.clone(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("typed-launch").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: vec![(
+                    NonEmptyText::try_new("label").unwrap(),
+                    DisplayText::new(r#""different""#),
+                )],
+                parent: None,
+            },
+        )
+        .expect("conflicting replay response");
+    assert!(
+        matches!(conflicting_replay, MutationReply::Uncommitted { .. }),
+        "same request id with different workflow arguments must be rejected"
+    );
+    let snapshot = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("snapshot attachment failed"),
+    };
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .any(|task| task.task_id == output.workflow.task_id)
+    );
+    assert!(
+        snapshot
+            .workflows
+            .iter()
+            .any(|workflow| workflow == &output.workflow)
+    );
+    assert!(
+        snapshot
+            .background_operations
+            .iter()
+            .any(|operation| &operation.operation_id == operation_id)
+    );
+    assert_eq!(snapshot.cursor, output.cursor);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let terminal_snapshot = loop {
+        let snapshot = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+            _ => panic!("terminal snapshot attachment failed"),
+        };
+        let workflow_terminal = snapshot.workflows.iter().any(|workflow| {
+            workflow.workflow_run_id == output.workflow.workflow_run_id
+                && matches!(
+                    workflow.status,
+                    deepanvil_runtime::surface::SurfaceWorkflowStatus::Completed
+                )
+                && workflow.result.is_some()
+        });
+        let operation_terminal = snapshot.operation_history.iter().any(|operation| {
+            &operation.operation_id == operation_id && operation.terminal.is_some()
+        });
+        if workflow_terminal && operation_terminal {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workflow completion must become durable typed workflow and operation terminal facts"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        terminal_snapshot
+            .background_operations
+            .iter()
+            .all(|operation| &operation.operation_id != operation_id)
+    );
+    let delayed_replay = attachment
+        .client
+        .workflow_control(
+            launch_request_id,
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("typed-launch").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: vec![
+                    (
+                        NonEmptyText::try_new("label").unwrap(),
+                        DisplayText::new(r#""alpha""#),
+                    ),
+                    (
+                        NonEmptyText::try_new("count").unwrap(),
+                        DisplayText::new("2"),
+                    ),
+                    (
+                        NonEmptyText::try_new("enabled").unwrap(),
+                        DisplayText::new("true"),
+                    ),
+                    (
+                        NonEmptyText::try_new("payload").unwrap(),
+                        DisplayText::new("null"),
+                    ),
+                ],
+                parent: None,
+            },
+        )
+        .expect("replay completed workflow launch");
+    match delayed_replay {
+        MutationReply::Committed { mutation, value } => {
+            assert_eq!(mutation.disposition, MutationDisposition::AlreadyApplied);
+            assert_eq!(value.cursor, output.cursor);
+            assert_eq!(
+                value.workflow.status,
+                deepanvil_runtime::surface::SurfaceWorkflowStatus::AsyncLaunched,
+                "launch replay projection must match the launch cursor"
+            );
+        }
+        _ => panic!("completed workflow launch must remain replayable"),
+    }
+
+    let session_id = thread.thread_id().to_string();
+    host.shutdown().expect("shutdown runtime host");
+    let transcript =
+        deepanvil_runtime::history::load_session(&session_id).expect("saved workflow session");
+    let mut restart_config = restart_config;
+    restart_config.history_mode = HistoryMode::Resume(session_id.clone());
+    let restarted_host = RuntimeHost::start().expect("restarted runtime host");
+    let restarted = restarted_host
+        .surface_handle()
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(restart_config, "restarted typed workflow")
+                .with_preloaded(transcript),
+        )
+        .expect("restarted typed thread");
+    let recovered = match restarted.surface().attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("restarted snapshot attachment failed"),
+    };
+    assert!(recovered.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id == output.workflow.workflow_run_id
+            && workflow.status == deepanvil_runtime::surface::SurfaceWorkflowStatus::Completed
+            && workflow.result.is_some()
+    }));
+    assert!(recovered.operation_history.iter().any(|operation| {
+        &operation.operation_id == operation_id && operation.terminal.is_some()
+    }));
+    restarted_host.shutdown().expect("shutdown restarted host");
+}
+
+#[test]
+fn typed_workflow_background_cancel_commits_stop_and_terminalizes() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("typed-cancel.js"),
+        "export const meta = { name: 'typed-cancel', description: 'typed cancel', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 30000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let _home = DeepAnvilHomeGuard::at(home.path());
+
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread(config, "typed workflow cancel")
+        .expect("typed thread");
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ControlBoundOperation,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("unexpected attachment result"),
+    };
+    let output = match attachment
+        .client
+        .workflow_control(
+            SurfaceRequestId::new(),
+            WorkflowControlAction::Launch {
+                catalog_entry_id: SurfaceCatalogEntryId::try_new("typed-cancel").unwrap(),
+                observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                args: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("typed workflow launch")
+    {
+        MutationReply::Committed { value, .. } => value,
+        _ => panic!("workflow launch must commit"),
+    };
+    let operation_id = output.operation_id.expect("workflow operation");
+    let before_cancel = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("pre-cancel snapshot attachment failed"),
+    };
+    assert!(
+        before_cancel
+            .background_operations
+            .iter()
+            .any(|operation| operation.operation_id == operation_id),
+        "launched workflow operation must be background-owned before cancel"
+    );
+    let cancelled = attachment
+        .client
+        .cancel_operation(SurfaceRequestId::new(), operation_id.clone())
+        .expect("background workflow cancel");
+    match cancelled {
+        MutationReply::Committed { mutation, value } => {
+            assert!(matches!(
+                value,
+                deepanvil_runtime::surface::CancelOperationOutput::Accepted { .. }
+            ));
+            assert_eq!(
+                mutation.acknowledgements.as_slice().len(),
+                3,
+                "cancel acceptance must acknowledge operation, task, and workflow durable facts"
+            );
+        }
+        _ => panic!("background workflow cancellation must durably commit"),
+    }
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(SurfaceRequestId::new(), operation_id)
+        .expect("wait cancelled workflow");
+    assert!(matches!(
+        terminal,
+        WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                OperationTerminal::Cancelled { .. }
+            )
+    ));
+    let snapshot = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("snapshot attachment failed"),
+    };
+    assert!(snapshot.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id == output.workflow.workflow_run_id
+            && matches!(
+                workflow.status,
+                deepanvil_runtime::surface::SurfaceWorkflowStatus::Stopped
+                    | deepanvil_runtime::surface::SurfaceWorkflowStatus::Cancelled
+            )
+    }));
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn restarted_runtime_terminalizes_an_inflight_typed_workflow_and_its_task() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempdir().expect("workflow cwd");
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).expect("workflow directory");
+    fs::write(
+        workflow_dir.join("restart-running.js"),
+        "export const meta = { name: 'restart-running', description: 'restart running', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 3000'));",
+    )
+    .expect("saved workflow");
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .expect("trusted workflow workspace");
+    let _home = DeepAnvilHomeGuard::at(home.path());
+
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("runtime host");
+    let thread = host
+        .surface_handle()
+        .start_thread(config.clone(), "restart running workflow")
+        .expect("typed thread");
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("unexpected attachment result"),
+    };
+    let output = match attachment
+        .client
+        .workflow_control(
