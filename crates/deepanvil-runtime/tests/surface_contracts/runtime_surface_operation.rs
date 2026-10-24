@@ -873,3 +873,878 @@ fn tui_foreground_reserve_admit_starts_exact_fence_before_execution() {
         const INPUT_TEXT: &str = "inspect the repository";
         let gate = ExecutionGate::new();
         let entry_permit = ExecutionGate::new();
+        let mut harness = ForegroundHarness::recorded(ExecutionBehavior::HoldSuccessAfterPermit {
+            permit: entry_permit.clone(),
+            gate: gate.clone(),
+        });
+        let _release_guard = ExecutionReleaseGuard(gate.clone());
+        let _entry_permit_guard = ExecutionReleaseGuard(entry_permit.clone());
+        let reserved = harness.reserve(INPUT_TEXT);
+        let requested = harness.collect_until(|batches| {
+            has_patch(batches, &reserved.operation_id, |patch| {
+                matches!(patch, OperationPatch::Requested { .. })
+            })
+        });
+        assert_recorded_contiguous(&requested);
+        assert!(!has_patch(&requested, &reserved.operation_id, |patch| {
+            matches!(patch, OperationPatch::Admitted { .. })
+        }));
+        let expected_request_digest = operation_patches(&requested, &reserved.operation_id)
+            .into_iter()
+            .find_map(|(_, patch)| match patch {
+                OperationPatch::Requested { operation } => {
+                    match &operation.intent.initial_replayability {
+                        Replayability::Replayable {
+                            request: Some(request),
+                            request_digest: Some(request_digest),
+                            ..
+                        } => {
+                            assert!(matches!(
+                                request.blocks.as_slice(),
+                                [SurfaceInputRequestBlock::Text { text }]
+                                    if text == &DisplayText::new(INPUT_TEXT)
+                            ));
+                            Some(request_digest.clone())
+                        }
+                        _ => panic!("recorded UserTurn must retain its replayable input request"),
+                    }
+                }
+                _ => None,
+            })
+            .expect("requested operation fact");
+
+        let admitted_fence = harness.admit(&reserved);
+        let execution_facts = harness.collect_until(|batches| {
+            has_patch(batches, &reserved.operation_id, |patch| {
+                matches!(
+                    patch,
+                    OperationPatch::AgentLoopTurnStarted { turn }
+                        if turn.fence == admitted_fence
+                )
+            })
+        });
+        assert_recorded_contiguous(&execution_facts);
+        let (
+            admission_batch,
+            logical_turn_id,
+            input_item_id,
+            presentation,
+            correlation_id,
+            first_generation,
+        ) = operation_patches(&execution_facts, &reserved.operation_id)
+            .into_iter()
+            .find_map(|(batch, patch)| match patch {
+                OperationPatch::Admitted {
+                    logical_turn_id,
+                    input:
+                        AdmittedInput::PendingUser {
+                            item_id,
+                            presentation,
+                            correlation_id,
+                        },
+                    first_generation,
+                    ..
+                } => Some((
+                    batch,
+                    logical_turn_id,
+                    item_id,
+                    presentation,
+                    correlation_id,
+                    first_generation,
+                )),
+                OperationPatch::Admitted {
+                    input: AdmittedInput::NotApplicable,
+                    ..
+                } => panic!("UserTurn admission must carry pending user input"),
+                _ => None,
+            })
+            .expect("UserTurn admission fact");
+        assert_eq!(&first_generation.fence, &admitted_fence);
+        assert_eq!(
+            &first_generation.input,
+            &GenerationInputState::Pending {
+                input_item_id: input_item_id.clone(),
+                presentation: presentation.clone(),
+                correlation_id: correlation_id.clone(),
+            }
+        );
+        assert_eq!(
+            presentation,
+            &SurfaceInputPresentation::Visible {
+                text: DisplayText::new(INPUT_TEXT),
+            }
+        );
+        assert_eq!(
+            admission_batch
+                .events
+                .as_slice()
+                .iter()
+                .filter(|envelope| matches!(
+                    &envelope.event,
+                    SurfaceEvent::Item(ItemPatch::Added {
+                        item: SurfaceItem::UserMessage {
+                            id,
+                            turn_id,
+                            input: SurfaceUserInputState::Pending {
+                                presentation: item_presentation,
+                                correlation_id: item_correlation,
+                            },
+                            pinned: false,
+                            origin: SurfaceItemOrigin::UserInput,
+                        }
+                    }) if id == input_item_id
+                        && turn_id == logical_turn_id
+                        && item_presentation == presentation
+                        && item_correlation == correlation_id
+                ))
+                .count(),
+            1,
+            "admission must atomically add one exact pending user item"
+        );
+        let generation_started_batch = operation_patches(&execution_facts, &reserved.operation_id)
+            .into_iter()
+            .find_map(|(batch, patch)| match patch {
+                OperationPatch::GenerationStarted { fence, .. } if fence == &admitted_fence => {
+                    Some(batch)
+                }
+                _ => None,
+            })
+            .expect("generation start fact");
+
+        let (resolution_batch, resolution_fact) =
+            operation_patches(&execution_facts, &reserved.operation_id)
+                .into_iter()
+                .find_map(|(batch, patch)| match patch {
+                    OperationPatch::InputBindingsResolved {
+                        fence,
+                        input_item_id: resolved_item_id,
+                        fact,
+                    } if fence == &admitted_fence && resolved_item_id == input_item_id => {
+                        Some((batch, fact))
+                    }
+                    _ => None,
+                })
+                .expect("started UserTurn must resolve its exact input item");
+        assert_eq!(
+            generation_started_batch.cursor_after, resolution_batch.cursor_before,
+            "input resolution must follow GenerationStarted without a cursor gap"
+        );
+        assert_eq!(
+            resolution_batch
+                .events
+                .as_slice()
+                .iter()
+                .filter(|envelope| matches!(
+                    &envelope.event,
+                    SurfaceEvent::Item(ItemPatch::InputResolved { item_id, fact })
+                        if item_id == input_item_id && fact == resolution_fact
+                ))
+                .count(),
+            1,
+            "input resolution must atomically update the exact pending item"
+        );
+        match resolution_fact {
+            SurfaceResolvedInputFact::Replayable {
+                input,
+                request_digest,
+            } => {
+                assert_eq!(request_digest, &expected_request_digest);
+                assert_eq!(input.canonical_text, DisplayText::new(INPUT_TEXT));
+                assert!(matches!(
+                    input.blocks.as_slice(),
+                    [SurfaceInputBlock::Text { text }]
+                        if text == &DisplayText::new(INPUT_TEXT)
+                ));
+            }
+            SurfaceResolvedInputFact::NonReplayable { .. } => {
+                panic!("recorded UserTurn must resolve to a replayable input fact")
+            }
+        }
+
+        let (agent_loop_started_batch, agent_loop_turn) =
+            operation_patches(&execution_facts, &reserved.operation_id)
+                .into_iter()
+                .find_map(|(batch, patch)| match patch {
+                    OperationPatch::AgentLoopTurnStarted { turn } => Some((batch, turn)),
+                    _ => None,
+                })
+                .expect("started generation must durably start its first agent-loop turn");
+        assert_eq!(
+            resolution_batch.cursor_after, agent_loop_started_batch.cursor_before,
+            "AgentLoopTurnStarted must follow input resolution without a cursor gap"
+        );
+        assert_eq!(&agent_loop_turn.fence, &admitted_fence);
+        assert_eq!(&agent_loop_turn.turn_id, logical_turn_id);
+        assert_eq!(agent_loop_turn.ordinal, 0);
+        assert!(
+            !gate.has_entered(),
+            "agent-loop turn start must be durable before executor gate entry"
+        );
+
+        entry_permit.release();
+        gate.wait_until_entered();
+
+        let live = fresh_attachment(&harness.surface).baseline.snapshot;
+        let operation = operation_in_snapshot(&live, &reserved.operation_id);
+        assert!(matches!(operation.phase, OperationPhase::Admitted));
+        assert!(matches!(
+            operation.generations.last(),
+            Some(GenerationRecord {
+                fence,
+                phase: GenerationPhase::Started,
+                started_witness: Some(_),
+                ..
+            }) if fence == &admitted_fence
+        ));
+
+        gate.release();
+        let terminal = harness.wait_terminal(reserved.operation_id);
+        assert!(matches!(
+            terminal.terminal,
+            OperationTerminal::Succeeded { .. }
+        ));
+        harness.shutdown_host();
+    });
+}
+
+#[test]
+fn tui_foreground_success_commits_one_finalizer_and_terminal_cursor() {
+    with_deepanvil_home(|_| {
+        let gate = ExecutionGate::new();
+        let mut harness = ForegroundHarness::recorded(ExecutionBehavior::HoldSuccess(gate.clone()));
+        let reserved = harness.reserve("finish successfully");
+        let operation_id = reserved.operation_id.clone();
+        harness.admit(&reserved);
+        gate.wait_until_entered();
+
+        let wait_client = harness.client.clone();
+        let wait_operation_id = operation_id.clone();
+        let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = wait_client.wait_operation_terminal(request_id(), wait_operation_id);
+            let _ = wait_tx.send(result);
+        });
+        gate.release();
+
+        let batches = harness.collect_until(|batches| {
+            has_patch(batches, &operation_id, |patch| {
+                matches!(patch, OperationPatch::Terminal { .. })
+            })
+        });
+        let waited = terminal_value(
+            wait_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("terminal waiter did not wake")
+                .expect("terminal waiter failed"),
+        );
+        let (finalize_intent_id, terminal_commit_id, terminal_batch) =
+            assert_one_finalizer_and_terminal(&batches, &operation_id);
+        let (stopped_fence, atomic_finalize_intent_id, atomic_terminal_commit_id) =
+            assert_generation_stop_and_finalizer_are_atomic(&batches, &operation_id);
+        assert_eq!(atomic_finalize_intent_id, finalize_intent_id);
+        assert_eq!(atomic_terminal_commit_id, terminal_commit_id);
+        let terminal_record = operation_patches(&batches, &operation_id)
+            .into_iter()
+            .find_map(|(_, patch)| match patch {
+                OperationPatch::Terminal { record } => Some(record),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            terminal_record.terminal,
+            OperationTerminal::Succeeded { .. }
+        ));
+        assert_eq!(waited.operation_id, operation_id);
+        assert_eq!(waited.terminal, terminal_record.terminal);
+        assert_eq!(waited.cursor, terminal_batch.cursor_after);
+        assert_eq!(waited.commit_class, terminal_batch.commit_class);
+        assert_eq!(waited.batch_digest, terminal_batch.batch_digest);
+
+        let live = fresh_attachment(&harness.surface).baseline.snapshot;
+        let operation = operation_in_snapshot(&live, &operation_id);
+        let finalization = operation
+            .finalization
+            .as_ref()
+            .expect("atomic stop batch must persist finalizer identity in reducer state");
+        assert_eq!(finalization.finalize_intent_id, finalize_intent_id);
+        assert_eq!(finalization.terminal_commit_id, terminal_commit_id);
+        assert!(matches!(
+            operation.generations.last(),
+            Some(GenerationRecord {
+                fence,
+                phase: GenerationPhase::Stopped,
+                ..
+            }) if fence == &stopped_fence
+        ));
+
+        let replayed = harness.wait_terminal(waited.operation_id.clone());
+        assert_eq!(replayed, waited);
+        harness.shutdown_host();
+    });
+}
+
+fn assert_unsupported_tui_intent_rejected_before_requested(
+    case: &str,
+    make_intent: impl FnOnce(OperationRequestIntent) -> OperationRequestIntent,
+) {
+    with_deepanvil_home(|_| {
+        let mut harness = ForegroundHarness::recorded(ExecutionBehavior::PanicIfCalled);
+        let ledger_path = SessionStore::default()
+            .load_session(harness.thread.thread_id())
+            .expect("load foreground transcript")
+            .path;
+        let intent = make_intent(user_turn_intent(
+            &harness.baseline,
+            "unsupported intent fixture",
+        ));
+        let before = fresh_attachment(&harness.surface).baseline;
+        let ledger_before = fs::read(&ledger_path).expect("read surface ledger baseline");
+        let error = match harness.client.reserve_operation(request_id(), intent) {
+            Err(error) => error,
+            Ok(_) => panic!("{case} intent unexpectedly reserved an operation"),
+        };
+        assert_eq!(
+            error,
+            SurfaceClientCommandError::RuntimeUnavailable,
+            "{case}"
+        );
+
+        let after = fresh_attachment(&harness.surface).baseline;
+        assert_eq!(after.cursor, before.cursor, "{case} advanced the cursor");
+        assert!(
+            after.snapshot.as_ref() == before.snapshot.as_ref(),
+            "{case} changed the reducer snapshot"
+        );
+        assert!(
+            harness.subscription.try_recv().is_none(),
+            "{case} published a subscription item"
+        );
+        assert_eq!(
+            fs::read(&ledger_path).expect("reread surface ledger"),
+            ledger_before,
+            "{case} changed the durable ledger"
+        );
+        assert!(
+            after
+                .snapshot
+                .foreground_operation
+                .iter()
+                .chain(after.snapshot.queued_operations.iter())
+                .chain(after.snapshot.operation_history.iter())
+                .all(|operation| !matches!(operation.phase, OperationPhase::Requested)),
+            "{case} left a Requested operation"
+        );
+
+        assert_eq!(harness.executor.call_count(), 0);
+        harness.shutdown_host();
+    });
+}
+
+#[test]
+fn tui_non_replayable_intent_is_rejected_before_requested() {
+    assert_unsupported_tui_intent_rejected_before_requested("non-replayable", |mut intent| {
+        intent.replayability = ReplayabilityRequest::NonReplayable {
+            reason: NonReplayableReason::HistoryDisabled,
+        };
+        intent
+    });
+}
+
+#[test]
+fn tui_missing_input_is_rejected_before_requested() {
+    assert_unsupported_tui_intent_rejected_before_requested("missing input", |mut intent| {
+        intent.input = None;
+        intent
+    });
+}
+
+#[test]
+fn tui_legacy_jsonl_mention_is_rejected_before_requested() {
+    assert_unsupported_tui_intent_rejected_before_requested(
+        "legacy JSONL mention",
+        |mut intent| {
+            intent.input = Some(SurfaceInputRequest {
+                blocks: NonEmptyVec::try_new(vec![SurfaceInputRequestBlock::Binding {
+                    binding: SurfaceInputBindingRequest::LegacyJsonlMention {
+                        name: DisplayText::new("legacy-file"),
+                        visible: DisplayText::new("@legacy-file"),
+                        start: ByteOffset::new(0),
+                        end: ByteOffset::new(12),
+                        target: SurfaceLegacyMentionTarget::Skill {
+                            id: DisplayText::new("legacy-file"),
+                            path: SurfaceLegacyPath(DisplayText::new("/tmp/legacy-file")),
+                        },
+                    },
+                }])
+                .unwrap(),
+                typed: None,
+            });
+            intent
+        },
+    );
+}
+
+#[test]
+fn tui_pre_admission_cancel_wakes_registered_terminal_waiter() {
+    with_deepanvil_home(|_| {
+        let mut harness = ForegroundHarness::recorded(ExecutionBehavior::PanicIfCalled);
+        let reserved = harness.reserve("cancel while terminal waiter is registered");
+        let operation_id = reserved.operation_id.clone();
+
+        let wait_client = harness.client.clone();
+        let wait_operation_id = operation_id.clone();
+        let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = wait_client.wait_operation_terminal(request_id(), wait_operation_id);
+            let _ = wait_tx.send(result);
+        });
+        // The dispatcher enqueues before blocking. Let the actor store the waiter
+        // before the cancellation command is submitted.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let cancelled = harness.cancel(operation_id.clone());
+        let CancelOperationOutput::CancelledBeforeAdmission { terminal } = cancelled else {
+            panic!("reserved operation was not cancelled synchronously")
+        };
+        let waited = terminal_value(
+            wait_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("registered pre-admission waiter did not wake")
+                .expect("registered pre-admission waiter failed"),
+        );
+        assert_eq!(
+            waited, terminal,
+            "waiter and cancellation reply must expose the exact same terminal witness"
+        );
+
+        let batches = harness.collect_until(|batches| {
+            has_patch(batches, &operation_id, |patch| {
+                matches!(patch, OperationPatch::Terminal { .. })
+            })
+        });
+        assert_one_finalizer_and_terminal(&batches, &operation_id);
+        assert_eq!(harness.executor.call_count(), 0);
+        harness.shutdown_host();
+    });
+}
+
+#[test]
+fn tui_terminal_wait_cancellation_retires_only_the_caller_waiter() {
+    with_deepanvil_home(|_| {
+        let mut harness = ForegroundHarness::recorded(ExecutionBehavior::PanicIfCalled);
+        let reserved = harness.reserve("cancel only terminal waiter");
+        let operation_id = reserved.operation_id.clone();
+        let cancellation = OptionalProcessLocalCancel::new();
+
+        let wait_client = harness.client.clone();
+        let wait_operation_id = operation_id.clone();
+        let wait_cancellation = cancellation.clone();
+        let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = wait_client.wait_operation_terminal_with_cancel(
+                request_id(),
+                wait_operation_id,
+                wait_cancellation,
+            );
+            let _ = wait_tx.send(result);
+        });
+
+        // Give the actor time to register the waiter before canceling its caller-owned signal.
+        std::thread::sleep(Duration::from_millis(50));
+        cancellation.cancel();
+        let waited = wait_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("canceled terminal waiter did not wake")
+            .expect("canceled terminal waiter failed");
+        assert!(matches!(
+            waited,
+            WaitOperationTerminalResult::WaitCancelled { operation_id: id }
+                if id == operation_id
+        ));
+
+        let terminal = match harness.cancel(operation_id.clone()) {
+            CancelOperationOutput::CancelledBeforeAdmission { terminal } => terminal,
+            _ => panic!("caller-only wait cancellation changed operation state"),
+        };
+        assert_eq!(terminal.operation_id, operation_id);
+        assert_eq!(harness.executor.call_count(), 0);
+        harness.shutdown_host();
+    });
+}
+
+#[test]
+fn tui_requested_operation_is_durably_terminalized_before_shutdown_returns() {
+    #[derive(Clone, Copy)]
+    enum ShutdownMode {
+        ThreadClose,
+        HostShutdown,
+    }
+
+    with_deepanvil_home(|_| {
+        for mode in [ShutdownMode::ThreadClose, ShutdownMode::HostShutdown] {
+            let mut harness = ForegroundHarness::recorded(ExecutionBehavior::PanicIfCalled);
+            let reserved = harness.reserve("terminalize requested operation during shutdown");
+            let operation_id = reserved.operation_id.clone();
+
+            let wait_client = harness.client.clone();
+            let wait_operation_id = operation_id.clone();
+            let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let result = wait_client.wait_operation_terminal(request_id(), wait_operation_id);
+                let _ = wait_tx.send(result);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+
+            let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+            match mode {
+                ShutdownMode::ThreadClose => {
+                    let thread = harness.thread.clone();
+                    std::thread::spawn(move || {
+                        let _ = shutdown_tx.send(thread.shutdown());
+                    });
+                }
+                ShutdownMode::HostShutdown => {
+                    let host = harness.host.take().expect("owned runtime host");
+                    std::thread::spawn(move || {
+                        let _ = shutdown_tx.send(host.shutdown());
+                    });
+                }
+            }
+
+            shutdown_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("shutdown did not return")
+                .expect("shutdown failed");
+            let terminal = terminal_value(
+                wait_rx
+                    .recv_timeout(TEST_TIMEOUT)
+                    .expect("requested-operation waiter did not wake before shutdown returned")
+                    .expect("requested-operation waiter failed during shutdown"),
+            );
+            let expected_reason = match mode {
+                ShutdownMode::ThreadClose => NotAdmittedReason::ThreadClose,
+                ShutdownMode::HostShutdown => NotAdmittedReason::HostShutdown,
+            };
+            assert_eq!(terminal.operation_id, operation_id);
+            assert_eq!(
+                terminal.terminal,
+                OperationTerminal::NotAdmitted {
+                    reason: expected_reason,
+                }
+            );
+            assert!(
+                matches!(terminal.commit_class, CommitClass::Recorded { .. }),
+                "requested shutdown terminal must be durable"
+            );
+            assert_eq!(harness.executor.call_count(), 0);
+
+            if matches!(mode, ShutdownMode::ThreadClose) {
+                harness.shutdown_host();
+            }
+        }
+    });
+}
+
+#[test]
+fn tui_foreground_cancel_is_serialized_across_admission_start() {
+    with_deepanvil_home(|_| {
+        let mut before = ForegroundHarness::recorded(ExecutionBehavior::PanicIfCalled);
+        let reserved = before.reserve("cancel before admission");
+        let operation_id = reserved.operation_id.clone();
+        let cancelled = before.cancel(operation_id.clone());
+        let CancelOperationOutput::CancelledBeforeAdmission { terminal } = cancelled else {
+            panic!("reserved operation was not cancelled synchronously")
+        };
+        assert!(matches!(
+            terminal.terminal,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::CancelledBeforeAdmission
+            }
+        ));
+        let batches = before.collect_until(|batches| {
+            has_patch(batches, &operation_id, |patch| {
+                matches!(patch, OperationPatch::Terminal { .. })
+            })
+        });
+        assert!(
+            !operation_patches(&batches, &operation_id)
+                .iter()
+                .any(|(_, patch)| matches!(
+                    patch,
+                    OperationPatch::Admitted { .. }
+                        | OperationPatch::GenerationStarted { .. }
+                        | OperationPatch::GenerationStopped { .. }
+                ))
+        );
+        assert_one_finalizer_and_terminal(&batches, &operation_id);
+        assert_eq!(before.executor.call_count(), 0);
+        assert_eq!(before.wait_terminal(operation_id), terminal);
+        before.shutdown_host();
+
+        let gate = ExecutionGate::new();
+        let mut after =
+            ForegroundHarness::recorded(ExecutionBehavior::HoldUntilCancelled(gate.clone()));
+        let reserved = after.reserve("cancel after start");
+        let operation_id = reserved.operation_id.clone();
+        let fence = after.admit(&reserved);
+        gate.wait_until_entered();
+        let accepted = after.cancel(operation_id.clone());
+        assert!(matches!(accepted, CancelOperationOutput::Accepted { .. }));
+        gate.wait_until_cancel_seen();
+        let control = after.collect_until(|batches| {
+            has_patch(batches, &operation_id, |patch| {
+                matches!(
+                    patch,
+                    OperationPatch::ControlIntentCommitted {
+                        intent: PendingControlIntent::Terminalize {
+                            cause: TerminalizationCause::UserCancel,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            has_patch(&control, &operation_id, |patch| {
+                matches!(
+                    patch,
+                    OperationPatch::GenerationStarted { fence: started, .. } if started == &fence
+                )
+            }) || operation_in_snapshot(
+                &fresh_attachment(&after.surface).baseline.snapshot,
+                &operation_id,
+            )
+            .generations
+            .iter()
+            .any(|generation| generation.fence == fence)
+        );
+        gate.release();
+        let terminal = after.wait_terminal(operation_id.clone());
+        assert!(matches!(
+            terminal.terminal,
+            OperationTerminal::Cancelled {
+                reason: CancelReason::User
+            }
+        ));
+        let terminal_batches = after.collect_until(|batches| {
+            has_patch(batches, &operation_id, |patch| {
+                matches!(patch, OperationPatch::Terminal { .. })
+            })
+        });
+        assert_one_finalizer_and_terminal(&terminal_batches, &operation_id);
+        after.shutdown_host();
+    });
+}
+
+#[test]
+fn tui_foreground_restart_reconciles_requested_and_started_states() {
+    if let Ok(phase) = std::env::var(RESTART_CHILD_ENV) {
+        run_restart_child(&phase);
+    }
+
+    with_deepanvil_home(|home| {
+        for phase in ["requested", "started"] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("runtime_surface_operation::tui_foreground_restart_reconciles_requested_and_started_states")
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .env(RESTART_CHILD_ENV, phase)
+                .env("DEEPANVIL_HOME", home)
+                .env(test_home_guard::FIXTURE_HOME, home)
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("DEEPANVIL_INVOKED_AS")
+                .env_remove("DEEPANVIL_NPM_BRIDGE")
+                .status()
+                .expect("start abrupt-owner-loss fixture");
+            assert!(status.success(), "restart child failed for {phase}");
+
+            let (thread_id, operation_id): (String, SurfaceOperationId) = serde_json::from_slice(
+                &fs::read(restart_record_path(home, phase)).expect("read restart fixture identity"),
+            )
+            .unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            let executor = Arc::new(ScriptedExecutor::new([ExecutionBehavior::PanicIfCalled]));
+            let host = RuntimeHost::start_with_executor(executor.clone()).expect("restart host");
+            let thread = host
+                .start_thread(
+                    test_config(
+                        cwd.path().to_path_buf(),
+                        HistoryMode::Resume(thread_id.clone()),
+                    ),
+                    "recover surface operation",
+                )
+                .expect("resume recorded thread and reconcile operations");
+            assert_eq!(thread.thread_id(), thread_id);
+            let surface = thread.surface();
+            let attachment = fresh_attachment(&surface);
+            let terminal = terminal_value(
+                attachment
+                    .client
+                    .wait_operation_terminal(request_id(), operation_id.clone())
+                    .expect("wait for recovered terminal"),
+            );
+            match phase {
+                "requested" => assert!(matches!(
+                    terminal.terminal,
+                    OperationTerminal::NotAdmitted {
+                        reason: NotAdmittedReason::RuntimeRestart
+                    }
+                )),
+                "started" => assert!(matches!(
+                    terminal.terminal,
+                    OperationTerminal::AbortedByRuntimeRestart { .. }
+                )),
+                _ => unreachable!(),
+            }
+            let recovered = operation_in_snapshot(&attachment.baseline.snapshot, &operation_id);
+            assert!(matches!(recovered.phase, OperationPhase::Terminal));
+            assert_eq!(
+                recovered.terminal.as_ref().unwrap().terminal,
+                terminal.terminal
+            );
+            assert_eq!(executor.call_count(), 0);
+            let repeated_cancel = committed_value(
+                attachment
+                    .client
+                    .cancel_operation(request_id(), operation_id.clone())
+                    .expect("terminal cancel is idempotent after recovery"),
+            );
+            assert!(matches!(
+                repeated_cancel,
+                CancelOperationOutput::AlreadyTerminal { terminal: replayed }
+                    if replayed == terminal
+            ));
+            host.shutdown().expect("shutdown recovered host");
+        }
+    });
+}
+
+fn run_restart_child(phase: &str) -> ! {
+    let behavior = match phase {
+        "requested" => ExecutionBehavior::PanicIfCalled,
+        "started" => ExecutionBehavior::HoldSuccess(ExecutionGate::new()),
+        _ => panic!("unknown restart fixture phase: {phase}"),
+    };
+    let mut harness = ForegroundHarness::recorded(behavior);
+    let reserved = harness.reserve("survive abrupt runtime restart");
+    if phase == "started" {
+        harness.admit(&reserved);
+        let batches = harness.collect_until(|batches| {
+            has_patch(batches, &reserved.operation_id, |patch| {
+                matches!(patch, OperationPatch::GenerationStarted { .. })
+            })
+        });
+        assert_recorded_contiguous(&batches);
+    }
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("restart child DEEPANVIL_HOME"));
+    fs::write(
+        restart_record_path(&home, phase),
+        serde_json::to_vec(&(
+            harness.thread.thread_id().to_string(),
+            reserved.operation_id,
+        ))
+        .unwrap(),
+    )
+    .expect("write restart fixture identity");
+    std::process::exit(0)
+}
+
+fn restart_record_path(home: &Path, phase: &str) -> PathBuf {
+    home.join(format!("runtime-surface-restart-{phase}.json"))
+}
+
+#[test]
+fn foreground_shutdown_barrier_closes_only_after_terminal_witness() {
+    #[derive(Clone, Copy)]
+    enum ShutdownMode {
+        ThreadClose,
+        HostShutdown,
+    }
+
+    with_deepanvil_home(|_| {
+        for mode in [ShutdownMode::ThreadClose, ShutdownMode::HostShutdown] {
+            let gate = ExecutionGate::new();
+            let mut harness =
+                ForegroundHarness::recorded(ExecutionBehavior::HoldUntilCancelled(gate.clone()));
+            let reserved = harness.reserve("hold shutdown barrier");
+            let operation_id = reserved.operation_id.clone();
+            harness.admit(&reserved);
+            gate.wait_until_entered();
+
+            let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+            match mode {
+                ShutdownMode::ThreadClose => {
+                    let thread = harness.thread.clone();
+                    std::thread::spawn(move || {
+                        let _ = shutdown_tx.send(thread.shutdown());
+                    });
+                }
+                ShutdownMode::HostShutdown => {
+                    let host = harness.host.take().expect("owned runtime host");
+                    std::thread::spawn(move || {
+                        let _ = shutdown_tx.send(host.shutdown());
+                    });
+                }
+            }
+
+            gate.wait_until_cancel_seen();
+            assert!(
+                shutdown_rx.try_recv().is_err(),
+                "shutdown returned before join"
+            );
+            let before_release = harness.collect_until(|batches| !batches.is_empty());
+            assert!(!has_patch(&before_release, &operation_id, |patch| {
+                matches!(patch, OperationPatch::Terminal { .. })
+            }));
+
+            gate.release();
+            shutdown_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("shutdown did not settle")
+                .expect("shutdown failed");
+            let expected_reason = match mode {
+                ShutdownMode::ThreadClose => SurfaceShutdownReason::ThreadClose,
+                ShutdownMode::HostShutdown => SurfaceShutdownReason::HostShutdown,
+            };
+            let batches = harness.collect_until(|batches| {
+                has_patch(batches, &operation_id, |patch| {
+                    matches!(patch, OperationPatch::Terminal { .. })
+                })
+            });
+            assert_recorded_contiguous(&batches);
+            let (_, _, terminal_batch) = assert_one_finalizer_and_terminal(&batches, &operation_id);
+            let (terminal_envelope, terminal_record) = terminal_batch
+                .events
+                .as_slice()
+                .iter()
+                .find_map(|envelope| match &envelope.event {
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                        if record.operation_id == operation_id =>
+                    {
+                        Some((envelope, record))
+                    }
+                    _ => None,
+                })
+                .expect("terminal batch contains the operation terminal witness");
+            assert!(matches!(
+                terminal_record.terminal,
+                OperationTerminal::Shutdown { reason } if reason == expected_reason
+            ));
+            assert_eq!(
+                terminal_batch.cursor_after.next_seq.get(),
+                terminal_batch.cursor_before.next_seq.get() + u64::from(terminal_batch.event_count)
+            );
+            assert_eq!(terminal_envelope.commit_class, terminal_batch.commit_class);
+            assert_eq!(
+                terminal_batch.batch_digest,
+                canonical_batch_digest(terminal_batch)
+            );
+
+            if matches!(mode, ShutdownMode::ThreadClose) {
+                harness.shutdown_host();
+            }
+        }
+    });
+}
