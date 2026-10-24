@@ -2520,3 +2520,843 @@ fn cold_recovery_cancels_unavailable_interaction_before_failing_operation() {
         host.shutdown().expect("shutdown recovered host");
 
         assert!(matches!(
+            lifecycle,
+            SurfaceInteractionLifecycle::Cancelled {
+                reason: InteractionCancelReason::CapabilityUnavailable,
+            }
+        ));
+        assert!(
+            matches!(
+                operation_terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::RuntimeInvariant,
+                    ..
+                }
+            ),
+            "terminal={operation_terminal:?}"
+        );
+    });
+}
+
+#[test]
+fn cold_recovery_fails_operation_when_resolved_live_only_payload_is_lost() {
+    if std::env::var_os(RESOLVED_INTERACTION_RESTART_CHILD).is_some() {
+        run_resolved_interaction_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cold_recovery_fails_operation_when_resolved_live_only_payload_is_lost")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(RESOLVED_INTERACTION_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start resolved LiveOnly owner-loss fixture");
+        assert!(
+            status.success(),
+            "resolved interaction restart child failed"
+        );
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-resolved-interaction-restart.json"))
+                .expect("read resolved interaction identity"),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover lost live-only response",
+            )
+            .unwrap();
+        let snapshot = match thread.surface().attach_fresh(FreshAttachRequest {
+            request_id: request_id(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+            _ => panic!("attach recovered snapshot"),
+        };
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .unwrap();
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .unwrap();
+        assert!(matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Resolved { .. }
+        ));
+        assert!(
+            matches!(
+                terminal.terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::RuntimeInvariant,
+                    ..
+                }
+            ),
+            "terminal={:?}",
+            terminal.terminal
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_approval() {
+    if std::env::var_os(EFFECT_APPROVAL_RESTART_CHILD).is_some() {
+        run_effect_approval_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_approval",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(EFFECT_APPROVAL_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start pending effect approval restart fixture");
+        assert!(status.success());
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-effect-approval-restart.json")).unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover pending effect approval",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .unwrap();
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| {
+                tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap()
+            })
+            .expect("provider tool identity rematerialized before recovery settlement");
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .unwrap();
+        assert!(tool.request.source_response_id.is_some());
+        assert!(matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Cancelled {
+                reason: InteractionCancelReason::CapabilityUnavailable,
+            }
+        ));
+        assert!(
+            matches!(
+                terminal.terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::RuntimeInvariant,
+                    ..
+                }
+            ),
+            "terminal={:?}",
+            terminal.terminal
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cold_recovery_fails_closed_after_effect_allow_loses_live_only_waiter() {
+    if std::env::var_os(RESOLVED_EFFECT_APPROVAL_RESTART_CHILD).is_some() {
+        run_resolved_effect_approval_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cold_recovery_fails_closed_after_effect_allow_loses_live_only_waiter")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(RESOLVED_EFFECT_APPROVAL_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start resolved effect approval restart fixture");
+        assert!(status.success());
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-resolved-effect-approval-restart.json")).unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover resolved effect approval",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .unwrap();
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .unwrap();
+        assert!(matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Resolved { .. }
+        ));
+        assert!(
+            matches!(
+                terminal.terminal,
+                OperationTerminal::AbortedByRuntimeRestart { .. }
+            ),
+            "terminal={:?}",
+            terminal.terminal
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_permission() {
+    if std::env::var_os(EFFECT_PERMISSION_RESTART_CHILD).is_some() {
+        run_effect_permission_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_permission",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(EFFECT_PERMISSION_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start pending effect permission restart fixture");
+        assert!(status.success());
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-effect-permission-restart.json")).unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover pending effect permission",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .unwrap();
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| {
+                tool.request.tool_call_id == SurfaceToolCallId::try_new("permission-1").unwrap()
+            })
+            .expect("permission tool identity rematerialized before recovery settlement");
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .unwrap();
+        assert!(tool.request.source_response_id.is_some());
+        assert!(matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Cancelled {
+                reason: InteractionCancelReason::CapabilityUnavailable,
+            }
+        ));
+        assert!(
+            matches!(
+                terminal.terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::ExternalEffectAmbiguous,
+                    ..
+                }
+            ),
+            "terminal={:?}",
+            terminal.terminal
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cold_recovery_fails_closed_after_permission_allow_loses_live_only_waiter() {
+    if std::env::var_os(RESOLVED_EFFECT_PERMISSION_RESTART_CHILD).is_some() {
+        run_resolved_effect_permission_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cold_recovery_fails_closed_after_permission_allow_loses_live_only_waiter")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(RESOLVED_EFFECT_PERMISSION_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start resolved effect permission restart fixture");
+        assert!(status.success());
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-resolved-effect-permission-restart.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover resolved effect permission",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .unwrap();
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .unwrap();
+        assert!(matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Resolved { .. }
+        ));
+        assert!(matches!(
+            terminal.terminal,
+            OperationTerminal::Failed {
+                class: FailureClass::ClientCapabilityUnavailable,
+                ..
+            }
+        ));
+        host.shutdown().unwrap();
+    });
+}
+
+fn run_effect_approval_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (resolution_tx, _resolution_rx) = mpsc::sync_channel(1);
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(ToolApprovalExecutor { resolution_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist pending effect approval",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "pending effect"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::ToolApproval,
+        "effect-1",
+    );
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+    fs::write(
+        home.join("runtime-surface-effect-approval-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_resolved_effect_approval_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (resolution_tx, resolution_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(BlockingResolvedToolApprovalExecutor {
+        resolution_tx,
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist resolved effect approval",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "resolved effect"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::ToolApproval,
+        "effect-1",
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: SurfaceAllowDeny::Allow,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        resolution_rx.recv_timeout(TEST_TIMEOUT).unwrap().decision,
+        ApprovalDecision::Allow
+    );
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+    fs::write(
+        home.join("runtime-surface-resolved-effect-approval-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_effect_permission_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, _response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(PermissionExecutor {
+        response_tx,
+        tool: permission_tool_request(),
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist pending effect permission",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "pending permission"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::PermissionRequest,
+        "permission-1",
+    );
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+    fs::write(
+        home.join("runtime-surface-effect-permission-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_resolved_effect_permission_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(BlockingResolvedPermissionExecutor {
+        response_tx,
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist resolved effect permission",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "resolved permission"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::PermissionRequest,
+        "permission-1",
+    );
+    let requested = match &interaction.request {
+        SurfaceInteractionRequest::PermissionRequest { permissions, .. } => permissions.clone(),
+        _ => unreachable!(),
+    };
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision: SurfacePermissionClientDecision::Allow {
+                        scope: PermissionGrantScope::Turn,
+                        permissions: requested,
+                        strict_auto_review: false,
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        response_rx.recv_timeout(TEST_TIMEOUT).unwrap().decision,
+        PermissionResponseDecision::Allow
+    );
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+    fs::write(
+        home.join("runtime-surface-resolved-effect-permission-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_resolved_interaction_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(BlockingResolvedUserInputExecutor { answer_tx }))
+            .unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist resolved LiveOnly interaction",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "resolve then crash"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut subscription);
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(DisplayText::new("private")),
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        Some("private".to_string())
+    );
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+    fs::write(
+        home.join("runtime-surface-resolved-interaction-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_interaction_restart_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, _answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "persist unavailable interaction",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "persist interaction"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut subscription);
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("restart child DEEPANVIL_HOME"));
+    fs::write(
+        home.join("runtime-surface-interaction-restart.json"),
+        serde_json::to_vec(&(thread.thread_id().to_string(), interaction.interaction_id)).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+/// Runs `body` with the DeepAnvil home the hosts in this process resolve: the
+/// process's `DEEPANVIL_HOME`, which in a test build is the process-wide temporary
+/// home deepanvil-core publishes there on first use. Every test shares it, and
+/// nothing here ever points `DEEPANVIL_HOME` elsewhere: when a test switched it to
+/// a home of its own, the hosts other tests were starting in parallel saw it
+/// change under them ("prepared surface owner identity changed"), wrote their
+/// ledgers into that home, or published the shared home over it mid-test. A
+/// test finds its own ledger by thread id ([`find_thread_ledger`]), and gives
+/// a restart child the same home explicitly.
+fn with_deepanvil_home<T>(body: impl FnOnce(&Path) -> T) -> T {
+    let home = deepanvil_core::home::deepanvil_home().expect("a test build always resolves an DeepAnvil home");
+    body(&home)
+}
+
+#[test]
+fn jsonl_submit_reserves_a_durable_surface_operation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(ToolCompletionExecutor))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned JSONL submit",
+        )
+        .expect("start recorded runtime thread");
+    let attachment = fresh_interaction_attachment(&thread.surface());
+    let legacy_turn_id = deepanvil_core::thread_identity::TurnId::new();
+    let mut intent = user_turn_intent(&attachment.baseline.snapshot, "jsonl submit");
+    intent.correlation = OperationIngressCorrelation::JsonlThreadTurn {
+        rpc_id_digest: Sha256Digest::new([0x42; 32]),
+        legacy_turn_id: LegacyTurnId(DisplayText::new(legacy_turn_id.as_str())),
+    };
+
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(request_id(), intent)
+            .expect("JSONL submit reservation should be accepted"),
+    );
+    let admitted = committed_value(
+        attachment
+            .client
+            .admit_reserved(
+                request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("JSONL submit admission should be accepted"),
+    );
+    assert!(matches!(admitted, AdmissionOutput::Admitted { .. }));
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), reserved.operation_id.clone())
+            .expect("wait JSONL operation terminal"),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    let snapshot = match thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: request_id(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("fresh JSONL snapshot attach failed"),
+    };
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == reserved.operation_id)
+        .expect("JSONL operation history");
+    assert_eq!(operation.generations[0].logical_turn_id, legacy_turn_id);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn foreground_user_input_is_durable_before_typed_response_wakes_generation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx }))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned user input",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "ask before continuing"),
+            )
+            .expect("reserve foreground operation"),
+    );
+    let fence = match committed_value(
+        attachment
+            .client
+            .admit_reserved(
+                request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit foreground operation"),
+    ) {
+        AdmissionOutput::Admitted {
+            first_generation, ..
+        } => first_generation,
+        AdmissionOutput::Queued { .. } => panic!("idle operation was queued"),
+    };
+
+    let interaction = collect_requested_interaction(&mut subscription);
+    assert_eq!(interaction.fence, fence);
+    assert_eq!(interaction.kind, SurfaceInteractionKind::UserInput);
+    assert_eq!(
+        interaction.revision,
+        InteractionRevision::try_new(1).unwrap()
+    );
+    assert!(matches!(
+        interaction.route,
+        SurfaceInteractionRoute::Exclusive {
+            ref attachment_id,
+            ..
+        } if attachment_id == &attachment.attachment_id
+    ));
+    assert!(matches!(
+        interaction.lifecycle,
+        SurfaceInteractionLifecycle::Requested
+    ));
+    assert!(matches!(
+        interaction.recovery_disposition,
+        InteractionUnavailableDisposition::RestartableUserInput { .. }
+    ));
+    let question_id = match &interaction.request {
+        SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+            let [question] = questionnaire.questions.as_slice() else {
+                panic!("foreground questionnaire must contain one question")
+            };
+            assert_eq!(question.header.as_str(), "Confirm");
+            assert_eq!(question.options.len(), 2);
+            question.id.clone()
+        }
+        _ => panic!("structured foreground request must publish a questionnaire"),
+    };
+    assert!(answer_rx.try_recv().is_err());
+
+    let oversized = attachment.client.respond_interaction_by_id(
+        request_id(),
+        interaction.interaction_id.clone(),
+        SurfaceClientInteractionAnswer::UserInput {
+            decision: SurfaceUserInputDecision::Submitted(SurfaceUserInputResponse {
