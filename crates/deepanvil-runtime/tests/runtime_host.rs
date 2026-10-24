@@ -9674,3 +9674,809 @@ fn provider_background_handoff_keeps_one_thread_event_sequence() {
                 .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
         });
 
+    let operation = thread
+        .start_turn(request, io::sink())
+        .expect("start suspendable turn");
+    let task_id = match operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("background handoff terminal")
+        .outcome()
+    {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected host-owned background handoff, got {other:?}"),
+    };
+    wait_until_task_status(&thread, &task_id, TaskStatus::Completed);
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let terminal_observed = observer.events().iter().any(|event| {
+            event.event_type == EventType::TaskStatusUpdated
+                && event.payload["task"]["id"] == task_id
+                && event.payload["task"]["status"] == "completed"
+        });
+        if terminal_observed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background provider terminal event was not observed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_one_thread_event_sequence(&observer, thread.thread_id());
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn runtime_host_shutdown_cancels_and_joins_suspended_provider_work() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "shutdown suspended provider")
+        .expect("start hosted runtime thread");
+    let request = HostedTurnRequest::new("mock_stream_delay_ms 5000")
+        .with_task_description("provider cancelled by host shutdown")
+        .with_generation_handlers(|_fence, _cancel| {
+            HostedGenerationHandlers::default()
+                .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
+        });
+    let operation = thread
+        .start_turn(request, io::sink())
+        .expect("start suspendable turn");
+    let terminal = operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("background handoff terminal");
+    let task_id = match terminal.outcome() {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected host-owned background handoff, got {other:?}"),
+    };
+
+    let started = Instant::now();
+    host.shutdown().expect("shutdown joins background provider");
+    assert!(
+        started.elapsed() < TEST_TIMEOUT,
+        "shutdown waited for the provider's full delay instead of cancelling it"
+    );
+    assert_eq!(
+        thread
+            .task_registry()
+            .get(&task_id)
+            .expect("settled background task")
+            .status,
+        TaskStatus::Stopped
+    );
+}
+
+#[test]
+fn runtime_host_commits_background_provider_usage_once() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "background usage ledger")
+        .expect("start hosted runtime thread");
+    let request = HostedTurnRequest::new("mock_stream_usage_delay_ms 100")
+        .with_task_description("usage-bearing background turn")
+        .with_generation_handlers(|_fence, _cancel| {
+            HostedGenerationHandlers::default()
+                .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
+        });
+    let operation = thread
+        .start_turn(request, io::sink())
+        .expect("start usage-bearing turn");
+    let task_id = match operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("background handoff terminal")
+        .outcome()
+    {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected background handoff, got {other:?}"),
+    };
+    wait_until_task_status(&thread, &task_id, TaskStatus::Completed);
+
+    let task_usage = thread
+        .task_registry()
+        .get(&task_id)
+        .and_then(|task| task.usage)
+        .expect("background task usage");
+    assert_eq!(task_usage.input_tokens, 120);
+    assert_eq!(task_usage.output_tokens, 30);
+    let snapshot = thread.snapshot().expect("usage snapshot");
+    assert_eq!(snapshot.usage_totals().input_tokens, 120);
+    assert_eq!(snapshot.usage_totals().output_tokens, 30);
+
+    let foreground = thread
+        .start_turn(HostedTurnRequest::new("mock_usage"), io::sink())
+        .expect("start foreground usage turn");
+    assert_eq!(
+        foreground
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("foreground terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    let snapshot = thread.snapshot().expect("combined usage snapshot");
+    assert_eq!(snapshot.usage_totals().input_tokens, 240);
+    assert_eq!(snapshot.usage_totals().output_tokens, 60);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn runtime_host_owns_turn_launched_workflow_until_shutdown() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let cwd = tempfile::tempdir().unwrap();
+    let release_marker = cwd.path().join("release-host-owned-workflow");
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "host-owned turn workflow")
+        .expect("start hosted runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!(
+                "workflow release_marker {}",
+                release_marker.display()
+            ))
+            .with_wait_for_background_workflows(false)
+            .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("start workflow turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("workflow foreground terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    let workflow_task = thread
+        .task_registry()
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == deepanvil_core::task_types::TaskType::Workflow)
+        .expect("background workflow task");
+    assert_eq!(workflow_task.status, TaskStatus::Running);
+
+    let next = thread
+        .start_turn(
+            HostedTurnRequest::new("next foreground turn").with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("actor accepts next turn while workflow is running");
+    assert_eq!(
+        next.wait_timeout(TEST_TIMEOUT)
+            .expect("next foreground terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    host.shutdown().expect("shutdown joins background workflow");
+    assert_eq!(
+        thread
+            .task_registry()
+            .get(&workflow_task.id)
+            .expect("settled workflow task")
+            .status,
+        TaskStatus::Stopped
+    );
+    assert_eq!(observer.count(EventType::WorkflowFailed), 1);
+    let events = assert_one_thread_event_sequence(&observer, thread.thread_id());
+    let failed = events
+        .iter()
+        .find(|event| event.event_type == EventType::WorkflowFailed)
+        .expect("workflow failure event");
+    assert_eq!(
+        failed.payload["runId"].as_str(),
+        workflow_task.workflow_run_id.as_deref()
+    );
+}
+
+#[test]
+fn runtime_host_launches_saved_workflow_without_blocking_the_next_turn() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    with_trusted_saved_workflow("slow-audit", "mock_stream_delay_ms 1200", |cwd| {
+        let mut config = test_config(cwd.to_path_buf());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "hosted saved workflow")
+            .expect("start hosted runtime thread");
+        let observer = Arc::new(RecordingEventObserver::default());
+        let launched = thread
+            .launch_workflow(
+                HostedWorkflowRequest::new("slow-audit").with_event_observer(observer.clone()),
+            )
+            .expect("launch saved workflow");
+        assert_eq!(
+            thread
+                .task_registry()
+                .get(launched.task_id())
+                .expect("running workflow task")
+                .status,
+            TaskStatus::Running
+        );
+
+        let next = thread
+            .start_turn(
+                HostedTurnRequest::new("next foreground turn")
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .expect("actor accepts next turn");
+        assert_eq!(
+            next.wait_timeout(TEST_TIMEOUT)
+                .expect("next foreground terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        wait_until_task_status(&thread, launched.task_id(), TaskStatus::Completed);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while observer.count(EventType::WorkflowResultAvailable) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "workflow terminal event was not published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(observer.count(EventType::WorkflowResultAvailable), 1);
+
+        let events = assert_one_thread_event_sequence(&observer, thread.thread_id());
+        for event in events.iter().filter(|event| {
+            matches!(
+                event.event_type,
+                EventType::WorkflowStarted
+                    | EventType::WorkflowCompleted
+                    | EventType::WorkflowResultAvailable
+                    | EventType::WorkflowFailed
+            )
+        }) {
+            assert_eq!(event.payload["runId"], launched.run_id());
+        }
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn workflow_capacity_cleanup_keeps_the_thread_event_sequence() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let cwd = tempfile::tempdir().unwrap();
+    let release_marker = cwd.path().join("release-capacity-workflow");
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start_with_background_capacity(0).expect("start runtime host");
+    let thread = host
+        .start_thread(config, "workflow capacity cleanup")
+        .expect("start hosted runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!(
+                "workflow release_marker {}",
+                release_marker.display()
+            ))
+            .with_wait_for_background_workflows(false)
+            .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("start workflow turn");
+
+    assert!(matches!(
+        operation
+            .wait_timeout(WORKFLOW_CLEANUP_TIMEOUT)
+            .expect("capacity failure terminal")
+            .outcome(),
+        OperationOutcome::ExecutionFailed {
+            kind: io::ErrorKind::WouldBlock,
+            message,
+        } if message.contains("capacity exhausted (0)")
+    ));
+    assert_one_thread_event_sequence(&observer, thread.thread_id());
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn runtime_host_shutdown_cancels_and_joins_saved_workflow() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    with_trusted_saved_workflow("shutdown-audit", "mock_stream_delay_ms 5000", |cwd| {
+        let mut config = test_config(cwd.to_path_buf());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "shutdown saved workflow")
+            .expect("start hosted runtime thread");
+        let launched = thread
+            .launch_workflow(HostedWorkflowRequest::new("shutdown-audit"))
+            .expect("launch saved workflow");
+        let task_id = launched.task_id().to_string();
+
+        let started = Instant::now();
+        host.shutdown().expect("shutdown joins saved workflow");
+        assert!(
+            started.elapsed() < TEST_TIMEOUT,
+            "shutdown waited for the workflow's full provider delay"
+        );
+        assert_eq!(
+            thread
+                .task_registry()
+                .get(&task_id)
+                .expect("settled workflow task")
+                .status,
+            TaskStatus::Stopped
+        );
+    });
+}
+
+#[test]
+fn runtime_host_rejects_saved_workflow_before_launch_when_background_capacity_is_exhausted() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    with_trusted_saved_workflow("capacity-audit", "inspect repo", |cwd| {
+        let host = RuntimeHost::start_with_background_capacity(0).expect("start runtime host");
+        let thread = host
+            .start_thread(test_config(cwd.to_path_buf()), "workflow capacity")
+            .expect("start hosted runtime thread");
+
+        let error = thread
+            .launch_workflow(HostedWorkflowRequest::new("capacity-audit"))
+            .expect_err("capacity exhaustion rejects launch");
+        assert!(error.to_string().contains("capacity exhausted (0)"));
+        assert!(thread.task_registry().list().is_empty());
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+fn with_trusted_saved_workflow<T>(
+    name: &str,
+    prompt: &str,
+    run: impl FnOnce(&std::path::Path) -> T,
+) -> T {
+    with_deepanvil_home(|home| {
+        let cwd = tempfile::tempdir().unwrap();
+        write_saved_workflow(cwd.path(), name, prompt);
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            cwd.path(),
+            home,
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust saved workflow fixture");
+        run(cwd.path())
+    })
+}
+
+fn write_saved_workflow(cwd: &std::path::Path, name: &str, prompt: &str) {
+    let workflow_dir = cwd.join(".deepanvil").join("workflows");
+    fs::create_dir_all(&workflow_dir).unwrap();
+    fs::write(
+        workflow_dir.join(format!("{name}.js")),
+        format!(
+            "export const meta = {{ name: '{name}', description: 'Runtime host ownership test', phases: ['main'] }};\nexport default await phase('main', async () => agent('{prompt}'));"
+        ),
+    )
+    .unwrap();
+}
+
+fn wait_until_task_status(
+    thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    task_id: &str,
+    expected: TaskStatus,
+) {
+    let deadline = Instant::now() + BACKGROUND_WORK_TIMEOUT;
+    loop {
+        if thread
+            .task_registry()
+            .get(task_id)
+            .is_some_and(|task| task.status == expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "task {task_id} did not reach {expected:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+static DEEPANVIL_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
+static DEEPANVIL_HOME_TEST_HOME: OnceLock<()> = OnceLock::new();
+
+#[test]
+fn test_home_uses_the_same_directory_as_runtime_startup() {
+    // RuntimeHost::start can resolve the fallback before test_config runs.
+    // Both initializers must publish the same process-wide directory.
+    assert_eq!(isolated_deepanvil_home(), deepanvil_core::home::process_temp_home());
+}
+
+fn isolated_deepanvil_home() -> &'static std::path::Path {
+    let home = deepanvil_core::home::process_temp_home();
+    static DEEPANVIL_HOME_TEST_GUARD: OnceLock<deepanvil_core::home::TestDeepAnvilHomeGuard> = OnceLock::new();
+    DEEPANVIL_HOME_TEST_GUARD.get_or_init(deepanvil_core::home::TestDeepAnvilHomeGuard::clear);
+    DEEPANVIL_HOME_TEST_HOME.get_or_init(|| {
+        // A host can start before test_config, concurrently adopting the core
+        // test fallback as DEEPANVIL_HOME. Publish that same directory here rather
+        // than racing it with a second home for trust, goals and task storage.
+        unsafe {
+            std::env::set_var("DEEPANVIL_HOME", home);
+        }
+    });
+    home
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = lock_deepanvil_home();
+    f(isolated_deepanvil_home())
+}
+
+fn lock_deepanvil_home() -> std::sync::MutexGuard<'static, ()> {
+    // Serialize tests that intentionally share config/SQLite state. DEEPANVIL_HOME
+    // itself remains stable for the lifetime of this test process so unrelated
+    // parallel registries never retain a path that another test deletes.
+    DEEPANVIL_HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn goal_store_wait_does_not_block_thread_actor() {
+    with_deepanvil_home(|home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "goal store responsiveness")
+            .expect("start recorded runtime thread");
+
+        let lock = rusqlite::Connection::open(home.join("goals.sqlite3")).unwrap();
+        lock.busy_timeout(TEST_TIMEOUT).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let goal_thread = thread.clone();
+        let (goal_tx, goal_rx) = std::sync::mpsc::sync_channel(1);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let goal_request = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = goal_tx.send(goal_thread.goal_runtime());
+        });
+        started_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("goal runtime request thread did not start");
+        assert!(matches!(
+            goal_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let snapshot_thread = thread.clone();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::sync_channel(1);
+        let snapshot_request = std::thread::spawn(move || {
+            let _ = snapshot_tx.send(snapshot_thread.snapshot());
+        });
+        let snapshot = snapshot_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("goal store wait blocked the runtime thread actor");
+        assert!(snapshot.is_ok());
+        assert!(matches!(
+            goal_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        lock.execute_batch("ROLLBACK").unwrap();
+        goal_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("goal runtime request did not settle after releasing SQLite")
+            .expect("goal runtime request failed after releasing SQLite");
+        goal_request.join().unwrap();
+        snapshot_request.join().unwrap();
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn capability_controller_trace_equivalence() {
+    let _home = lock_deepanvil_home();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.history_mode = HistoryMode::Record;
+    let thread = host
+        .surface_handle()
+        .start_thread(config, "capability controller trace")
+        .expect("start typed runtime thread");
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::SubmitOperation,
+            SurfaceCapability::ControlBoundOperation,
+        ]),
+        interaction_capabilities: BTreeSet::<SurfaceInteractionKind>::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("typed surface must accept a fresh attachment"),
+    };
+    let expected_context_revision = attachment.baseline.snapshot.context.revision;
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim typed subscription");
+    let output = match attachment
+        .client
+        .manual_compact(SurfaceRequestId::new(), expected_context_revision)
+        .expect("commit manual compaction")
+    {
+        MutationReply::Committed { value, .. } => value,
+        _ => panic!("manual compaction must commit"),
+    };
+
+    let first_terminal = attachment
+        .client
+        .wait_operation_terminal(SurfaceRequestId::new(), output.operation_id.clone())
+        .expect("wait for committed terminal");
+    let cached_terminal = attachment
+        .client
+        .wait_operation_terminal(SurfaceRequestId::new(), output.operation_id.clone())
+        .expect("read cached terminal");
+    assert!(first_terminal == cached_terminal);
+    assert!(matches!(
+        first_terminal,
+        WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. })
+    ));
+
+    let mut trace = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !trace.contains(&"terminal_committed") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "missing terminal projection batch");
+        let Some(item) = subscription.recv_timeout(remaining) else {
+            panic!("missing terminal projection batch");
+        };
+        let SurfaceSubscriptionItem::Batch { batch } = item else {
+            continue;
+        };
+        for envelope in batch.events.as_slice() {
+            match &envelope.event {
+                SurfaceEvent::Context(context) => match &context.compaction {
+                    CompactionState::Running { operation_id, .. }
+                        if operation_id == &output.operation_id =>
+                    {
+                        trace.push("compaction_running");
+                    }
+                    CompactionState::Completed { operation_id, .. }
+                        if operation_id == &output.operation_id =>
+                    {
+                        trace.push("compaction_completed");
+                    }
+                    CompactionState::Idle if trace.last() == Some(&"compaction_completed") => {
+                        trace.push("compaction_idle");
+                    }
+                    _ => {}
+                },
+                SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                    if record.operation_id == output.operation_id =>
+                {
+                    trace.push("terminal_committed");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        trace,
+        vec![
+            "compaction_running",
+            "compaction_completed",
+            "compaction_idle",
+            "terminal_committed",
+        ]
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn turn_with_goal_usage_tracking_accounts_tokens_and_flips_budget_limited() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::RecordUsage {
+                input_tokens: 200,
+                output_tokens: 100,
+                status: RunStatus::Success,
+            },
+            TestBehavior::RecordUsage {
+                input_tokens: 400,
+                output_tokens: 200,
+                status: RunStatus::Success,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "goal accounting test")
+            .expect("start runtime thread");
+        let session_id = thread
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let store = deepanvil_runtime::goal_store::GoalStore::load_default().unwrap();
+        store
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "account my usage".to_string(),
+                token_budget: Some(700),
+                now: 1,
+            })
+            .unwrap();
+
+        let writer = SharedWriter::default();
+        let first = thread
+            .start_turn(
+                HostedTurnRequest::new("turn one")
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                writer.clone(),
+            )
+            .expect("start first turn");
+        assert_eq!(
+            first
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("first terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        let after_first = store.project_thread_goal(&session_id).unwrap().unwrap();
+        assert_eq!(after_first.tokens_used, 300);
+        assert_eq!(
+            after_first.status,
+            deepanvil_core::goal_types::ThreadGoalStatus::Active
+        );
+
+        let second = thread
+            .start_turn(
+                HostedTurnRequest::new("turn two")
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true),
+                writer.clone(),
+            )
+            .expect("start second turn");
+        assert_eq!(
+            second
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("second terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        let after_second = store.project_thread_goal(&session_id).unwrap().unwrap();
+        assert_eq!(after_second.tokens_used, 900);
+        assert_eq!(
+            after_second.status,
+            deepanvil_core::goal_types::ThreadGoalStatus::BudgetLimited
+        );
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn composite_goal_run_marks_automatic_outer_turn_as_continuation() {
+    with_deepanvil_home(|_home| {
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::RecordUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                status: RunStatus::Success,
+            },
+            TestBehavior::RecordUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                status: RunStatus::Failed,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "goal continuation origin")
+            .expect("start runtime thread");
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().expect("goal runtime");
+        runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id,
+                objective: "record outer-turn origin".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let observer = Arc::new(RecordingEventObserver::default());
+
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("start goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true)
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .expect("start goal run");
+
+        assert_eq!(
+            operation
+                .wait_timeout(TEST_TIMEOUT)
+                .expect("goal run terminal")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Failed)
+        );
+        let origins = observer
+            .events()
+            .into_iter()
+            .filter(|event| event.event_type == EventType::GoalTurnStarted)
+            .map(|event| event.payload["origin"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(origins, vec!["user", "continuation"]);
+
+        host.shutdown().expect("shutdown runtime host");
+    });
+}
+
+#[test]
+fn goal_controller_trace_equivalence() {
+    with_deepanvil_home(|home| {
+        let gate = CancelJoinGate::new();
+        let executor = Arc::new(ScriptedExecutor::new([
+            TestBehavior::RecordUsageThenWaitForCancelAndRelease {
+                gate: gate.clone(),
+                input_tokens: 40,
+                output_tokens: 10,
+            },
+        ]));
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "runtime-owned goal pause")
+            .expect("start runtime thread");
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().expect("goal runtime");
+        let goal = runtime
+            .create(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "pause without orphaning usage".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .expect("create goal");
+        let observer = Arc::new(RecordingEventObserver::default());
+        let operation = Arc::new(
+            thread
+                .start_turn(
+                    HostedTurnRequest::new("start goal")
