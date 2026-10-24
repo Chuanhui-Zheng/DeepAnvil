@@ -8062,3 +8062,809 @@ mod scheduled_runs {
             assert!(summary.is_scheduled_run_for_catalog().unwrap());
             // The initial metadata can be visible before the controller writes the marker.
             let before_marker = cwd.path().join("initial-child.jsonl");
+            fs::write(&before_marker, bytes.lines().next().unwrap()).unwrap();
+            summary.path = before_marker;
+            assert!(!summary.is_scheduled_run().unwrap());
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
+            parent
+                .schedule_control(ScheduleControl::StopRun {
+                    run_id: live.run_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Interrupted);
+            host.shutdown().unwrap();
+            if let Some(path) = std::env::var_os("DEEPANVIL_TEST_SCHEDULED_RUN_TRANSCRIPT") {
+                fs::copy(transcript(&child).path, path).unwrap();
+            }
+            let compressed =
+                deepanvil_runtime::thread_store::compress_session(child.session_id().unwrap()).unwrap();
+            let decoder =
+                zstd::stream::read::Decoder::new(fs::File::open(&compressed).unwrap()).unwrap();
+            assert_eq!(
+                record_positions(io::BufReader::new(decoder)),
+                plain_positions
+            );
+            summary.path = compressed;
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
+        });
+    }
+
+    #[test]
+    fn ordinary_child_has_no_scheduled_run_marker() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.permission_rules.rules.push(
+                deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                    "write_file",
+                    deepanvil_core::approval_types::Decision::Prompt,
+                ),
+            );
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let parent = host.start_thread(config, "ordinary parent").unwrap();
+            let turn = parent
+                .start_turn(HostedTurnRequest::new("Ask an agent"), io::sink())
+                .unwrap();
+            provider.next().call(
+                "ordinary",
+                "subagent",
+                json!({
+                    "description": "ordinary child", "prompt": "Find the answer", "mode": "sync"
+                }),
+            );
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(request.last_user(), "Find the answer");
+            let child = host
+                .handle()
+                .agent_registry_snapshot(parent.thread_id())
+                .agents
+                .remove(0);
+            let child = host.handle().resolve_live_thread(&child.thread_id).unwrap();
+            assert!(
+                !fs::read_to_string(transcript(&child).path)
+                    .unwrap()
+                    .contains("runtime.scheduled_run.marker")
+            );
+            assert!(request.has_context(" Your permissions were fixed when you were started. A call that needs an approval is refused. Do not retry it; say in your reply what you could not do."));
+            request.call(
+                "needs-approval",
+                "write_file",
+                json!({"path":"refused.txt","content":"refused"}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                next.last_tool()
+                    .contains("This call needs an approval, and a subagent cannot ask for one.")
+            );
+            assert!(!cwd.path().join("refused.txt").exists());
+            next.finish();
+            provider.next().finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_scheduled_child_that_finishes_after_owner_shutdown_is_reaped() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let gate = ManualGate::new();
+            let executor = Arc::new(ScriptedExecutor::new([
+                TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                    gate: gate.clone(),
+                    status: RunStatus::Cancelled,
+                },
+            ]));
+            let host = RuntimeHost::start_with_executor(executor).unwrap();
+            let handle = host.handle();
+            handle.keep_subagents_in_process();
+            let owner = host
+                .start_thread(config(&cwd), "slow scheduled run")
+                .unwrap();
+            let owner_id = owner.session_id().unwrap().to_owned();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&owner);
+            let agent_id = run_now(&owner, &task);
+            gate.wait_until_entered();
+
+            let registry = owner.task_registry();
+            let child_id = registry
+                .get(&agent_id)
+                .unwrap()
+                .subagent_child_thread_id
+                .unwrap();
+            let child = handle.resolve_live_thread(&child_id).unwrap();
+            let child_path = transcript(&child).path;
+            let leave = owner.schedule_control(ScheduleControl::Leave);
+            let shutdown = owner.shutdown();
+            let child_outlasted_owner = handle.resolve_live_thread(&child_id).is_ok();
+            gate.release();
+
+            assert_eq!(leave.unwrap().live.len(), 1);
+            shutdown.unwrap();
+            assert!(child_outlasted_owner, "release must follow owner shutdown");
+            let sibling = host
+                .start_thread(config(&cwd), "next conversation")
+                .unwrap();
+            wait_for_with_timeout(
+                || !registry.get(&agent_id).unwrap().status.is_active(),
+                "the late worker did not settle its registry record",
+                DURABLE_RUN_WAIT,
+            );
+            let child_state = child.state();
+            let owner_transcript = history::load_session(&owner_id).unwrap();
+            let task_dir = deepanvil_runtime::tasks::scheduled_task_dir(&owner_id, &task.id).unwrap();
+            let saved_store = ScheduleStore::restore(
+                Some(&owner_transcript.path),
+                task_dir.parent().map(|path| path.to_path_buf()),
+            );
+            assert!(history::load_session(&child_id).is_ok());
+            assert!(child_path.is_file());
+            eprintln!(
+                "owner registered = {}, child state = {child_state:?}, saved in-flight = {}",
+                handle.resolve_live_thread(owner.thread_id()).is_ok(),
+                saved_store.view().tasks[0].in_flight.is_some(),
+            );
+            // Observe the host and its next conversation after the late result.
+            sibling.prompt_queue(PromptQueueAction::List).unwrap();
+            wait_for_with_timeout(
+                || {
+                    matches!(
+                        handle.resolve_live_thread(&child_id),
+                        Err(RuntimeHostError::ThreadUnavailable)
+                    )
+                },
+                "the late worker settled but its scheduled child is still registered",
+                AGENT_LIVENESS,
+            );
+            assert!(saved_store.list()[0].in_flight.is_some());
+            assert!(saved_store.runs(&task.id, 10).unwrap().is_empty());
+
+            let mut resume = config(&cwd);
+            resume.history_mode = HistoryMode::Resume(owner_id);
+            let reopened = host.start_thread(resume, "reopened conversation").unwrap();
+            let restored = reopened.schedules().unwrap();
+            assert!(restored.view().live.is_empty());
+            assert!(restored.list()[0].in_flight.is_none());
+            let runs = restored.runs(&task.id, 10).unwrap();
+            assert_eq!(runs.len(), 1);
+            let run = &runs[0];
+            assert_eq!(run.outcome, Outcome::Interrupted);
+            assert_eq!(run.reason.as_deref(), Some("DeepAnvil quit during the run"));
+            assert_eq!(
+                (run.tokens, run.cost, run.run_session.as_deref()),
+                (0, 0.0, None)
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn token_cancel_leave_and_shutdown_record_one_interruption() {
+        with_deepanvil_home(|_| {
+            for reason in ["token", "leave", "shutdown"] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config.clone(), reason).unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, _) = task(&store);
+                attach_interactive_surface(&thread);
+                let view = thread
+                    .schedule_control(ScheduleControl::RunNow {
+                        id: task.id.clone(),
+                    })
+                    .unwrap();
+                let _request = provider.next_with_timeout(AGENT_LIVENESS);
+                let record = thread
+                    .task_registry()
+                    .get(&view.live[0].agent_task_id)
+                    .unwrap();
+                let child = host
+                    .handle()
+                    .resolve_live_thread(&record.subagent_child_thread_id.unwrap())
+                    .unwrap();
+                let expected = match reason {
+                    "token" => {
+                        record.control.cancel.cancel();
+                        "The run was stopped"
+                    }
+                    "leave" => {
+                        thread.schedule_control(ScheduleControl::Leave).unwrap();
+                        host.handle().stop_kept_subagents(Duration::from_secs(5));
+                        "The conversation was closed during the run"
+                    }
+                    _ => {
+                        thread.shutdown().unwrap();
+                        "The conversation was closed during the run"
+                    }
+                };
+                config.history_mode = HistoryMode::Resume(thread.session_id().unwrap().to_owned());
+                if reason != "shutdown" {
+                    assert_eq!(end(&store, &task, 1).reason.as_deref(), Some(expected));
+                }
+                if reason == "token" {
+                    let stopped = thread.task_registry().get(&record.id).unwrap();
+                    assert_eq!(stopped.status, TaskStatus::Stopped);
+                    assert_eq!(stopped.result.as_deref(), Some("the run was stopped"));
+                    assert!(stopped.usage.is_some());
+                }
+                host.shutdown().unwrap();
+                assert!(!matches!(
+                    child.state(),
+                    Ok(RuntimeThreadState::Running { .. })
+                ));
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "reopen").unwrap();
+                let report = end(&thread.schedules().unwrap(), &task, 1);
+                assert_eq!(report.outcome, Outcome::Interrupted);
+                assert!(
+                    report.reason.as_deref() == Some(expected)
+                        || (reason == "shutdown"
+                            && report.reason.as_deref() == Some("DeepAnvil quit during the run"))
+                );
+                host.shutdown().unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn a_finished_agent_leaves_the_main_thread_idle_when_nothing_is_owed_or_the_user_paused() {
+    let executor = Arc::new(ScriptedExecutor::new([]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    attach_interactive_surface(&thread);
+
+    let registry = thread.task_registry();
+    let in_band = registry.create_subagent("returned in band".to_string(), None);
+    registry
+        .complete(&in_band.id, "already returned".to_string())
+        .expect("finish the in-band agent");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        executor.call_count(),
+        0,
+        "a result the parent already got owes nothing"
+    );
+
+    let snapshot = thread
+        .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List)
+        .expect("list the queue");
+    thread
+        .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::Pause {
+            expected_revision: snapshot.revision,
+        })
+        .expect("pause the queue");
+    finish_background_agent(&thread, "survey the crate");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        executor.call_count(),
+        0,
+        "a paused queue means the user took over"
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn a_finished_background_agent_does_not_wake_a_thread_nothing_observes() {
+    let executor = Arc::new(ScriptedExecutor::new([]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    finish_background_agent(&thread, "survey the crate");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(executor.call_count(), 0, "no surface would show the turn");
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+fn wait_for_calls(executor: &ScriptedExecutor, calls: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while executor.call_count() < calls {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {calls} turns, saw {}",
+            executor.call_count()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_wake_that_leaves_the_results_owed_is_not_repeated_until_another_agent_finishes() {
+    // Scripted turns never take the results in, like a session whose
+    // history can no longer record them: each wake would be a paid turn
+    // with nothing new in it.
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::EmitEvent {
+            message: "first wake".to_string(),
+            status: RunStatus::Success,
+        },
+        TestBehavior::EmitEvent {
+            message: "second wake".to_string(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    attach_interactive_surface(&thread);
+
+    finish_background_agent(&thread, "survey the crate");
+    wait_for_calls(&executor, 1);
+    // Well past the 2s backoff between wakes.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        executor.call_count(),
+        1,
+        "the same undelivered results woke the thread again"
+    );
+
+    finish_background_agent(&thread, "check the docs");
+    wait_for_calls(&executor, 2);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn a_finished_background_agent_waits_while_the_surface_shows_another_thread() {
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::EmitEvent {
+        message: "back on main".to_string(),
+        status: RunStatus::Success,
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    attach_interactive_surface(&thread);
+    // The TUI moved to a side conversation or a child's conversation.
+    thread.detach_prompt_queue_surface();
+
+    finish_background_agent(&thread, "survey the crate");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        executor.call_count(),
+        0,
+        "a turn nobody sees, with its approvals shown in the other view"
+    );
+
+    attach_interactive_surface(&thread);
+    wait_for_calls(&executor, 1);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn steer_a_finished_turn_never_applied_runs_as_the_next_turn() {
+    let first_gate = ManualGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForReleaseWithoutDrainingSteer {
+            gate: first_gate.clone(),
+            status: RunStatus::Success,
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    // A surface binds the prompt queue when it attaches, which is what lets
+    // the thread start queued work on its own.
+    thread
+        .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List)
+        .expect("bind the prompt queue");
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    first_gate.wait_until_entered();
+    assert!(matches!(
+        operation.steer("answer this too").expect("steer"),
+        SteerOperationResult::Accepted { .. }
+    ));
+    // The turn ends without another model request, so the steer never
+    // reached the model; it must not be dropped with the operation.
+    first_gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("finish first turn");
+
+    second_gate.wait_until_entered();
+    assert_eq!(executor.prompts(), ["first", "answer this too"]);
+    second_gate.release();
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn cancelled_generation_persists_unconsumed_steer_input() {
+    let first_gate = ManualGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForReleaseWithoutDrainingSteer {
+            gate: first_gate.clone(),
+            status: RunStatus::Cancelled,
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    first_gate.wait_until_entered();
+    assert!(matches!(
+        operation.steer("preserve this input").expect("queue steer"),
+        SteerOperationResult::Accepted { .. }
+    ));
+    assert_eq!(
+        operation.interrupt().expect("interrupt first turn"),
+        InterruptOperationResult::Requested {
+            generation: operation.initial_generation(),
+        }
+    );
+    assert_eq!(
+        operation.resume().expect("queue resume"),
+        ResumeOperationResult::Queued {
+            generation: operation.initial_generation(),
+        }
+    );
+    first_gate.release();
+    second_gate.wait_until_entered();
+
+    second_gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("finish operation");
+    let snapshot = thread.snapshot().expect("read completed snapshot");
+    assert_eq!(
+        snapshot
+            .messages()
+            .iter()
+            .filter(|message| {
+                matches!(message, Message::User { content, .. } if content == "preserve this input")
+            })
+            .count(),
+        1
+    );
+    assert!(
+        executor
+            .steer_inputs()
+            .iter()
+            .all(|inputs| inputs.is_empty())
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Steers a turn with `text`, then interrupts and resumes it before it read
+/// the message, so the message is kept for the resumed turn. Returns the
+/// thread once the resumed turn has ended.
+fn keep_a_steer_across_an_interrupt(
+    text: &str,
+) -> deepanvil_runtime::runtime_host::RuntimeThreadSnapshot {
+    let first_gate = ManualGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForReleaseWithoutDrainingSteer {
+            gate: first_gate.clone(),
+            status: RunStatus::Cancelled,
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    first_gate.wait_until_entered();
+    assert!(matches!(
+        operation.steer(text).expect("queue steer"),
+        SteerOperationResult::Accepted { .. }
+    ));
+    operation.interrupt().expect("interrupt first turn");
+    operation.resume().expect("queue resume");
+    first_gate.release();
+    second_gate.wait_until_entered();
+    second_gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("finish operation");
+    let snapshot = thread.snapshot().expect("read completed snapshot");
+    host.shutdown().expect("shutdown runtime host");
+    snapshot
+}
+
+/// A message given while a turn ran, kept when the turn is interrupted and
+/// resumed before it read the message, is saved as a steer: a reload must
+/// not take it for a person's new prompt and drop what the turn had read.
+#[test]
+fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
+    let snapshot = keep_a_steer_across_an_interrupt("and check the tests");
+    let origins = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User {
+                content, origin, ..
+            } if content == "and check the tests" => Some(*origin),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(origins, [deepanvil_core::conversation::UserOrigin::Steer]);
+}
+
+/// A kept message that carries an MCP resource, marked as its expansion
+/// marked it, counts the resource as read by the turn, as a reload does.
+#[test]
+fn a_resource_in_a_steer_kept_across_an_interrupt_is_read_by_the_turn() {
+    use deepanvil_core::external_content::{ExternalSource, mark};
+    let resource = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let snapshot = keep_a_steer_across_an_interrupt(&format!(
+        "and see @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+        mark(&resource, "Memo.")
+    ));
+    assert_eq!(
+        snapshot.conversation().external_reads(),
+        std::slice::from_ref(&resource)
+    );
+}
+
+#[test]
+fn shutdown_joins_current_generation_without_starting_queued_resume() {
+    let gate = CancelJoinGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForCancelAndRelease { gate: gate.clone() },
+        TestBehavior::EmitEvent {
+            message: "queued resume must not run".to_string(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("shutdown"), io::sink())
+        .expect("start turn");
+    gate.wait_until_entered();
+    operation.interrupt().expect("interrupt generation");
+    gate.wait_until_cancel_seen();
+    assert!(matches!(
+        operation.resume().expect("queue resume"),
+        ResumeOperationResult::Queued { .. }
+    ));
+
+    let release_gate = gate.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        release_gate.release();
+    });
+    thread.shutdown().expect("shutdown thread actor");
+    releaser.join().expect("join generation releaser");
+
+    assert!(gate.exited());
+    assert_eq!(executor.call_count(), 1);
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("shutdown terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn headless_session_rejects_generation_resume() {
+    let gate = CancelJoinGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForCancelAndRelease { gate: gate.clone() },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+    let operation = thread
+        .start_turn(HostedTurnRequest::headless_session("headless"), io::sink())
+        .expect("start headless session");
+    gate.wait_until_entered();
+    let generation = operation.initial_generation();
+    operation
+        .interrupt()
+        .expect("interrupt headless generation");
+    gate.wait_until_cancel_seen();
+    assert_eq!(
+        operation.resume().expect("reject headless resume"),
+        ResumeOperationResult::NotResumable { generation }
+    );
+    gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("headless terminal");
+    assert!(gate.exited());
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn thread_shutdown_cancels_and_joins_active_operation() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForCancel {
+        finished: Arc::clone(&finished),
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("long turn"), io::sink())
+        .expect("start turn");
+    thread.shutdown().expect("shutdown thread actor");
+
+    assert!(finished.load(Ordering::Acquire));
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("shutdown terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn host_shutdown_cancels_and_joins_every_thread_actor() {
+    let first_finished = Arc::new(AtomicBool::new(false));
+    let second_finished = Arc::new(AtomicBool::new(false));
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForCancel {
+            finished: Arc::clone(&first_finished),
+        },
+        TestBehavior::WaitForCancel {
+            finished: Arc::clone(&second_finished),
+        },
+    ]));
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+    let first_thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "first thread")
+        .expect("start first thread");
+    let second_thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "second thread")
+        .expect("start second thread");
+    let first = first_thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first operation");
+    let second = second_thread
+        .start_turn(HostedTurnRequest::new("second"), io::sink())
+        .expect("start second operation");
+
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(first_finished.load(Ordering::Acquire));
+    assert!(second_finished.load(Ordering::Acquire));
+    assert_eq!(
+        first
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("first shutdown terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    assert_eq!(
+        second
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("second shutdown terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+}
+
+#[test]
+fn dropping_host_cancels_and_joins_active_operation() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let executor = Arc::new(ScriptedExecutor::new([TestBehavior::WaitForCancel {
+        finished: Arc::clone(&finished),
+    }]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("drop host"), io::sink())
+        .expect("start operation");
+
+    drop(host);
+
+    assert!(finished.load(Ordering::Acquire));
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("drop terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+}
+
+#[test]
+fn event_subscriber_disconnect_is_failure_not_cancellation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "disconnected subscriber",
+        )
+        .expect("start runtime thread");
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("error"), DisconnectedWriter)
+        .expect("start failing turn");
+    let terminal = operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("execution error terminal");
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::ExecutionFailed {
+            kind: io::ErrorKind::BrokenPipe,
+            message: "event subscriber disconnected".to_string(),
+        }
+    );
+    assert_eq!(operation.completion().try_terminal(), Some(terminal));
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn operation_panic_has_one_terminal_and_actor_reclaims_thread_state() {
+    let gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::Panic,
+        TestBehavior::WaitForRelease {
+            gate: gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(executor);
+
+    let panicked = thread
+        .start_turn(HostedTurnRequest::new("panic"), io::sink())
+        .expect("start panicking turn");
+    let terminal = panicked.wait_timeout(TEST_TIMEOUT).expect("panic terminal");
+    assert!(matches!(
+        terminal.outcome(),
+        OperationOutcome::Panicked { message } if message.contains("scripted operation panic")
+    ));
+    assert_eq!(panicked.completion().try_terminal(), Some(terminal));
+
+    let next = thread
+        .start_turn(HostedTurnRequest::new("next"), io::sink())
+        .expect("actor remains usable after executor panic");
+    gate.wait_until_entered();
+    gate.release();
+    assert_eq!(
+        next.wait_timeout(TEST_TIMEOUT)
+            .expect("next operation terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn default_executor_delegates_to_runtime_thread_turn_executor() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "legacy executor")
+        .expect("start runtime thread");
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("reply from mock provider"),
+            io::sink(),
+        )
+        .expect("start legacy turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("legacy operation terminal")
