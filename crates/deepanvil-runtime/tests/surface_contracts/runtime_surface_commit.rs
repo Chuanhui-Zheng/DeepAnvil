@@ -3214,3 +3214,806 @@ fn recover_retries_prepared_main_session_transfer_as_one_owner_batch() {
         coordinator.state().snapshot().cursor.clone(),
         operation_id.clone(),
         vec![OperationPatch::Admitted {
+            operation_id: operation_id.clone(),
+            logical_turn_id,
+            input: AdmittedInput::NotApplicable,
+            first_generation: generation.clone(),
+        }],
+    );
+    coordinator.commit_actor_batch(&admitted).unwrap();
+    let started = next_operation_batch(
+        207,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::GenerationStarted {
+            fence: fence.clone(),
+            witness: GenerationStartedWitness {
+                started_commit_id: SurfaceCommitId::try_from_bytes(uuid(207)).unwrap(),
+                settings_revision: SettingsRevision::try_new(1).unwrap(),
+                policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                durable_replayability_digest: canonical_replayability_digest(
+                    &generation.replayability,
+                ),
+                capability_fingerprint: generation.capability_fingerprint,
+            },
+        }],
+    );
+    coordinator
+        .commit_generation_batch(fence.clone(), &started)
+        .unwrap();
+
+    let background_fence = SurfaceBackgroundFence {
+        operation_fence: fence.clone(),
+        background_owner_token: background_owner_token(),
+    };
+    let task_id = SurfaceTaskId::try_new("prepared-main-session-task").unwrap();
+    let transfer = main_session_transfer_batch(
+        209,
+        coordinator.state().snapshot().cursor.clone(),
+        fence,
+        background_fence.clone(),
+        SurfaceTask {
+            task_id: task_id.clone(),
+            revision: TaskRevision::try_new(1).unwrap(),
+            task_type: SurfaceTaskType::MainSession,
+            status: SurfaceTaskStatus::Running,
+            backgrounded: true,
+            description: DisplayText::new("prepared main-session background"),
+            created_at: UnixMillis::new(1),
+            started_at: Some(UnixMillis::new(1)),
+            completed_at: None,
+            parent_operation: Some(operation_id.clone()),
+            parent_task_id: None,
+            background_fence: Some(background_fence.clone()),
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        },
+    );
+    let transfer_commit_id = match &transfer.commit_class {
+        CommitClass::Recorded { commit_id, .. } => commit_id.clone(),
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    };
+    coordinator
+        .ledger_mut()
+        .append_complete_batch(&transfer)
+        .unwrap();
+    assert!(matches!(
+        coordinator
+            .ledger()
+            .probe_commit(&transfer_commit_id, &transfer.batch_digest),
+        CommitProbe::Prepared(_)
+    ));
+    drop(coordinator);
+
+    let reopened = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened
+            .ledger()
+            .probe_commit(&transfer_commit_id, &transfer.batch_digest),
+        CommitProbe::Present(_)
+    ));
+    let recovered_background = reopened
+        .state()
+        .snapshot()
+        .background_operations
+        .iter()
+        .find(|background| background.operation_id == operation_id)
+        .expect("prepared transfer restores the background owner");
+    assert!(recovered_background.fence == background_fence);
+    assert_eq!(recovered_background.task_id.as_ref(), Some(&task_id));
+    let recovered_task = reopened
+        .state()
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .expect("prepared transfer restores its main-session task");
+    assert!(recovered_task.background_fence.as_ref() == Some(&background_fence));
+    assert_eq!(
+        recovered_task.parent_operation.as_ref(),
+        Some(&operation_id)
+    );
+}
+
+#[test]
+fn same_process_reset_replays_historical_batch_byte_for_byte_but_cold_owner_is_not_current() {
+    let historical = batch(90);
+    let digest_before = historical.batch_digest.clone();
+    let encoded_before = canonical_batch_encoded_bytes(&historical);
+    let restored = match reduce_batch(
+        SurfaceReduceMode::Rematerialization,
+        &SurfaceReducerState::new(snapshot()),
+        &historical,
+    ) {
+        SurfaceReduceResult::Applied { state } => state,
+        _ => panic!("historical batch must replay through SurfaceReducer"),
+    };
+    assert_eq!(restored.snapshot().cursor, historical.cursor_after);
+    assert_eq!(historical.batch_digest, digest_before);
+    assert_eq!(canonical_batch_encoded_bytes(&historical), encoded_before);
+    assert_eq!(
+        decide_post_materialization_recovery(
+            RecoverySourcePhase::Reserved,
+            RecoveryReplayability::NonReplayableCurrent,
+            RecoveryMaterialization::SameProcessProjectionReset,
+        ),
+        RecoveryAction::StopAndSuspend
+    );
+    assert_eq!(
+        decide_post_materialization_recovery(
+            RecoverySourcePhase::Reserved,
+            RecoveryReplayability::NonReplayableCurrent,
+            RecoveryMaterialization::ColdOwnerTakeover,
+        ),
+        RecoveryAction::StopAndFinalizeRecoveryAbort
+    );
+}
+
+#[test]
+fn exact_terminal_interaction_precedes_generic_restart_and_degraded_tokens_do_not_mix() {
+    assert_eq!(
+        decide_post_materialization_recovery(
+            RecoverySourcePhase::StartedOrTransferred {
+                exact_terminal_interaction_unavailable: true,
+            },
+            RecoveryReplayability::NotApplicable,
+            RecoveryMaterialization::ColdOwnerTakeover,
+        ),
+        RecoveryAction::StopAndFinalizeClientCapabilityUnavailable
+    );
+    assert_eq!(
+        decide_post_materialization_recovery(
+            RecoverySourcePhase::FinalizingDegraded {
+                cause: RecoveryDegradedCause::MissingFinalization,
+            },
+            RecoveryReplayability::NotApplicable,
+            RecoveryMaterialization::ColdOwnerTakeover,
+        ),
+        RecoveryAction::ExposeRetryFinalization
+    );
+    assert_eq!(
+        decide_post_materialization_recovery(
+            RecoverySourcePhase::FinalizingDegraded {
+                cause: RecoveryDegradedCause::TerminalProjectionPending,
+            },
+            RecoveryReplayability::NotApplicable,
+            RecoveryMaterialization::ColdOwnerTakeover,
+        ),
+        RecoveryAction::ExposeRetryProjection
+    );
+}
+
+#[derive(Default)]
+struct FakeSettlementStore {
+    existing: std::collections::BTreeMap<SurfaceSettlementId, Sha256Digest>,
+    applied: Vec<SurfaceSettlementId>,
+}
+
+impl ExternalSettlementStore for FakeSettlementStore {
+    fn probe(&self, id: &SurfaceSettlementId) -> Option<SurfaceSettlementReceipt> {
+        self.existing
+            .get(id)
+            .map(|digest| SurfaceSettlementReceipt {
+                settlement_id: id.clone(),
+                receipt_digest: digest.clone(),
+            })
+    }
+
+    fn apply_idempotent(
+        &mut self,
+        id: &SurfaceSettlementId,
+    ) -> Result<SurfaceSettlementReceipt, SettlementError> {
+        self.applied.push(id.clone());
+        let receipt = SurfaceSettlementReceipt {
+            settlement_id: id.clone(),
+            receipt_digest: digest(99),
+        };
+        self.existing
+            .insert(id.clone(), receipt.receipt_digest.clone());
+        Ok(receipt)
+    }
+}
+
+fn settlement(seed: u8) -> SurfaceSettlementId {
+    SurfaceSettlementId::try_from_bytes(uuid(seed)).unwrap()
+}
+
+#[test]
+fn recovery_settles_only_missing_cross_store_finalize_intent_members() {
+    let first = settlement(30);
+    let second = settlement(31);
+    let mut store = FakeSettlementStore::default();
+    store.existing.insert(first.clone(), digest(30));
+    let intent = DurableFinalizeIntent::new(
+        SurfaceFinalizeIntentId::try_from_bytes(uuid(32)).unwrap(),
+        vec![first.clone(), second.clone()],
+    )
+    .unwrap();
+    let receipts = reconcile_finalize_intent(&intent, &mut store).unwrap();
+    assert_eq!(store.applied, [second]);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].settlement_id, first);
+}
+
+fn shutdown_plan(seed: u8) -> ShutdownBarrierPlan {
+    let thread_id = SurfaceThreadId::try_from_bytes([seed; 16]).unwrap();
+    let host = HostIncarnation::try_from_bytes(uuid(seed.wrapping_add(1))).unwrap();
+    ShutdownBarrierPlan::CloseThread {
+        request_id: SurfaceRequestId::try_from_bytes(uuid(seed.wrapping_add(2))).unwrap(),
+        host_incarnation: host.clone(),
+        thread: ShutdownThreadPlan::Recorded {
+            thread_id: thread_id.clone(),
+            owner_epoch: ThreadOwnerEpoch::new(1),
+            operations: Vec::new(),
+            session_closed: ThreadCursorAckRequirement {
+                thread_id: thread_id.clone(),
+                family: SurfaceFactFamily::Session,
+                event_id: SurfaceEventId::try_from_bytes(uuid(seed.wrapping_add(3))).unwrap(),
+                commit_id: SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(4))).unwrap(),
+            },
+            catalog_closed: HostReceiptAckRequirement {
+                host_incarnation: host.clone(),
+                identity: HostReceiptRequirementIdentity::SessionCatalog {
+                    thread_id: Some(thread_id),
+                    revision: SessionCatalogRevision::try_new(1).unwrap(),
+                },
+                commit_id: SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(5))).unwrap(),
+                receipt_digest: digest(seed),
+            },
+        },
+        barrier_id: settlement(seed.wrapping_add(6)),
+        closing_commit_id: SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(7))).unwrap(),
+        plan_digest: digest(seed.wrapping_add(8)),
+    }
+}
+
+fn ephemeral_shutdown_plan(seed: u8) -> ShutdownBarrierPlan {
+    let thread_id = SurfaceThreadId::try_from_bytes([seed; 16]).unwrap();
+    ShutdownBarrierPlan::CloseThread {
+        request_id: SurfaceRequestId::try_from_bytes(uuid(seed.wrapping_add(2))).unwrap(),
+        host_incarnation: HostIncarnation::try_from_bytes(uuid(seed.wrapping_add(1))).unwrap(),
+        thread: ShutdownThreadPlan::Ephemeral {
+            thread_id,
+            owner_epoch: ThreadOwnerEpoch::new(1),
+            persistence: EphemeralThreadPersistence::EphemeralAttached,
+            operations: Vec::new(),
+            session_closed: ThreadCursorAckRequirement {
+                thread_id: SurfaceThreadId::try_from_bytes([seed; 16]).unwrap(),
+                family: SurfaceFactFamily::Session,
+                event_id: SurfaceEventId::try_from_bytes(uuid(seed.wrapping_add(3))).unwrap(),
+                commit_id: SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(4))).unwrap(),
+            },
+        },
+        barrier_id: settlement(seed.wrapping_add(6)),
+        closing_commit_id: SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(7))).unwrap(),
+        plan_digest: digest(seed.wrapping_add(8)),
+    }
+}
+
+fn recorded_shutdown_thread_fixture(
+    seed: u8,
+) -> (
+    HostIncarnation,
+    ShutdownThreadPlan,
+    Vec<MutationCommitAck>,
+    ClosedThreadReceipt,
+) {
+    let ShutdownBarrierPlan::CloseThread {
+        host_incarnation,
+        thread:
+            ShutdownThreadPlan::Recorded {
+                thread_id,
+                owner_epoch,
+                mut operations,
+                session_closed,
+                catalog_closed,
+            },
+        ..
+    } = shutdown_plan(seed)
+    else {
+        unreachable!();
+    };
+    let operation_id = SurfaceOperationId::try_from_bytes(uuid(seed.wrapping_add(20))).unwrap();
+    let finalize_intent_id =
+        SurfaceFinalizeIntentId::try_from_bytes(uuid(seed.wrapping_add(21))).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(seed.wrapping_add(22))).unwrap();
+    let requirement = OperationTerminalAckRequirement {
+        thread_id: thread_id.clone(),
+        thread_owner_epoch: owner_epoch,
+        operation_id: operation_id.clone(),
+        terminal_commit_id: terminal_commit_id.clone(),
+    };
+    operations.push(ShutdownOperationPlan::ExistingTerminal {
+        operation_id: operation_id.clone(),
+        finalize_intent_id,
+        terminal_commit_id: terminal_commit_id.clone(),
+        requirement,
+    });
+    let closed_cursor = SurfaceCursor {
+        thread_id: thread_id.clone(),
+        next_seq: SequenceNumber::new(3),
+        source_revision: CursorSourceRevision::Recorded {
+            durable_revision: DurableRevision::try_new(3).unwrap(),
+        },
+        ..cursor(0)
+    };
+    let terminal = OperationTerminalAtCursor {
+        operation_id: operation_id.clone(),
+        terminal: OperationTerminal::Cancelled {
+            reason: CancelReason::User,
+        },
+        completion_proof: SurfaceOperationCompletionProof::unverified(
+            "test terminal has no verifier proof",
+        ),
+        cursor: SurfaceCursor {
+            next_seq: SequenceNumber::new(2),
+            ..closed_cursor.clone()
+        },
+        commit_class: CommitClass::Recorded {
+            thread_owner_epoch: owner_epoch,
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: terminal_commit_id,
+        },
+        batch_digest: digest(seed.wrapping_add(23)),
+    };
+    let catalog_receipt = match &catalog_closed.identity {
+        HostReceiptRequirementIdentity::SessionCatalog {
+            thread_id,
+            revision,
+        } => SurfaceSessionCatalogReceipt {
+            catalog_revision: *revision,
+            thread_id: thread_id.clone(),
+            action: SurfaceSessionCatalogAction::Closed,
+        },
+        _ => unreachable!(),
+    };
+    let acknowledgements = vec![
+        MutationCommitAck::OperationTerminalAck {
+            thread_id: thread_id.clone(),
+            thread_owner_epoch: owner_epoch,
+            operation_id,
+            value: terminal.clone(),
+        },
+        MutationCommitAck::ThreadLocalCursor {
+            cursor: closed_cursor.clone(),
+            family: session_closed.family,
+            event_id: session_closed.event_id.clone(),
+            commit_class: CommitClass::Recorded {
+                thread_owner_epoch: owner_epoch,
+                durable_revision: DurableRevision::try_new(3).unwrap(),
+                commit_id: session_closed.commit_id.clone(),
+            },
+        },
+        MutationCommitAck::HostCommitAck {
+            host_incarnation: catalog_closed.host_incarnation.clone(),
+            identity: HostReceiptIdentityPair::SessionCatalog {
+                thread_id: catalog_receipt.thread_id.clone(),
+                revision: catalog_receipt.catalog_revision,
+                receipt: catalog_receipt.clone(),
+            },
+            commit_id: catalog_closed.commit_id.clone(),
+            receipt_digest: catalog_closed.receipt_digest.clone(),
+        },
+    ];
+    let thread = ShutdownThreadPlan::Recorded {
+        thread_id: thread_id.clone(),
+        owner_epoch,
+        operations,
+        session_closed,
+        catalog_closed,
+    };
+    let output = ClosedThreadReceipt::Recorded {
+        thread_id,
+        operation_terminals: vec![terminal],
+        closed_cursor,
+        catalog_receipt,
+    };
+    (host_incarnation, thread, acknowledgements, output)
+}
+
+#[test]
+fn typed_shutdown_codec_round_trips_recorded_thread_and_host_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, thread, acknowledgements, thread_output) = recorded_shutdown_thread_fixture(90);
+    let close_plan = ShutdownBarrierPlan::CloseThread {
+        request_id: SurfaceRequestId::try_from_bytes(uuid(111)).unwrap(),
+        host_incarnation: host.clone(),
+        thread: thread.clone(),
+        barrier_id: settlement(112),
+        closing_commit_id: SurfaceCommitId::try_from_bytes(uuid(113)).unwrap(),
+        plan_digest: digest(114),
+    };
+    let mut close = ImmutableShutdownLedger::default();
+    close.record(close_plan.clone()).unwrap();
+    let close_store = JsonlSurfaceControlLedger::new(dir.path().join("recorded-close.jsonl"));
+    close_store.persist_shutdown_barrier(&mut close).unwrap();
+    for acknowledgement in acknowledgements.clone() {
+        close.settle(acknowledgement).unwrap();
+    }
+    let close_output = RetainedShutdownOutput::CloseThread {
+        output: thread_output.clone(),
+    };
+    close.close(close_output.clone()).unwrap();
+    close_store.persist_shutdown_barrier(&mut close).unwrap();
+    assert_eq!(
+        close_store
+            .load_shutdown_barrier(&settlement(112))
+            .unwrap()
+            .unwrap()
+            .retained_output(),
+        Some(&close_output)
+    );
+
+    let barrier_id = settlement(115);
+    let host_commit_id = SurfaceCommitId::try_from_bytes(uuid(116)).unwrap();
+    let lifecycle_revision = HostLifecycleRevision::try_new(1).unwrap();
+    let host_requirement = HostReceiptAckRequirement {
+        host_incarnation: host.clone(),
+        identity: HostReceiptRequirementIdentity::HostLifecycle {
+            host_incarnation: host.clone(),
+            revision: lifecycle_revision,
+        },
+        commit_id: host_commit_id.clone(),
+        receipt_digest: digest(117),
+    };
+    let host_receipt = SurfaceHostShutdownReceipt {
+        host_incarnation: host.clone(),
+        lifecycle_revision,
+        barrier_id: barrier_id.clone(),
+        shutdown_commit_id: host_commit_id.clone(),
+        stage: SurfaceHostShutdownStage::Last,
+        closed_at: UnixMillis::new(10),
+    };
+    let host_plan = ShutdownBarrierPlan::ShutdownHost {
+        request_id: SurfaceRequestId::try_from_bytes(uuid(118)).unwrap(),
+        host_incarnation: host.clone(),
+        threads: vec![thread],
+        barrier_id: barrier_id.clone(),
+        closing_commit_id: SurfaceCommitId::try_from_bytes(uuid(119)).unwrap(),
+        final_host_lifecycle: host_requirement.clone(),
+        plan_digest: digest(120),
+    };
+    let mut shutdown = ImmutableShutdownLedger::default();
+    shutdown.record(host_plan.clone()).unwrap();
+    let host_store = JsonlSurfaceControlLedger::new(dir.path().join("host.jsonl"));
+    host_store.persist_shutdown_barrier(&mut shutdown).unwrap();
+    for acknowledgement in acknowledgements {
+        shutdown.settle(acknowledgement).unwrap();
+    }
+    shutdown
+        .settle(MutationCommitAck::HostCommitAck {
+            host_incarnation: host.clone(),
+            identity: HostReceiptIdentityPair::HostLifecycle {
+                host_incarnation: host.clone(),
+                revision: lifecycle_revision,
+                receipt: host_receipt.clone(),
+            },
+            commit_id: host_requirement.commit_id,
+            receipt_digest: host_requirement.receipt_digest,
+        })
+        .unwrap();
+    let host_output = RetainedShutdownOutput::ShutdownHost {
+        output: ShutdownHostOutput {
+            host_incarnation: host,
+            host_receipt,
+            closed_threads: vec![thread_output],
+        },
+    };
+    shutdown.close(host_output.clone()).unwrap();
+    host_store.persist_shutdown_barrier(&mut shutdown).unwrap();
+    let reopened = host_store
+        .load_shutdown_barrier(&barrier_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.plan(), Some(&host_plan));
+    assert_eq!(reopened.retained_output(), Some(&host_output));
+}
+
+#[test]
+fn shutdown_plan_is_immutable_and_existing_terminal_cause_wins() {
+    let first = shutdown_plan(40);
+    let mut ledger = ImmutableShutdownLedger::default();
+    assert_eq!(ledger.record(first.clone()).unwrap(), &first);
+    assert!(matches!(
+        ledger.record(shutdown_plan(50)),
+        Err(ShutdownPlanError::ImmutableConflict)
+    ));
+    assert_eq!(ledger.plan(), Some(&first));
+
+    let existing = OperationFinalizationCause::Terminalization(TerminalizationCause::UserCancel);
+    assert_eq!(
+        select_shutdown_cause(Some(existing.clone()), ShutdownRequestCause::HostShutdown),
+        ShutdownSelectedCause::ExistingWinning { cause: existing }
+    );
+    assert_eq!(
+        select_shutdown_cause(None, ShutdownRequestCause::ThreadClose),
+        ShutdownSelectedCause::Requested {
+            cause: ShutdownRequestCause::ThreadClose
+        }
+    );
+
+    let recorded_plan = shutdown_plan(60);
+    let recorded_thread_id = match &recorded_plan {
+        ShutdownBarrierPlan::CloseThread { thread, .. } => match thread {
+            ShutdownThreadPlan::Recorded { thread_id, .. }
+            | ShutdownThreadPlan::Ephemeral { thread_id, .. } => thread_id.clone(),
+        },
+        ShutdownBarrierPlan::ShutdownHost { .. } => unreachable!(),
+    };
+    let wrong_output = RetainedShutdownOutput::CloseThread {
+        output: ClosedThreadReceipt::Ephemeral {
+            thread_id: recorded_thread_id,
+            persistence: EphemeralThreadPersistence::EphemeralAttached,
+            operation_terminals: Vec::new(),
+            closed_cursor: cursor(0),
+        },
+    };
+    let mut recorded = ImmutableShutdownLedger::default();
+    recorded.record(recorded_plan).unwrap();
+    let recorded_dir = tempfile::tempdir().unwrap();
+    JsonlSurfaceControlLedger::new(recorded_dir.path().join("recorded.jsonl"))
+        .persist_shutdown_barrier(&mut recorded)
+        .unwrap();
+    assert!(matches!(
+        recorded.close(wrong_output),
+        Err(ShutdownPlanError::OutputScopeMismatch)
+    ));
+
+    let close_plan = ephemeral_shutdown_plan(60);
+    let (thread_id, session_closed) = match &close_plan {
+        ShutdownBarrierPlan::CloseThread { thread, .. } => match thread {
+            ShutdownThreadPlan::Ephemeral {
+                thread_id,
+                session_closed,
+                ..
+            } => (thread_id.clone(), session_closed.clone()),
+            ShutdownThreadPlan::Recorded { .. } => unreachable!(),
+        },
+        ShutdownBarrierPlan::ShutdownHost { .. } => unreachable!(),
+    };
+    let closed_cursor = SurfaceCursor {
+        thread_id: thread_id.clone(),
+        next_seq: SequenceNumber::new(1),
+        source_revision: CursorSourceRevision::Recorded {
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+        },
+        ..cursor(0)
+    };
+    let closed_output = RetainedShutdownOutput::CloseThread {
+        output: ClosedThreadReceipt::Ephemeral {
+            thread_id,
+            persistence: EphemeralThreadPersistence::EphemeralAttached,
+            operation_terminals: Vec::new(),
+            closed_cursor: closed_cursor.clone(),
+        },
+    };
+    let mut closed = ImmutableShutdownLedger::default();
+    closed.record(close_plan).unwrap();
+    assert!(!closed.signal_authorized());
+    let premature_ack = MutationCommitAck::ThreadLocalCursor {
+        cursor: closed_cursor.clone(),
+        family: session_closed.family,
+        event_id: session_closed.event_id.clone(),
+        commit_class: CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: session_closed.commit_id.clone(),
+        },
+    };
+    assert!(matches!(
+        closed.settle(premature_ack),
+        Err(ShutdownPlanError::MissingDurableBarrier)
+    ));
+    assert!(matches!(
+        closed.close(closed_output.clone()),
+        Err(ShutdownPlanError::MissingDurableBarrier)
+    ));
+    let closed_dir = tempfile::tempdir().unwrap();
+    JsonlSurfaceControlLedger::new(closed_dir.path().join("closed.jsonl"))
+        .persist_shutdown_barrier(&mut closed)
+        .unwrap();
+    closed
+        .settle(MutationCommitAck::ThreadLocalCursor {
+            cursor: closed_cursor,
+            family: session_closed.family,
+            event_id: session_closed.event_id,
+            commit_class: CommitClass::Recorded {
+                thread_owner_epoch: ThreadOwnerEpoch::new(1),
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+                commit_id: session_closed.commit_id,
+            },
+        })
+        .unwrap();
+    assert!(closed.signal_authorized());
+    assert_eq!(closed.close(closed_output.clone()).unwrap(), closed_output);
+    assert_eq!(closed.retained_output(), Some(&closed_output));
+    assert_eq!(
+        closed.close(closed_output).unwrap(),
+        closed.retained_output().unwrap().clone()
+    );
+}
+
+#[derive(Clone)]
+struct FakeClock {
+    clock_id: HostMonotonicClockId,
+    tick: u64,
+    wall_ms: i64,
+}
+
+impl InjectedRuntimeClock for FakeClock {
+    fn clock_id(&self) -> HostMonotonicClockId {
+        self.clock_id.clone()
+    }
+
+    fn monotonic_tick(&self) -> u64 {
+        self.tick
+    }
+
+    fn wall_clock_ms(&self) -> i64 {
+        self.wall_ms
+    }
+}
+
+fn test_owner_lease() -> (tempfile::TempDir, ExclusiveOwnerLease) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(69)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        cursor(0).thread_id,
+        &clock,
+    )
+    .unwrap();
+    (dir, owner)
+}
+
+#[test]
+fn thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(70)).unwrap(),
+        tick: 100,
+        wall_ms: 10_000,
+    };
+    let rollback_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(71)).unwrap(),
+        tick: 1,
+        wall_ms: -50_000,
+    };
+
+    let thread = ExclusiveOwnerLease::acquire(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        OwnerLeaseKind::Thread,
+        &first_clock,
+    )
+    .unwrap();
+    assert!(thread.has_authority(&rollback_clock));
+    assert!(matches!(
+        ExclusiveOwnerLease::acquire(
+            dir.path().join("thread.lock"),
+            dir.path().join("thread.epoch"),
+            OwnerLeaseKind::Thread,
+            &rollback_clock,
+        ),
+        Err(OwnerLeaseError::AlreadyOwned)
+    ));
+
+    let policy = ExclusiveOwnerLease::acquire(
+        dir.path().join("policy.lock"),
+        dir.path().join("policy.epoch"),
+        OwnerLeaseKind::Policy,
+        &first_clock,
+    )
+    .unwrap();
+    assert!(matches!(
+        ExclusiveOwnerLease::acquire(
+            dir.path().join("policy.lock"),
+            dir.path().join("policy.epoch"),
+            OwnerLeaseKind::Policy,
+            &rollback_clock,
+        ),
+        Err(OwnerLeaseError::AlreadyOwned)
+    ));
+    assert!(policy.has_authority(&rollback_clock));
+
+    let old_epoch = thread.owner_epoch();
+    drop(thread);
+    let successor = ExclusiveOwnerLease::acquire(
+        dir.path().join("thread.lock"),
+        dir.path().join("thread.epoch"),
+        OwnerLeaseKind::Thread,
+        &rollback_clock,
+    )
+    .unwrap();
+    assert!(successor.owner_epoch() > old_epoch);
+}
+
+#[test]
+fn process_local_thread_owner_is_exclusive_and_never_creates_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(73)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let thread_id = SurfaceThreadId::try_from_bytes(uuid(74)).unwrap();
+    let other_thread_id = SurfaceThreadId::try_from_bytes(uuid(75)).unwrap();
+
+    let owner = ExclusiveOwnerLease::acquire_process_local_thread(thread_id.clone(), &clock)
+        .expect("acquire process-local owner");
+    assert_eq!(owner.owner_epoch(), 1);
+    assert_eq!(owner.kind(), OwnerLeaseKind::Thread);
+    assert!(owner.has_authority(&clock));
+    assert!(matches!(
+        ExclusiveOwnerLease::acquire_process_local_thread(thread_id.clone(), &clock),
+        Err(OwnerLeaseError::AlreadyOwned)
+    ));
+    let other = ExclusiveOwnerLease::acquire_process_local_thread(other_thread_id, &clock)
+        .expect("different process-local thread has independent authority");
+    assert!(other.has_authority(&clock));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    drop(owner);
+    let reacquired = ExclusiveOwnerLease::acquire_process_local_thread(thread_id, &clock)
+        .expect("released process-local authority can be reacquired");
+    assert!(reacquired.has_authority(&clock));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_epoch_advance_is_atomic_and_lock_path_is_bound_to_epoch_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(72)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    assert!(matches!(
+        ExclusiveOwnerLease::acquire_thread(
+            dir.path().join("thread.lock"),
+            dir.path().join("different.epoch"),
+            cursor(0).thread_id,
+            &clock,
+        ),
+        Err(OwnerLeaseError::IdentityMismatch)
+    ));
+
+    let external_epoch = dir.path().join("external-epoch");
+    std::fs::write(&external_epoch, "40\n").unwrap();
+    let epoch_path = dir.path().join("thread.epoch");
+    std::os::unix::fs::symlink(&external_epoch, &epoch_path).unwrap();
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        &epoch_path,
+        cursor(0).thread_id,
+        &clock,
+    )
+    .unwrap();
+
+    assert_eq!(owner.owner_epoch(), 41);
+    assert_eq!(std::fs::read_to_string(&epoch_path).unwrap(), "41\n");
+    assert_eq!(std::fs::read_to_string(external_epoch).unwrap(), "40\n");
+    assert!(
+        !std::fs::symlink_metadata(epoch_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
