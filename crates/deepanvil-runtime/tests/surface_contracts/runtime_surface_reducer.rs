@@ -807,3 +807,812 @@ fn state_with_capability_call(
             raw_arguments: DisplayText::new("{}"),
             arguments_digest: digest(48),
         },
+        state: SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: ByteCount::new(2),
+        output_bytes: ByteCount::new(0),
+        streamed_output: DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: vec![call.clone()],
+        terminal_leases: Vec::new(),
+    });
+    (SurfaceReducerState::new(initial_snapshot), generation, call)
+}
+
+#[test]
+fn capability_call_cannot_skip_the_side_effect_delivery_barrier() {
+    let (initial, generation, mut call) = state_with_capability_call(
+        SurfaceCapabilityCallKind::WriteTextFile,
+        SurfaceCapabilityCallState::Prepared,
+    );
+    call.state = SurfaceCapabilityCallState::WrittenAwaitingResponse;
+    let invalid = batch(
+        &initial,
+        41_211,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn capability_call_success_result_must_match_the_method() {
+    let (initial, generation, mut call) = state_with_capability_call(
+        SurfaceCapabilityCallKind::ReadTextFile,
+        SurfaceCapabilityCallState::WrittenAwaitingResponse,
+    );
+    call.state = SurfaceCapabilityCallState::Completed {
+        result: CapabilityCallResult::WriteTextFileAcknowledged,
+        response_digest: digest(49),
+    };
+    let invalid = batch(
+        &initial,
+        41_212,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+fn capability_method_name(kind: SurfaceCapabilityCallKind) -> &'static str {
+    match kind {
+        SurfaceCapabilityCallKind::ReadTextFile => "ReadTextFile",
+        SurfaceCapabilityCallKind::WriteTextFile => "WriteTextFile",
+        SurfaceCapabilityCallKind::TerminalCreate => "TerminalCreate",
+        SurfaceCapabilityCallKind::TerminalOutput => "TerminalOutput",
+        SurfaceCapabilityCallKind::TerminalWaitForExit => "TerminalWaitForExit",
+        SurfaceCapabilityCallKind::TerminalKill => "TerminalKill",
+        SurfaceCapabilityCallKind::TerminalRelease => "TerminalRelease",
+    }
+}
+
+fn capability_success_result(kind: SurfaceCapabilityCallKind, seed: u8) -> CapabilityCallResult {
+    match kind {
+        SurfaceCapabilityCallKind::ReadTextFile => CapabilityCallResult::ReadTextFile {
+            content: AcpCapabilityText::try_new("content").unwrap(),
+            content_digest: digest(seed),
+        },
+        SurfaceCapabilityCallKind::WriteTextFile => CapabilityCallResult::WriteTextFileAcknowledged,
+        SurfaceCapabilityCallKind::TerminalCreate => CapabilityCallResult::TerminalCreated {
+            terminal_id: SurfaceRemoteTerminalId::try_new(format!("terminal-{seed}")).unwrap(),
+        },
+        SurfaceCapabilityCallKind::TerminalOutput => CapabilityCallResult::TerminalOutputObserved {
+            output: AcpCapabilityText::try_new("output").unwrap(),
+            truncated: false,
+            exit_status: None,
+        },
+        SurfaceCapabilityCallKind::TerminalWaitForExit => {
+            CapabilityCallResult::TerminalExitObserved {
+                exit_status: SurfaceTerminalExitStatus {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+            }
+        }
+        SurfaceCapabilityCallKind::TerminalKill => CapabilityCallResult::TerminalKillAcknowledged,
+        SurfaceCapabilityCallKind::TerminalRelease => {
+            CapabilityCallResult::TerminalReleaseAcknowledged
+        }
+    }
+}
+
+#[test]
+fn capability_success_matrix_executes_every_manifest_method_and_rejects_complements() {
+    let methods = [
+        SurfaceCapabilityCallKind::ReadTextFile,
+        SurfaceCapabilityCallKind::WriteTextFile,
+        SurfaceCapabilityCallKind::TerminalCreate,
+        SurfaceCapabilityCallKind::TerminalOutput,
+        SurfaceCapabilityCallKind::TerminalWaitForExit,
+        SurfaceCapabilityCallKind::TerminalKill,
+        SurfaceCapabilityCallKind::TerminalRelease,
+    ];
+    assert_eq!(
+        methods
+            .iter()
+            .map(|kind| capability_method_name(*kind).to_owned())
+            .collect::<Vec<_>>(),
+        manifest_string_inventory("acp_capability_call_methods")
+    );
+
+    for (index, kind) in methods.into_iter().enumerate() {
+        let seed = 41_230 + index as u32 * 10;
+        let (initial, generation, mut call) =
+            state_with_capability_call(kind, SurfaceCapabilityCallState::WrittenAwaitingResponse);
+        let success = capability_success_result(kind, 60 + index as u8);
+        call.state = SurfaceCapabilityCallState::Completed {
+            result: success.clone(),
+            response_digest: digest(70 + index as u8),
+        };
+        let mut initial_snapshot = initial.snapshot().clone();
+        let lease_id = UuidV7::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+        let terminal_id =
+            SurfaceRemoteTerminalId::try_new(format!("terminal-{}", 60 + index)).unwrap();
+        let lease_event = match &success {
+            CapabilityCallResult::TerminalCreated { terminal_id } => {
+                Some(SurfaceRemoteTerminalLease {
+                    lease_id,
+                    owning_tool_call_id: call.owning_tool_call_id.clone(),
+                    state: SurfaceRemoteTerminalLeaseState::Live {
+                        terminal_id: terminal_id.clone(),
+                        owner_fence: generation.fence.clone(),
+                    },
+                })
+            }
+            CapabilityCallResult::TerminalKillAcknowledged => {
+                initial_snapshot.tools[0]
+                    .terminal_leases
+                    .push(SurfaceRemoteTerminalLease {
+                        lease_id: lease_id.clone(),
+                        owning_tool_call_id: call.owning_tool_call_id.clone(),
+                        state: SurfaceRemoteTerminalLeaseState::KillPending {
+                            terminal_id: terminal_id.clone(),
+                            owner_fence: generation.fence.clone(),
+                        },
+                    });
+                Some(SurfaceRemoteTerminalLease {
+                    lease_id,
+                    owning_tool_call_id: call.owning_tool_call_id.clone(),
+                    state: SurfaceRemoteTerminalLeaseState::ReleasePending {
+                        terminal_id,
+                        owner_fence: generation.fence.clone(),
+                    },
+                })
+            }
+            CapabilityCallResult::TerminalReleaseAcknowledged => {
+                initial_snapshot.tools[0]
+                    .terminal_leases
+                    .push(SurfaceRemoteTerminalLease {
+                        lease_id: lease_id.clone(),
+                        owning_tool_call_id: call.owning_tool_call_id.clone(),
+                        state: SurfaceRemoteTerminalLeaseState::ReleasePending {
+                            terminal_id,
+                            owner_fence: generation.fence.clone(),
+                        },
+                    });
+                Some(SurfaceRemoteTerminalLease {
+                    lease_id,
+                    owning_tool_call_id: call.owning_tool_call_id.clone(),
+                    state: SurfaceRemoteTerminalLeaseState::Released,
+                })
+            }
+            _ => None,
+        };
+        let initial = SurfaceReducerState::new(initial_snapshot);
+        let mut events = vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call: call.clone() }),
+        )];
+        if let Some(lease) = lease_event {
+            events.push((
+                generation_scope(&generation),
+                SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged { lease }),
+            ));
+        }
+        let valid = batch(&initial, seed + 2, events);
+        applied(reduce_batch(SurfaceReduceMode::Live, &initial, &valid));
+
+        let (wrong_initial, wrong_generation, mut wrong_call) =
+            state_with_capability_call(kind, SurfaceCapabilityCallState::WrittenAwaitingResponse);
+        wrong_call.state = SurfaceCapabilityCallState::Completed {
+            result: if kind == SurfaceCapabilityCallKind::ReadTextFile {
+                CapabilityCallResult::WriteTextFileAcknowledged
+            } else {
+                CapabilityCallResult::ReadTextFile {
+                    content: AcpCapabilityText::try_new("wrong").unwrap(),
+                    content_digest: digest(99),
+                }
+            },
+            response_digest: digest(98),
+        };
+        let invalid = batch(
+            &wrong_initial,
+            seed + 3,
+            vec![(
+                generation_scope(&wrong_generation),
+                SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call: wrong_call }),
+            )],
+        );
+        rejected(
+            reduce_batch(SurfaceReduceMode::Live, &wrong_initial, &invalid),
+            SurfaceReducerErrorCode::IllegalTransition,
+        );
+    }
+}
+
+#[test]
+fn tool_completion_requires_all_capability_calls_to_be_terminal() {
+    let (initial, generation, call) = state_with_capability_call(
+        SurfaceCapabilityCallKind::ReadTextFile,
+        SurfaceCapabilityCallState::Prepared,
+    );
+    let tool = &initial.snapshot().tools[0].request;
+    let content = DisplayText::new("done");
+    let terminal = SurfaceToolTerminal {
+        kind: SurfaceToolResultKind::Success,
+        source: ToolTerminalSource::Observed,
+        invocation_started: ToolInvocationStarted::Yes,
+    };
+    let result = SurfaceToolResult {
+        tool_call_id: tool.tool_call_id.clone(),
+        name: tool.name.clone(),
+        terminal: terminal.clone(),
+        output: Some(content.clone()),
+        error: None,
+        exit_code: None,
+        truncated: false,
+        file_change: None,
+    };
+    let invalid = batch(
+        &initial,
+        41_221,
+        vec![
+            (
+                generation_scope(&generation),
+                SurfaceEvent::Tool(ToolPatch::Completed {
+                    result: result.clone(),
+                }),
+            ),
+            (
+                generation_scope(&generation),
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: SurfaceItem::ToolResultMessage {
+                        id: SurfaceItemId::new(),
+                        turn_id: tool.turn_id.clone(),
+                        tool_call_id: tool.tool_call_id.clone(),
+                        content,
+                        terminal,
+                        pinned: false,
+                    },
+                }),
+            ),
+        ],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+    assert_eq!(
+        initial.snapshot().tools[0].capability_calls[0].call_id,
+        call.call_id
+    );
+}
+
+fn state_with_terminal_lease(
+    lease_state: SurfaceRemoteTerminalLeaseState,
+) -> (
+    SurfaceReducerState,
+    GenerationRecord,
+    SurfaceRemoteTerminalLease,
+) {
+    let (initial, generation, _) = state_with_capability_call(
+        SurfaceCapabilityCallKind::TerminalRelease,
+        SurfaceCapabilityCallState::Prepared,
+    );
+    let lease_state = match lease_state {
+        SurfaceRemoteTerminalLeaseState::Live { terminal_id, .. } => {
+            SurfaceRemoteTerminalLeaseState::Live {
+                terminal_id,
+                owner_fence: generation.fence.clone(),
+            }
+        }
+        SurfaceRemoteTerminalLeaseState::KillPending { terminal_id, .. } => {
+            SurfaceRemoteTerminalLeaseState::KillPending {
+                terminal_id,
+                owner_fence: generation.fence.clone(),
+            }
+        }
+        SurfaceRemoteTerminalLeaseState::ReleasePending { terminal_id, .. } => {
+            SurfaceRemoteTerminalLeaseState::ReleasePending {
+                terminal_id,
+                owner_fence: generation.fence.clone(),
+            }
+        }
+        SurfaceRemoteTerminalLeaseState::CleanupAmbiguous { terminal_id, .. } => {
+            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                terminal_id,
+                owner_fence: generation.fence.clone(),
+            }
+        }
+        state => state,
+    };
+    let lease = SurfaceRemoteTerminalLease {
+        lease_id: UuidV7::try_from_bytes(uuid_v7_bytes(41_213)).unwrap(),
+        owning_tool_call_id: initial.snapshot().tools[0].request.tool_call_id.clone(),
+        state: lease_state,
+    };
+    let mut snapshot = initial.snapshot().clone();
+    snapshot.tools[0].capability_calls.clear();
+    snapshot.tools[0].terminal_leases.push(lease.clone());
+    (SurfaceReducerState::new(snapshot), generation, lease)
+}
+
+#[test]
+fn remote_terminal_lease_cannot_skip_kill_and_release() {
+    let (initial, generation, mut lease) =
+        state_with_terminal_lease(SurfaceRemoteTerminalLeaseState::Live {
+            terminal_id: SurfaceRemoteTerminalId::try_new("terminal-1").unwrap(),
+            owner_fence: operation_fence(),
+        });
+    lease.state = SurfaceRemoteTerminalLeaseState::Released;
+    let invalid = batch(
+        &initial,
+        41_214,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged { lease }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn remote_terminal_release_requires_same_batch_capability_ack() {
+    let (initial, generation, mut lease) =
+        state_with_terminal_lease(SurfaceRemoteTerminalLeaseState::ReleasePending {
+            terminal_id: SurfaceRemoteTerminalId::try_new("terminal-2").unwrap(),
+            owner_fence: operation_fence(),
+        });
+    lease.state = SurfaceRemoteTerminalLeaseState::Released;
+    let invalid = batch(
+        &initial,
+        41_215,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged { lease }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn terminal_create_completion_requires_same_batch_live_lease() {
+    let (initial, generation, mut call) = state_with_capability_call(
+        SurfaceCapabilityCallKind::TerminalCreate,
+        SurfaceCapabilityCallState::WrittenAwaitingResponse,
+    );
+    call.state = SurfaceCapabilityCallState::Completed {
+        result: CapabilityCallResult::TerminalCreated {
+            terminal_id: SurfaceRemoteTerminalId::try_new("terminal-3").unwrap(),
+        },
+        response_digest: digest(50),
+    };
+    let invalid = batch(
+        &initial,
+        41_216,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn ambiguous_terminal_lease_requires_its_capability_settlement_pair() {
+    let (initial, generation, _) = state_with_capability_call(
+        SurfaceCapabilityCallKind::TerminalKill,
+        SurfaceCapabilityCallState::Prepared,
+    );
+    let tool_call_id = initial.snapshot().tools[0].request.tool_call_id.clone();
+    let invalid = batch(
+        &initial,
+        41_217,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                lease: SurfaceRemoteTerminalLease {
+                    lease_id: UuidV7::try_from_bytes(uuid_v7_bytes(41_218)).unwrap(),
+                    owning_tool_call_id: tool_call_id,
+                    state: SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                        terminal_id: Some(
+                            SurfaceRemoteTerminalId::try_new("terminal-ambiguous").unwrap(),
+                        ),
+                        owner_fence: generation.fence,
+                    },
+                },
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn cleanup_ambiguous_lease_requires_a_known_terminal_identity() {
+    let (initial, generation, _) = state_with_capability_call(
+        SurfaceCapabilityCallKind::TerminalRelease,
+        SurfaceCapabilityCallState::Prepared,
+    );
+    let tool_call_id = initial.snapshot().tools[0].request.tool_call_id.clone();
+    let invalid = batch(
+        &initial,
+        41_219,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                lease: SurfaceRemoteTerminalLease {
+                    lease_id: UuidV7::try_from_bytes(uuid_v7_bytes(41_220)).unwrap(),
+                    owning_tool_call_id: tool_call_id,
+                    state: SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                        terminal_id: None,
+                        owner_fence: generation.fence,
+                    },
+                },
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+fn interaction_deadline(seed: u32) -> InteractionExpiryDeadline {
+    InteractionExpiryDeadline {
+        issuing_host_incarnation: HostIncarnation::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+        expires_at: MonotonicInstant {
+            clock_id: HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap(),
+            tick: MonotonicTick::new(seed as u64 + 10),
+        },
+        observed_expires_at: Some(UnixMillis::new(seed as i64 + 10)),
+    }
+}
+
+fn state_with_user_input_interaction(
+    route: SurfaceInteractionRoute,
+    recovery_disposition: InteractionUnavailableDisposition,
+) -> (
+    SurfaceReducerState,
+    GenerationRecord,
+    SurfaceInteractionView,
+) {
+    let (initial, generation) = active_generation_state();
+    let interaction = SurfaceInteractionView {
+        interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(41_220)).unwrap(),
+        revision: InteractionRevision::try_new(1).unwrap(),
+        fence: generation.fence.clone(),
+        kind: SurfaceInteractionKind::UserInput,
+        request: SurfaceInteractionRequest::UserInput {
+            question: NonEmptyText::try_new("continue?").unwrap(),
+            suggestions: vec![DisplayText::new("yes")],
+        },
+        route,
+        lifecycle: SurfaceInteractionLifecycle::Requested,
+        recovery_disposition,
+    };
+    let mut snapshot = initial.snapshot().clone();
+    snapshot.interactions.push(interaction.clone());
+    (SurfaceReducerState::new(snapshot), generation, interaction)
+}
+
+#[test]
+fn interaction_resolution_receipt_kind_and_projection_must_match_request() {
+    let (initial, generation, interaction) = state_with_user_input_interaction(
+        SurfaceInteractionRoute::Unassigned {
+            epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+        },
+        InteractionUnavailableDisposition::FailOperation,
+    );
+    let invalid = batch(
+        &initial,
+        41_221,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Interaction(InteractionPatch::Resolved {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(1).unwrap(),
+                next_revision: InteractionRevision::try_new(2).unwrap(),
+                receipt: SurfaceInteractionResolutionReceipt {
+                    response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(41_222)).unwrap(),
+                    receipt_id: SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(41_223))
+                        .unwrap(),
+                    kind: SurfaceInteractionKind::ToolApproval,
+                    safe_projection: SurfaceInteractionSafeProjection::ToolApproval {
+                        allowed: true,
+                    },
+                },
+                continuation: None,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn interaction_route_change_must_advance_the_epoch() {
+    let (initial, generation, interaction) = state_with_user_input_interaction(
+        SurfaceInteractionRoute::Unassigned {
+            epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+        },
+        InteractionUnavailableDisposition::FailOperation,
+    );
+    let invalid = batch(
+        &initial,
+        41_224,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Interaction(InteractionPatch::RouteChanged {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(1).unwrap(),
+                next_revision: InteractionRevision::try_new(2).unwrap(),
+                route: SurfaceInteractionRoute::Unassigned {
+                    epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                },
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+}
+
+#[test]
+fn interaction_expiry_requires_the_persisted_deadline() {
+    let persisted_deadline = interaction_deadline(41_225);
+    let (initial, generation, interaction) = state_with_user_input_interaction(
+        SurfaceInteractionRoute::Unassigned {
+            epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+        },
+        InteractionUnavailableDisposition::AwaitCapableAttachment {
+            deadline: persisted_deadline,
+        },
+    );
+    let invalid = batch(
+        &initial,
+        41_227,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Interaction(InteractionPatch::Expired {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(1).unwrap(),
+                next_revision: InteractionRevision::try_new(2).unwrap(),
+                deadline: interaction_deadline(41_228),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn interaction_unavailable_reason_must_match_the_persisted_disposition() {
+    let persisted_deadline = interaction_deadline(41_229);
+    let (initial, generation, interaction) = state_with_user_input_interaction(
+        SurfaceInteractionRoute::Unassigned {
+            epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+        },
+        InteractionUnavailableDisposition::FailOperation,
+    );
+    let invalid = batch(
+        &initial,
+        41_230,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Interaction(InteractionPatch::Cancelled {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(1).unwrap(),
+                next_revision: InteractionRevision::try_new(2).unwrap(),
+                reason: InteractionCancelReason::ExpiryAuthorityUnavailable {
+                    deadline: persisted_deadline,
+                    failure: InteractionExpiryAuthorityFailure::TickArithmeticOverflow {
+                        clock_id: HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(41_231))
+                            .unwrap(),
+                    },
+                },
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn generation_owned_families_reject_stale_exact_fences() {
+    let (initial, active_generation) = active_generation_state();
+    let stale_fence = SurfaceOperationFence {
+        generation_id: SurfaceGenerationId::new(active_generation.fence.generation_id.get() + 1),
+        ..active_generation.fence.clone()
+    };
+    let stale_scope = SurfaceScope::Generation {
+        fence: stale_fence.clone(),
+    };
+
+    let item = batch(
+        &initial,
+        41_202,
+        vec![(
+            stale_scope.clone(),
+            SurfaceEvent::Item(ItemPatch::Added {
+                item: SurfaceItem::SystemMessage {
+                    id: SurfaceItemId::new(),
+                    content: DisplayText::new("stale item fence"),
+                    pinned: false,
+                    origin: SurfaceItemOrigin::RuntimeContext,
+                },
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &item),
+        SurfaceReducerErrorCode::ScopeMismatch,
+    );
+
+    let stream_id = SurfaceStreamId::try_from_bytes(uuid_v7_bytes(41_203)).unwrap();
+    let mut stream_snapshot = initial.snapshot().clone();
+    stream_snapshot
+        .assistant_streams
+        .push(SurfaceAssistantStream {
+            stream_id: stream_id.clone(),
+            fence: active_generation.fence.clone(),
+            turn_id: active_generation.logical_turn_id.clone(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(0),
+            text: DisplayText::new(""),
+            state: SurfaceAssistantStreamState::Open,
+        });
+    let stream_state = SurfaceReducerState::new(stream_snapshot);
+    let assistant = batch(
+        &stream_state,
+        41_204,
+        vec![(
+            stale_scope.clone(),
+            SurfaceEvent::Assistant(AssistantPatch::Delta {
+                stream_id,
+                offset: ByteOffset::new(0),
+                text: DisplayText::new("stale"),
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &stream_state, &assistant),
+        SurfaceReducerErrorCode::ScopeMismatch,
+    );
+
+    let tool = batch(
+        &initial,
+        41_205,
+        vec![(
+            stale_scope.clone(),
+            SurfaceEvent::Tool(ToolPatch::Requested {
+                request: SurfaceToolRequest {
+                    tool_call_id: SurfaceToolCallId::try_new("stale-fence-tool").unwrap(),
+                    source_response_id: None,
+                    turn_id: active_generation.logical_turn_id.clone(),
+                    name: NonEmptyText::try_new("bash").unwrap(),
+                    action: SurfaceToolAction::Shell,
+                    target: None,
+                    raw_arguments: DisplayText::new("{}"),
+                    arguments_digest: digest(44),
+                },
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &tool),
+        SurfaceReducerErrorCode::ScopeMismatch,
+    );
+
+    let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(41_206)).unwrap();
+    let mut interaction_snapshot = initial.snapshot().clone();
+    interaction_snapshot
+        .interactions
+        .push(SurfaceInteractionView {
+            interaction_id: interaction_id.clone(),
+            revision: InteractionRevision::try_new(1).unwrap(),
+            fence: active_generation.fence,
+            kind: SurfaceInteractionKind::UserInput,
+            request: SurfaceInteractionRequest::UserInput {
+                question: NonEmptyText::try_new("stale interaction fence?").unwrap(),
+                suggestions: Vec::new(),
+            },
+            route: SurfaceInteractionRoute::Unassigned {
+                epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            },
+            lifecycle: SurfaceInteractionLifecycle::Requested,
+            recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+        });
+    let interaction_state = SurfaceReducerState::new(interaction_snapshot);
+    let interaction = batch(
+        &interaction_state,
+        41_207,
+        vec![(
+            stale_scope,
+            SurfaceEvent::Interaction(InteractionPatch::Cancelled {
+                interaction_id,
+                expected_revision: InteractionRevision::try_new(1).unwrap(),
+                next_revision: InteractionRevision::try_new(2).unwrap(),
+                reason: InteractionCancelReason::HostShutdown,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &interaction_state, &interaction),
+        SurfaceReducerErrorCode::ScopeMismatch,
+    );
+}
+
+#[test]
+fn assistant_delta_append_is_linear_and_uses_utf8_byte_offsets() {
+    let (initial, active_generation) = active_generation_state();
+    let stream_id = SurfaceStreamId::try_from_bytes(uuid_v7_bytes(41_232)).unwrap();
+    let mut stream_snapshot = initial.snapshot().clone();
+    stream_snapshot
+        .assistant_streams
+        .push(SurfaceAssistantStream {
+            stream_id: stream_id.clone(),
+            fence: active_generation.fence.clone(),
+            turn_id: active_generation.logical_turn_id.clone(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(0),
+            text: DisplayText::new(""),
+            state: SurfaceAssistantStreamState::Open,
+        });
+    let mut state = SurfaceReducerState::new(stream_snapshot.clone());
+    let mut replayed = SurfaceReducerState::new(stream_snapshot);
+    let mut offset = 0_u64;
+    let mut expected = String::new();
+    for (index, delta) in ["hello", " ", "\u{4e16}\u{754c}", " ", "\u{1f680}"]
+        .into_iter()
+        .chain(std::iter::repeat_n("0123456789", 1_000))
+        .enumerate()
+    {
+        let update = batch(
+            &state,
+            41_233 + index as u32,
+            vec![(
+                SurfaceScope::Generation {
+                    fence: active_generation.fence.clone(),
+                },
+                SurfaceEvent::Assistant(AssistantPatch::Delta {
+                    stream_id: stream_id.clone(),
+                    offset: ByteOffset::new(offset),
+                    text: DisplayText::new(delta),
+                }),
+            )],
+        );
+        state = applied(reduce_batch(SurfaceReduceMode::Live, &state, &update));
