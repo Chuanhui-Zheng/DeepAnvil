@@ -1606,3 +1606,807 @@ fn recover_retries_prepared_terminal_batch_before_classifying_operation() {
         .snapshot()
         .operation_history
         .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .unwrap();
+    assert!(matches!(recovered.phase, OperationPhase::Terminal));
+    assert!(matches!(
+        reopened
+            .ledger()
+            .probe_commit(&terminal_commit_id, &terminal.batch_digest),
+        CommitProbe::Present(_)
+    ));
+    assert_eq!(
+        reopened.recovery_action(&operation_id, &same_process_reset()),
+        Some(RecoveryAction::NoOp)
+    );
+}
+
+#[test]
+fn later_successor_recovers_prepared_terminal_before_any_owner_transition() {
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let ledger_path = ledger_dir.path().join("successor-prepared-terminal.jsonl");
+    let lock_path = owner_dir.path().join("thread.lock");
+    let epoch_path = owner_dir.path().join("thread.epoch");
+    let first_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(146)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let first_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &first_clock,
+    )
+    .unwrap();
+    assert_eq!(first_owner.owner_epoch(), 1);
+
+    let operation = requested_operation(147);
+    let operation_id = operation.operation_id.clone();
+    let finalize_intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(149)).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(152)).unwrap();
+    let mut first = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &first_owner,
+    )
+    .unwrap();
+    first
+        .commit_actor_batch(&operation_batch(148, operation))
+        .unwrap();
+    let finalizing = next_operation_batch(
+        150,
+        first.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal_commit_id: terminal_commit_id.clone(),
+            selected_cause: OperationFinalizationCause::Reservation(
+                ReservationFinalizerReason::RuntimeRestart,
+            ),
+            suspended_cause: None,
+            expected_settlements: Vec::new(),
+        }],
+    );
+    first
+        .commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &finalizing,
+        )
+        .unwrap();
+    let terminal = next_operation_batch(
+        152,
+        first.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::Terminal {
+            record: OperationTerminalRecord {
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal: OperationTerminal::NotAdmitted {
+                    reason: NotAdmittedReason::RuntimeRestart,
+                },
+                usage: UsageTotals::default(),
+                source_diagnostic_digest: None,
+                settlement_receipts: Vec::new(),
+                completion_proof: SurfaceOperationCompletionProof::unverified(
+                    "test terminal has no verifier proof",
+                ),
+                committed_at: UnixMillis::new(0),
+            },
+        }],
+    );
+    let historical_terminal = terminal.clone();
+    let historical_digest = terminal.batch_digest.clone();
+    let historical_class = terminal.commit_class.clone();
+    first.ledger_mut().append_complete_batch(&terminal).unwrap();
+    assert!(matches!(
+        first
+            .ledger()
+            .probe_commit(&terminal_commit_id, &historical_digest),
+        CommitProbe::Prepared(_)
+    ));
+    drop(first);
+    drop(first_owner);
+
+    let second_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(153)).unwrap(),
+        tick: 2,
+        wall_ms: 2,
+    };
+    let second_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &second_clock,
+    )
+    .unwrap();
+    assert_eq!(second_owner.owner_epoch(), 2);
+    let second = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &second_owner,
+    )
+    .unwrap();
+
+    let recovered = second
+        .state()
+        .snapshot()
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .unwrap();
+    assert!(matches!(recovered.phase, OperationPhase::Terminal));
+    assert_eq!(
+        recovered.terminal.as_ref().unwrap().finalize_intent_id,
+        finalize_intent_id
+    );
+    assert!(matches!(
+        second
+            .ledger()
+            .probe_commit(&terminal_commit_id, &historical_digest),
+        CommitProbe::Present(_)
+    ));
+    let recovered_batches = second.ledger().recover_batches().unwrap();
+    let recovered_terminal = recovered_batches.committed.last().unwrap();
+    assert!(recovered_terminal == &historical_terminal);
+    assert_eq!(recovered_terminal.commit_class, historical_class);
+    assert_eq!(recovered_terminal.batch_digest, historical_digest);
+    assert_eq!(second.state().snapshot().thread.owner_epoch.get(), 1);
+    drop(second);
+    drop(second_owner);
+
+    let third_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(154)).unwrap(),
+        tick: 3,
+        wall_ms: 3,
+    };
+    let third_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &third_clock,
+    )
+    .unwrap();
+    assert_eq!(third_owner.owner_epoch(), 3);
+    let new_incarnation = SurfaceIncarnation::try_from_bytes(uuid(155)).unwrap();
+    let cause = MaterializationCause::ColdOwnerTakeover {
+        new_incarnation: new_incarnation.clone(),
+        new_owner_epoch: ThreadOwnerEpoch::new(3),
+    };
+    let mut third = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &third_owner,
+    )
+    .unwrap();
+    assert_eq!(
+        third.recovery_action(&operation_id, &cause),
+        Some(RecoveryAction::NoOp)
+    );
+    assert_eq!(
+        third.recover_operation(&operation_id, &cause).unwrap(),
+        RecoveryAction::NoOp
+    );
+    assert_eq!(third.state().snapshot().thread.owner_epoch.get(), 3);
+    assert_eq!(third.state().snapshot().cursor.incarnation, new_incarnation);
+
+    let mut stale = batch(156);
+    let cursor_before = third.state().snapshot().cursor.clone();
+    let durable_revision = match cursor_before.source_revision {
+        CursorSourceRevision::Recorded { durable_revision } => {
+            DurableRevision::try_new(durable_revision.get() + 1).unwrap()
+        }
+        CursorSourceRevision::Ephemeral { .. } => unreachable!(),
+    };
+    stale.cursor_before = cursor_before.clone();
+    stale.cursor_after = SurfaceCursor {
+        next_seq: SequenceNumber::new(cursor_before.next_seq.get() + 1),
+        source_revision: CursorSourceRevision::Recorded { durable_revision },
+        ..cursor_before
+    };
+    let stale_class = CommitClass::Recorded {
+        thread_owner_epoch: ThreadOwnerEpoch::new(1),
+        durable_revision,
+        commit_id: SurfaceCommitId::try_from_bytes(uuid(156)).unwrap(),
+    };
+    stale.commit_class = stale_class.clone();
+    let mut stale_event = stale.events.as_slice()[0].clone();
+    stale_event.commit_class = stale_class;
+    stale.events = NonEmptyVec::try_new(vec![stale_event]).unwrap();
+    stale.batch_digest = canonical_batch_digest(&stale);
+    assert!(matches!(
+        third.commit_actor_batch(&stale),
+        Err(SurfaceCommitError::StaleOwnerEpoch)
+    ));
+}
+
+#[test]
+fn later_successor_recovers_prepared_batch_after_intermediate_owner_crash() {
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let ledger_path = ledger_dir.path().join("multi-successor-prepared.jsonl");
+    let lock_path = owner_dir.path().join("thread.lock");
+    let epoch_path = owner_dir.path().join("thread.epoch");
+    let first_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(157)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let first_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &first_clock,
+    )
+    .unwrap();
+    assert_eq!(first_owner.owner_epoch(), 1);
+
+    let operation = requested_operation(158);
+    let operation_id = operation.operation_id.clone();
+    let prepared_batch = operation_batch(159, operation);
+    let prepared_digest = prepared_batch.batch_digest.clone();
+    let prepared_commit_id = match &prepared_batch.commit_class {
+        CommitClass::Recorded { commit_id, .. } => commit_id.clone(),
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    };
+    let mut ledger = JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0));
+    ledger.append_complete_batch(&prepared_batch).unwrap();
+    assert!(matches!(
+        ledger.probe_commit(&prepared_commit_id, &prepared_digest),
+        CommitProbe::Prepared(_)
+    ));
+    drop(ledger);
+    drop(first_owner);
+
+    let second_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(160)).unwrap(),
+        tick: 2,
+        wall_ms: 2,
+    };
+    let second_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &second_clock,
+    )
+    .unwrap();
+    assert_eq!(second_owner.owner_epoch(), 2);
+    drop(second_owner);
+
+    let third_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(161)).unwrap(),
+        tick: 3,
+        wall_ms: 3,
+    };
+    let third_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &third_clock,
+    )
+    .unwrap();
+    assert_eq!(third_owner.owner_epoch(), 3);
+    let recovered = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &third_owner,
+    )
+    .unwrap();
+
+    assert!(
+        recovered
+            .state()
+            .snapshot()
+            .queued_operations
+            .iter()
+            .any(|operation| operation.operation_id == operation_id)
+    );
+    assert!(matches!(
+        recovered
+            .ledger()
+            .probe_commit(&prepared_commit_id, &prepared_digest),
+        CommitProbe::Present(_)
+    ));
+}
+
+#[test]
+fn reopened_finalizing_reuses_persisted_finalizer_and_terminal_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let path = dir.path().join("cold-finalizing.jsonl");
+    let operation = requested_operation(150);
+    let operation_id = operation.operation_id.clone();
+    let finalize_intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(152)).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(155)).unwrap();
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    coordinator
+        .commit_actor_batch(&operation_batch(151, operation))
+        .unwrap();
+    let finalizing = next_operation_batch(
+        153,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal_commit_id: terminal_commit_id.clone(),
+            selected_cause: OperationFinalizationCause::Reservation(
+                ReservationFinalizerReason::RuntimeRestart,
+            ),
+            suspended_cause: None,
+            expected_settlements: Vec::new(),
+        }],
+    );
+    coordinator
+        .commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &finalizing,
+        )
+        .unwrap();
+    drop(coordinator);
+
+    let mut reopened = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.recovery_action(&operation_id, &same_process_reset()),
+        Some(RecoveryAction::ReconcileOriginalFinalizer)
+    );
+    assert_eq!(
+        reopened
+            .recover_operation(&operation_id, &same_process_reset())
+            .unwrap(),
+        RecoveryAction::ReconcileOriginalFinalizer
+    );
+    let recovered = reopened
+        .state()
+        .snapshot()
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .unwrap();
+    let terminal = recovered.terminal.as_ref().unwrap();
+    assert!(matches!(recovered.phase, OperationPhase::Terminal));
+    assert_eq!(terminal.finalize_intent_id, finalize_intent_id);
+    assert!(matches!(
+        terminal.terminal,
+        OperationTerminal::NotAdmitted {
+            reason: NotAdmittedReason::RuntimeRestart,
+        }
+    ));
+    let recovered_batches = reopened.ledger().recover_batches().unwrap();
+    let terminal_batch = recovered_batches.committed.last().unwrap();
+    assert!(matches!(
+        terminal_batch.commit_class,
+        CommitClass::Recorded { ref commit_id, .. } if commit_id == &terminal_commit_id
+    ));
+    assert!(matches!(
+        reopened
+            .ledger()
+            .probe_commit(&terminal_commit_id, &terminal_batch.batch_digest),
+        CommitProbe::Present(_)
+    ));
+}
+
+#[test]
+fn cold_finalizing_reconciles_missing_settlements_before_terminal() {
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let ledger_path = ledger_dir.path().join("cold-finalizing-settlements.jsonl");
+    let lock_path = owner_dir.path().join("thread.lock");
+    let epoch_path = owner_dir.path().join("thread.epoch");
+    let first_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(156)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let first_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &first_clock,
+    )
+    .unwrap();
+    let operation = requested_operation(157);
+    let operation_id = operation.operation_id.clone();
+    let finalize_intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(159)).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(162)).unwrap();
+    let first_settlement = settlement(163);
+    let second_settlement = settlement(164);
+    let mut first = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &first_owner,
+    )
+    .unwrap();
+    first
+        .commit_actor_batch(&operation_batch(158, operation))
+        .unwrap();
+    let finalizing = next_operation_batch(
+        160,
+        first.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal_commit_id: terminal_commit_id.clone(),
+            selected_cause: OperationFinalizationCause::Reservation(
+                ReservationFinalizerReason::RuntimeRestart,
+            ),
+            suspended_cause: None,
+            expected_settlements: vec![first_settlement.clone(), second_settlement.clone()],
+        }],
+    );
+    first
+        .commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &finalizing,
+        )
+        .unwrap();
+    drop(first);
+    drop(first_owner);
+
+    let second_clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(165)).unwrap(),
+        tick: 2,
+        wall_ms: 2,
+    };
+    let second_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &second_clock,
+    )
+    .unwrap();
+    let new_incarnation = SurfaceIncarnation::try_from_bytes(uuid(166)).unwrap();
+    let cause = MaterializationCause::ColdOwnerTakeover {
+        new_incarnation: new_incarnation.clone(),
+        new_owner_epoch: ThreadOwnerEpoch::new(2),
+    };
+    let mut store = FakeSettlementStore::default();
+    store.existing.insert(first_settlement.clone(), digest(163));
+    let mut second = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &second_owner,
+    )
+    .unwrap();
+    assert_eq!(
+        second
+            .recover_operation_with_settlement_store(&operation_id, &cause, &mut store)
+            .unwrap(),
+        RecoveryAction::ReconcileOriginalFinalizer
+    );
+
+    assert_eq!(store.applied, [second_settlement]);
+    let terminal = second
+        .state()
+        .snapshot()
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .unwrap()
+        .terminal
+        .as_ref()
+        .unwrap();
+    assert_eq!(terminal.finalize_intent_id, finalize_intent_id);
+    assert_eq!(
+        terminal.settlement_receipts,
+        vec![
+            SurfaceSettlementReceipt {
+                settlement_id: first_settlement,
+                receipt_digest: digest(163),
+            },
+            SurfaceSettlementReceipt {
+                settlement_id: settlement(164),
+                receipt_digest: digest(99),
+            },
+        ]
+    );
+    let committed = second.ledger().recover_batches().unwrap().committed;
+    assert!(matches!(
+        committed.last().unwrap().commit_class,
+        CommitClass::Recorded { ref commit_id, .. } if commit_id == &terminal_commit_id
+    ));
+    assert_eq!(second.state().snapshot().thread.owner_epoch.get(), 2);
+    assert_eq!(
+        second.state().snapshot().cursor.incarnation,
+        new_incarnation
+    );
+}
+
+#[test]
+fn recover_retries_prepared_finalizer_settlement_with_exact_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let path = dir.path().join("prepared-finalizer-settlement.jsonl");
+    let operation = requested_operation(167);
+    let operation_id = operation.operation_id.clone();
+    let finalize_intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(169)).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(172)).unwrap();
+    let settlement_id = settlement(173);
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    coordinator
+        .commit_actor_batch(&operation_batch(168, operation))
+        .unwrap();
+    let finalizing = next_operation_batch(
+        170,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal_commit_id,
+            selected_cause: OperationFinalizationCause::Reservation(
+                ReservationFinalizerReason::RuntimeRestart,
+            ),
+            suspended_cause: None,
+            expected_settlements: vec![settlement_id.clone()],
+        }],
+    );
+    coordinator
+        .commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &finalizing,
+        )
+        .unwrap();
+    let settlement_batch = next_operation_batch(
+        172,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationSettlementRecorded {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            receipt: SurfaceSettlementReceipt {
+                settlement_id: settlement_id.clone(),
+                receipt_digest: digest(173),
+            },
+        }],
+    );
+    coordinator
+        .ledger_mut()
+        .append_complete_batch(&settlement_batch)
+        .unwrap();
+    drop(coordinator);
+
+    let reopened = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let recovered = reopened
+        .state()
+        .snapshot()
+        .queued_operations
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .unwrap();
+    assert_eq!(
+        recovered.finalization.as_ref().unwrap().settled,
+        vec![SurfaceSettlementReceipt {
+            settlement_id,
+            receipt_digest: digest(173),
+        }]
+    );
+}
+
+#[test]
+fn jsonl_control_ledger_durably_freezes_finalize_and_settlement_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.jsonl");
+    let ledger = JsonlSurfaceControlLedger::new(&path);
+    let intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(13)).unwrap();
+    let settlement_id = settlement(14);
+    let intent =
+        DurableFinalizeIntent::new(intent_id.clone(), vec![settlement_id.clone()]).unwrap();
+    ledger.persist_owner_epoch(2).unwrap();
+    ledger.persist_finalize_intent(&intent).unwrap();
+    ledger
+        .persist_settlement(&SurfaceSettlementReceipt {
+            settlement_id,
+            receipt_digest: digest(14),
+        })
+        .unwrap();
+
+    let reopened = JsonlSurfaceControlLedger::new(&path);
+    assert_eq!(
+        reopened.load_finalize_intent(&intent_id).unwrap(),
+        Some(intent.clone())
+    );
+    assert!(matches!(
+        reopened.persist_finalize_intent(
+            &DurableFinalizeIntent::new(intent_id, vec![settlement(16)]).unwrap()
+        ),
+        Err(SurfaceLedgerError::CommitIdentityConflict)
+    ));
+    let record_types = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        record_types,
+        [
+            "runtime.surface_owner_epoch",
+            "runtime.surface_finalize_intent",
+            "runtime.surface_settlement"
+        ]
+    );
+}
+
+#[test]
+fn jsonl_shutdown_barrier_reopens_typed_closing_and_closed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shutdown.jsonl");
+    let control = JsonlSurfaceControlLedger::new(&path);
+    let plan = ephemeral_shutdown_plan(20);
+    let (barrier_id, session_closed) = match &plan {
+        ShutdownBarrierPlan::CloseThread {
+            barrier_id, thread, ..
+        } => match thread {
+            ShutdownThreadPlan::Ephemeral { session_closed, .. } => {
+                (barrier_id.clone(), session_closed.clone())
+            }
+            ShutdownThreadPlan::Recorded { .. } => unreachable!(),
+        },
+        ShutdownBarrierPlan::ShutdownHost { .. } => unreachable!(),
+    };
+    let mut shutdown = ImmutableShutdownLedger::default();
+    shutdown.record(plan.clone()).unwrap();
+    assert!(!shutdown.signal_authorized());
+    control.persist_shutdown_barrier(&mut shutdown).unwrap();
+    assert!(shutdown.signal_authorized());
+
+    let mut reopened = control.load_shutdown_barrier(&barrier_id).unwrap().unwrap();
+    assert_eq!(reopened.plan(), Some(&plan));
+    assert_eq!(reopened.retained_output(), None);
+
+    let closed_cursor = SurfaceCursor {
+        thread_id: session_closed.thread_id.clone(),
+        next_seq: SequenceNumber::new(1),
+        source_revision: CursorSourceRevision::Recorded {
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+        },
+        ..cursor(0)
+    };
+    reopened
+        .settle(MutationCommitAck::ThreadLocalCursor {
+            cursor: closed_cursor.clone(),
+            family: session_closed.family,
+            event_id: session_closed.event_id,
+            commit_class: CommitClass::Recorded {
+                thread_owner_epoch: ThreadOwnerEpoch::new(1),
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+                commit_id: session_closed.commit_id,
+            },
+        })
+        .unwrap();
+    let output = RetainedShutdownOutput::CloseThread {
+        output: ClosedThreadReceipt::Ephemeral {
+            thread_id: closed_cursor.thread_id.clone(),
+            persistence: EphemeralThreadPersistence::EphemeralAttached,
+            operation_terminals: Vec::new(),
+            closed_cursor,
+        },
+    };
+    reopened.close(output.clone()).unwrap();
+    control.persist_shutdown_barrier(&mut reopened).unwrap();
+
+    let closed = control.load_shutdown_barrier(&barrier_id).unwrap().unwrap();
+    assert_eq!(closed.plan(), Some(&plan));
+    assert_eq!(closed.retained_output(), Some(&output));
+}
+
+#[test]
+fn partial_append_materializes_nothing_and_consumes_the_range() {
+    let (_owner_dir, owner) = test_owner_lease();
+    let mut ledger = FakeLedger::default();
+    ledger.fault = Some(Fault::Partial);
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        ledger,
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let prepared_batch = batch(20);
+    assert!(matches!(
+        coordinator.commit_actor_batch(&prepared_batch),
+        Err(SurfaceCommitError::Ledger(
+            SurfaceLedgerError::PartialAppend
+        ))
+    ));
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 0);
+    assert_eq!(coordinator.next_sequence(), 1);
+
+    let different_batch = batch(21);
+    assert!(matches!(
+        coordinator.commit_actor_batch(&different_batch),
+        Err(SurfaceCommitError::CursorRangeAlreadyConsumed)
+    ));
+
+    coordinator.ledger_mut().fault = None;
+    coordinator.commit_actor_batch(&prepared_batch).unwrap();
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 1);
+}
+
+#[test]
+fn ordinary_append_failure_without_prepared_record_does_not_reserve_the_range() {
+    let (_owner_dir, owner) = test_owner_lease();
+    let mut ledger = FakeLedger::default();
+    ledger.fault = Some(Fault::Failed);
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        ledger,
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let attempted = batch(22);
+    assert!(matches!(
+        coordinator.commit_actor_batch(&attempted),
+        Err(SurfaceCommitError::Ledger(SurfaceLedgerError::AppendFailed))
+    ));
+    assert_eq!(coordinator.next_sequence(), 0);
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 0);
+
+    coordinator.ledger_mut().fault = None;
+    coordinator.commit_actor_batch(&attempted).unwrap();
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 1);
+}
+
+#[test]
+fn post_materialization_recovery_matches_all_fifteen_manifest_rows() {
+    use RecoveryAction::*;
+    use RecoveryMaterialization::*;
+    use RecoveryReplayability::*;
+    use RecoverySourcePhase::*;
+
+    let rows = serde_json::from_str::<serde_json::Value>(MANIFEST).unwrap()
+        ["post_materialization_recovery_matrix"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(rows.len(), 15);
+
+    let cases = [
+        (
+            Requested,
+            NotApplicable,
+            ColdOwnerTakeover,
+            FinalizeRequested,
+        ),
+        (
+            Reserved,
+            Replayable,
+            ColdOwnerTakeover,
+            StopAndFinalizeRecoveryAbort,
+        ),
+        (
+            Reserved,
+            NonReplayableCurrent,
+            SameProcessProjectionReset,
+            StopAndSuspend,
+        ),
+        (
+            Reserved,
+            NonReplayableNotCurrent,
+            ColdOwnerTakeover,
