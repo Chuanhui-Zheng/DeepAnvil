@@ -3360,3 +3360,843 @@ fn foreground_user_input_is_durable_before_typed_response_wakes_generation() {
         interaction.interaction_id.clone(),
         SurfaceClientInteractionAnswer::UserInput {
             decision: SurfaceUserInputDecision::Submitted(SurfaceUserInputResponse {
+                answers: vec![SurfaceUserInputQuestionAnswer {
+                    question_id: question_id.clone(),
+                    answers: vec![DisplayText::new(
+                        "x".repeat(SURFACE_COMMIT_BATCH_BYTE_LIMIT as usize + 1),
+                    )],
+                }],
+            }),
+        },
+    );
+    assert!(matches!(
+        oversized,
+        Ok(MutationReply::Uncommitted {
+            mutation: UncommittedMutation::Invalid { ref error, .. },
+        }) if error.error().code == SurfaceMutationErrorCode::InvalidInput
+    ));
+    assert!(answer_rx.try_recv().is_err());
+    assert!(matches!(
+        snapshot_interaction(&surface, &interaction.interaction_id).lifecycle,
+        SurfaceInteractionLifecycle::Requested
+    ));
+
+    let wrong_kind = attachment.client.respond_interaction_by_id(
+        request_id(),
+        interaction.interaction_id.clone(),
+        SurfaceClientInteractionAnswer::ToolApproval {
+            decision: SurfaceAllowDeny::Deny,
+        },
+    );
+    let wrong_kind_code = match wrong_kind {
+        Ok(MutationReply::Uncommitted {
+            mutation: UncommittedMutation::Invalid { error, .. },
+        }) => Some(error.error().code),
+        _ => None,
+    };
+    assert!(answer_rx.try_recv().is_err());
+
+    let output = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Submitted(SurfaceUserInputResponse {
+                        answers: vec![SurfaceUserInputQuestionAnswer {
+                            question_id: question_id.clone(),
+                            answers: vec![DisplayText::new("ship")],
+                        }],
+                    }),
+                },
+            )
+            .expect("respond through attachment-bound interaction grant"),
+    );
+    assert_eq!(output.interaction_id, interaction.interaction_id);
+    match output.disposition {
+        RespondInteractionDisposition::Resolved { .. } => {}
+        RespondInteractionDisposition::AlreadyResolved { .. } => {
+            panic!("first valid response unexpectedly replayed")
+        }
+    }
+    assert_eq!(
+        answer_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        Some("ship".to_string())
+    );
+    let late_response = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Submitted(SurfaceUserInputResponse {
+                        answers: vec![SurfaceUserInputQuestionAnswer {
+                            question_id,
+                            answers: vec![DisplayText::new("replace")],
+                        }],
+                    }),
+                },
+            )
+            .expect("replay resolved user input"),
+    );
+    assert!(matches!(
+        late_response.disposition,
+        RespondInteractionDisposition::AlreadyResolved { .. }
+    ));
+    let terminal = thread.surface().attach_fresh(FreshAttachRequest {
+        request_id: request_id(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    });
+    let snapshot = match terminal {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("fresh terminal snapshot attach failed"),
+    };
+    let resolved = snapshot
+        .interactions
+        .iter()
+        .find(|candidate| candidate.interaction_id == interaction.interaction_id)
+        .expect("resolved interaction remains visible");
+    assert!(matches!(
+        resolved.lifecycle,
+        SurfaceInteractionLifecycle::Resolved { .. }
+    ));
+    host.shutdown().expect("shutdown runtime host");
+    assert_eq!(
+        wrong_kind_code,
+        Some(SurfaceMutationErrorCode::WrongInteractionKind),
+        "wrong-kind response must remain uncommitted"
+    );
+}
+
+#[test]
+fn foreground_mcp_elicitation_round_trips_through_runtime_broker() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(McpExecutor { response_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned MCP elicitation",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "elicit"),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut subscription);
+    assert_eq!(interaction.kind, SurfaceInteractionKind::McpElicitation);
+    assert!(matches!(
+        interaction.request,
+        SurfaceInteractionRequest::McpElicitation {
+            ref server_name,
+            ref server_request_id,
+            request: SurfaceMcpElicitationRequest::Url { .. },
+            ..
+        } if server_name.as_str() == "docs" && server_request_id.as_str() == "mcp-1"
+    ));
+    for content in [deep_surface_data(128), wide_surface_data(20_000)] {
+        let rejected = attachment.client.respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::McpElicitation {
+                decision: SurfaceMcpElicitationDecision::Accept { content },
+            },
+        );
+        assert!(matches!(
+            rejected,
+            Ok(MutationReply::Uncommitted {
+                mutation: UncommittedMutation::Invalid { ref error, .. },
+            }) if error.error().code == SurfaceMutationErrorCode::InvalidInput
+        ));
+        assert!(response_rx.try_recv().is_err());
+        assert!(matches!(
+            snapshot_interaction(&surface, &interaction.interaction_id).lifecycle,
+            SurfaceInteractionLifecycle::Requested
+        ));
+    }
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Decline,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        response_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        McpElicitationResponse::Decline
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn cross_kind_interactions_can_reuse_an_adapter_opaque_id() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CrossKindReuseExecutor { result_tx }))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cross-kind opaque id reuse",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "reuse across kinds"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let first = collect_requested_interaction(&mut subscription);
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                first.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(DisplayText::new("first")),
+                },
+            )
+            .unwrap(),
+    );
+    let second = collect_requested_interaction(&mut subscription);
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                second.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Decline,
+                },
+            )
+            .unwrap(),
+    );
+    let result = result_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+    let _ = attachment
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .unwrap();
+    host.shutdown().unwrap();
+
+    assert_eq!(first.kind, SurfaceInteractionKind::UserInput);
+    assert_eq!(second.kind, SurfaceInteractionKind::McpElicitation);
+    assert_ne!(first.interaction_id, second.interaction_id);
+    assert_eq!(result.0, Some("first".to_string()));
+    assert_eq!(result.1, McpElicitationResponse::Decline);
+}
+
+#[test]
+fn sequential_operations_can_reuse_the_same_kind_adapter_opaque_id() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(2);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "same-kind opaque id reuse",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+
+    let first_reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "first reuse operation"),
+            )
+            .unwrap(),
+    );
+    let first_operation_id = first_reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(
+                request_id(),
+                first_operation_id.clone(),
+                first_reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    let first = collect_requested_interaction(&mut subscription);
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                first.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(DisplayText::new("first")),
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        Some("first".to_string())
+    );
+    let _ = attachment
+        .client
+        .wait_operation_terminal(request_id(), first_operation_id)
+        .unwrap();
+
+    let second_snapshot = fresh_snapshot(&surface);
+    let second_reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&second_snapshot, "second reuse operation"),
+            )
+            .unwrap(),
+    );
+    let second_operation_id = second_reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(
+                request_id(),
+                second_operation_id.clone(),
+                second_reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    let second = collect_requested_interaction(&mut subscription);
+    let late_old_response = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                first.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(DisplayText::new("late-old")),
+                },
+            )
+            .expect("replay first resolved interaction"),
+    );
+    let answer_after_late = answer_rx.recv_timeout(Duration::from_millis(100)).ok();
+    let interaction_after_late = snapshot_interaction(&surface, &second.interaction_id);
+    let _ = attachment
+        .client
+        .cancel_operation(request_id(), second_operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(request_id(), second_operation_id);
+    host.shutdown().unwrap();
+
+    assert_ne!(first.interaction_id, second.interaction_id);
+    assert_eq!(second.kind, SurfaceInteractionKind::UserInput);
+    assert!(matches!(
+        late_old_response.disposition,
+        RespondInteractionDisposition::AlreadyResolved { .. }
+    ));
+    assert_eq!(answer_after_late, None);
+    assert!(matches!(
+        interaction_after_late.lifecycle,
+        SurfaceInteractionLifecycle::Requested
+    ));
+}
+
+#[test]
+fn unavailable_responder_is_durable_before_operation_fails_closed() {
+    let cwd = tempfile::tempdir().unwrap();
+    // A question nobody can answer is refused before it is recorded (see
+    // `runtime_host` tests), so this uses an MCP elicitation.
+    let (response_tx, _response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(McpExecutor { response_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "durable unavailable responder",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: request_id(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::SubmitOperation,
+            SurfaceCapability::ControlBoundOperation,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("fresh attachment failed"),
+    };
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "request unavailable input"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .unwrap();
+    let snapshot = match surface.attach_fresh(FreshAttachRequest {
+        request_id: request_id(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("fresh terminal snapshot attach failed"),
+    };
+    host.shutdown().unwrap();
+
+    assert!(snapshot.interactions.iter().any(|interaction| matches!(
+        (&interaction.route, &interaction.lifecycle),
+        (
+            SurfaceInteractionRoute::Unassigned { .. },
+            SurfaceInteractionLifecycle::Cancelled {
+                reason: InteractionCancelReason::CapabilityUnavailable,
+            }
+        )
+    )));
+    assert!(matches!(
+        terminal,
+        WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::ClientCapabilityUnavailable,
+                    ..
+                }
+            )
+    ));
+}
+
+#[test]
+fn detaching_exclusive_responder_rotates_route_to_capable_fallback() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reroute detached responder",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let origin = fresh_interaction_attachment(&surface);
+    let fallback = fresh_interaction_attachment(&surface);
+    let mut origin_subscription = surface.claim_subscription(&origin.subscription).unwrap();
+    let _fallback_subscription = surface.claim_subscription(&fallback.subscription).unwrap();
+    let reserved = committed_value(
+        origin
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&origin.baseline.snapshot, "reroute input"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        origin
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut origin_subscription);
+    let detach = surface.detach(
+        &origin.client,
+        DetachRequest {
+            request_id: request_id(),
+        },
+    );
+    let affected = match detach {
+        DetachResult::Detached { receipt } => receipt.affected_route_epochs,
+        _ => Vec::new(),
+    };
+    let response = fallback.client.respond_interaction_by_id(
+        request_id(),
+        interaction.interaction_id.clone(),
+        SurfaceClientInteractionAnswer::UserInput {
+            decision: SurfaceUserInputDecision::Answer(DisplayText::new("fallback")),
+        },
+    );
+    if !matches!(response, Ok(MutationReply::Committed { .. })) {
+        let _ = fallback
+            .client
+            .cancel_operation(request_id(), operation_id.clone());
+    }
+    let _ = fallback
+        .client
+        .wait_operation_terminal(request_id(), operation_id);
+    let answer = answer_rx.recv_timeout(Duration::from_millis(250)).ok();
+    host.shutdown().unwrap();
+
+    assert_eq!(
+        affected,
+        vec![(
+            interaction.interaction_id,
+            ResponseRouteEpoch::try_new(2).unwrap(),
+        )]
+    );
+    assert!(matches!(response, Ok(MutationReply::Committed { .. })));
+    assert_eq!(answer, Some(Some("fallback".to_string())));
+}
+
+#[test]
+fn dropping_exclusive_responder_rotates_route_before_fallback_can_wake_waiter() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reroute dropped responder",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let origin = fresh_interaction_attachment(&surface);
+    let fallback = fresh_interaction_attachment(&surface);
+    let mut origin_subscription = surface.claim_subscription(&origin.subscription).unwrap();
+    let mut fallback_subscription = surface.claim_subscription(&fallback.subscription).unwrap();
+    let reserved = committed_value(
+        origin
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&origin.baseline.snapshot, "drop input responder"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        origin
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut origin_subscription);
+
+    drop(origin_subscription);
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let rerouted = loop {
+        let current = snapshot_interaction(&surface, &interaction.interaction_id);
+        if matches!(
+            current.route,
+            SurfaceInteractionRoute::Exclusive {
+                ref attachment_id,
+                epoch,
+            } if attachment_id == &fallback.attachment_id
+                && epoch == ResponseRouteEpoch::try_new(2).unwrap()
+        ) {
+            break current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dropped responder was not rerouted"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(rerouted.revision, InteractionRevision::try_new(2).unwrap());
+    assert!(answer_rx.try_recv().is_err());
+    let response = fallback.client.respond_interaction_by_id(
+        request_id(),
+        interaction.interaction_id.clone(),
+        SurfaceClientInteractionAnswer::UserInput {
+            decision: SurfaceUserInputDecision::Answer(DisplayText::new("fallback")),
+        },
+    );
+    match &response {
+        Ok(MutationReply::Committed { .. }) => {}
+        Ok(MutationReply::Uncommitted { mutation }) => {
+            panic!("fallback response was uncommitted: {mutation:?}")
+        }
+        Ok(MutationReply::Deferred { .. }) => panic!("fallback response was deferred"),
+        Err(error) => panic!("fallback response failed: {error:?}"),
+    }
+    assert_eq!(
+        answer_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        Some("fallback".to_string())
+    );
+    let resolved_count = std::iter::from_fn(|| fallback_subscription.try_recv())
+        .filter_map(|item| match item {
+            SurfaceSubscriptionItem::Batch { batch } => Some(batch),
+            SurfaceSubscriptionItem::ProviderRetry { .. }
+            | SurfaceSubscriptionItem::Gap { .. }
+            | SurfaceSubscriptionItem::Sealed { .. } => None,
+        })
+        .map(|batch| {
+            batch
+                .events
+                .as_slice()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Interaction(InteractionPatch::Resolved {
+                            interaction_id,
+                            ..
+                        }) if interaction_id == &interaction.interaction_id
+                    )
+                })
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(
+        resolved_count, 1,
+        "fallback answer must commit exactly once"
+    );
+    let _ = fallback
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .unwrap();
+    host.shutdown().unwrap();
+}
+
+/// Which way a detach went, for assertion messages: `DetachResult` has no
+/// `Debug`, and a bare `matches!` failure says nothing about the outcome.
+fn detach_outcome(result: &DetachResult) -> &'static str {
+    match result {
+        DetachResult::Detached { .. } => "Detached",
+        DetachResult::AlreadyDetached { .. } => "AlreadyDetached",
+        DetachResult::Deferred { .. } => "Deferred",
+        DetachResult::StaleAttachment { .. } => "StaleAttachment",
+    }
+}
+
+#[test]
+fn detach_route_append_failure_keeps_fallback_transition_retryable() {
+    with_deepanvil_home(|home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "retry failed detach reroute",
+            )
+            .unwrap();
+        let surface = thread.surface();
+        let origin = fresh_interaction_attachment(&surface);
+        let fallback = fresh_interaction_attachment(&surface);
+        let mut origin_subscription = surface.claim_subscription(&origin.subscription).unwrap();
+        let mut fallback_subscription = surface.claim_subscription(&fallback.subscription).unwrap();
+        let reserved = committed_value(
+            origin
+                .client
+                .reserve_operation(
+                    request_id(),
+                    user_turn_intent(&origin.baseline.snapshot, "retry detach reroute"),
+                )
+                .unwrap(),
+        );
+        let operation_id = reserved.operation_id.clone();
+        let _ = committed_value(
+            origin
+                .client
+                .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+                .unwrap(),
+        );
+        let interaction = collect_requested_interaction(&mut origin_subscription);
+        let detach_request = DetachRequest {
+            request_id: request_id(),
+        };
+        let ledger = find_thread_ledger(home, thread.thread_id());
+        let backup = ledger.with_extension("jsonl.detach-route-backup");
+        fs::rename(&ledger, &backup).unwrap();
+        fs::create_dir(&ledger).unwrap();
+
+        let failed = surface.detach(&origin.client, detach_request.clone());
+        let waiter_woke_on_failure = answer_rx.try_recv().ok();
+        let after_failure = snapshot_interaction(&surface, &interaction.interaction_id);
+
+        // Keep the storage fault active until every rejection invariant has
+        // been observed. Restoring it here races the actor's automatic retry.
+        let failed_retry = surface.detach(&origin.client, detach_request.clone());
+        let intervening_response = origin.client.respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Answer(DisplayText::new("intervening")),
+            },
+        );
+        let fallback_detach = surface.detach(
+            &fallback.client,
+            DetachRequest {
+                request_id: request_id(),
+            },
+        );
+        let intervening_cancel = origin
+            .client
+            .cancel_operation(request_id(), operation_id.clone());
+        let waiter_woke_on_intervening_cancel = answer_rx.try_recv().ok();
+        let after_intervening_cancel = snapshot_interaction(&surface, &interaction.interaction_id);
+        fs::remove_dir(&ledger).unwrap();
+        fs::rename(&backup, &ledger).unwrap();
+        let after_retry = wait_for_interaction_revision(
+            &surface,
+            &interaction.interaction_id,
+            InteractionRevision::try_new(2).unwrap(),
+        );
+        let retried = surface.detach(&origin.client, detach_request.clone());
+        let detached_receipt = match &retried {
+            DetachResult::AlreadyDetached { receipt } => Some(receipt.clone()),
+            _ => None,
+        };
+        let replayed = surface.detach(&origin.client, detach_request);
+        let response = fallback.client.respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Answer(DisplayText::new("fallback")),
+            },
+        );
+        if !matches!(response, Ok(MutationReply::Committed { .. })) {
+            let _ = fallback
+                .client
+                .cancel_operation(request_id(), operation_id.clone());
+        }
+        let answer = answer_rx.recv_timeout(TEST_TIMEOUT).ok();
+        let _ = fallback
+            .client
+            .wait_operation_terminal(request_id(), operation_id);
+        host.shutdown().unwrap();
+
+        assert!(
+            matches!(failed, DetachResult::StaleAttachment { .. }),
+            "the failed detach returned {}",
+            detach_outcome(&failed)
+        );
+        assert!(
+            matches!(failed_retry, DetachResult::StaleAttachment { .. }),
+            "retry while storage is unavailable must retain the pending detach"
+        );
+        assert_eq!(waiter_woke_on_failure, None);
+        assert!(matches!(
+            intervening_response,
+            Err(SurfaceClientCommandError::RuntimeUnavailable)
+        ));
+        assert!(
+            matches!(fallback_detach, DetachResult::StaleAttachment { .. }),
+            "the fallback's detach returned {}",
+            detach_outcome(&fallback_detach)
+        );
+        assert!(matches!(
+            intervening_cancel,
+            Err(SurfaceClientCommandError::RuntimeUnavailable)
+        ));
+        assert_eq!(waiter_woke_on_intervening_cancel, None);
+        assert_eq!(
+            after_intervening_cancel.revision,
+            InteractionRevision::try_new(1).unwrap()
+        );
+        assert!(matches!(
+            after_intervening_cancel.lifecycle,
+            SurfaceInteractionLifecycle::Requested
+        ));
+        assert_eq!(
+            after_failure.revision,
+            InteractionRevision::try_new(1).unwrap()
+        );
+        assert!(matches!(
+            after_failure.route,
+            SurfaceInteractionRoute::Exclusive {
+                epoch,
+                ref attachment_id,
+            } if epoch == ResponseRouteEpoch::try_new(1).unwrap()
+                && attachment_id == &origin.attachment_id
+        ));
+        let receipt = detached_receipt.unwrap_or_else(|| {
+            panic!(
+                "automatic recovery must retain the original detach receipt, got {} (interaction at revision {})",
+                detach_outcome(&retried),
+                after_retry.revision.get()
+            )
+        });
+        assert_eq!(
+            receipt.affected_route_epochs,
+            vec![(
+                interaction.interaction_id.clone(),
+                ResponseRouteEpoch::try_new(2).unwrap(),
+            )]
+        );
+        assert!(receipt.route_commit_id.is_some());
+        assert!(receipt.route_cursor.is_some());
+        assert_eq!(
+            after_retry.revision,
+            InteractionRevision::try_new(2).unwrap()
+        );
+        assert!(matches!(
+            after_retry.route,
+            SurfaceInteractionRoute::Exclusive {
+                epoch,
+                ref attachment_id,
+            } if epoch == ResponseRouteEpoch::try_new(2).unwrap()
+                && attachment_id == &fallback.attachment_id
+        ));
+        assert!(
+            matches!(
+                &replayed,
+                DetachResult::AlreadyDetached { receipt: replayed } if *replayed == receipt
+            ),
+            "the replayed detach returned {}",
+            detach_outcome(&replayed)
+        );
+        assert!(matches!(response, Ok(MutationReply::Committed { .. })));
+        assert_eq!(answer, Some(Some("fallback".to_string())));
+        assert_single_detach_route_commit(
