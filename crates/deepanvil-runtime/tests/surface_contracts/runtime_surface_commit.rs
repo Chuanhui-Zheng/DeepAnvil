@@ -802,3 +802,807 @@ fn recovery_terminalizes_interrupted_capability_calls_without_replay() {
             result: CapabilityCallResult::TerminalCreated {
                 terminal_id: live_terminal_id.clone(),
             },
+            response_digest: digest(199),
+        },
+    );
+    let second_live_create_call = call(
+        202,
+        &live_terminal_tool_call_id,
+        SurfaceCapabilityCallKind::TerminalCreate,
+        SurfaceCapabilityCallState::Completed {
+            result: CapabilityCallResult::TerminalCreated {
+                terminal_id: second_live_terminal_id.clone(),
+            },
+            response_digest: digest(203),
+        },
+    );
+    let live_kill_call = SurfaceCapabilityCall {
+        call_id: SurfaceCapabilityCallId::try_from_bytes(uuid(204)).unwrap(),
+        acp_session_id: NonEmptyText::try_new("session-recovery").unwrap(),
+        fence: fence.clone(),
+        capability_revision: CapabilityRevision::try_new(1).unwrap(),
+        policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        kind: SurfaceCapabilityCallKind::TerminalKill,
+        arguments_digest: Sha256Digest::new(
+            sha2::Sha256::digest(live_terminal_id.as_str().as_bytes()).into(),
+        ),
+        owning_tool_call_id: live_terminal_tool_call_id.clone(),
+        state: SurfaceCapabilityCallState::DeliveryPossible,
+    };
+    let second_live_release_call = SurfaceCapabilityCall {
+        call_id: SurfaceCapabilityCallId::try_from_bytes(uuid(205)).unwrap(),
+        acp_session_id: NonEmptyText::try_new("session-recovery").unwrap(),
+        fence: fence.clone(),
+        capability_revision: CapabilityRevision::try_new(1).unwrap(),
+        policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        kind: SurfaceCapabilityCallKind::TerminalRelease,
+        arguments_digest: Sha256Digest::new(
+            sha2::Sha256::digest(second_live_terminal_id.as_str().as_bytes()).into(),
+        ),
+        owning_tool_call_id: live_terminal_tool_call_id.clone(),
+        state: SurfaceCapabilityCallState::WrittenAwaitingResponse,
+    };
+    recovered_snapshot.tools.push(SurfaceToolView {
+        request: SurfaceToolRequest {
+            tool_call_id: live_terminal_tool_call_id.clone(),
+            source_response_id: Some(UuidV7::try_from_bytes(uuid(200)).unwrap()),
+            turn_id: operation.generations[0].logical_turn_id.clone(),
+            name: NonEmptyText::try_new("bash").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("sleep")),
+            raw_arguments: DisplayText::new(r#"{"command":"sleep","args":["10"]}"#),
+            arguments_digest: digest(201),
+        },
+        state: SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: ByteCount::new(38),
+        output_bytes: ByteCount::new(0),
+        streamed_output: DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: vec![
+            live_create_call.clone(),
+            second_live_create_call.clone(),
+            live_kill_call,
+            second_live_release_call,
+        ],
+        terminal_leases: vec![
+            SurfaceRemoteTerminalLease {
+                lease_id: UuidV7::try_from_bytes(*live_create_call.call_id.as_bytes()).unwrap(),
+                owning_tool_call_id: live_terminal_tool_call_id.clone(),
+                state: SurfaceRemoteTerminalLeaseState::KillPending {
+                    terminal_id: live_terminal_id.clone(),
+                    owner_fence: fence.clone(),
+                },
+            },
+            SurfaceRemoteTerminalLease {
+                lease_id: UuidV7::try_from_bytes(*second_live_create_call.call_id.as_bytes())
+                    .unwrap(),
+                owning_tool_call_id: live_terminal_tool_call_id.clone(),
+                state: SurfaceRemoteTerminalLeaseState::ReleasePending {
+                    terminal_id: second_live_terminal_id.clone(),
+                    owner_fence: fence.clone(),
+                },
+            },
+        ],
+    });
+    recovered_snapshot.tools.push(SurfaceToolView {
+        request: SurfaceToolRequest {
+            tool_call_id: terminal_tool_call_id.clone(),
+            source_response_id: Some(UuidV7::try_from_bytes(uuid(195)).unwrap()),
+            turn_id: operation.generations[0].logical_turn_id.clone(),
+            name: NonEmptyText::try_new("bash").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("printf")),
+            raw_arguments: DisplayText::new(r#"{"command":"printf","args":["hello"]}"#),
+            arguments_digest: digest(196),
+        },
+        state: SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: ByteCount::new(39),
+        output_bytes: ByteCount::new(0),
+        streamed_output: DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: vec![
+            call(
+                197,
+                &terminal_tool_call_id,
+                SurfaceCapabilityCallKind::TerminalCreate,
+                SurfaceCapabilityCallState::DeliveryPossible,
+            ),
+            call(
+                206,
+                &terminal_tool_call_id,
+                SurfaceCapabilityCallKind::TerminalCreate,
+                SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            ),
+        ],
+        terminal_leases: Vec::new(),
+    });
+    recovered_snapshot.tools.push(SurfaceToolView {
+        request: SurfaceToolRequest {
+            tool_call_id: second_tool_call_id.clone(),
+            source_response_id: Some(UuidV7::try_from_bytes(uuid(193)).unwrap()),
+            turn_id: operation.generations[0].logical_turn_id.clone(),
+            name: NonEmptyText::try_new("write_file").unwrap(),
+            action: SurfaceToolAction::Write,
+            target: Some(DisplayText::new("/tmp/output.txt")),
+            raw_arguments: DisplayText::new(r#"{"path":"/tmp/output.txt","content":"recovered"}"#),
+            arguments_digest: digest(194),
+        },
+        state: SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: ByteCount::new(52),
+        output_bytes: ByteCount::new(0),
+        streamed_output: DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: vec![call(
+            192,
+            &second_tool_call_id,
+            SurfaceCapabilityCallKind::WriteTextFile,
+            SurfaceCapabilityCallState::WrittenAwaitingResponse,
+        )],
+        terminal_leases: Vec::new(),
+    });
+    let owner_dir = tempfile::tempdir().unwrap();
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let lock_path = owner_dir.path().join("thread.lock");
+    let epoch_path = owner_dir.path().join("thread.epoch");
+    let first_owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &FakeClock {
+            clock_id: HostMonotonicClockId::try_from_bytes(uuid(187)).unwrap(),
+            tick: 1,
+            wall_ms: 1,
+        },
+    )
+    .unwrap();
+    drop(first_owner);
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        &lock_path,
+        &epoch_path,
+        cursor(0).thread_id,
+        &FakeClock {
+            clock_id: HostMonotonicClockId::try_from_bytes(uuid(188)).unwrap(),
+            tick: 2,
+            wall_ms: 2,
+        },
+    )
+    .unwrap();
+    let ledger_path = ledger_dir.path().join("capability-recovery.jsonl");
+    let mut coordinator = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&ledger_path, cursor(0)),
+        SurfaceReducerState::new(recovered_snapshot),
+        &owner,
+    )
+    .unwrap();
+    let cause = MaterializationCause::ColdOwnerTakeover {
+        new_incarnation: SurfaceIncarnation::try_from_bytes(uuid(189)).unwrap(),
+        new_owner_epoch: ThreadOwnerEpoch::new(2),
+    };
+
+    coordinator
+        .recover_interrupted_capability_calls(&operation.operation_id, &cause)
+        .unwrap();
+
+    let calls = coordinator
+        .state()
+        .snapshot()
+        .tools
+        .iter()
+        .flat_map(|tool| tool.capability_calls.iter())
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        calls[0].state,
+        SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+    ));
+    assert!(matches!(
+        calls[1].state,
+        SurfaceCapabilityCallState::ObservationUnavailable { .. }
+    ));
+    assert!(matches!(
+        calls[2].state,
+        SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+    ));
+    assert!(matches!(
+        calls[3].state,
+        SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+            effect_kind: ExternalEffectKind::FileWrite,
+            ..
+        }
+    ));
+    let recovered_terminal_output = calls
+        .iter()
+        .find(|call| call.call_id == SurfaceCapabilityCallId::try_from_bytes(uuid(207)).unwrap())
+        .expect("recovered terminal output call");
+    assert!(matches!(
+        recovered_terminal_output.state,
+        SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+    ));
+    let recovered_terminal_wait = calls
+        .iter()
+        .find(|call| call.call_id == SurfaceCapabilityCallId::try_from_bytes(uuid(208)).unwrap())
+        .expect("recovered terminal wait call");
+    assert!(matches!(
+        recovered_terminal_wait.state,
+        SurfaceCapabilityCallState::ObservationUnavailable { .. }
+    ));
+    let recovered_terminal_create = calls
+        .iter()
+        .find(|call| call.call_id == SurfaceCapabilityCallId::try_from_bytes(uuid(197)).unwrap())
+        .expect("recovered terminal create call");
+    assert!(matches!(
+        recovered_terminal_create.state,
+        SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+            effect_kind: ExternalEffectKind::TerminalCreate,
+            ..
+        }
+    ));
+    let recovered_write = calls
+        .iter()
+        .find(|call| call.call_id == SurfaceCapabilityCallId::try_from_bytes(uuid(192)).unwrap())
+        .expect("recovered write call");
+    assert!(matches!(
+        recovered_write.state,
+        SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+            effect_kind: ExternalEffectKind::FileWrite,
+            ..
+        }
+    ));
+    let live_terminal_tool = coordinator
+        .state()
+        .snapshot()
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == live_terminal_tool_call_id)
+        .expect("live terminal recovery tool");
+    assert!(live_terminal_tool.capability_calls.iter().any(|call| {
+        matches!(
+            call.state,
+            SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                effect_kind: ExternalEffectKind::TerminalKill,
+                ..
+            }
+        )
+    }));
+    assert_eq!(live_terminal_tool.terminal_leases.len(), 2);
+    assert!(live_terminal_tool.terminal_leases.iter().any(|lease| {
+        matches!(
+            &lease.state,
+            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                terminal_id: Some(terminal_id),
+                ..
+            } if terminal_id == &live_terminal_id
+        )
+    }));
+    assert!(live_terminal_tool.terminal_leases.iter().any(|lease| {
+        matches!(
+            &lease.state,
+            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                terminal_id: Some(terminal_id),
+                ..
+            } if terminal_id == &second_live_terminal_id
+        )
+    }));
+    assert!(matches!(
+        live_terminal_tool.state,
+        SurfaceToolViewState::Completed
+    ));
+    assert!(matches!(
+        live_terminal_tool
+            .result
+            .as_ref()
+            .map(|result| result.terminal.kind),
+        Some(SurfaceToolResultKind::ExternalEffectAmbiguous)
+    ));
+    let terminal_tool = coordinator
+        .state()
+        .snapshot()
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == terminal_tool_call_id)
+        .expect("terminal create recovery tool");
+    assert_eq!(terminal_tool.terminal_leases.len(), 2);
+    assert!(terminal_tool.terminal_leases.iter().all(|lease| matches!(
+        lease.state,
+        SurfaceRemoteTerminalLeaseState::IdentityUnknown { .. }
+    )));
+    assert!(coordinator.state().snapshot().tools.iter().all(|tool| {
+        matches!(
+            tool.result.as_ref().map(|result| result.terminal.kind),
+            Some(SurfaceToolResultKind::ExternalEffectAmbiguous)
+        )
+    }));
+    loop {
+        let before = coordinator.state().snapshot().cursor.clone();
+        let action = coordinator
+            .recover_operation(&operation.operation_id, &cause)
+            .unwrap();
+        if action == RecoveryAction::NoOp {
+            break;
+        }
+        assert_ne!(
+            coordinator.state().snapshot().cursor,
+            before,
+            "recovery action must advance durable state"
+        );
+    }
+    let terminal = coordinator
+        .state()
+        .snapshot()
+        .operation_history
+        .iter()
+        .find(|record| record.operation_id == operation.operation_id)
+        .and_then(|record| record.terminal.as_ref())
+        .expect("recovered operation terminal");
+    assert!(matches!(
+        &terminal.terminal,
+        OperationTerminal::Failed {
+            class: FailureClass::RemoteResourceCleanupAmbiguous,
+            ..
+        }
+    ));
+    assert!(
+        std::fs::metadata(ledger_path).unwrap().len() > 0,
+        "restart recovery must durably settle calls without redispatch"
+    );
+}
+
+#[test]
+fn publisher_permit_is_validated_before_reducer_or_wal() {
+    let (_owner_dir, owner) = test_owner_lease();
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        FakeLedger::default(),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let stale = actor_permit(cursor(0).thread_id, 1);
+    assert!(matches!(
+        coordinator.commit_batch(&stale, &batch(11)),
+        Err(SurfaceCommitError::StalePublisherPermit)
+    ));
+    assert!(coordinator.ledger().events.is_empty());
+    assert_eq!(coordinator.state().snapshot().cursor.next_seq.get(), 0);
+}
+
+#[test]
+fn coordinator_revalidates_live_owner_lease_before_every_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let epoch_path = dir.path().join("thread.epoch");
+    let clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(9)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let owner = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("thread.lock"),
+        &epoch_path,
+        cursor(0).thread_id,
+        &clock,
+    )
+    .unwrap();
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        FakeLedger::default(),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    std::fs::write(&epoch_path, "2\n").unwrap();
+
+    assert!(matches!(
+        coordinator.commit_actor_batch(&batch(11)),
+        Err(SurfaceCommitError::StaleOwnerEpoch)
+    ));
+    assert!(coordinator.ledger().events.is_empty());
+}
+
+#[test]
+fn coordinator_rejects_policy_or_different_thread_owner_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock {
+        clock_id: HostMonotonicClockId::try_from_bytes(uuid(10)).unwrap(),
+        tick: 1,
+        wall_ms: 1,
+    };
+    let policy = ExclusiveOwnerLease::acquire(
+        dir.path().join("policy.lock"),
+        dir.path().join("policy.epoch"),
+        OwnerLeaseKind::Policy,
+        &clock,
+    )
+    .unwrap();
+    assert!(
+        RuntimeCommitCoordinator::new_with_owner_lease(
+            FakeLedger::default(),
+            SurfaceReducerState::new(snapshot()),
+            &policy,
+        )
+        .is_err()
+    );
+
+    let other_thread = ExclusiveOwnerLease::acquire_thread(
+        dir.path().join("other.lock"),
+        dir.path().join("other.epoch"),
+        SurfaceThreadId::try_from_bytes([9; 16]).unwrap(),
+        &clock,
+    )
+    .unwrap();
+    assert!(
+        RuntimeCommitCoordinator::new_with_owner_lease(
+            FakeLedger::default(),
+            SurfaceReducerState::new(snapshot()),
+            &other_thread,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn jsonl_ledger_recovers_exact_prepared_and_committed_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let path = dir.path().join("surface.jsonl");
+    let ledger = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        ledger,
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let batch = batch(12);
+    coordinator.commit_actor_batch(&batch).unwrap();
+
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let record_types = lines
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        record_types,
+        [
+            "runtime.surface_commit.prepared",
+            "runtime.surface_commit.committed"
+        ]
+    );
+
+    let commit_id = match &batch.commit_class {
+        CommitClass::Recorded { commit_id, .. } => commit_id,
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    };
+    let reopened = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    assert!(matches!(
+        reopened.probe_commit(commit_id, &batch.batch_digest),
+        CommitProbe::Present(SurfaceBatchReceipt::Recorded(receipt))
+            if receipt.batch_digest == batch.batch_digest
+    ));
+    assert!(matches!(
+        reopened.lookup_commit(commit_id),
+        Some(SurfaceBatchReceipt::Recorded(receipt))
+            if receipt.batch_digest == batch.batch_digest
+    ));
+}
+
+#[test]
+fn jsonl_replay_uses_the_same_byte_snapshot_as_its_commit_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.jsonl");
+    let mut writer = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    let first = batch(31);
+    let receipt = writer.append_complete_batch(&first).unwrap();
+    writer.checkpoint(&receipt).unwrap();
+    let observer = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+
+    let mut second = batch(33);
+    second.cursor_before = first.cursor_after.clone();
+    second.cursor_after.next_seq = SequenceNumber::new(2);
+    second.cursor_after.source_revision = CursorSourceRevision::Recorded {
+        durable_revision: DurableRevision::try_new(3).unwrap(),
+    };
+    second.commit_class = CommitClass::Recorded {
+        thread_owner_epoch: ThreadOwnerEpoch::new(1),
+        durable_revision: DurableRevision::try_new(3).unwrap(),
+        commit_id: SurfaceCommitId::try_from_bytes(uuid(33)).unwrap(),
+    };
+    let mut events = second.events.as_slice().to_vec();
+    events[0].commit_class = second.commit_class.clone();
+    second.events = NonEmptyVec::try_new(events).unwrap();
+    second.batch_digest = canonical_batch_digest(&second);
+    let receipt = writer.append_complete_batch(&second).unwrap();
+    writer.checkpoint(&receipt).unwrap();
+
+    let stable = observer.recover_batches().unwrap();
+    assert!(stable.committed.as_slice() == [first.clone()]);
+    let fresh = JsonlSurfaceCommitLedger::new(&path, cursor(0))
+        .recover_batches()
+        .unwrap();
+    assert!(fresh.committed.as_slice() == [first, second]);
+}
+
+#[test]
+fn jsonl_replay_preserves_its_snapshot_after_atomic_metadata_rewrite() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rewritten.jsonl");
+    let mut writer = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    let committed = batch(35);
+    let receipt = writer.append_complete_batch(&committed).unwrap();
+    writer.checkpoint(&receipt).unwrap();
+    let observer = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    let original = std::fs::read(&path).unwrap();
+
+    deepanvil_platform::fs::atomic_write_with(
+        &path,
+        deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+        |output| {
+            // A larger metadata record shifts all following byte offsets.
+            serde_json::to_writer(
+                &mut *output,
+                &serde_json::json!({
+                    "type": "plan.state",
+                    "explanation": "x".repeat(original.len()),
+                    "plan": [],
+                }),
+            )?;
+            output.write_all(b"\n")?;
+            output.write_all(&original)
+        },
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let stable = observer.recover_batches().unwrap();
+        assert!(stable.committed.as_slice() == [committed.clone()]);
+    }
+    let fresh = JsonlSurfaceCommitLedger::new(&path, cursor(0))
+        .recover_batches()
+        .unwrap();
+    assert!(fresh.committed.as_slice() == [committed]);
+}
+
+#[test]
+fn jsonl_ledger_indexes_child_thread_bound_source_digest_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child-thread-bound.jsonl");
+    let mut child_batch = batch(220);
+    let commit_id = match &child_batch.commit_class {
+        CommitClass::Recorded { commit_id, .. } => commit_id.clone(),
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    };
+    let source_digest = digest(221);
+    let source = SurfaceSubagentSource::new(
+        SurfaceTaskAttemptId::try_new("attempt-child-thread-bound").unwrap(),
+        SurfaceTurnId::new(),
+        2,
+        UnixMillis::new(2),
+        commit_id.clone(),
+        source_digest.clone(),
+    );
+    let event_class = child_batch.commit_class.clone();
+    child_batch.events = NonEmptyVec::try_new(vec![SurfaceEventEnvelope {
+        ordinal: 0,
+        event_id: SurfaceEventId::try_from_bytes(uuid(222)).unwrap(),
+        commit_class: event_class.clone(),
+        scope: SurfaceScope::Thread,
+        event: SurfaceEvent::Subagent(SubagentPatch::ChildThreadBound {
+            subagent_id: SurfaceSubagentId::try_new("subagent-child-thread-bound").unwrap(),
+            expected_revision: SubagentRevision::try_new(1).unwrap(),
+            next_revision: SubagentRevision::try_new(2).unwrap(),
+            owner: SurfaceSubagentOwner::DetachedTask {
+                owner: SurfaceTaskOwnerRef::new(
+                    SurfaceTaskId::try_new("task-child-thread-bound").unwrap(),
+                    TaskRevision::try_new(1).unwrap(),
+                    SurfaceTaskAttemptId::try_new("attempt-child-thread-bound").unwrap(),
+                    digest(223),
+                ),
+            },
+            source,
+            thread_id: SurfaceThreadId::try_from_bytes(uuid(224)).unwrap(),
+        }),
+    }])
+    .unwrap();
+    child_batch.batch_digest = canonical_batch_digest(&child_batch);
+
+    let mut ledger = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    let receipt = ledger.append_complete_batch(&child_batch).unwrap();
+    ledger.checkpoint(&receipt).unwrap();
+    drop(ledger);
+
+    let reopened = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    assert_eq!(
+        reopened.lookup_subagent_source_digest(&commit_id),
+        Some(source_digest)
+    );
+}
+
+#[test]
+fn jsonl_ledger_probes_the_loaded_index_without_rereading_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let path = dir.path().join("surface.jsonl");
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let batch = batch(13);
+    coordinator.commit_actor_batch(&batch).unwrap();
+    let commit_id = match &batch.commit_class {
+        CommitClass::Recorded { commit_id, .. } => commit_id,
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    };
+
+    std::fs::write(&path, b"not-json\n").unwrap();
+
+    assert!(matches!(
+        coordinator
+            .ledger()
+            .probe_commit(commit_id, &batch.batch_digest),
+        CommitProbe::Present(SurfaceBatchReceipt::Recorded(receipt))
+            if receipt.batch_digest == batch.batch_digest
+    ));
+}
+
+#[test]
+fn jsonl_ledger_repairs_torn_prepared_tail_before_durable_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("complete-prepared.jsonl");
+    let target_path = dir.path().join("torn-prepared.jsonl");
+    let prepared_batch = batch(19);
+    let mut source = JsonlSurfaceCommitLedger::new(&source_path, cursor(0));
+    source.append_complete_batch(&prepared_batch).unwrap();
+    let complete = std::fs::read(&source_path).unwrap();
+    assert_eq!(complete.last(), Some(&b'\n'));
+    std::fs::write(&target_path, &complete[..complete.len() / 2]).unwrap();
+
+    let mut repaired = JsonlSurfaceCommitLedger::new(&target_path, cursor(0));
+    repaired.append_complete_batch(&prepared_batch).unwrap();
+    let recovered = repaired.recover_batches().unwrap();
+    assert!(recovered.committed.is_empty());
+    assert!(recovered.prepared.as_ref() == Some(&prepared_batch));
+    let repaired_lines = std::fs::read_to_string(&target_path).unwrap();
+    assert_eq!(repaired_lines.lines().count(), 1);
+    serde_json::from_str::<serde_json::Value>(repaired_lines.lines().next().unwrap()).unwrap();
+}
+
+#[test]
+fn reopened_ledger_rematerializes_full_batches_and_protects_prepared_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let committed_path = dir.path().join("committed.jsonl");
+    let committed_batch = batch(16);
+    let mut committed = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&committed_path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    committed.commit_actor_batch(&committed_batch).unwrap();
+    drop(committed);
+
+    let reopened = JsonlSurfaceCommitLedger::new(&committed_path, cursor(0));
+    let recovered = reopened.recover_batches().unwrap();
+    assert_eq!(recovered.committed.len(), 1);
+    assert!(recovered.committed[0] == committed_batch);
+    let reopened =
+        RuntimeCommitCoordinator::recover(reopened, SurfaceReducerState::new(snapshot()), &owner)
+            .unwrap();
+    assert_eq!(
+        reopened.state().snapshot().cursor,
+        committed_batch.cursor_after
+    );
+
+    let prepared_path = dir.path().join("prepared.jsonl");
+    let prepared_batch = batch(17);
+    let mut prepared = JsonlSurfaceCommitLedger::new(&prepared_path, cursor(0));
+    prepared.append_complete_batch(&prepared_batch).unwrap();
+    drop(prepared);
+
+    let reopened = JsonlSurfaceCommitLedger::new(&prepared_path, cursor(0));
+    let recovered = reopened.recover_batches().unwrap();
+    assert!(recovered.prepared.as_ref() == Some(&prepared_batch));
+    let mut reopened =
+        RuntimeCommitCoordinator::recover(reopened, SurfaceReducerState::new(snapshot()), &owner)
+            .unwrap();
+    assert!(matches!(
+        reopened.commit_actor_batch(&batch(18)),
+        Err(SurfaceCommitError::CursorRangeAlreadyConsumed)
+    ));
+    reopened.commit_actor_batch(&prepared_batch).unwrap();
+    assert_eq!(
+        reopened.state().snapshot().cursor,
+        prepared_batch.cursor_after
+    );
+}
+
+#[test]
+fn recover_retries_prepared_terminal_batch_before_classifying_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_dir, owner) = test_owner_lease();
+    let path = dir.path().join("prepared-terminal.jsonl");
+    let operation = requested_operation(140);
+    let operation_id = operation.operation_id.clone();
+    let finalize_intent_id = SurfaceFinalizeIntentId::try_from_bytes(uuid(142)).unwrap();
+    let terminal_commit_id = SurfaceCommitId::try_from_bytes(uuid(145)).unwrap();
+    let mut coordinator = RuntimeCommitCoordinator::new_with_owner_lease(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    coordinator
+        .commit_actor_batch(&operation_batch(141, operation))
+        .unwrap();
+    let finalizing = next_operation_batch(
+        143,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal_commit_id: terminal_commit_id.clone(),
+            selected_cause: OperationFinalizationCause::Reservation(
+                ReservationFinalizerReason::RuntimeRestart,
+            ),
+            suspended_cause: None,
+            expected_settlements: Vec::new(),
+        }],
+    );
+    coordinator
+        .commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &finalizing,
+        )
+        .unwrap();
+    let terminal = next_operation_batch(
+        145,
+        coordinator.state().snapshot().cursor.clone(),
+        operation_id.clone(),
+        vec![OperationPatch::Terminal {
+            record: OperationTerminalRecord {
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal: OperationTerminal::NotAdmitted {
+                    reason: NotAdmittedReason::RuntimeRestart,
+                },
+                usage: UsageTotals::default(),
+                source_diagnostic_digest: None,
+                settlement_receipts: Vec::new(),
+                completion_proof: SurfaceOperationCompletionProof::unverified(
+                    "test terminal has no verifier proof",
+                ),
+                committed_at: UnixMillis::new(0),
+            },
+        }],
+    );
+    assert!(matches!(
+        terminal.commit_class,
+        CommitClass::Recorded { ref commit_id, .. } if commit_id == &terminal_commit_id
+    ));
+    drop(coordinator);
+    let mut ledger = JsonlSurfaceCommitLedger::new(&path, cursor(0));
+    ledger.append_complete_batch(&terminal).unwrap();
+    assert!(matches!(
+        ledger.probe_commit(&terminal_commit_id, &terminal.batch_digest),
+        CommitProbe::Prepared(_)
+    ));
+    drop(ledger);
+
+    let reopened = RuntimeCommitCoordinator::recover(
+        JsonlSurfaceCommitLedger::new(&path, cursor(0)),
+        SurfaceReducerState::new(snapshot()),
+        &owner,
+    )
+    .unwrap();
+    let recovered = reopened
+        .state()
+        .snapshot()
+        .operation_history
+        .iter()
