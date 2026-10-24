@@ -1680,3 +1680,843 @@ fn tool_completion_rejects_uncommitted_tool_identity() {
 
 #[test]
 fn non_shell_completion_drops_generic_core_exit_code() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(NonShellToolCompletionExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned read completion",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "read exact tool"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let snapshot = fresh_snapshot(&surface);
+    let result = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == SurfaceToolCallId::try_new("read-1").unwrap())
+        .and_then(|tool| tool.result.as_ref())
+        .expect("read terminal is durable");
+    assert_eq!(result.exit_code, None);
+    assert_eq!(
+        result.output.as_ref().map(DisplayText::as_str),
+        Some("notes")
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn completed_tool_lifecycle_recovers_without_generation_reexecution() {
+    if std::env::var_os(TOOL_COMPLETION_RESTART_CHILD).is_some() {
+        run_tool_completion_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("completed_tool_lifecycle_recovers_without_generation_reexecution")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(TOOL_COMPLETION_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start completed tool restart fixture");
+        assert!(status.success(), "completed tool restart child failed");
+        let thread_id: String = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-tool-completion-restart.json")).unwrap(),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover completed tool lifecycle",
+            )
+            .unwrap();
+        let snapshot = fresh_snapshot(&thread.surface());
+        let result = snapshot
+            .tools
+            .iter()
+            .find(|tool| {
+                tool.request.tool_call_id == SurfaceToolCallId::try_new("effect-1").unwrap()
+            })
+            .and_then(|tool| tool.result.as_ref())
+            .expect("completed tool recovered from durable surface ledger");
+        assert_eq!(
+            result.output.as_ref().map(DisplayText::as_str),
+            Some("owned output")
+        );
+        assert!(snapshot.items.iter().any(|item| matches!(
+            item,
+            SurfaceItem::ToolResultMessage {
+                tool_call_id,
+                content,
+                terminal,
+                ..
+            } if tool_call_id == &result.tool_call_id
+                && content.as_str() == "owned output"
+                && terminal == &result.terminal
+        )));
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn readonly_results_commit_as_one_atomic_semantic_batch() {
+    with_deepanvil_home(|_| {
+        let cwd = tempfile::tempdir().unwrap();
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(ReadonlyBatchCompletionExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "runtime-owned readonly batch completion",
+            )
+            .unwrap();
+        let surface = thread.surface();
+        let attachment = fresh_interaction_attachment(&surface);
+        let mut subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .unwrap();
+        let reserved = committed_value(
+            attachment
+                .client
+                .reserve_operation(
+                    request_id(),
+                    user_turn_intent(&attachment.baseline.snapshot, "read two exact tools"),
+                )
+                .unwrap(),
+        );
+        let operation_id = reserved.operation_id.clone();
+        let _ = committed_value(
+            attachment
+                .client
+                .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+                .unwrap(),
+        );
+        assert!(matches!(
+            attachment
+                .client
+                .wait_operation_terminal(request_id(), operation_id)
+                .unwrap(),
+            WaitOperationTerminalResult::Terminal { .. }
+        ));
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        let completion_batch = loop {
+            if let Some(SurfaceSubscriptionItem::Batch { batch }) = subscription.try_recv() {
+                let completed = batch
+                    .events
+                    .as_slice()
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            &event.event,
+                            SurfaceEvent::Tool(ToolPatch::Completed { .. })
+                        )
+                    })
+                    .count();
+                if completed == 2 {
+                    break batch;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "readonly completion batch was not published"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            completion_batch
+                .events
+                .as_slice()
+                .iter()
+                .filter(|event| matches!(
+                    &event.event,
+                    SurfaceEvent::Item(ItemPatch::Added {
+                        item: SurfaceItem::ToolResultMessage { .. },
+                    })
+                ))
+                .count(),
+            2
+        );
+        let snapshot = fresh_snapshot(&surface);
+        assert_eq!(
+            snapshot
+                .tools
+                .iter()
+                .filter(|tool| tool.result.is_some())
+                .count(),
+            2
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+fn run_tool_completion_restart_child() -> ! {
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("restart child DEEPANVIL_HOME"));
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(ToolCompletionExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "completed tool restart fixture",
+        )
+        .unwrap();
+    let thread_id = thread.thread_id();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "persist exact tool completion",
+                ),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    fs::write(
+        home.join("runtime-surface-tool-completion-restart.json"),
+        serde_json::to_vec(&thread_id).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+fn run_assistant_stream_restart_child() -> ! {
+    let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("restart child DEEPANVIL_HOME"));
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(BlockingAssistantStreamExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "partial assistant restart fixture",
+        )
+        .unwrap();
+    let thread_id = thread.thread_id();
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "persist partial assistant stream",
+                ),
+            )
+            .unwrap(),
+    );
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let snapshot = fresh_snapshot(&surface);
+        let message_is_durable = snapshot
+            .assistant_streams
+            .iter()
+            .any(|stream| stream.text.as_str() == "restart-partial");
+        let secret_is_redacted = snapshot.assistant_streams.iter().any(|stream| {
+            stream.channel == AssistantChannel::Reasoning && stream.text.as_str() == "<redacted> "
+        });
+        if message_is_durable && secret_is_redacted {
+            assert!(
+                snapshot
+                    .assistant_streams
+                    .iter()
+                    .all(|stream| !stream.text.as_str().contains("opaquevalue1234567890")),
+                "partial secret must never enter the durable snapshot"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "partial assistant stream was not durably visible"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(
+        home.join("runtime-surface-assistant-stream-restart.json"),
+        serde_json::to_vec(&thread_id).unwrap(),
+    )
+    .unwrap();
+    std::process::exit(0)
+}
+
+#[test]
+fn native_permission_allow_cannot_widen_requested_profile() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(PermissionExecutor {
+        response_tx,
+        tool: permission_tool_request(),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned permission request",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "grant exact permission"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::PermissionRequest,
+        "permission-1",
+    );
+    let requested = match &interaction.request {
+        SurfaceInteractionRequest::PermissionRequest {
+            tool_call_id,
+            context,
+            permissions,
+            ..
+        } => {
+            assert!(matches!(
+                &context.owner,
+                SurfacePermissionOwnerRef::Foreground {
+                    turn_id: _,
+                    tool_call_id: owner_tool_call_id,
+                } if owner_tool_call_id == tool_call_id
+            ));
+            permissions.clone()
+        }
+        _ => panic!("expected permission request"),
+    };
+    assert!(response_rx.try_recv().is_err());
+
+    let requested_root = native_permission_root("output");
+    let secret_root = native_permission_root("secret");
+    let widened = SurfacePermissionProfile {
+        file_system: Some(SurfaceFileSystemPermissionProfile {
+            read: None,
+            write: Some(vec![
+                SurfacePermissionPathLabel(DisplayText::new(requested_root.to_string_lossy())),
+                SurfacePermissionPathLabel(DisplayText::new(secret_root.to_string_lossy())),
+            ]),
+        }),
+        network: None,
+    };
+    let rejected = attachment
+        .client
+        .respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: SurfacePermissionClientDecision::Allow {
+                    scope: PermissionGrantScope::Turn,
+                    permissions: widened,
+                    strict_auto_review: false,
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        MutationReply::Uncommitted {
+            mutation: UncommittedMutation::Invalid { ref error, .. },
+        } if error.error().code == SurfaceMutationErrorCode::InvalidInput
+    ));
+    assert!(response_rx.try_recv().is_err());
+
+    let session_granted = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id.clone(),
+                SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision: SurfacePermissionClientDecision::Allow {
+                        scope: PermissionGrantScope::Session,
+                        permissions: requested.clone(),
+                        strict_auto_review: false,
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        session_granted,
+        RespondInteractionOutput {
+            disposition: RespondInteractionDisposition::Resolved { .. },
+            ..
+        }
+    ));
+    let response = response_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert_eq!(response.decision, PermissionResponseDecision::Allow);
+    assert_eq!(response.scope, RuntimePermissionGrantScope::Session);
+    assert_eq!(
+        response
+            .permissions
+            .file_system
+            .and_then(|profile| profile.write)
+            .unwrap(),
+        vec![requested_root.clone()]
+    );
+    let snapshot = fresh_interaction_attachment(&surface).baseline.snapshot;
+    assert!(
+        snapshot
+            .settings
+            .effective
+            .additional_working_directories
+            .iter()
+            .any(|directory| directory.path.as_path() == requested_root.as_path())
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn session_network_permission_is_rejected_without_a_persistent_runtime_policy() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(NetworkPermissionExecutor { response_tx }))
+            .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned network permission request",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "grant network permission"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::PermissionRequest,
+        "permission-1",
+    );
+    let requested = match &interaction.request {
+        SurfaceInteractionRequest::PermissionRequest { permissions, .. } => permissions.clone(),
+        _ => panic!("expected permission request"),
+    };
+    let rejected = attachment
+        .client
+        .respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: SurfacePermissionClientDecision::Allow {
+                    scope: PermissionGrantScope::Session,
+                    permissions: requested.clone(),
+                    strict_auto_review: false,
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        MutationReply::Uncommitted {
+            mutation: UncommittedMutation::Invalid { ref error, .. },
+        } if error.error().code == SurfaceMutationErrorCode::InvalidInput
+    ));
+    assert!(response_rx.try_recv().is_err());
+
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id,
+                SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision: SurfacePermissionClientDecision::Allow {
+                        scope: PermissionGrantScope::Turn,
+                        permissions: requested,
+                        strict_auto_review: false,
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    let response = response_rx.recv_timeout(TEST_TIMEOUT).unwrap().unwrap();
+    assert_eq!(response.scope, RuntimePermissionGrantScope::Turn);
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn sandbox_permission_is_bound_to_the_exact_effect_tool() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(PermissionExecutor {
+        response_tx,
+        tool: effect_tool_request(),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "runtime-owned sandbox permission request",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "grant exact sandbox permission",
+                ),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    );
+
+    let interaction = collect_effect_interaction(
+        &mut subscription,
+        SurfaceInteractionKind::PermissionRequest,
+        "effect-1",
+    );
+    let requested = match &interaction.request {
+        SurfaceInteractionRequest::PermissionRequest { permissions, .. } => permissions.clone(),
+        _ => panic!("expected permission request"),
+    };
+    let _ = committed_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                request_id(),
+                interaction.interaction_id,
+                SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision: SurfacePermissionClientDecision::Allow {
+                        scope: PermissionGrantScope::Turn,
+                        permissions: requested,
+                        strict_auto_review: false,
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        response_rx.recv_timeout(TEST_TIMEOUT).unwrap().decision,
+        PermissionResponseDecision::Allow
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(request_id(), operation_id)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn cancelling_foreground_interaction_commits_cancelled_before_waking_waiter() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx }))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cancel runtime-owned user input",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "cancel while waiting"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _fence = match committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+            .unwrap(),
+    ) {
+        AdmissionOutput::Admitted {
+            first_generation, ..
+        } => first_generation,
+        AdmissionOutput::Queued { .. } => panic!("idle operation was queued"),
+    };
+    let interaction = collect_requested_interaction(&mut subscription);
+
+    let _cancelled = committed_value(
+        attachment
+            .client
+            .cancel_operation(request_id(), operation_id.clone())
+            .expect("cancel typed operation"),
+    );
+    let cancelled_answer = answer_rx.recv_timeout(Duration::from_millis(250));
+    if cancelled_answer.is_err() {
+        let _ = attachment.client.respond_interaction_by_id(
+            request_id(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Answer(DisplayText::new("cleanup")),
+            },
+        );
+    }
+    let _terminal = attachment
+        .client
+        .wait_operation_terminal(request_id(), operation_id)
+        .expect("wait for terminal after cancellation");
+    let snapshot = match surface.attach_fresh(FreshAttachRequest {
+        request_id: request_id(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+        _ => panic!("fresh snapshot attach failed"),
+    };
+    let lifecycle = snapshot
+        .interactions
+        .iter()
+        .find(|candidate| candidate.interaction_id == interaction.interaction_id)
+        .map(|candidate| candidate.lifecycle.clone());
+    host.shutdown().expect("shutdown runtime host");
+
+    assert_eq!(cancelled_answer.unwrap(), None);
+    assert!(matches!(
+        lifecycle,
+        Some(SurfaceInteractionLifecycle::Cancelled {
+            reason: InteractionCancelReason::OperationCancelled {
+                reason: CancelReason::User,
+            },
+        })
+    ));
+}
+
+#[test]
+fn thread_close_commits_interaction_cancellation_before_shutdown_joins_generation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx }))
+        .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "close runtime-owned user input",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription once");
+    let reserved = committed_value(
+        attachment
+            .client
+            .reserve_operation(
+                request_id(),
+                user_turn_intent(&attachment.baseline.snapshot, "close while waiting"),
+            )
+            .unwrap(),
+    );
+    let _fence = committed_value(
+        attachment
+            .client
+            .admit_reserved(request_id(), reserved.operation_id, reserved.lease.lease_id)
+            .unwrap(),
+    );
+    let interaction = collect_requested_interaction(&mut subscription);
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    let shutdown_thread = thread.clone();
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(shutdown_thread.shutdown());
+    });
+
+    let answer = answer_rx.recv_timeout(Duration::from_millis(500));
+    let cancelled = collect_interaction_cancellation(
+        &mut subscription,
+        &interaction.interaction_id,
+        Duration::from_millis(500),
+    );
+    let shutdown = shutdown_rx.recv_timeout(Duration::from_millis(500));
+    if shutdown.is_ok() {
+        host.shutdown().expect("shutdown host after thread close");
+    } else {
+        std::mem::forget(host);
+    }
+
+    assert_eq!(answer.unwrap(), None);
+    assert!(matches!(
+        cancelled,
+        Some(InteractionCancelReason::ThreadClose)
+    ));
+    assert!(shutdown.unwrap().is_ok());
+}
+
+#[test]
+fn cold_recovery_cancels_unavailable_interaction_before_failing_operation() {
+    if std::env::var_os(INTERACTION_RESTART_CHILD).is_some() {
+        run_interaction_restart_child();
+    }
+    with_deepanvil_home(|home| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("cold_recovery_cancels_unavailable_interaction_before_failing_operation")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(INTERACTION_RESTART_CHILD, "1")
+            .env("DEEPANVIL_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start abrupt interaction owner-loss fixture");
+        assert!(status.success(), "interaction restart child failed");
+        let (thread_id, interaction_id): (String, SurfaceInteractionId) = serde_json::from_slice(
+            &fs::read(home.join("runtime-surface-interaction-restart.json"))
+                .expect("read interaction restart identity"),
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+        let thread = host
+            .start_thread(
+                test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "recover unavailable interaction",
+            )
+            .expect("resume recorded thread and reconcile interaction");
+        let snapshot = match thread.surface().attach_fresh(FreshAttachRequest {
+            request_id: request_id(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+            _ => panic!("attach recovered interaction snapshot"),
+        };
+        let recovered = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .expect("recovered interaction remains visible");
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .find_map(|operation| operation.terminal.as_ref())
+            .expect("recovered operation is terminal");
+        let lifecycle = recovered.lifecycle.clone();
+        let operation_terminal = terminal.terminal.clone();
+        host.shutdown().expect("shutdown recovered host");
+
+        assert!(matches!(
