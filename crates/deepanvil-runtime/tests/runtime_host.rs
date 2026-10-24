@@ -8868,3 +8868,809 @@ fn default_executor_delegates_to_runtime_thread_turn_executor() {
         operation
             .wait_timeout(TEST_TIMEOUT)
             .expect("legacy operation terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_turn_emits_context_budget_before_turn_start() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "canonical context")
+        .expect("start runtime thread");
+    let output = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("reply from mock provider"),
+            output.clone(),
+        )
+        .expect("start canonical context turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("canonical context terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let events = output.json_events();
+    let context_index = events
+        .iter()
+        .position(|event| event["type"] == "context.updated")
+        .expect("context budget event");
+    let turn_index = events
+        .iter()
+        .position(|event| event["type"] == "turn.started")
+        .expect("turn started event");
+    assert!(context_index < turn_index);
+    assert!(
+        events[context_index]["payload"]["limit_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_bash_streams_output_before_tool_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "canonical shell output")
+        .expect("start runtime thread");
+    let output = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("bash printf before; sleep 0.1; printf after"),
+            output.clone(),
+        )
+        .expect("start canonical shell turn");
+    assert_eq!(
+        operation
+            .wait_timeout(BACKGROUND_WORK_TIMEOUT)
+            .expect("canonical shell terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let events = output.json_events();
+    let turn_indices = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| (event["type"] == "turn.started").then_some(index))
+        .collect::<Vec<_>>();
+    assert!(
+        turn_indices.len() >= 2,
+        "tool execution must require a follow-up provider turn"
+    );
+    assert!(turn_indices.iter().all(|index| {
+        index
+            .checked_sub(1)
+            .is_some_and(|previous| events[previous]["type"] == "context.updated")
+    }));
+    let deltas = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "tool.output.delta")
+        .collect::<Vec<_>>();
+    assert!(!deltas.is_empty(), "canonical bash must stream output");
+    let streamed = deltas
+        .iter()
+        .filter_map(|(_, event)| event["payload"]["chunk"].as_str())
+        .collect::<String>();
+    assert!(streamed.contains("before"));
+    assert!(streamed.contains("after"));
+    let terminal_index = events
+        .iter()
+        .position(|event| event["type"] == "tool.call.completed")
+        .expect("tool terminal");
+    assert!(deltas.iter().all(|(index, _)| *index < terminal_index));
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn untracked_hosted_turn_does_not_recount_an_earlier_child_write() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("note.txt"), "before").unwrap();
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "turn scoped writes").unwrap();
+    // This checks receipt scope, not cold Windows filesystem throughput.
+    let wait = if cfg!(windows) {
+        Duration::from_secs(90)
+    } else {
+        BACKGROUND_WORK_TIMEOUT
+    };
+    for (prompt, writes) in [
+        ("subagent sync edit note.txt :: before => after", true),
+        ("read note.txt", false),
+    ] {
+        let output = SharedWriter::default();
+        let operation = thread
+            .start_turn(HostedTurnRequest::new(prompt), output.clone())
+            .unwrap();
+        assert_eq!(
+            operation
+                .wait_timeout(wait)
+                .expect("hosted receipt turn did not settle within its liveness budget")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        let completed = output
+            .json_events()
+            .into_iter()
+            .find(|event| event["type"] == "session.completed")
+            .unwrap();
+        assert_eq!(completed["payload"]["writes_applied"], writes, "{prompt}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("note.txt")).unwrap(),
+        "after"
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn canonical_hosted_edit_emits_committed_diff() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("notes.txt"), "old\nsame\n").unwrap();
+    let mut config = test_config(cwd.path().to_path_buf());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "canonical committed diff")
+        .expect("start runtime thread");
+    let output = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("edit notes.txt :: old => committed"),
+            output.clone(),
+        )
+        .expect("start canonical edit turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("canonical edit terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let completed = output
+        .json_events()
+        .into_iter()
+        .find(|event| event["type"] == "tool.call.completed" && event["payload"]["name"] == "edit")
+        .expect("edit terminal");
+    let diff = completed["payload"]["diff"]
+        .as_str()
+        .expect("committed diff");
+    assert!(diff.contains("-old"));
+    assert!(diff.contains("+committed"));
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("notes.txt")).unwrap(),
+        "committed\nsame\n"
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_pinned_prompt_preserves_previous_user_backtrack_target() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "canonical prompt placement",
+        )
+        .expect("start runtime thread");
+
+    let user_turn = thread
+        .start_turn(
+            HostedTurnRequest::new("first user turn").with_backtrack_target(true),
+            io::sink(),
+        )
+        .expect("start user turn");
+    assert_eq!(
+        user_turn
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("user turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let notification = thread
+        .start_turn(
+            HostedTurnRequest::new("<task-notification>done</task-notification>")
+                .with_backtrack_target(false),
+            io::sink(),
+        )
+        .expect("start pinned notification turn");
+    assert_eq!(
+        notification
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("notification turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("backtrack actor-owned session")
+            .map(|prompt| prompt.text),
+        Some("first user turn".to_string())
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_task_metadata_owns_one_main_session_lifecycle() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "canonical task metadata",
+        )
+        .expect("start runtime thread");
+    let output = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("reply from mock provider")
+                .with_task_description("Workflow notification task-42"),
+            output.clone(),
+        )
+        .expect("start tracked turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("tracked turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    let task_events = output
+        .json_events()
+        .into_iter()
+        .filter(|event| event["type"] == "task.status.updated")
+        .collect::<Vec<_>>();
+    assert_eq!(task_events.len(), 2);
+    assert_eq!(task_events[0]["payload"]["task"]["status"], "running");
+    assert_eq!(task_events[1]["payload"]["task"]["status"], "completed");
+    assert_eq!(
+        task_events[0]["payload"]["task"]["id"],
+        task_events[1]["payload"]["task"]["id"]
+    );
+    assert_eq!(
+        task_events[0]["payload"]["task"]["description"],
+        "Workflow notification task-42"
+    );
+
+    let events = output.json_events();
+    let registry_index = events
+        .iter()
+        .rposition(|event| event["type"] == "workflow.tasks.updated")
+        .expect("complete task registry event");
+    let completed_index = events
+        .iter()
+        .rposition(|event| event["type"] == "session.completed")
+        .expect("session completion event");
+    assert!(
+        registry_index < completed_index,
+        "the complete task registry must publish before session completion"
+    );
+    assert_eq!(
+        events[registry_index]["payload"]["tasks"][0]["status"],
+        "completed"
+    );
+
+    let tasks = thread.task_registry().list();
+    let task = tasks
+        .iter()
+        .find(|task| task.description == "Workflow notification task-42")
+        .expect("tracked main-session task");
+    assert_eq!(task.task_type, deepanvil_core::task_types::TaskType::MainSession);
+    assert_eq!(task.status, deepanvil_core::task_types::TaskStatus::Completed);
+    assert_eq!(
+        thread
+            .snapshot()
+            .expect("tracked turn snapshot")
+            .active_task_id(),
+        Some(task.id.as_str())
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_task_event_failure_closes_registry_task() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "canonical task event failure",
+        )
+        .expect("start runtime thread");
+    let observer = Arc::new(|event: &deepanvil_core::event_schema::EventEnvelope| {
+        if event.event_type == EventType::TaskStatusUpdated {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "task event subscriber disconnected",
+            ));
+        }
+        Ok(())
+    });
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("reply from mock provider")
+                .with_task_description("Tracked task with failed event")
+                .with_event_observer(observer),
+            io::sink(),
+        )
+        .expect("start tracked turn");
+    assert!(matches!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("failed task event terminal")
+            .outcome(),
+        OperationOutcome::ExecutionFailed {
+            kind: io::ErrorKind::BrokenPipe,
+            ..
+        }
+    ));
+
+    let task = thread
+        .task_registry()
+        .list()
+        .into_iter()
+        .find(|task| task.description == "Tracked task with failed event")
+        .expect("failed tracked task");
+    assert_eq!(task.status, deepanvil_core::task_types::TaskStatus::Failed);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_hosted_default_turn_does_not_emit_main_session_task_events() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "canonical untracked turn",
+        )
+        .expect("start runtime thread");
+    let output = SharedWriter::default();
+
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("reply from mock provider"),
+            output.clone(),
+        )
+        .expect("start untracked turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("untracked turn terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert!(
+        output
+            .json_events()
+            .iter()
+            .all(|event| event["type"] != "task.status.updated")
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn generation_scoped_approval_handler_controls_canonical_tool_execution() {
+    let cwd = tempfile::tempdir().unwrap();
+    let target = cwd.path().join("notes.txt");
+    std::fs::write(&target, "old").unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "canonical approval")
+        .expect("start runtime thread");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    let request = HostedTurnRequest::new("edit notes.txt :: old => approved")
+        .with_generation_handlers(move |_fence, _cancel| {
+            HostedGenerationHandlers::default().with_approval_handler(Arc::new(
+                AllowApprovalHandler {
+                    calls: Arc::clone(&handler_calls),
+                },
+            ))
+        });
+
+    let output = SharedWriter::default();
+    let operation = thread
+        .start_turn(request, output.clone())
+        .expect("start canonical approval turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("canonical approval terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    let output_deadline = Instant::now() + TEST_TIMEOUT;
+    while output
+        .json_events()
+        .into_iter()
+        .filter(|event| {
+            event["type"] == "tool.call.completed" && event["payload"]["status"] == "completed"
+        })
+        .count()
+        < 1
+    {
+        assert!(
+            Instant::now() < output_deadline,
+            "completed tool event was not flushed before deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        output
+            .json_events()
+            .into_iter()
+            .filter(|event| {
+                event["type"] == "tool.call.completed" && event["payload"]["status"] == "completed"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "approved");
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn request_scoped_approval_handler_remains_the_hosted_fallback() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(test_config(cwd.path().to_path_buf()), "approval fallback")
+        .expect("start runtime thread");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request =
+        HostedTurnRequest::new("bash true").with_approval_handler(Arc::new(AllowApprovalHandler {
+            calls: Arc::clone(&calls),
+        }));
+
+    let operation = thread
+        .start_turn(request, io::sink())
+        .expect("start fallback approval turn");
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("fallback approval terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn interrupting_generation_scoped_approval_wait_cancels_only_that_operation() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "canonical approval interrupt",
+        )
+        .expect("start runtime thread");
+    let first_entered = Arc::new(AtomicBool::new(false));
+    let entered = Arc::clone(&first_entered);
+    let first =
+        HostedTurnRequest::new("bash true").with_generation_handlers(move |_fence, cancel| {
+            HostedGenerationHandlers::default().with_approval_handler(Arc::new(
+                CancelledApprovalHandler {
+                    cancel,
+                    entered: Arc::clone(&entered),
+                },
+            ))
+        });
+    let output = SharedWriter::default();
+    let operation = thread
+        .start_turn(first, output.clone())
+        .expect("start waiting approval turn");
+    wait_until_true(&first_entered, "approval handler did not start waiting");
+    assert!(matches!(
+        operation.interrupt().expect("interrupt approval wait"),
+        InterruptOperationResult::Requested { .. }
+    ));
+    assert_eq!(
+        operation
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("cancelled approval terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    let cancelled_tools = output
+        .json_events()
+        .into_iter()
+        .filter(|event| {
+            event["type"] == "tool.call.completed" && event["payload"]["status"] == "cancelled"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cancelled_tools.len(), 1);
+    assert_eq!(
+        cancelled_tools[0]["payload"]["error"],
+        "interactive approval was interrupted"
+    );
+
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&second_calls);
+    let second =
+        HostedTurnRequest::new("bash true").with_generation_handlers(move |_fence, _cancel| {
+            HostedGenerationHandlers::default().with_approval_handler(Arc::new(
+                AllowApprovalHandler {
+                    calls: Arc::clone(&handler_calls),
+                },
+            ))
+        });
+    let next = thread
+        .start_turn(second, io::sink())
+        .expect("start fresh approval turn");
+    assert_eq!(
+        next.wait_timeout(TEST_TIMEOUT)
+            .expect("fresh approval terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(second_calls.load(Ordering::Acquire), 1);
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn canonical_turn_can_suspend_one_in_flight_provider_without_committing_terminal_state() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let mut thread = RuntimeThread::start(&config, "canonical provider suspension")
+        .expect("start runtime thread");
+    let request = ThreadTurnRequest::new("mock_stream_delay_ms 100")
+        .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()));
+    let mut events = EventFactory::new(thread.thread_id().to_string());
+
+    let outcome = thread
+        .run_request_with_event_factory_and_cancel_outcome(
+            &config,
+            &request,
+            io::sink(),
+            &mut events,
+            CancelToken::new(),
+        )
+        .expect("run canonical turn until provider suspension");
+    let ThreadTurnOutcome::ProviderSuspended {
+        mut suspension,
+        background_workflows,
+    } = outcome
+    else {
+        panic!("canonical turn must return the in-flight provider handle");
+    };
+    assert!(background_workflows.is_empty());
+    assert_eq!(thread.session().completion_error(), None);
+
+    let mut completed = None;
+    while completed.is_none() {
+        match suspension
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("suspended provider event")
+        {
+            RuntimeProviderSuspensionEvent::Step(_) => {}
+            RuntimeProviderSuspensionEvent::Completed(response) => completed = Some(response),
+        }
+    }
+    assert_eq!(
+        completed
+            .as_ref()
+            .and_then(|response| response.response.assistant_content.as_deref()),
+        Some("Mock slow stream started.Mock slow stream completed.")
+    );
+}
+
+#[test]
+fn runtime_host_owns_suspended_provider_and_releases_actor_for_the_next_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "host-owned provider suspension")
+        .expect("start hosted runtime thread");
+    let request = HostedTurnRequest::new("mock_stream_delay_ms 500")
+        .with_task_description("slow provider turn")
+        .with_generation_handlers(|_fence, _cancel| {
+            HostedGenerationHandlers::default()
+                .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
+        });
+
+    let first = thread
+        .start_turn(request, io::sink())
+        .expect("start suspendable turn");
+    let terminal = first
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("background handoff terminal");
+    let task_id = match terminal.outcome() {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected host-owned background handoff, got {other:?}"),
+    };
+    let backgrounded = thread
+        .task_registry()
+        .get(&task_id)
+        .expect("background task record");
+    assert_eq!(backgrounded.status, TaskStatus::Running);
+    assert!(backgrounded.is_backgrounded);
+
+    let second = thread
+        .start_turn(HostedTurnRequest::new("next foreground turn"), io::sink())
+        .expect("actor must accept a foreground turn while provider is backgrounded");
+    assert_eq!(
+        second
+            .wait_timeout(TEST_TIMEOUT)
+            .expect("next foreground terminal")
+            .outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+
+    wait_until_task_status(&thread, &task_id, TaskStatus::Completed);
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn background_controller_trace_equivalence() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            test_config(cwd.path().to_path_buf()),
+            "background controller completion trace",
+        )
+        .expect("start hosted runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let release_marker = cwd.path().join("background-release");
+    let request = HostedTurnRequest::new(format!(
+        "mock_stream_release_marker {}",
+        release_marker.display()
+    ))
+    .with_task_description("controller-owned background completion")
+    .with_event_observer(observer.clone())
+    .with_generation_handlers(|_fence, _cancel| {
+        HostedGenerationHandlers::default()
+            .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
+    });
+    let operation = thread
+        .start_turn(request, io::sink())
+        .expect("start backgroundable provider turn");
+    let task_id = match operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("background handoff terminal")
+        .outcome()
+    {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected background handoff, got {other:?}"),
+    };
+    let admitted = thread.task_registry().get(&task_id).unwrap();
+    assert_eq!(admitted.status, TaskStatus::Running);
+    assert!(admitted.is_backgrounded);
+
+    let foreground = thread
+        .start_turn(
+            HostedTurnRequest::new("concurrent foreground").with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .expect("background ownership releases foreground admission");
+    assert_eq!(
+        thread.task_registry().get(&task_id).unwrap().status,
+        TaskStatus::Running,
+        "background provider must remain in-flight after foreground admission"
+    );
+    std::fs::write(&release_marker, "release").expect("release background completion");
+    assert_eq!(
+        foreground.wait_timeout(TEST_TIMEOUT).unwrap().outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    wait_until_task_status(&thread, &task_id, TaskStatus::Completed);
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !observer.events().iter().any(|event| {
+        event.event_type == EventType::TaskStatusUpdated
+            && event.payload["task"]["id"] == task_id
+            && event.payload["task"]["status"] == "completed"
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "missing background completion event"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_one_thread_event_sequence(&observer, thread.thread_id());
+    host.shutdown().expect("shutdown completed background host");
+
+    let cancel_cwd = tempfile::tempdir().unwrap();
+    let cancel_host = RuntimeHost::start().expect("start cancellation host");
+    let cancel_thread = cancel_host
+        .start_thread(
+            test_config(cancel_cwd.path().to_path_buf()),
+            "background controller cancellation trace",
+        )
+        .expect("start cancellation thread");
+    let cancel_operation = cancel_thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 5000")
+                .with_task_description("controller-owned background cancellation")
+                .with_generation_handlers(|_fence, _cancel| {
+                    HostedGenerationHandlers::default().with_provider_suspension_control(Arc::new(
+                        OneShotProviderSuspension::new(),
+                    ))
+                }),
+            io::sink(),
+        )
+        .expect("start cancellable provider turn");
+    let cancelled_task_id = match cancel_operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("cancellation handoff terminal")
+        .outcome()
+    {
+        OperationOutcome::Backgrounded { task_id } => task_id.clone(),
+        other => panic!("expected background handoff, got {other:?}"),
+    };
+    let started = Instant::now();
+    cancel_host
+        .shutdown()
+        .expect("cancel and join background work");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "background cancellation took {elapsed:?}, reaching the provider's 5 second delay"
+    );
+    assert_eq!(
+        cancel_thread
+            .task_registry()
+            .get(&cancelled_task_id)
+            .unwrap()
+            .status,
+        TaskStatus::Stopped
+    );
+}
+
+#[test]
+fn provider_background_handoff_keeps_one_thread_event_sequence() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = test_config(cwd.path().to_path_buf());
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "provider event sequence")
+        .expect("start hosted runtime thread");
+    let observer = Arc::new(RecordingEventObserver::default());
+    let request = HostedTurnRequest::new("mock_stream_delay_ms 100")
+        .with_task_description("sequenced background provider")
+        .with_event_observer(observer.clone())
+        .with_generation_handlers(|_fence, _cancel| {
+            HostedGenerationHandlers::default()
+                .with_provider_suspension_control(Arc::new(OneShotProviderSuspension::new()))
+        });
+
