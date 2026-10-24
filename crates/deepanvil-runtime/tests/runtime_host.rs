@@ -7256,3 +7256,809 @@ mod scheduled_runs {
             );
             main.call(
                 "skip",
+                "schedule",
+                json!({"action":"run_now","id":second.id}),
+            );
+            let main = provider.next();
+            assert_eq!(
+                main.last_tool(),
+                format!(
+                    "Recurring task {} could not start a run now: no agent slot is free.",
+                    second.id
+                )
+            );
+            run.finish();
+            assert_eq!(end(&store, &first, 1).outcome, Outcome::Report);
+            let task_dir =
+                deepanvil_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &second.id)
+                    .unwrap();
+            fs::create_dir(task_dir.join("notes.md")).unwrap();
+            main.call(
+                "fail",
+                "schedule",
+                json!({"action":"run_now","id":second.id}),
+            );
+            let main = provider.next();
+            let failed = end(&store, &second, 2);
+            assert_eq!(failed.outcome, Outcome::Failed);
+            let reason = failed
+                .reason
+                .as_deref()
+                .unwrap()
+                .strip_prefix("The run could not start: ")
+                .unwrap();
+            assert!(main.last_tool().contains(&format!("Recurring task {} could not start a run now: {reason}. The run is recorded as failed.", second.id)));
+            main.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_run_now_returns_the_attempt_the_actor_admitted() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 1;
+            let limits = config.subagents.limits;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "manual recurring runs").unwrap();
+            let store = thread.schedules().unwrap();
+            let (first, _) = task(&store);
+            let (second, _) = task(&store);
+            assert_eq!(
+                thread.schedule_run_now(&first.id),
+                Err(ScheduleError::NotAttached)
+            );
+            attach_interactive_surface(&thread);
+            let RunNowOutcome::Started { run_id } = thread.schedule_run_now(&first.id).unwrap()
+            else {
+                panic!("the free slot did not start a run");
+            };
+            let call = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(store.view().live[0].run_id, run_id);
+            assert_eq!(
+                thread.schedule_run_now(&first.id),
+                Err(ScheduleError::AlreadyRunning(first.id.clone()))
+            );
+            let RunNowOutcome::Skipped { run_id } = thread.schedule_run_now(&second.id).unwrap()
+            else {
+                panic!("the occupied slot did not skip the next attempt");
+            };
+            assert_eq!(thread.task_registry().execution_scope(&limits).running(), 1);
+            let skipped = store.runs(&second.id, 1).unwrap().pop().unwrap();
+            assert_eq!(
+                (skipped.run_id, skipped.outcome),
+                (run_id, Outcome::Skipped)
+            );
+            call.finish();
+            assert_eq!(end(&store, &first, 1).outcome, Outcome::Report);
+            let task_dir =
+                deepanvil_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &second.id)
+                    .unwrap();
+            std::fs::create_dir(task_dir.join("notes.md")).unwrap();
+            let RunNowOutcome::Failed { run_id, reason } =
+                thread.schedule_run_now(&second.id).unwrap()
+            else {
+                panic!("unreadable notes did not fail preparation");
+            };
+            let failed = end(&store, &second, 2);
+            assert_eq!((failed.run_id, failed.outcome), (run_id, Outcome::Failed));
+            assert_eq!(
+                failed.reason.as_deref(),
+                Some(format!("The run could not start: {reason}").as_str())
+            );
+            assert_eq!(thread.task_registry().execution_scope(&limits).running(), 0);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_run_now_does_not_claim_a_failed_attempt_was_recorded_before_settlement() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config(&cwd), "manual run journal failure")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+
+            let task_dir =
+                deepanvil_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &task.id)
+                    .unwrap();
+            std::fs::create_dir_all(task_dir.join("notes.md")).unwrap();
+            let journal = task_dir.join("runs.jsonl");
+            std::fs::create_dir(&journal).unwrap();
+            let result = thread.schedule_run_now(&task.id);
+            let in_flight = store.list()[0].in_flight.is_some();
+            let pending_deliveries = store.deliverable();
+            std::fs::remove_dir(journal).unwrap();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Failed);
+            host.shutdown().unwrap();
+
+            assert!(in_flight);
+            assert!(pending_deliveries.is_empty());
+            assert!(matches!(result, Err(ScheduleError::Io(_))), "{result:?}");
+        });
+    }
+
+    #[test]
+    fn wake_waits_for_the_worker_end_without_recording_overlaps() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let gate = ManualGate::new();
+            let executor = Arc::new(ScriptedExecutor::new([
+                TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                    gate: gate.clone(),
+                    status: RunStatus::Cancelled,
+                },
+                TestBehavior::EmitEvent {
+                    message: "make-up finished".into(),
+                    status: RunStatus::Success,
+                },
+            ]));
+            let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config(&cwd), "wake with a slow worker")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_millis(clock.load(Ordering::Acquire) as u64)
+            }));
+            store.set_sleep_counting_clock(Arc::new(|| None));
+            after_pass(&thread, &store, START);
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &task);
+            gate.wait_until_entered();
+            let wake = START + 6 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            let cancelled = thread.task_registry().is_cancelled(&agent_id);
+            let at_wake = store.runs(&task.id, 10).unwrap();
+            after_pass(&thread, &store, wake + 500);
+            let while_settling = store.runs(&task.id, 10).unwrap();
+            let live = store.view().live;
+            let calls = executor.calls.load(Ordering::Acquire);
+            gate.release();
+
+            assert!(cancelled, "the wake pass must cancel the original run");
+            assert!(at_wake.is_empty(), "{at_wake:?}");
+            assert!(while_settling.is_empty(), "{while_settling:?}");
+            assert_eq!(calls, 1);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].agent_task_id, agent_id);
+            assert!(end(&store, &task, 2).makes_up);
+            let records = store.runs(&task.id, 10).unwrap();
+            assert_eq!(records[1].outcome, Outcome::Interrupted);
+            assert_eq!(records[1].ended_at_ms, wake);
+            assert_eq!(records[1].duration_ms, 8_000);
+            assert_eq!(records[0].due_at_ms, wake + 500);
+            assert_eq!(executor.calls.load(Ordering::Acquire), 2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn wake_restarts_the_interrupted_run_and_makes_up_due_work_once() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 4;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config, "wake with simultaneous tasks")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let wall = Arc::new(AtomicI64::new(START));
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let set_clocks = || {
+                let wall = wall.clone();
+                let sleep = wall.clone();
+                let mono = elapsed.clone();
+                store.set_clock(Arc::new(move || wall.load(Ordering::Acquire)));
+                store.set_monotonic_clock(Arc::new(move || {
+                    start + Duration::from_millis(mono.load(Ordering::Acquire) as u64)
+                }));
+                store.set_sleep_counting_clock(Arc::new(move || {
+                    Some(Duration::from_millis(
+                        (sleep.load(Ordering::Acquire) - START) as u64,
+                    ))
+                }));
+            };
+            set_clocks();
+            after_pass(&thread, &store, START);
+            set_clocks();
+            let schedule = |name: &str, minutes| {
+                let draft = TaskDraft {
+                    name: name.into(),
+                    rule: Rule::Every {
+                        n: minutes,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: name.into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: Some(45),
+                    failure_limit: Some(5),
+                };
+                store
+                    .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                    .unwrap()
+            };
+            let interrupted = schedule("Interrupted task", 30);
+            let due = schedule("Due task", 5);
+            let later = schedule("Later task", 60);
+            let previous = store.run_now(&interrupted.id, &chrono::Local).unwrap();
+            store
+                .settle(
+                    &previous.run_id,
+                    deepanvil_runtime::schedules::RunEnd {
+                        text: None,
+                        outcome: Outcome::Failed,
+                        reason: Some("a prior failure".into()),
+                        ended_at_ms: START,
+                        tokens: 0,
+                        cost: 0.0,
+                        run_session: None,
+                    },
+                    &chrono::Local,
+                )
+                .unwrap();
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &interrupted);
+            let held = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(held.last_user().contains("Interrupted task"));
+
+            let wake = START + 15 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            wall.store(wake, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            assert!(thread.task_registry().is_cancelled(&agent_id));
+            set_clocks();
+            // Both make-ups start together and may reach the provider in either order. Finish
+            // the due one first: the clock moves below take the interrupted one past its limit,
+            // which would also stop a due make-up still waiting for its reply.
+            let mut makeups: Vec<_> = (0..2)
+                .map(|_| provider.next_with_timeout(AGENT_LIVENESS))
+                .collect();
+            for request in &makeups {
+                assert!(
+                    request
+                        .last_user()
+                        .contains("This run makes up for one or more runs that were missed.")
+                );
+            }
+            let due_at = makeups
+                .iter()
+                .position(|request| request.last_user().contains("Due task"))
+                .expect("the due task should be made up");
+            makeups.remove(due_at).finish();
+            wait_for(
+                || store.view().live.iter().all(|run| run.task_id != due.id),
+                "the due make-up did not settle",
+            );
+            let request = makeups.pop().unwrap();
+            assert!(request.last_user().contains("Interrupted task"));
+            // Hold the make-up so its row and limit can be checked.
+            let before_limit = wake + 44_000;
+            elapsed.store(52_000, Ordering::Release);
+            wall.store(before_limit, Ordering::Release);
+            after_pass(&thread, &store, before_limit);
+            let view = store.view();
+            let live = view
+                .live
+                .iter()
+                .find(|run| run.task_id == interrupted.id)
+                .unwrap();
+            assert_eq!(before_limit - live.started_at_ms, 44_000);
+            assert_eq!(
+                view.tasks
+                    .iter()
+                    .find(|task| task.id == interrupted.id)
+                    .unwrap()
+                    .failures_in_a_row,
+                1
+            );
+            assert!(!thread.task_registry().is_cancelled(&live.agent_task_id));
+            elapsed.store(53_000, Ordering::Release);
+            wall.store(wake + 45_000, Ordering::Release);
+            after_pass(&thread, &store, wake + 45_000);
+            assert!(thread.task_registry().is_cancelled(&live.agent_task_id));
+            drop(request);
+            set_clocks();
+            drop(held);
+            wait_for(|| store.view().live.is_empty(), "wake runs did not settle");
+            let runs = store.runs(&interrupted.id, 10).unwrap();
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[1].outcome, Outcome::Interrupted);
+            assert_eq!(
+                runs[1].reason.as_deref(),
+                Some("The machine slept for 15 min")
+            );
+            assert_eq!((runs[1].ended_at_ms, runs[1].duration_ms), (wake, 8_000));
+            assert_eq!(
+                runs[0].reason.as_deref(),
+                Some("The run passed its limit of 45 seconds and was stopped.")
+            );
+            assert_eq!(
+                (runs[0].due_at_ms, runs[0].duration_ms, runs[0].makes_up),
+                (wake, 45_000, true)
+            );
+            let records = store.runs(&due.id, 10).unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].makes_up);
+            assert_eq!(records[0].outcome, Outcome::Report);
+            assert!(store.runs(&later.id, 10).unwrap().is_empty());
+            assert!(
+                store
+                    .view()
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == later.id)
+                    .unwrap()
+                    .in_flight
+                    .is_none()
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn timeouts_pause_after_three_and_manual_run_can_stop_a_paused_task() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "run limits").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, now) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_secs(clock.load(Ordering::Acquire) as u64)
+            }));
+            attach_interactive_surface(&thread);
+            for count in 1..=3 {
+                now.store(START + count as i64 * INTERVAL, Ordering::Release);
+                let _request = provider.next_with_timeout(AGENT_LIVENESS);
+                elapsed.fetch_add(46, Ordering::Release);
+                let record = end(&store, &task, count);
+                assert_eq!(record.outcome, Outcome::Failed);
+                assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The run passed its limit of 45 seconds and was stopped.")
+                );
+                assert_delivery(
+                    &thread,
+                    &store,
+                    &record,
+                    record.reason.as_deref().unwrap(),
+                    LIVENESS,
+                );
+                let loaded = transcript(&thread);
+                let entry = loaded.deliveries.last().unwrap();
+                let suffix = if count == 3 {
+                    " · failed, now paused"
+                } else {
+                    " · failed"
+                };
+                assert!(entry.delivery.label.ends_with(suffix));
+                let Message::System { content, .. } = &loaded.messages[entry.message] else {
+                    panic!("missing failure notice")
+                };
+                assert_eq!(
+                    content.lines().next().unwrap().contains(
+                        "ended: failed. The task is now paused after 3 failed runs in a row. What follows"
+                    ),
+                    count == 3
+                );
+            }
+            assert_eq!(
+                store.view().tasks[0].state,
+                TaskState::Paused {
+                    by: PausedBy::Failures
+                }
+            );
+            after_pass(&thread, &store, START + 4 * INTERVAL);
+            provider.quiet_for(1);
+            let run_now = ScheduleControl::RunNow {
+                id: task.id.clone(),
+            };
+            let view = thread.schedule_control(run_now.clone()).unwrap();
+            let _request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(
+                thread.schedule_control(run_now).unwrap_err(),
+                ScheduleError::AlreadyRunning(task.id.clone())
+            );
+            let stop = ScheduleControl::StopRun {
+                run_id: view.live[0].run_id.clone(),
+            };
+            thread.schedule_control(stop.clone()).unwrap();
+            let record = end(&store, &task, 4);
+            assert_eq!(record.outcome, Outcome::Interrupted);
+            assert_eq!(record.reason.as_deref(), Some("Stopped by you"));
+            thread.schedule_control(stop).unwrap();
+            assert_eq!(store.runs(&task.id, 10).unwrap().len(), 4);
+            assert_eq!(transcript(&thread).deliveries.len(), 3);
+            assert!(store.deliverable().is_empty());
+            assert_eq!(store.view().tasks[0].failures_in_a_row, 3);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn provider_failure_settles_the_registry_as_failed() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "provider failure").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            let view = thread
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let error = "This provider rejected the scheduled prompt.";
+            provider.next_with_timeout(AGENT_LIVENESS).reject(error);
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Failed);
+            let record = thread
+                .task_registry()
+                .get(&view.live[0].agent_task_id)
+                .unwrap();
+            assert_eq!(record.status, TaskStatus::Failed);
+            assert!(record.error.as_deref().unwrap().contains(error));
+            assert!(record.usage.is_some());
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn ended_run_threads_are_kept_per_task_until_replaced_deleted_or_leaving() {
+        with_deepanvil_home(|_| {
+            for leave in [false, true] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let handle = host.handle();
+                handle.keep_subagents_in_process();
+                let thread = host.start_thread(config, "keep latest per task").unwrap();
+                let store = thread.schedules().unwrap();
+                let (first, _) = task(&store);
+                let (second, _) = task(&store);
+                attach_interactive_surface(&thread);
+                let registry = thread.task_registry();
+                let launch = |task: &Task| {
+                    let view = thread
+                        .schedule_control(ScheduleControl::RunNow {
+                            id: task.id.clone(),
+                        })
+                        .unwrap();
+                    let id = view
+                        .live
+                        .into_iter()
+                        .find(|run| run.task_id == task.id)
+                        .unwrap()
+                        .agent_task_id;
+                    let request = provider.next_with_timeout(AGENT_LIVENESS);
+                    let child_id = registry.get(&id).unwrap().subagent_child_thread_id.unwrap();
+                    (handle.resolve_live_thread(&child_id).unwrap(), id, request)
+                };
+                let before_close = |child: &RuntimeThreadHandle, id: &str| {
+                    let before = fs::read(transcript(child).path).unwrap();
+                    let record = registry.get(id).unwrap();
+                    (before, record)
+                };
+                let assert_closed = |child: &RuntimeThreadHandle,
+                                     (before, record): (
+                    Vec<u8>,
+                    deepanvil_runtime::tasks::TaskRecord,
+                )| {
+                    wait_for(
+                        || handle.resolve_live_thread(child.thread_id()).is_err(),
+                        "ended run thread was not reaped",
+                    );
+                    assert_eq!(fs::read(transcript(child).path).unwrap(), before);
+                    let after = registry.get(&record.id).unwrap();
+                    assert_eq!(after.status, record.status);
+                    assert_eq!(after.result, record.result);
+                    assert_eq!(after.error, record.error);
+                    assert_eq!(after.completed_at_ms, record.completed_at_ms);
+                    assert_eq!(
+                        after.subagent_child_thread_id,
+                        record.subagent_child_thread_id
+                    );
+                };
+
+                let (original, original_id, request) = launch(&first);
+                request.finish();
+                end(&store, &first, 1);
+                let (other, other_id, request) = launch(&second);
+                request.finish();
+                end(&store, &second, 1);
+                assert!(handle.resolve_live_thread(original.thread_id()).is_ok());
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+
+                let personal = original
+                    .start_turn(HostedTurnRequest::new("personal follow-up"), io::sink())
+                    .unwrap();
+                assert!(matches!(
+                    personal.wait_timeout(LIVENESS).unwrap().outcome(),
+                    OperationOutcome::ExecutionFailed { message, .. }
+                        if message == "the agent has finished"
+                ));
+                provider.quiet_for(1);
+                let original_before = before_close(&original, &original_id);
+                let other_before = before_close(&other, &other_id);
+                let main_before = surface_snapshot(&thread);
+                let (replacement, replacement_id, request) = launch(&first);
+                assert!(handle.resolve_live_thread(replacement.thread_id()).is_ok());
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+                assert_closed(&original, original_before);
+                assert!(*surface_snapshot(&thread) == *main_before);
+                request.finish();
+                end(&store, &first, 2);
+
+                let replacement_before = before_close(&replacement, &replacement_id);
+                store.delete(&first.id).unwrap();
+                assert_closed(&replacement, replacement_before);
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+                if leave {
+                    thread.schedule_control(ScheduleControl::Leave).unwrap();
+                } else {
+                    thread.shutdown().unwrap();
+                }
+                assert_closed(&other, other_before);
+                assert_eq!(handle.stop_kept_subagents(LIVENESS), 0);
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn clearing_history_closes_the_kept_ended_run_and_preserves_a_live_run() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let handle = host.handle();
+            handle.keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "clear recurring history")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&owner);
+
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            let ended = end(&store, &task, 1);
+            let session = ended.run_session.as_deref().unwrap();
+            assert!(handle.resolve_live_thread(session).is_ok());
+            store.delivered(&ended.run_id).unwrap();
+            let cleared = owner.clear_schedule_history(&task.id).unwrap();
+            assert_eq!(
+                (cleared.records, cleared.conversations, cleared.stayed),
+                (1, 1, 0)
+            );
+            assert!(store.runs(&task.id, 10).unwrap().is_empty());
+            assert!(handle.resolve_live_thread(session).is_err());
+            assert!(deepanvil_runtime::thread_store::load_session(session).is_err());
+            assert!(store.view().live.is_empty());
+
+            let agent_id = run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let child_id = owner
+                .task_registry()
+                .get(&agent_id)
+                .unwrap()
+                .subagent_child_thread_id
+                .unwrap();
+            let child = handle.resolve_live_thread(&child_id).unwrap();
+            let before = fs::read(transcript(&child).path).unwrap();
+            assert_eq!(owner.clear_schedule_history(&task.id).unwrap().records, 0);
+            assert_eq!(store.view().live[0].agent_task_id, agent_id);
+            assert_eq!(fs::read(transcript(&child).path).unwrap(), before);
+            request.finish();
+            assert_eq!(
+                end(&store, &task, 1).run_session.as_deref(),
+                Some(child_id.as_str())
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn model_can_inspect_and_stop_a_run_but_cannot_steer_or_continue_it() {
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "main model tools").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            let live = thread
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let id = &live.live[0].agent_task_id;
+            let _child = provider.next_with_timeout(AGENT_LIVENESS);
+            let registry = thread.task_registry();
+            let ordinary = registry.create_subagent("ordinary agent".into(), None);
+            let approvals = Arc::new(AtomicUsize::new(0));
+            let turn = thread
+                .start_turn(
+                    HostedTurnRequest::new("Inspect the agents").with_approval_handler(Arc::new(
+                        AllowApprovalHandler {
+                            calls: approvals.clone(),
+                        },
+                    )),
+                    io::sink(),
+                )
+                .unwrap();
+            let call_index = std::cell::Cell::new(0);
+            let call = |request: super::alarm_firing::Request, name, args| {
+                let index = call_index.get();
+                call_index.set(index + 1);
+                request.call(&format!("tool-{index}"), name, args);
+                provider.next_with_timeout(AGENT_LIVENESS)
+            };
+            let tool_text = |request: &super::alarm_firing::Request| request.last_tool().to_owned();
+            let next = call(provider.next(), "task_list", json!({}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert!(
+                output["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == id.as_str())
+            );
+            assert!(id.starts_with("task-scheduled-"));
+            let next = call(next, "task_wait", json!({"task_ids": [id], "wait_ms": 0}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["tasks"][0]["task_id"], id.as_str());
+            assert_eq!(output["tasks"][0]["status"], "running");
+            let next = call(next, "task_read_output", json!({"task_id": id}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["task_id"], id.as_str());
+            assert_eq!(output["status"], "running");
+            let next = call(
+                next,
+                "subagent_message",
+                json!({"task_id": id, "message": "extra work"}),
+            );
+            let refusal = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+            assert!(tool_text(&next).contains(refusal));
+            assert_eq!(registry.pending_child_message_count(id), 0);
+            let next = call(
+                next,
+                "subagent_message",
+                json!({"task_id": ordinary.id, "message": "extra work"}),
+            );
+            assert_eq!(registry.pending_child_message_count(&ordinary.id), 1);
+            let mut next = call(next, "task_stop", json!({"task_id": id}));
+            let stopped = end(&store, &task, 1);
+            assert_eq!(stopped.outcome, Outcome::Interrupted);
+            assert_eq!(stopped.reason.as_deref(), Some("The run was stopped"));
+            let count = registry.list().len();
+            for mode in ["sync", "async"] {
+                next = call(
+                    next,
+                    "subagent",
+                    json!({"description": "continue run", "prompt": "extra work", "mode": mode, "resume_from": id}),
+                );
+                assert!(tool_text(&next).contains(refusal));
+            }
+            assert_eq!(registry.list().len(), count);
+            registry
+                .complete(&ordinary.id, "ordinary result".into())
+                .unwrap();
+            let next = call(next, "task_list", json!({}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            let tasks = output["tasks"].as_array().unwrap();
+            assert!(!tasks.iter().any(|row| row["id"] == id.as_str()));
+            assert!(tasks.iter().any(|row| row["id"] == ordinary.id));
+            let next = call(next, "task_read_output", json!({"task_id": id}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["task_id"], id.as_str());
+            assert_eq!(output["status"], "stopped");
+            assert!(tool_text(&next).contains("the run was stopped"));
+            next.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            assert!(approvals.load(Ordering::Acquire) > 0);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_child_has_marker_before_first_request() {
+        fn record_positions(history: impl io::BufRead) -> (usize, usize) {
+            let mut marker = None;
+            let mut first_turn_record = None;
+            for (index, line) in history.lines().enumerate() {
+                let record: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                match record["type"].as_str().unwrap() {
+                    "runtime.scheduled_run.marker" => assert!(marker.replace(index).is_none()),
+                    "conversation.message"
+                        if record["turn_id"].is_null() && record["message"]["role"] == "system" => {
+                    }
+                    "session.meta" | "runtime.surface_owner_epoch" => {}
+                    _ => {
+                        first_turn_record.get_or_insert(index);
+                    }
+                }
+            }
+            let marker = marker.expect("scheduled run marker");
+            let first_turn_record = first_turn_record.expect("at least one turn record");
+            assert!(
+                marker < first_turn_record,
+                "marker at {marker}, first turn record at {first_turn_record}"
+            );
+            (marker, first_turn_record)
+        }
+
+        with_deepanvil_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let parent = host.start_thread(config, "marker owner").unwrap();
+            let store = parent.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&parent);
+            let view = parent
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let live = &view.live[0];
+            let _request = provider.next_with_timeout(AGENT_LIVENESS);
+            let agent = parent.task_registry().get(&live.agent_task_id).unwrap();
+            let child = host
+                .handle()
+                .resolve_live_thread(&agent.subagent_child_thread_id.unwrap())
+                .unwrap();
+            let bytes = fs::read_to_string(transcript(&child).path).unwrap();
+            let expected = format!(
+                "{{\"type\":\"runtime.scheduled_run.marker\",\"ignorable\":true,\"version\":1,\"owner_session\":\"{}\",\"task_id\":\"{}\",\"run_id\":\"{}\",\"due_at_ms\":{START}}}",
+                parent.session_id().unwrap(),
+                task.id,
+                live.run_id,
+            );
+            assert_eq!(bytes.lines().filter(|line| *line == expected).count(), 1);
+            let plain_positions = record_positions(bytes.as_bytes());
+            let page = deepanvil_runtime::thread_store::list_session_page(0, 100, false, None).unwrap();
+            let mut summary = page
+                .sessions
+                .into_iter()
+                .find(|summary| Some(summary.session_id.as_str()) == child.session_id())
+                .expect("run in the saved catalog");
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
+            // The initial metadata can be visible before the controller writes the marker.
+            let before_marker = cwd.path().join("initial-child.jsonl");
