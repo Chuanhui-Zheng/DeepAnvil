@@ -8894,3 +8894,811 @@ fn goal_budget_stop_requires_the_exact_goal_budget_terminal() {
         observed: 100,
     })
     .unwrap();
+    let terminal_budget = budget.as_budget().clone();
+    let complete = complete_goal_stop_batch(
+        &initial,
+        12_180,
+        &predecessor,
+        GoalContinuationStopReason::BudgetLimited { budget },
+        SurfaceGoalState::BudgetLimited,
+        OperationTerminal::BudgetExhausted {
+            budget: terminal_budget,
+        },
+    );
+
+    applied(reduce_batch(SurfaceReduceMode::Live, &initial, &complete));
+}
+
+#[test]
+fn goal_continuation_replay_is_batch_exact_and_receipt_must_match() {
+    let predecessor = goal_identity(0, 1);
+    let successor = goal_identity(1, 2);
+    let envelope = continuation_envelope(&predecessor, &successor);
+    let initial = goal_continuation_state(&predecessor);
+    let first = complete_goal_continuation_batch(&initial, 12_100, &predecessor, &successor);
+    let applied_state = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &first));
+    assert_eq!(
+        applied_state
+            .snapshot()
+            .goal
+            .as_ref()
+            .unwrap()
+            .goal_revision
+            .get(),
+        3
+    );
+    assert_eq!(
+        applied_state
+            .snapshot()
+            .goal
+            .as_ref()
+            .unwrap()
+            .receipt_digest,
+        digest(80)
+    );
+
+    let first_commit_id = match &first.commit_class {
+        CommitClass::Recorded { commit_id, .. } | CommitClass::Ephemeral { commit_id, .. } => {
+            commit_id.clone()
+        }
+    };
+    assert!(matches!(
+        reduce_batch(SurfaceReduceMode::Rematerialization, &applied_state, &first),
+        SurfaceReduceResult::AlreadyApplied { cursor, commit_id }
+            if cursor == first.cursor_after && commit_id == first_commit_id
+    ));
+
+    let same_envelope_new_batch = batch(
+        &applied_state,
+        12_101,
+        vec![(
+            SurfaceScope::Goal {
+                goal_id: predecessor.goal_id.clone(),
+                causative_generation: Some(predecessor.operation_fence.clone()),
+            },
+            SurfaceEvent::Goal(envelope.clone()),
+        )],
+    );
+    assert_ne!(same_envelope_new_batch.commit_class, first.commit_class);
+    assert_ne!(same_envelope_new_batch.cursor_before, first.cursor_before);
+    assert_ne!(
+        same_envelope_new_batch.events.as_slice()[0].event_id,
+        first.events.as_slice()[0].event_id
+    );
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &same_envelope_new_batch,
+        ),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+
+    let changed_successor = goal_identity(1, 3);
+    let conflict = continuation_envelope(&predecessor, &changed_successor);
+    let conflict_batch = batch(
+        &applied_state,
+        12_102,
+        vec![(
+            SurfaceScope::Goal {
+                goal_id: predecessor.goal_id.clone(),
+                causative_generation: Some(predecessor.operation_fence.clone()),
+            },
+            SurfaceEvent::Goal(conflict),
+        )],
+    );
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &conflict_batch,
+        ),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+
+    let mut mismatched_batch =
+        complete_goal_continuation_batch(&initial, 12_103, &predecessor, &successor);
+    let mut events = mismatched_batch.events.as_slice().to_vec();
+    let SurfaceEvent::Goal(mismatched) = &mut events[2].event else {
+        unreachable!()
+    };
+    mismatched.receipt.row_state = SurfaceGoalReceiptState::Present {
+        state: SurfaceGoalState::BudgetLimited,
+        current_run: None,
+    };
+    mismatched_batch.events = NonEmptyVec::try_new(events).unwrap();
+    mismatched_batch.batch_digest = canonical_batch_digest(&mismatched_batch);
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &mismatched_batch),
+        SurfaceReducerErrorCode::GoalReceiptMismatch,
+    );
+}
+
+#[test]
+fn cursor_after_carries_the_commit_source_revision() {
+    let initial = state();
+    let mut advancing = batch(
+        &initial,
+        12_200,
+        vec![(SurfaceScope::Thread, plan_event(2, "revision advanced"))],
+    );
+    let next_revision = DurableRevision::try_new(2).unwrap();
+    advancing.cursor_after.source_revision = CursorSourceRevision::Recorded {
+        durable_revision: next_revision,
+    };
+    let commit_id = recorded_commit_id(12_200);
+    advancing.commit_class = CommitClass::Recorded {
+        thread_owner_epoch: ThreadOwnerEpoch::new(1),
+        durable_revision: next_revision,
+        commit_id,
+    };
+    let mut events = advancing.events.as_slice().to_vec();
+    events[0].commit_class = advancing.commit_class.clone();
+    advancing.events = NonEmptyVec::try_new(events).unwrap();
+    advancing.batch_digest = canonical_batch_digest(&advancing);
+
+    let applied = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &advancing));
+    assert_eq!(applied.snapshot().cursor, advancing.cursor_after);
+}
+
+#[test]
+fn event_id_cannot_be_reused_by_a_different_commit() {
+    let initial = state();
+    let first = batch(
+        &initial,
+        12_210,
+        vec![(SurfaceScope::Thread, plan_event(2, "first"))],
+    );
+    let after_first = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &first));
+    let mut second = batch(
+        &after_first,
+        12_211,
+        vec![(SurfaceScope::Thread, plan_event(3, "second"))],
+    );
+    let mut events = second.events.as_slice().to_vec();
+    events[0].event_id = first.events.as_slice()[0].event_id.clone();
+    second.events = NonEmptyVec::try_new(events).unwrap();
+    second.batch_digest = canonical_batch_digest(&second);
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &after_first, &second),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+}
+
+#[test]
+fn background_scope_requires_a_matching_runtime_background_summary() {
+    let operation = operation_record();
+    let initial = operation_state(operation.clone(), true);
+    let terminal_seed = 12_220;
+    let forged_background = background_fence(&generation(&operation).fence, 99);
+    let invalid = batch(
+        &initial,
+        terminal_seed,
+        vec![(
+            SurfaceScope::Background {
+                fence: forged_background,
+            },
+            SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                operation_id: operation.operation_id,
+                finalize_intent_id: SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(
+                    terminal_seed + 1,
+                ))
+                .unwrap(),
+                terminal_commit_id: recorded_commit_id(terminal_seed),
+                selected_cause: OperationFinalizationCause::Reservation(
+                    ReservationFinalizerReason::ReservationExpired,
+                ),
+                suspended_cause: None,
+                expected_settlements: Vec::new(),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::ScopeMismatch,
+    );
+}
+
+#[test]
+fn session_closed_requires_the_exact_closing_witness() {
+    let initial = state();
+    let barrier_id = SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(12_230)).unwrap();
+    let closing_commit_id = recorded_commit_id(12_231);
+    let closing = batch(
+        &initial,
+        12_232,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Session(SessionPatch::Closing {
+                reason: SurfaceShutdownReason::ThreadClose,
+                barrier_id: barrier_id.clone(),
+                closing_commit_id: closing_commit_id.clone(),
+                plan_digest: digest(81),
+            }),
+        )],
+    );
+    let closing_state = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &closing));
+    let mismatched = batch(
+        &closing_state,
+        12_233,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Session(SessionPatch::Closed {
+                reason: SurfaceShutdownReason::HostShutdown,
+                barrier_id,
+                closing_commit_id,
+                plan_digest: digest(81),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &closing_state, &mismatched),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn task_reconciliation_requires_unique_identities_and_revision_one_for_new_tasks() {
+    let initial = state();
+    let canonical = task(SurfaceTaskStatus::Running, 1);
+    let duplicate = batch(
+        &initial,
+        12_240,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Reconciled {
+                source_revision: TaskRevision::try_new(1).unwrap(),
+                tasks: vec![canonical.clone(), canonical],
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &duplicate),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let non_initial = batch(
+        &initial,
+        12_241,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Reconciled {
+                source_revision: TaskRevision::try_new(2).unwrap(),
+                tasks: vec![task(SurfaceTaskStatus::Running, 2)],
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &non_initial),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn task_reconciliation_cannot_replace_a_task_identity() {
+    let current = task(SurfaceTaskStatus::Running, 1);
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.tasks.push(current.clone());
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let mut replacement = current;
+    replacement.revision = TaskRevision::try_new(2).unwrap();
+    replacement.task_type = SurfaceTaskType::Subagent;
+    replacement.status = SurfaceTaskStatus::Completed;
+    let invalid = batch(
+        &initial,
+        12_242,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Reconciled {
+                source_revision: TaskRevision::try_new(2).unwrap(),
+                tasks: vec![replacement],
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn task_reconciliation_accepts_constrained_terminal_history() {
+    for (seed, status) in [
+        (12_243, SurfaceTaskStatus::Completed),
+        (12_244, SurfaceTaskStatus::Stopped),
+        (12_245, SurfaceTaskStatus::Cancelled),
+    ] {
+        let initial = state();
+        let mut historical = task(status, 1);
+        historical.completed_at = Some(UnixMillis::new(3));
+        historical.result = Some(DisplayText::new("legacy terminal history"));
+        let reconciled = batch(
+            &initial,
+            seed,
+            vec![(
+                SurfaceScope::Thread,
+                SurfaceEvent::Task(TaskPatch::Reconciled {
+                    source_revision: TaskRevision::try_new(1).unwrap(),
+                    tasks: vec![historical.clone()],
+                }),
+            )],
+        );
+
+        let next = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &reconciled));
+        assert!(next.snapshot().tasks == vec![historical]);
+    }
+}
+
+#[test]
+fn task_reconciliation_cannot_omit_or_change_current_tasks() {
+    let current = task(SurfaceTaskStatus::Running, 1);
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.tasks.push(current.clone());
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let omitted = batch(
+        &initial,
+        12_246,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Reconciled {
+                source_revision: TaskRevision::try_new(1).unwrap(),
+                tasks: Vec::new(),
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &omitted),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+
+    let mut changed = current;
+    changed.description = DisplayText::new("changed identity");
+    let changed = batch(
+        &initial,
+        12_247,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Reconciled {
+                source_revision: TaskRevision::try_new(1).unwrap(),
+                tasks: vec![changed],
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &changed),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn task_reconciliation_rejects_actionable_terminal_history() {
+    let mut candidates = Vec::new();
+
+    let mut backgrounded = task(SurfaceTaskStatus::Completed, 1);
+    backgrounded.backgrounded = true;
+    candidates.push(backgrounded);
+
+    let mut operation_owned = task(SurfaceTaskStatus::Stopped, 1);
+    operation_owned.parent_operation = Some(operation_fence().operation_id);
+    candidates.push(operation_owned);
+
+    let mut workflow_owned = task(SurfaceTaskStatus::Cancelled, 1);
+    workflow_owned.workflow_run_id = Some(SurfaceWorkflowRunId::try_new("legacy-run").unwrap());
+    candidates.push(workflow_owned);
+
+    let mut subagent_owned = task(SurfaceTaskStatus::Completed, 1);
+    subagent_owned.subagent_id = Some(SurfaceSubagentId::try_new("legacy-agent").unwrap());
+    candidates.push(subagent_owned);
+
+    let mut interaction_owned = task(SurfaceTaskStatus::Stopped, 1);
+    interaction_owned.pending_interaction_id =
+        Some(SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(12_248)).unwrap());
+    candidates.push(interaction_owned);
+
+    for (offset, candidate) in candidates.into_iter().enumerate() {
+        let initial = state();
+        let invalid = batch(
+            &initial,
+            12_249 + u32::try_from(offset).unwrap(),
+            vec![(
+                SurfaceScope::Thread,
+                SurfaceEvent::Task(TaskPatch::Reconciled {
+                    source_revision: TaskRevision::try_new(1).unwrap(),
+                    tasks: vec![candidate],
+                }),
+            )],
+        );
+        rejected(
+            reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            SurfaceReducerErrorCode::IllegalTransition,
+        );
+    }
+}
+
+#[test]
+fn workflow_agent_patch_discriminant_must_match_the_target_state() {
+    let mut initial_snapshot = snapshot();
+    let mut running_workflow = workflow(SurfaceWorkflowStatus::Running);
+    running_workflow
+        .agents
+        .push(workflow_agent(SurfaceWorkflowAgentStatus::Pending));
+    initial_snapshot.workflows.push(running_workflow);
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let invalid = batch(
+        &initial,
+        12_250,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Workflow(WorkflowPatch::AgentStarted {
+                fence: SurfaceWorkflowFence {
+                    workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+                    workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+                    parent: None,
+                },
+                next_revision: WorkflowRevision::try_new(2).unwrap(),
+                agent: workflow_agent(SurfaceWorkflowAgentStatus::Cached),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn workflow_agent_transition_cannot_replace_the_attempt_identity() {
+    let mut initial_snapshot = snapshot();
+    let mut running_workflow = workflow(SurfaceWorkflowStatus::Running);
+    running_workflow
+        .agents
+        .push(workflow_agent(SurfaceWorkflowAgentStatus::Pending));
+    initial_snapshot.workflows.push(running_workflow);
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let mut forged_agent = workflow_agent(SurfaceWorkflowAgentStatus::Running);
+    forged_agent.phase = NonEmptyText::try_new("forged-phase").unwrap();
+    let invalid = batch(
+        &initial,
+        12_251,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Workflow(WorkflowPatch::AgentStarted {
+                fence: SurfaceWorkflowFence {
+                    workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+                    workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+                    parent: None,
+                },
+                next_revision: WorkflowRevision::try_new(2).unwrap(),
+                agent: forged_agent,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn revision_overflow_is_not_a_contiguous_transition() {
+    let mut initial_snapshot = snapshot();
+    initial_snapshot
+        .tasks
+        .push(task(SurfaceTaskStatus::Running, u64::MAX));
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let task_id = initial.snapshot().tasks[0].task_id.clone();
+    let invalid = batch(
+        &initial,
+        12_260,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::StatusChanged {
+                task_id,
+                expected_revision: TaskRevision::try_new(u64::MAX).unwrap(),
+                next_revision: TaskRevision::try_new(u64::MAX).unwrap(),
+                status: SurfaceTaskStatus::Paused,
+                completed_at: None,
+                result: None,
+                error: None,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+}
+
+#[test]
+fn scalar_projection_revision_overflow_is_rejected_without_panicking() {
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.plan.revision = PlanRevision::try_new(u64::MAX).unwrap();
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let invalid = batch(
+        &initial,
+        12_201,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Plan(SurfacePlanSnapshot {
+                revision: PlanRevision::try_new(u64::MAX).unwrap(),
+                explanation: Some(DisplayText::new("overflow")),
+                items: Vec::new(),
+                causative_generation: None,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+    assert_eq!(initial.snapshot().plan.revision.get(), u64::MAX);
+}
+
+#[test]
+fn workflow_revision_overflow_is_not_contiguous() {
+    let mut workflow = workflow(SurfaceWorkflowStatus::Running);
+    workflow.revision = WorkflowRevision::try_new(u64::MAX).unwrap();
+    let fence = SurfaceWorkflowFence {
+        workflow_run_id: workflow.workflow_run_id.clone(),
+        workflow_revision: workflow.revision,
+        parent: workflow.parent.clone(),
+    };
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.workflows.push(workflow);
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let invalid = batch(
+        &initial,
+        12_261,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Workflow(WorkflowPatch::Paused {
+                fence,
+                next_revision: WorkflowRevision::try_new(u64::MAX).unwrap(),
+                reason: DisplayText::new("overflow"),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+}
+
+#[test]
+fn subagent_revision_overflow_is_not_contiguous() {
+    let mut subagent = subagent(SurfaceSubagentStatus::Running, u64::MAX);
+    let owner = subagent.owner.clone();
+    let subagent_id = subagent.subagent_id.clone();
+    subagent.revision = SubagentRevision::try_new(u64::MAX).unwrap();
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.subagents.push(subagent);
+    let initial = SurfaceReducerState::new(initial_snapshot);
+    let invalid = batch(
+        &initial,
+        12_262,
+        vec![(
+            SurfaceScope::Generation {
+                fence: operation_fence(),
+            },
+            SurfaceEvent::Subagent(SubagentPatch::Progress {
+                subagent_id,
+                expected_revision: SubagentRevision::try_new(u64::MAX).unwrap(),
+                next_revision: SubagentRevision::try_new(u64::MAX).unwrap(),
+                owner,
+                source: subagent_source(u64::MAX),
+                activity: DisplayText::new("overflow"),
+                turn: None,
+                usage: None,
+                subagent_activity_history: Vec::new(),
+                continuation: None,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+}
+
+#[test]
+fn goal_continuation_requires_the_complete_atomic_successor_batch() {
+    let predecessor = goal_identity(0, 1);
+    let successor = goal_identity(1, 2);
+    let initial = goal_continuation_state(&predecessor);
+    let complete = complete_goal_continuation_batch(&initial, 12_270, &predecessor, &successor);
+    let mut events = complete.events.as_slice()[..3].to_vec();
+    for (ordinal, event) in events.iter_mut().enumerate() {
+        event.ordinal = ordinal as u32;
+    }
+    let mut partial = SurfaceCommitBatch {
+        cursor_before: complete.cursor_before,
+        cursor_after: SurfaceCursor {
+            next_seq: SequenceNumber::new(3),
+            ..complete.cursor_after
+        },
+        commit_class: complete.commit_class,
+        event_count: 3,
+        batch_digest: digest(0),
+        events: NonEmptyVec::try_new(events).unwrap(),
+    };
+    partial.batch_digest = canonical_batch_digest(&partial);
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &partial),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn pending_admission_requires_exactly_one_matching_user_item() {
+    let operation = operation_record();
+    let presentation = SurfaceInputPresentation::Visible {
+        text: DisplayText::new("pending admission"),
+    };
+    let correlation_id = SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(12_280)).unwrap();
+    let item_id = SurfaceItemId::new();
+    let mut first_generation = generation(&operation);
+    first_generation.input = GenerationInputState::Pending {
+        input_item_id: item_id.clone(),
+        presentation: presentation.clone(),
+        correlation_id: correlation_id.clone(),
+    };
+    let initial = operation_state(operation.clone(), true);
+    let invalid = batch(
+        &initial,
+        12_281,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::Admitted {
+                operation_id: operation.operation_id,
+                logical_turn_id: first_generation.logical_turn_id.clone(),
+                input: AdmittedInput::PendingUser {
+                    item_id,
+                    presentation,
+                    correlation_id,
+                },
+                first_generation,
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn item_input_resolution_requires_the_matching_operation_fact() {
+    let (active, generation) = active_generation_state();
+    let item_id = SurfaceItemId::new();
+    let presentation = SurfaceInputPresentation::Visible {
+        text: DisplayText::new("resolve me"),
+    };
+    let correlation_id = SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(12_290)).unwrap();
+    let fact = SurfaceResolvedInputFact::NonReplayable {
+        presentation: presentation.clone(),
+        live_capsule_incarnation: incarnation(),
+    };
+    let mut snapshot = active.snapshot().clone();
+    snapshot.foreground_operation.as_mut().unwrap().generations[0].input =
+        GenerationInputState::Pending {
+            input_item_id: item_id.clone(),
+            presentation: presentation.clone(),
+            correlation_id: correlation_id.clone(),
+        };
+    snapshot.items.push(SurfaceItem::UserMessage {
+        id: item_id.clone(),
+        turn_id: generation.logical_turn_id.clone(),
+        input: SurfaceUserInputState::Pending {
+            presentation,
+            correlation_id,
+        },
+        pinned: false,
+        origin: SurfaceItemOrigin::UserInput,
+    });
+    let initial = SurfaceReducerState::new(snapshot);
+    let invalid = batch(
+        &initial,
+        12_291,
+        vec![(
+            generation_scope(&generation),
+            SurfaceEvent::Item(ItemPatch::InputResolved { item_id, fact }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
+
+#[test]
+fn tool_completion_requires_exactly_one_matching_result_item() {
+    let (active, generation) = active_generation_state();
+    let tool_call_id = SurfaceToolCallId::try_new("duplicate-result-item").unwrap();
+    let request = SurfaceToolRequest {
+        tool_call_id: tool_call_id.clone(),
+        source_response_id: None,
+        turn_id: generation.logical_turn_id.clone(),
+        name: NonEmptyText::try_new("bash").unwrap(),
+        action: SurfaceToolAction::Shell,
+        target: None,
+        raw_arguments: DisplayText::new("{}"),
+        arguments_digest: digest(82),
+    };
+    let terminal = SurfaceToolTerminal {
+        kind: SurfaceToolResultKind::Success,
+        source: ToolTerminalSource::Observed,
+        invocation_started: ToolInvocationStarted::Yes,
+    };
+    let result = SurfaceToolResult {
+        tool_call_id: tool_call_id.clone(),
+        name: request.name.clone(),
+        terminal: terminal.clone(),
+        output: Some(DisplayText::new("ok")),
+        error: None,
+        exit_code: Some(0),
+        truncated: false,
+        file_change: None,
+    };
+    let mut snapshot = active.snapshot().clone();
+    snapshot.tools.push(SurfaceToolView {
+        request,
+        state: SurfaceToolViewState::Running,
+        invocation_started: None,
+        arguments_bytes: ByteCount::new(2),
+        output_bytes: ByteCount::new(0),
+        streamed_output: DisplayText::new(""),
+        streamed_output_truncated: false,
+        result: None,
+        capability_calls: Vec::new(),
+        terminal_leases: Vec::new(),
+    });
+    let initial = SurfaceReducerState::new(snapshot);
+    let result_item = || SurfaceItem::ToolResultMessage {
+        id: SurfaceItemId::new(),
+        turn_id: generation.logical_turn_id.clone(),
+        tool_call_id: tool_call_id.clone(),
+        content: DisplayText::new("ok"),
+        terminal: terminal.clone(),
+        pinned: false,
+    };
+    let invalid = batch(
+        &initial,
+        12_300,
+        vec![
+            (
+                generation_scope(&generation),
+                SurfaceEvent::Tool(ToolPatch::Completed { result }),
+            ),
+            (
+                generation_scope(&generation),
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: result_item(),
+                }),
+            ),
+            (
+                generation_scope(&generation),
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: result_item(),
+                }),
+            ),
+        ],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+        SurfaceReducerErrorCode::InvalidOrdering,
+    );
+}
