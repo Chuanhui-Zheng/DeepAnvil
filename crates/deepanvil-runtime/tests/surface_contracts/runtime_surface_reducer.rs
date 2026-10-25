@@ -7278,3 +7278,811 @@ fn operation_terminal_mapping_executes_every_manifest_row_once() {
             operation.phase = OperationPhase::Finalizing {
                 finalize_intent_id: finalization.finalize_intent_id.clone(),
             };
+            operation.finalization = Some(finalization);
+            let operation_id = operation.operation_id.clone();
+            let initial = operation_state(operation.clone(), false);
+            let record = terminal_record_for(
+                &operation,
+                fixture.terminal.clone(),
+                vector_usage(),
+                fixture.settlement_receipts,
+            );
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: record.clone(),
+                    }),
+                )],
+            );
+            if !matches!(
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+                SurfaceReduceResult::Applied { .. }
+            ) {
+                failures.push(format!("{label}:fixture-{fixture_index}:positive"));
+            }
+
+            let mut wrong = record;
+            wrong.terminal = mismatched_terminal(&wrong.terminal);
+            let complement = batch(
+                &initial,
+                seed,
+                vec![(
+                    SurfaceScope::Operation {
+                        operation_id: operation_id.clone(),
+                    },
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record: wrong }),
+                )],
+            );
+            if !matches!(
+                reduce_batch(SurfaceReduceMode::Live, &initial, &complement),
+                SurfaceReduceResult::Rejected { .. }
+            ) {
+                failures.push(format!("{label}:fixture-{fixture_index}:complement"));
+            }
+        }
+    }
+
+    assert_eq!(terminal_rows, 53, "terminal row classification drifted");
+    assert_eq!(
+        nonterminal_rows, 13,
+        "nonterminal row classification drifted"
+    );
+    assert_eq!(consumed.len(), rows.len());
+    assert!(
+        failures.is_empty(),
+        "operation terminal mapping failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn state_with_foreground_operation(mut operation: OperationRecord) -> SurfaceReducerState {
+    operation.phase = OperationPhase::Admitted;
+    let mut snapshot = snapshot();
+    snapshot.foreground_operation = Some(operation);
+    SurfaceReducerState::new(snapshot)
+}
+
+#[test]
+fn remaining_operation_control_and_execution_facts_are_reducible() {
+    let operation = operation_record();
+    let requested = batch(
+        &state(),
+        16_000,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::Requested {
+                operation: operation.clone(),
+            }),
+        )],
+    );
+    let queued = applied(reduce_batch(SurfaceReduceMode::Live, &state(), &requested));
+    let queue_changed = batch(
+        &queued,
+        16_001,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::ReservationQueueChanged {
+                operation_id: operation.operation_id.clone(),
+                reservation_sequence: SequenceNumber::new(2),
+                ready_for_admission: false,
+                queue_position: 0,
+            }),
+        )],
+    );
+    let requeued = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &queued,
+        &queue_changed,
+    ));
+    assert_eq!(
+        requeued.snapshot().queued_operations[0]
+            .reservation
+            .reservation_sequence
+            .get(),
+        2
+    );
+
+    let mut active = operation.clone();
+    let mut active_generation = generation(&active);
+    active_generation.phase = GenerationPhase::Started;
+    active_generation.started_witness = Some(GenerationStartedWitness {
+        started_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(16_002)).unwrap(),
+        settings_revision: SettingsRevision::try_new(1).unwrap(),
+        policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        durable_replayability_digest: digest(100),
+        capability_fingerprint: active_generation.capability_fingerprint.clone(),
+    });
+    active.initial_logical_turn_id = Some(active_generation.logical_turn_id.clone());
+    active.generations.push(active_generation.clone());
+    let active_state = state_with_foreground_operation(active.clone());
+    let control = batch(
+        &active_state,
+        16_003,
+        vec![(
+            operation_scope(&active),
+            SurfaceEvent::Operation(OperationPatch::ControlIntentCommitted {
+                operation_id: active.operation_id.clone(),
+                request_id: active.request_id.clone(),
+                intent: PendingControlIntent::Interrupt {
+                    generation_fence: active_generation.fence.clone(),
+                },
+            }),
+        )],
+    );
+    let controlled = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &active_state,
+        &control,
+    ));
+    let turn = SurfaceAgentLoopTurn {
+        turn_id: active_generation.logical_turn_id.clone(),
+        fence: active_generation.fence.clone(),
+        ordinal: 0,
+        task_id: SurfaceTaskId::try_new("main-turn").unwrap(),
+        admitted_main_task_id: None,
+        task_status: SurfaceTaskRunningStatus::Running,
+    };
+    let execution_facts = batch(
+        &controlled,
+        16_004,
+        vec![
+            (
+                generation_scope(&active_generation),
+                SurfaceEvent::Operation(OperationPatch::AgentLoopTurnStarted {
+                    turn: turn.clone(),
+                }),
+            ),
+            (
+                generation_scope(&active_generation),
+                SurfaceEvent::Operation(OperationPatch::ModelRouteSelected {
+                    fence: active_generation.fence.clone(),
+                    requested_model: NonEmptyText::try_new("deepseek-v4").unwrap(),
+                    actual_model: NonEmptyText::try_new("deepseek-v4-fast").unwrap(),
+                    reason: NonEmptyText::try_new("availability").unwrap(),
+                }),
+            ),
+            (
+                generation_scope(&active_generation),
+                SurfaceEvent::Operation(OperationPatch::VerificationStarted {
+                    fence: active_generation.fence.clone(),
+                    verification_id: UuidV7::try_from_bytes(uuid_v7_bytes(16_005)).unwrap(),
+                    command: NonEmptyText::try_new("cargo test").unwrap(),
+                }),
+            ),
+            (
+                generation_scope(&active_generation),
+                SurfaceEvent::Operation(OperationPatch::VerificationCompleted {
+                    fence: active_generation.fence.clone(),
+                    verification_id: UuidV7::try_from_bytes(uuid_v7_bytes(16_005)).unwrap(),
+                    result: SurfaceVerificationResult {
+                        command: NonEmptyText::try_new("cargo test").unwrap(),
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: DisplayText::new("ok"),
+                        stderr: DisplayText::new(""),
+                    },
+                }),
+            ),
+        ],
+    );
+    let executed = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &controlled,
+        &execution_facts,
+    ));
+    assert_eq!(
+        executed
+            .snapshot()
+            .foreground_operation
+            .as_ref()
+            .unwrap()
+            .agent_loop_turns,
+        vec![turn]
+    );
+}
+
+#[test]
+fn remaining_operation_generation_suspension_and_finalization_patches_reduce() {
+    let mut operation = operation_record();
+    let mut first_generation = generation(&operation);
+    first_generation.phase = GenerationPhase::Started;
+    first_generation.input = GenerationInputState::Pending {
+        input_item_id: SurfaceItemId::new(),
+        presentation: SurfaceInputPresentation::Visible {
+            text: DisplayText::new("resolve"),
+        },
+        correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(16_100)).unwrap(),
+    };
+    first_generation.started_witness = Some(GenerationStartedWitness {
+        started_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(16_101)).unwrap(),
+        settings_revision: SettingsRevision::try_new(1).unwrap(),
+        policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        durable_replayability_digest: digest(101),
+        capability_fingerprint: first_generation.capability_fingerprint.clone(),
+    });
+    operation.initial_logical_turn_id = Some(first_generation.logical_turn_id.clone());
+    operation.initial_input_item_id = match &first_generation.input {
+        GenerationInputState::Pending { input_item_id, .. } => Some(input_item_id.clone()),
+        _ => unreachable!(),
+    };
+    operation.generations.push(first_generation.clone());
+    let mut active_snapshot = snapshot();
+    active_snapshot.items.push(SurfaceItem::UserMessage {
+        id: operation.initial_input_item_id.clone().unwrap(),
+        turn_id: first_generation.logical_turn_id.clone(),
+        input: SurfaceUserInputState::Pending {
+            presentation: SurfaceInputPresentation::Visible {
+                text: DisplayText::new("resolve"),
+            },
+            correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(16_100))
+                .unwrap(),
+        },
+        pinned: false,
+        origin: SurfaceItemOrigin::UserInput,
+    });
+    active_snapshot.foreground_operation = Some({
+        operation.phase = OperationPhase::Admitted;
+        operation.clone()
+    });
+    let active_state = SurfaceReducerState::new(active_snapshot);
+    let fact = SurfaceResolvedInputFact::NonReplayable {
+        presentation: SurfaceInputPresentation::Visible {
+            text: DisplayText::new("resolve"),
+        },
+        live_capsule_incarnation: incarnation(),
+    };
+    let resolved = batch(
+        &active_state,
+        16_102,
+        vec![
+            (
+                generation_scope(&first_generation),
+                SurfaceEvent::Operation(OperationPatch::InputBindingsResolved {
+                    fence: first_generation.fence.clone(),
+                    input_item_id: operation.initial_input_item_id.clone().unwrap(),
+                    fact: fact.clone(),
+                }),
+            ),
+            (
+                generation_scope(&first_generation),
+                SurfaceEvent::Item(ItemPatch::InputResolved {
+                    item_id: operation.initial_input_item_id.clone().unwrap(),
+                    fact,
+                }),
+            ),
+        ],
+    );
+    let resolved_state = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &active_state,
+        &resolved,
+    ));
+
+    let stop_first = batch(
+        &resolved_state,
+        16_103,
+        vec![
+            (
+                operation_scope(&operation),
+                SurfaceEvent::Operation(OperationPatch::ControlIntentCommitted {
+                    operation_id: operation.operation_id.clone(),
+                    request_id: operation.request_id.clone(),
+                    intent: PendingControlIntent::Interrupt {
+                        generation_fence: first_generation.fence.clone(),
+                    },
+                }),
+            ),
+            (
+                generation_scope(&first_generation),
+                SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                    fence: first_generation.fence.clone(),
+                    reason: GenerationStopReason::InterruptedResumable,
+                    usage_delta: usage(),
+                }),
+            ),
+        ],
+    );
+    let stopped = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &resolved_state,
+        &stop_first,
+    ));
+    let suspended = batch(
+        &stopped,
+        16_104,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::Suspended {
+                operation_id: operation.operation_id.clone(),
+                cause: SuspensionCause::Interrupted {
+                    generation_id: first_generation.fence.generation_id,
+                },
+            }),
+        )],
+    );
+    let suspended_state = applied(reduce_batch(SurfaceReduceMode::Live, &stopped, &suspended));
+
+    let mut replacement = first_generation.clone();
+    replacement.fence.generation_id = SurfaceGenerationId::new(1);
+    replacement.predecessor = Some(first_generation.fence.clone());
+    replacement.phase = GenerationPhase::Reserved;
+    replacement.started_witness = None;
+    replacement.stop_reason = None;
+    let reserved = batch(
+        &suspended_state,
+        16_105,
+        vec![(
+            generation_scope(&replacement),
+            SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                generation: replacement.clone(),
+            }),
+        )],
+    );
+    let reserved_state = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &suspended_state,
+        &reserved,
+    ));
+    let control = batch(
+        &reserved_state,
+        16_106,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::ControlIntentCommitted {
+                operation_id: operation.operation_id.clone(),
+                request_id: operation.request_id.clone(),
+                intent: PendingControlIntent::ResumeStarting {
+                    generation_fence: replacement.fence.clone(),
+                },
+            }),
+        )],
+    );
+    let resume_starting = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &reserved_state,
+        &control,
+    ));
+    let stop_replacement = batch(
+        &resume_starting,
+        16_107,
+        vec![(
+            generation_scope(&replacement),
+            SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                fence: replacement.fence.clone(),
+                reason: GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::Interrupted,
+                },
+                usage_delta: usage(),
+            }),
+        )],
+    );
+    let replacement_stopped = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &resume_starting,
+        &stop_replacement,
+    ));
+    let rebased_cause = SuspensionCause::Interrupted {
+        generation_id: replacement.fence.generation_id,
+    };
+    let rebase = batch(
+        &replacement_stopped,
+        16_108,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                operation_id: operation.operation_id.clone(),
+                previous_cause: SuspensionCause::Interrupted {
+                    generation_id: first_generation.fence.generation_id,
+                },
+                replacement_fence: replacement.fence.clone(),
+                rebased_cause: rebased_cause.clone(),
+            }),
+        )],
+    );
+    let rebased = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &replacement_stopped,
+        &rebase,
+    ));
+    assert!(matches!(
+        &rebased.snapshot().foreground_operation.as_ref().unwrap().phase,
+        OperationPhase::Suspended { cause } if cause == &rebased_cause
+    ));
+
+    let settlement_a = SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(16_109)).unwrap();
+    let settlement_b = SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(16_110)).unwrap();
+    let finalize_intent_id =
+        SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(16_111)).unwrap();
+    let finalization = batch(
+        &rebased,
+        16_112,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(16_113)).unwrap(),
+                selected_cause: OperationFinalizationCause::Suspended(
+                    SuspendedFinalizationCause::ResumeStartCommitFailure {
+                        message: SafeDiagnosticText::try_new("resume failed").unwrap(),
+                    },
+                ),
+                suspended_cause: Some(SuspendedFinalizationCause::ResumeStartCommitFailure {
+                    message: SafeDiagnosticText::try_new("resume failed").unwrap(),
+                }),
+                expected_settlements: vec![settlement_a.clone(), settlement_b.clone()],
+            }),
+        )],
+    );
+    let finalizing = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &rebased,
+        &finalization,
+    ));
+    let settle = batch(
+        &finalizing,
+        16_114,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::FinalizationSettlementRecorded {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                receipt: SurfaceSettlementReceipt {
+                    settlement_id: settlement_a,
+                    receipt_digest: digest(102),
+                },
+            }),
+        )],
+    );
+    let partially_settled = applied(reduce_batch(SurfaceReduceMode::Live, &finalizing, &settle));
+    let degraded = batch(
+        &partially_settled,
+        16_115,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::FinalizationDegraded {
+                operation_id: operation.operation_id,
+                finalize_intent_id,
+                cause: FinalizationDegradedCause::MissingFinalization {
+                    terminal_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(16_113))
+                        .unwrap(),
+                    missing_settlements: NonEmptyVec::try_new(vec![settlement_b]).unwrap(),
+                    missing_set_digest: digest(103),
+                },
+                last_error: DisplayText::new("settlement missing"),
+            }),
+        )],
+    );
+    let degraded_state = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &partially_settled,
+        &degraded,
+    ));
+    assert!(matches!(
+        degraded_state
+            .snapshot()
+            .foreground_operation
+            .as_ref()
+            .unwrap()
+            .phase,
+        OperationPhase::FinalizingDegraded { .. }
+    ));
+}
+
+fn goal_usage() -> GoalUsage {
+    GoalUsage {
+        charged_input_tokens: 0,
+        output_tokens: 0,
+        cache_tokens: 0,
+        verifier_tokens: 0,
+        cost_micros: 0,
+        elapsed_seconds: 0,
+    }
+}
+
+fn goal_identity(generation_id: u64, outer_turn_count: u32) -> SurfaceGoalGenerationIdentity {
+    SurfaceGoalGenerationIdentity {
+        goal_id: SurfaceGoalId::try_new("goal-continuation").unwrap(),
+        goal_run_id: SurfaceGoalRunId::try_new("goal-run").unwrap(),
+        operation_fence: SurfaceOperationFence {
+            thread_id: thread_id(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(12_000)).unwrap(),
+            generation_id: SurfaceGenerationId::new(generation_id),
+        },
+        goal_outer_turn_id: SurfaceGoalOuterTurnId::try_new(format!("outer-{generation_id}"))
+            .unwrap(),
+        logical_turn_id: SurfaceTurnId::new(),
+        canonical_input_item_id: SurfaceItemId::new(),
+        outer_turn_origin: if generation_id == 0 {
+            GoalOuterTurnOrigin::User
+        } else {
+            GoalOuterTurnOrigin::Continuation
+        },
+        attempt: GenerationAttempt::Initial,
+        predecessor_fence: (generation_id > 0).then(|| SurfaceOperationFence {
+            thread_id: thread_id(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(12_000)).unwrap(),
+            generation_id: SurfaceGenerationId::new(generation_id - 1),
+        }),
+        objective_revision: GoalObjectiveRevision::new(1),
+        outer_turn_count,
+    }
+}
+
+fn goal_operation(identity: &SurfaceGoalGenerationIdentity) -> OperationRecord {
+    let mut operation = operation_record();
+    operation.operation_id = identity.operation_fence.operation_id.clone();
+    operation.reservation = reservation_lease(&operation.operation_id);
+    operation.intent.kind = OperationKind::GoalRun {
+        goal_id: identity.goal_id.clone(),
+        goal_run_id: identity.goal_run_id.clone(),
+        initial_objective_revision: identity.objective_revision,
+    };
+    operation.phase = OperationPhase::Admitted;
+    operation.initial_logical_turn_id = Some(identity.logical_turn_id.clone());
+    operation.initial_input_item_id = Some(identity.canonical_input_item_id.clone());
+    let mut generation = generation(&operation);
+    generation.fence = identity.operation_fence.clone();
+    generation.logical_turn_id = identity.logical_turn_id.clone();
+    generation.input = GenerationInputState::Resolved {
+        input_item_id: identity.canonical_input_item_id.clone(),
+        fact: SurfaceResolvedInputFact::NonReplayable {
+            presentation: SurfaceInputPresentation::Visible {
+                text: DisplayText::new("goal input"),
+            },
+            live_capsule_incarnation: incarnation(),
+        },
+    };
+    generation.predecessor = identity.predecessor_fence.clone();
+    generation.attempt = identity.attempt;
+    generation.goal_identity = Some(identity.clone());
+    generation.phase = GenerationPhase::Started;
+    generation.started_witness = Some(generation_started_witness(
+        17_090,
+        &generation.replayability,
+    ));
+    operation.generations.push(generation);
+    operation
+}
+
+fn goal_with_predecessor(predecessor: &SurfaceGoalGenerationIdentity) -> SurfaceGoal {
+    SurfaceGoal {
+        goal_id: predecessor.goal_id.clone(),
+        thread_id: thread_id(),
+        goal_revision: GoalRevision::try_new(1).unwrap(),
+        goal_owner_epoch: GoalOwnerEpoch::try_new(1).unwrap(),
+        catalog_revision: GoalCatalogRevision::try_new(1).unwrap(),
+        receipt_digest: digest(1),
+        objective: NonEmptyText::try_new("finish reducer").unwrap(),
+        objective_revision: GoalObjectiveRevision::new(1),
+        state: SurfaceGoalState::Active,
+        token_budget: Some(100),
+        usage: goal_usage(),
+        current_run: Some(SurfaceGoalRun {
+            goal_run_id: predecessor.goal_run_id.clone(),
+            run_origin: SurfaceGoalRunOrigin::User,
+            operation_id: predecessor.operation_fence.operation_id.clone(),
+            phase: SurfaceGoalRunPhase::InFlight {
+                outer_turn: SurfaceGoalOuterTurnReceipt {
+                    outer_turn_id: predecessor.goal_outer_turn_id.clone(),
+                    origin: SurfaceGoalOuterTurnReceiptOrigin::User,
+                    outer_turn_count: predecessor.outer_turn_count,
+                },
+            },
+        }),
+        last_transition: None,
+    }
+}
+
+fn simple_goal() -> SurfaceGoal {
+    let identity = goal_identity(0, 1);
+    let mut goal = goal_with_predecessor(&identity);
+    goal.current_run = None;
+    goal
+}
+
+fn evidence() -> SurfaceEvidenceItem {
+    SurfaceEvidenceItem {
+        kind: SurfaceEvidenceKind::Test,
+        summary: NonEmptyText::try_new("reducer tests pass").unwrap(),
+        target: Some(DisplayText::new("runtime_surface_reducer")),
+    }
+}
+
+fn goal_receipt(
+    goal: &SurfaceGoal,
+    revision: u64,
+    catalog_revision: u64,
+    row_state: SurfaceGoalReceiptState,
+    seed: u32,
+) -> SurfaceGoalStoreReceipt {
+    SurfaceGoalStoreReceipt {
+        goal_id: goal.goal_id.clone(),
+        goal_revision: GoalRevision::try_new(revision).unwrap(),
+        objective_revision: goal.objective_revision,
+        catalog_revision: GoalCatalogRevision::try_new(catalog_revision).unwrap(),
+        goal_owner_epoch: goal.goal_owner_epoch,
+        row_state,
+        store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+        receipt_digest: digest((seed % 251) as u8),
+    }
+}
+
+fn goal_event(receipt: SurfaceGoalStoreReceipt, patch: GoalPatch) -> (SurfaceScope, SurfaceEvent) {
+    let causative_generation = match &patch {
+        GoalPatch::OuterTurnStarted { identity }
+        | GoalPatch::OuterTurnFinished { identity, .. }
+        | GoalPatch::VerificationCompleted { identity, .. } => {
+            Some(identity.operation_fence.clone())
+        }
+        GoalPatch::ContinuationDecided { predecessor, .. } => {
+            Some(predecessor.operation_fence.clone())
+        }
+        _ => None,
+    };
+    (
+        SurfaceScope::Goal {
+            goal_id: receipt.goal_id.clone(),
+            causative_generation,
+        },
+        SurfaceEvent::Goal(GoalPatchEnvelope { receipt, patch }),
+    )
+}
+
+#[test]
+fn goal_create_edit_and_remove_are_receipt_backed() {
+    let goal = simple_goal();
+    let created_receipt = goal_receipt(
+        &goal,
+        1,
+        1,
+        SurfaceGoalReceiptState::Present {
+            state: goal.state.clone(),
+            current_run: None,
+        },
+        17_000,
+    );
+    let created_batch = batch(
+        &state(),
+        17_001,
+        vec![goal_event(
+            created_receipt,
+            GoalPatch::Created { goal: goal.clone() },
+        )],
+    );
+    let created = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &state(),
+        &created_batch,
+    ));
+
+    let mut edited_goal = goal.clone();
+    edited_goal.goal_revision = GoalRevision::try_new(2).unwrap();
+    edited_goal.objective = NonEmptyText::try_new("finish all reducer patches").unwrap();
+    edited_goal.objective_revision = GoalObjectiveRevision::new(2);
+    let edited_receipt = goal_receipt(
+        &edited_goal,
+        2,
+        1,
+        SurfaceGoalReceiptState::Present {
+            state: SurfaceGoalState::Active,
+            current_run: None,
+        },
+        17_002,
+    );
+    let edited_batch = batch(
+        &created,
+        17_003,
+        vec![goal_event(
+            edited_receipt,
+            GoalPatch::Edited {
+                goal_id: goal.goal_id.clone(),
+                previous_revision: GoalRevision::try_new(1).unwrap(),
+                goal: edited_goal.clone(),
+            },
+        )],
+    );
+    let edited = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &created,
+        &edited_batch,
+    ));
+
+    let removed_receipt = goal_receipt(
+        &edited_goal,
+        3,
+        2,
+        SurfaceGoalReceiptState::Removed {
+            tombstone_revision: GoalRevision::try_new(3).unwrap(),
+        },
+        17_004,
+    );
+    let removed_batch = batch(
+        &edited,
+        17_005,
+        vec![goal_event(
+            removed_receipt,
+            GoalPatch::Removed {
+                goal_id: goal.goal_id,
+                previous_revision: GoalRevision::try_new(2).unwrap(),
+                tombstone_revision: GoalRevision::try_new(3).unwrap(),
+            },
+        )],
+    );
+    let removed = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &edited,
+        &removed_batch,
+    ));
+    assert!(removed.snapshot().goal.is_none());
+}
+
+#[test]
+fn goal_run_intent_and_transition_patches_follow_receipt_state() {
+    let identity = goal_identity(0, 1);
+    let goal = simple_goal();
+    let mut snapshot = snapshot();
+    snapshot.goal = Some(goal.clone());
+    snapshot.foreground_operation = Some(goal_operation(&identity));
+    let initial = SurfaceReducerState::new(snapshot);
+    let preparing_run = SurfaceGoalRun {
+        goal_run_id: identity.goal_run_id.clone(),
+        run_origin: SurfaceGoalRunOrigin::User,
+        operation_id: identity.operation_fence.operation_id.clone(),
+        phase: SurfaceGoalRunPhase::Preparing,
+    };
+    let run_started = batch(
+        &initial,
+        17_100,
+        vec![goal_event(
+            goal_receipt(
+                &goal,
+                2,
+                1,
+                SurfaceGoalReceiptState::Present {
+                    state: SurfaceGoalState::Active,
+                    current_run: Some(preparing_run.clone()),
+                },
+                17_101,
+            ),
+            GoalPatch::RunStarted {
+                goal_id: goal.goal_id.clone(),
+                goal_run: preparing_run.clone(),
+            },
+        )],
+    );
+    let preparing = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &initial,
+        &run_started,
+    ));
+
+    let outer_turn = SurfaceGoalOuterTurnReceipt {
+        outer_turn_id: identity.goal_outer_turn_id.clone(),
+        origin: SurfaceGoalOuterTurnReceiptOrigin::User,
+        outer_turn_count: 1,
+    };
+    let in_flight_run = SurfaceGoalRun {
+        phase: SurfaceGoalRunPhase::InFlight {
+            outer_turn: outer_turn.clone(),
+        },
+        ..preparing_run.clone()
+    };
+    let outer_started = batch(
+        &preparing,
+        17_102,
+        vec![goal_event(
+            goal_receipt(
+                &goal,
+                3,
+                1,
+                SurfaceGoalReceiptState::Present {
+                    state: SurfaceGoalState::Active,
+                    current_run: Some(in_flight_run.clone()),
+                },
