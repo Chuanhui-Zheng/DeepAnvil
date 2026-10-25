@@ -2177,3 +2177,729 @@ mod tests {
                 "DeepSeek returned 503 Service Unavailable",
             )
             .unwrap(),
+        };
+        client
+            .session_notification(note(
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+                json!({
+                    "version": 1,
+                    "phase": "terminal",
+                    "active": false,
+                    "terminal": terminal,
+                    "stopReason": null,
+                    "error": agent_client_protocol::Error::internal_error()
+                        .data("DeepSeek returned 503 Service Unavailable"),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        renderer.drain(&events);
+
+        assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+        let diagnostics = renderer
+            .state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::Diagnostic(diagnostic) => Some(diagnostic),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code(), "provider.failed");
+        assert!(diagnostics[0].detail().contains("503 Service Unavailable"));
+        assert!(diagnostics[0].action().is_some());
+    }
+
+    /// A call a deny rule refused ends the turn with what the person can do
+    /// about it, as in a conversation of the TUI's own.
+    #[tokio::test]
+    async fn a_turn_a_deny_rule_stopped_says_so() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(note(
+                SessionUpdate::ToolCall(
+                    agent_client_protocol::schema::v1::ToolCall::new("call-1", "bash")
+                        .status(ToolCallStatus::Failed)
+                        .content(vec![ToolCallContent::from(ContentBlock::from(
+                            "permission deny rule matches bash pwd".to_string(),
+                        ))]),
+                ),
+                json!({"version": 1}),
+            ))
+            .await
+            .unwrap();
+        let terminal = deepanvil_runtime::surface::OperationTerminal::Failed {
+            class: deepanvil_runtime::surface::FailureClass::LegacyApprovalRequired,
+            message: deepanvil_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                .unwrap(),
+        };
+        client
+            .session_notification(note(
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+                json!({
+                    "version": 1,
+                    "phase": "terminal",
+                    "active": false,
+                    "terminal": terminal,
+                    "stopReason": null,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        renderer.drain(&events);
+
+        let messages = &renderer.state.transcript.messages;
+        assert!(
+            matches!(
+                messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text.starts_with("Stopped: a deny rule refused a call.")
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn confirmed_terminal_error_does_not_restore_or_duplicate_the_prompt() {
+        let (client, events, _) = client();
+        {
+            let mut projection = client.projection.borrow_mut();
+            projection.terminal_seen = true;
+            projection.terminal_diagnostic_seen = true;
+        }
+
+        finish_prompt(
+            &client,
+            Submission::text("already delivered".to_string()),
+            Ok(Err(
+                agent_client_protocol::Error::internal_error().data("exact terminal cause")
+            )),
+        );
+
+        assert!(
+            events.try_iter().all(|event| !matches!(
+                event,
+                TuiEvent::SubmissionRejected { .. }
+                    | TuiEvent::Error(_)
+                    | TuiEvent::Diagnostic(_)
+                    | TuiEvent::SessionCompleted { .. }
+            )),
+            "a confirmed terminal already owns the visible outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_rejection_restores_mentions_and_images_without_losing_history() {
+        use deepanvil_runtime::mentions::{MentionBinding, MentionFileKind, MentionTarget};
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("reset", false))
+            .await
+            .unwrap();
+        client
+            .session_notification(text("old-answer", 0, "accepted history"))
+            .await
+            .unwrap();
+        client
+            .session_notification(phase("ready", false))
+            .await
+            .unwrap();
+        renderer.drain(&events);
+        let mut submission = image_submission();
+        submission.text = "inspect @file.rs [Image #7]".into();
+        submission.bindings = MentionBindings::from_bindings(
+            &submission.text,
+            vec![MentionBinding {
+                start: 8,
+                end: 16,
+                visible: "@file.rs".into(),
+                target: MentionTarget::File {
+                    root: PathBuf::from("/workspace"),
+                    path: "file.rs".into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+        let original = submission.text.clone();
+        let bindings = submission.bindings.clone();
+        let images = submission.images.clone();
+        renderer
+            .state
+            .push_user_message_with_images(original.clone(), &images);
+        renderer.state.enter_running();
+        let error = submission.content().unwrap_err();
+        client.reject_submission(submission, error);
+        renderer.drain(&events);
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&renderer.textarea),
+            original
+        );
+        assert_eq!(renderer.state.mention_bindings, bindings);
+        assert_eq!(
+            renderer
+                .state
+                .composer_images
+                .attachments_for_text(&original),
+            images
+        );
+        assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+        assert!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(
+                    row, ChatMessage::Assistant(value) if value == "accepted history"
+                ))
+        );
+        assert!(
+            !renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::User(_)))
+        );
+    }
+
+    #[test]
+    fn image_prompt_and_replay_use_standard_blocks_and_bounded_previews() {
+        let submission = image_submission();
+        let content = submission.content().unwrap();
+        assert!(
+            matches!(&content[..], [ContentBlock::Text(text), ContentBlock::Image(image)]
+            if text.text == "inspect" && image.mime_type == "image/png")
+        );
+        let ContentBlock::Image(image) = &content[1] else {
+            unreachable!()
+        };
+        let mut projection = Projection::default();
+        projection.image("user:image:1".into(), image.clone());
+        projection.image("user:image:1".into(), image.clone());
+        assert_eq!(projection.messages.len(), 1);
+        assert!(
+            matches!(&projection.messages[0], ChatMessage::Image(preview)
+            if preview.width == 1 && preview.height == 1 && preview.encoded.is_some())
+        );
+        assert!(validate_image(image, MAX_COMPOSER_IMAGE_BYTES).is_err());
+        assert!(validate_image(&ImageContent::new("invalid!", "image/png"), 0).is_err());
+        assert!(validate_image(&ImageContent::new(image.data.clone(), "image/jpeg"), 0).is_err());
+        assert!(
+            validate_image(
+                &ImageContent::new(
+                    "A".repeat(MAX_COMPOSER_IMAGE_BYTES.div_ceil(3) * 4 + 1),
+                    "image/png"
+                ),
+                0
+            )
+            .is_err()
+        );
+        let mut image_only = image_submission();
+        image_only.text = "[Image #7]".into();
+        assert!(matches!(
+            &image_only.content().unwrap()[..],
+            [ContentBlock::Image(_)]
+        ));
+        projection.image_bytes = MAX_COMPOSER_IMAGE_BYTES;
+        projection.image("user:image:2".into(), image.clone());
+        assert!(matches!(
+            projection.messages.last(),
+            Some(ChatMessage::Error(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_permissions_and_never_resends_prompt() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (client, events, acks) = client();
+                let (response, ()) = tokio::join!(
+                    client.request_permission(permission(permission_options())),
+                    async {
+                        let _key = permission_key(&events).await;
+                        let mut prompt = Some(PendingPrompt {
+                            submission: Submission::text("uncertain input".into()),
+                            task: tokio::task::spawn_local(std::future::pending()),
+                        });
+                        client.disconnect(&mut prompt);
+                        assert!(prompt.is_none());
+                    },
+                );
+                assert_eq!(
+                    response.unwrap().outcome,
+                    RequestPermissionOutcome::Cancelled
+                );
+                assert!(client.pending.borrow().is_empty());
+                assert!(client.awaiting_result.borrow().is_empty());
+                assert!(matches!(
+                    acks.try_recv().unwrap(),
+                    InteractionResponseAck::NoLongerPending { .. }
+                ));
+                assert!(events.try_iter().any(|event| matches!(event,
+                TuiEvent::SubmissionRejected { prompt, message, .. }
+                    if prompt == "uncertain input" && message.contains("Nothing was resent"))));
+                let response = client
+                    .request_permission(permission(permission_options()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.outcome, RequestPermissionOutcome::Cancelled);
+                client
+                    .session_notification(text("late", 0, "old transport"))
+                    .await
+                    .unwrap();
+                assert!(
+                    client
+                        .projection
+                        .borrow()
+                        .messages
+                        .iter()
+                        .all(|row| !matches!(row, ChatMessage::Assistant(_)))
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn detached_actions_are_rejected_not_queued_and_retry_is_bounded() {
+        let (client, events, _) = client();
+        let (actions, receiver) = crossbeam_channel::unbounded();
+        actions
+            .send(UserAction::Submit(
+                "not delivered".into(),
+                Default::default(),
+            ))
+            .unwrap();
+        let stopped = AtomicBool::new(false);
+        while_detached(async { Ok(()) }, &client, &receiver, &stopped)
+            .await
+            .unwrap();
+        assert!(receiver.is_empty());
+        assert!(matches!(events.try_recv().unwrap(),
+            TuiEvent::SubmissionRejected { prompt, .. } if prompt == "not delivered"));
+        let mut attempts = 0;
+        for millis in [250, 500, 1000, 2000, 4000] {
+            assert_eq!(
+                retry_delay(&mut attempts),
+                Some(Duration::from_millis(millis))
+            );
+        }
+        assert_eq!(retry_delay(&mut attempts), None);
+        assert_eq!(attempts, MAX_RECONNECT_ATTEMPTS);
+        actions.send(UserAction::Cancel).unwrap();
+        let error = while_detached(
+            std::future::pending::<io::Result<()>>(),
+            &client,
+            &receiver,
+            &stopped,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    struct WirePeer {
+        read: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+        write: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    #[cfg(unix)]
+    impl WirePeer {
+        fn bind() -> (tempfile::TempDir, PathBuf, tokio::net::UnixListener) {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .prefix("deepanvil-acp-tui-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let path = directory.path().join("test.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            (directory, path, listener)
+        }
+
+        async fn accept(listener: tokio::net::UnixListener) -> Self {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let mut peer = Self {
+                read: tokio::io::BufReader::new(read),
+                write,
+            };
+            let initialize = peer.recv().await;
+            assert_eq!(initialize["method"], "initialize");
+            let _: agent_client_protocol::schema::v1::InitializeRequest =
+                serde_json::from_value(initialize["params"].clone()).unwrap();
+            peer.send(json!({
+                "jsonrpc": "2.0", "id": initialize["id"],
+                "result": agent_client_protocol::schema::v1::InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
+            })).await;
+            peer
+        }
+
+        async fn recv(&mut self) -> serde_json::Value {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(3), self.read.read_line(&mut line))
+                .await
+                .expect("ACP peer request timeout")
+                .unwrap();
+            assert_ne!(read, 0, "ACP peer closed unexpectedly");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn send(&mut self, value: serde_json::Value) {
+            use tokio::io::AsyncWriteExt as _;
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.push(b'\n');
+            self.write.write_all(&bytes).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_permissions_commit_only_after_peer_acceptance_and_prompt_result() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_directory, path, listener) = WirePeer::bind();
+                let received = Rc::new(tokio::sync::Notify::new());
+                let release = Rc::new(tokio::sync::Notify::new());
+                let received_peer = received.clone();
+                let release_peer = release.clone();
+                let peer = tokio::task::spawn_local(async move {
+                    let mut peer = WirePeer::accept(listener).await;
+                    for (index, option) in ["once", "session", "deny", "session"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let request = peer.recv().await;
+                        assert_eq!(request["method"], "session/prompt");
+                        let prompt: PromptRequest =
+                            serde_json::from_value(request["params"].clone()).unwrap();
+                        assert_eq!(prompt.session_id, SessionId::new(SESSION));
+                        assert!(matches!(&prompt.prompt[..],
+                        [ContentBlock::Text(text), ContentBlock::Image(image)]
+                            if text.text == "inspect" && image == &png()));
+                        peer.send(json!({
+                            "jsonrpc": "2.0", "id": 100 + index,
+                            "method": "session/request_permission",
+                            "params": permission(permission_options())
+                        }))
+                        .await;
+                        let answer = peer.recv().await;
+                        assert_eq!(answer["id"], json!(100 + index));
+                        let answer: RequestPermissionResponse =
+                            serde_json::from_value(answer["result"].clone()).unwrap();
+                        assert_eq!(
+                            answer.outcome,
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                option
+                            ))
+                        );
+                        received_peer.notify_one();
+                        release_peer.notified().await;
+                        if index == 3 {
+                            // The peer read the permission but disconnects without a
+                            // prompt result. The client must report uncertainty.
+                            return;
+                        }
+                        peer.send(json!({
+                            "jsonrpc": "2.0", "id": request["id"],
+                            "result": PromptResponse::new(StopReason::EndTurn)
+                        }))
+                        .await;
+                    }
+                });
+                let (client, events, acks) = client();
+                let connection =
+                    Connection::connect(&path, client.clone(), ClientCapabilities::new())
+                        .await
+                        .unwrap();
+                for (index, decision) in [
+                    TuiPermissionDecision::AllowOnce,
+                    TuiPermissionDecision::AllowSession,
+                    TuiPermissionDecision::Deny,
+                    TuiPermissionDecision::AllowSession,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    events.try_iter().for_each(drop);
+                    let mut pending = None;
+                    submit(
+                        &connection,
+                        &SessionId::new(SESSION),
+                        image_submission(),
+                        &mut pending,
+                        &client,
+                    );
+                    let key = permission_key(&events).await;
+                    client.respond(key.clone(), TuiInteractionResponse::Permission(decision));
+                    tokio::time::timeout(Duration::from_secs(3), received.notified())
+                        .await
+                        .unwrap();
+                    assert!(
+                        acks.is_empty(),
+                        "even peer receipt is not the prompt result"
+                    );
+                    release.notify_one();
+                    let pending = pending.take().unwrap();
+                    let result = tokio::time::timeout(Duration::from_secs(3), pending.task)
+                        .await
+                        .unwrap();
+                    finish_prompt(&client, pending.submission, result);
+                    if index < 3 {
+                        assert_eq!(
+                            acks.try_recv().unwrap(),
+                            InteractionResponseAck::Committed { key }
+                        );
+                    } else {
+                        assert!(matches!(acks.try_recv().unwrap(),
+                        InteractionResponseAck::Failed { key: actual, message }
+                            if actual == key && message.contains("unconfirmed")));
+                        let mut renderer = Renderer::new();
+                        renderer.state.enter_running();
+                        renderer.drain(&events);
+                        assert_eq!(
+                            crate::composer_textarea::textarea_text(&renderer.textarea),
+                            "inspect [Image #7]"
+                        );
+                        assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+                        assert_eq!(
+                            renderer
+                                .state
+                                .composer_images
+                                .attachments_for_text("inspect [Image #7]")
+                                .len(),
+                            1
+                        );
+                    }
+                }
+                peer.await.unwrap();
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_sequential_permissions_surface_before_same_prompt_completes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_directory, path, listener) = WirePeer::bind();
+                let release = Rc::new(tokio::sync::Notify::new());
+                let release_peer = release.clone();
+                let peer = tokio::task::spawn_local(async move {
+                    let mut peer = WirePeer::accept(listener).await;
+                    let prompt = peer.recv().await;
+                    assert_eq!(prompt["method"], "session/prompt");
+                    for (index, expected) in ["once", "session"].into_iter().enumerate() {
+                        peer.send(json!({
+                            "jsonrpc": "2.0", "id": 200 + index,
+                            "method": "session/request_permission",
+                            "params": RequestPermissionRequest::new(SESSION,
+                                ToolCallUpdate::new(format!("tool-{index}"),
+                                    ToolCallUpdateFields::new().title(format!("Tool {index}"))),
+                                permission_options())
+                        }))
+                        .await;
+                        let answer = peer.recv().await;
+                        assert_eq!(answer["id"], json!(200 + index));
+                        let response: RequestPermissionResponse =
+                            serde_json::from_value(answer["result"].clone()).unwrap();
+                        assert_eq!(
+                            response.outcome,
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                expected
+                            ))
+                        );
+                    }
+                    release_peer.notified().await;
+                    peer.send(json!({"jsonrpc": "2.0", "id": prompt["id"],
+                    "result": PromptResponse::new(StopReason::EndTurn)}))
+                        .await;
+                });
+                let (client, events, acks) = client();
+                let connection =
+                    Connection::connect(&path, client.clone(), ClientCapabilities::new())
+                        .await
+                        .unwrap();
+                let (actions, action_rx) = crossbeam_channel::unbounded();
+                let mut renderer = Renderer::new();
+                let mut pending = None;
+                submit(
+                    &connection,
+                    &SessionId::new(SESSION),
+                    Submission::text("two tools".into()),
+                    &mut pending,
+                    &client,
+                );
+                let mut keys = Vec::new();
+                for option in [
+                    crate::types::ApprovalOption::Once,
+                    crate::types::ApprovalOption::AlwaysTool,
+                ] {
+                    let event = tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if let Ok(event) = events.try_recv() {
+                                break event;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    let TuiEvent::PermissionApprovalNeeded { key, .. } = &event else {
+                        panic!("expected next permission before prompt completion: {event:?}");
+                    };
+                    keys.push(key.clone());
+                    renderer.state.update(event);
+                    assert_eq!(
+                        renderer.state.status,
+                        crate::types::AppStatus::WaitingApproval
+                    );
+                    assert!(renderer.state.approval_dialog.is_some());
+                    crate::approval_actions::resolve_approval_option(
+                        &mut renderer.state,
+                        &actions,
+                        option,
+                    );
+                    assert!(
+                        renderer.state.approval_dialog.is_none(),
+                        "sending the choice closes the modal"
+                    );
+                    assert!(renderer.state.interaction.pending_submission.is_none());
+                    let UserAction::RespondToInteraction { key, response } =
+                        action_rx.try_recv().unwrap()
+                    else {
+                        panic!("approval action");
+                    };
+                    client.respond(key, response);
+                    assert!(acks.is_empty());
+                    assert!(!pending.as_ref().unwrap().task.is_finished());
+                }
+                assert_eq!(client.awaiting_result.borrow().len(), 2);
+                assert_ne!(keys[0], keys[1]);
+                release.notify_one();
+                let prompt = pending.take().unwrap();
+                let result = tokio::time::timeout(Duration::from_secs(3), prompt.task)
+                    .await
+                    .unwrap();
+                finish_prompt(&client, prompt.submission, result);
+                assert_eq!(
+                    acks.try_iter().collect::<Vec<_>>(),
+                    keys.into_iter()
+                        .map(|key| InteractionResponseAck::Committed { key })
+                        .collect::<Vec<_>>()
+                );
+                renderer.drain(&events);
+                assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+                peer.await.unwrap();
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_picker_uses_standard_requests_and_reports_denial() {
+        tokio::task::LocalSet::new().run_until(async {
+            let (_directory, path, listener) = WirePeer::bind();
+            let peer = tokio::task::spawn_local(async move {
+                let mut peer = WirePeer::accept(listener).await;
+                let model = peer.recv().await;
+                assert_eq!(model["method"], "session/set_model");
+                assert_eq!(model["params"]["modelId"], "deepseek-v4-pro");
+                assert_eq!(model["params"]["sessionId"], SESSION);
+                peer.send(json!({"jsonrpc": "2.0", "id": model["id"], "result": {}})).await;
+                let reasoning = peer.recv().await;
+                assert_eq!(reasoning["method"], "session/set_config_option");
+                assert_eq!(reasoning["params"]["configId"], "reasoning");
+                assert_eq!(reasoning["params"]["value"], "high");
+                peer.send(json!({"jsonrpc": "2.0", "id": reasoning["id"], "result": {"configOptions": []}})).await;
+                let effort_only = peer.recv().await;
+                assert_eq!(effort_only["method"], "session/set_config_option");
+                assert_eq!(effort_only["params"]["configId"], "reasoning");
+                assert_eq!(effort_only["params"]["value"], "low");
+                peer.send(json!({"jsonrpc": "2.0", "id": effort_only["id"], "result": {"configOptions": []}})).await;
+                let denied = peer.recv().await;
+                assert_eq!(denied["method"], "session/set_model");
+                assert_eq!(denied["params"]["modelId"], deepanvil_core::model::FLASH_MODEL);
+                peer.send(json!({"jsonrpc": "2.0", "id": denied["id"],
+                    "error": agent_client_protocol::Error::invalid_request().data("settings lease denied")
+                })).await;
+                let mode = peer.recv().await;
+                assert_eq!(mode["method"], "session/set_config_option");
+                assert_eq!(mode["params"]["configId"], "mode");
+                assert_eq!(mode["params"]["value"], "full-auto");
+                peer.send(json!({"jsonrpc": "2.0", "id": mode["id"],
+                    "error": agent_client_protocol::Error::invalid_request().data("mode denied by the peer")
+                })).await;
+            });
+            let (client, events, _) = client();
+            let connection = Connection::connect(&path, client.clone(), ClientCapabilities::new()).await.unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let reply_id = |action: &UserAction| match action {
+                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded).unwrap(),
+                _ => panic!("expected a settings request"),
+            };
+            let mut state = crate::types::AppState::new(tx.clone(), "test".into(), deepanvil_core::model::FLASH_MODEL.into(), "/tmp".into());
+            crate::full_access_confirmation_actions::request_settings_receipt(
+                &mut state, &tx, crate::full_access_confirmation_actions::SettingsReceipt::Model("deepseek-v4-pro".into()),
+            );
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            let model_receipt = matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::System { text, .. }] if text == "Model set to deepseek-v4-pro.");
+            assert_eq!(state.model_name, deepanvil_core::model::FLASH_MODEL);
+            state.clear_messages();
+            let intent = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::High), None);
+            control_request(&connection.agent, SessionId::new(SESSION),
+                UserAction::SetModel(intent)).await.unwrap();
+            let effort = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::Low), None);
+            control_request(&connection.agent, SessionId::new(SESSION), UserAction::SetModel(effort)).await.unwrap();
+            let error = control_request(&connection.agent, SessionId::new(SESSION),
+                UserAction::SetModel(deepanvil_core::model::LEGACY_FLASH_MODEL.into())).await.unwrap_err();
+            assert!(error.contains("settings lease denied"));
+            let mut renderer = Renderer::new();
+            renderer.state.enter_running();
+            client.reject_operation(error);
+            renderer.drain(&events);
+            assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+            assert_eq!(renderer.state.model_name, "mock", "denial must not publish optimistic settings");
+            state.approval_mode = ApprovalMode::AutoEdit;
+            crate::surfaces::model_mode::open(&mut state, 2);
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            for code in [KeyCode::Right, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+            }
+            for code in [KeyCode::Up, KeyCode::Enter] {
+                crate::full_access_confirmation_actions::handle_full_access_confirmation_key(&KeyEvent::new(code, KeyModifiers::NONE), &mut state, &tx);
+            }
+            state.clear_command_surface();
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            assert!(matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::Error(text)] if text.contains("mode denied by the peer")), "{:?}", state.transcript.messages);
+            assert!(model_receipt, "receipt used the previous model before the settings update");
+            peer.await.unwrap();
+        }).await;
+    }
+}
