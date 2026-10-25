@@ -2300,3 +2300,770 @@ pub(crate) mod tests {
             .install_surface(attachment.client.clone(), operation_id)
             .expect("install typed surface operation");
         let _ = surface.detach(
+            &attachment.client,
+            DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::bounded::<TuiEvent>(1);
+        event_tx
+            .send(TuiEvent::Notice("occupy event mailbox".to_string()))
+            .expect("fill event mailbox");
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
+        raw_tx
+            .send(UserAction::Submit(
+                "delivery barrier".to_string(),
+                Default::default(),
+            ))
+            .expect("queue delivery barrier");
+        assert!(
+            command_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "later command overtook the retained dispatcher outcome"
+        );
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::Notice(message)) if message == "occupy event mailbox"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::OperationRejected(message))
+                if message.contains("typed surface cancel")
+        ));
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "delivery barrier"
+        ));
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn preinstall_interrupt_requires_a_committed_cancel_before_consuming_intent() {
+        let _env = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let host = RuntimeHost::start().expect("runtime host");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "preinstall surface cancel")
+            .expect("runtime thread");
+        let surface = thread.typed_surface().surface();
+        let attachment = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::SubmitOperation,
+                SurfaceCapability::ControlBoundOperation,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            AttachResult::Denied { reason } => {
+                panic!("attach typed TUI surface denied: {reason:?}")
+            }
+            AttachResult::Unavailable { reason } => {
+                panic!("attach typed TUI surface unavailable: {reason:?}")
+            }
+            _ => panic!("attach typed TUI surface returned a non-fresh result"),
+        };
+        let _ = surface.detach(
+            &attachment.client,
+            DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        assert!(
+            control
+                .interrupt_current()
+                .expect("record preinstall interrupt")
+        );
+        let operation_id = SurfaceOperationId::try_from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 8,
+        ])
+        .expect("surface operation id");
+
+        let error = control
+            .install_surface(attachment.client, operation_id)
+            .expect_err("detached cancel cannot commit");
+        assert!(error.to_string().contains("typed surface cancel"));
+        assert!(control.has_pending_interrupt());
+        control.cancel_surface_activation();
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn cancel_shuts_down_surface_control_and_dispatcher_without_command_capacity() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control.clone(), 1, 1)
+                .expect("spawn dispatcher");
+        raw_tx
+            .send(UserAction::Submit("fill".to_string(), Default::default()))
+            .expect("fill command mailbox");
+        raw_tx.send(UserAction::Cancel).expect("queue cancel");
+
+        dispatcher.shutdown().expect("join dispatcher");
+        assert!(control.is_shutdown());
+        assert!(matches!(
+            control.begin_surface_activation(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted
+        ));
+    }
+
+    #[test]
+    fn overflowed_submit_is_rejected_with_its_prompt() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::Submit("first".to_string(), Default::default()))
+            .unwrap();
+        raw_tx
+            .send(UserAction::Submit("second".to_string(), Default::default()))
+            .unwrap();
+        raw_tx
+            .send(UserAction::Submit("third".to_string(), Default::default()))
+            .unwrap();
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::SubmissionRejected {
+                prompt, message, ..
+            })
+                if prompt == "third" && message.contains("queue is full")
+        ));
+        // A message the controller never gets is one it did not start a turn
+        // for, and that is said after the rejection, not before it.
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::TurnNotStarted { token: None })
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn an_overflowed_side_toggle_reports_the_refusal() {
+        let refusal = overflowed_side_toggle_refusal();
+        assert!(
+            matches!(&refusal, TuiEvent::SideConversationToggleRejected { message, ends_operation: false }
+                if message == "TUI command queue is full; command rejected"),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn an_overflowed_side_toggle_preserves_the_running_turn() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(action_tx, "test".into(), "mock".into(), "/tmp".into());
+        state.enter_running();
+        state.update(TuiEvent::UserInputRequested {
+            key: TuiInteractionKey::new(
+                OperationIdAllocator::new().allocate(),
+                "questionnaire",
+                TuiInteractionKind::UserInput,
+            ),
+            questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                "Choose one",
+                vec!["Yes".into()],
+            ),
+        });
+        let dialog = state.user_input_dialog.clone().expect("open input dialog");
+        let started_at = state.running_started_at.expect("running turn");
+        state.update(TuiEvent::MessageDelta("Working on the reply".into()));
+
+        state.update(overflowed_side_toggle_refusal());
+
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+        assert_eq!(state.running_started_at, Some(started_at));
+        assert_eq!(state.user_input_dialog, Some(dialog));
+        assert!(
+            matches!(
+                &state.transcript.messages[1..],
+                [ChatMessage::Assistant(text), ChatMessage::Diagnostic(diagnostic)]
+                    if text == "Working on the reply"
+                        && diagnostic.code() == "runtime.failed"
+                        && diagnostic.detail() == "TUI command queue is full; command rejected"
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+    }
+
+    const CMD_TERMINAL_FIXTURE: &str = "echo ready& ping 127.0.0.1 -n 31 > nul";
+
+    fn host_shell_command(
+        cwd: &std::path::Path,
+        posix: &'static str,
+        powershell: &'static str,
+        cmd: &'static str,
+    ) -> &'static str {
+        use deepanvil_platform::shell::{ShellKind, ShellResolver};
+
+        match ShellResolver::for_current_host_in(cwd)
+            .resolve_from_environment()
+            .expect("resolve fixture shell")
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => posix,
+            ShellKind::PowerShell(_) => powershell,
+            ShellKind::Cmd => cmd,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(deprecated)]
+    fn terminal_dispatcher_fixture_runs_in_cmd_exe() {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        use deepanvil_platform::process::{ProcessJob, read_child_pipe_line};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let shell = deepanvil_platform::shell::ShellResolver::for_current_host_in(cwd.path())
+            .resolve(Some("cmd.exe"))
+            .expect("resolve native cmd.exe");
+        let mut command = shell.command(CMD_TERMINAL_FIXTURE).to_command();
+        command
+            .current_dir(cwd.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, job) =
+            ProcessJob::spawn_without_terminal(&mut command).expect("start cmd.exe");
+        let mut stdout = child.stdout.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first_line = read_child_pipe_line(&mut stdout, || {
+            Ok(Instant::now() >= deadline || child.try_wait()?.is_some())
+        });
+        let running = child.try_wait().unwrap().is_none();
+        job.terminate(1)
+            .expect("stop the cmd fixture and its ping process");
+        let output = child.wait_with_output().expect("reap cmd.exe");
+        assert_eq!(first_line.unwrap().trim(), "ready", "{output:?}");
+        assert!(
+            running,
+            "the cmd fixture must still be running at readiness"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    /// Main's thread with one command still running after its `bash` call,
+    /// bound to a control the dispatcher reads from.
+    fn terminal_fixture() -> (
+        crate::test_support::DeepAnvilHomeGuard,
+        RuntimeHost,
+        deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+        TuiSurfaceTaskControl,
+        String,
+    ) {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let host = RuntimeHost::start().expect("runtime host");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+        let thread = host
+            .start_thread(config, "background commands")
+            .expect("runtime thread");
+        let command = host_shell_command(
+            home.path(),
+            "sleep 30",
+            "Start-Sleep -Seconds 30",
+            CMD_TERMINAL_FIXTURE,
+        );
+        thread
+            .start_turn(
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new(format!(
+                    "bash_wait 100 :: {command}"
+                )),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+        let task_id = thread.terminal_tasks().expect("list")[0].task_id.clone();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (queue_tx, _queue_rx) = mpsc::unbounded();
+        control.bind_prompt_queue_runtime(thread.clone(), &queue_tx);
+        (home, host, thread, control, task_id)
+    }
+
+    fn next_terminal_event(events: &mpsc::Receiver<TuiEvent>) -> TuiEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = events.recv_timeout(left).expect("a terminal event");
+            if matches!(
+                event,
+                TuiEvent::TerminalRead { .. } | TuiEvent::TerminalStopped { .. }
+            ) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn read_terminal_is_answered_off_the_ui_thread() {
+        let (_home, host, thread, control, task_id) = terminal_fixture();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 1,
+                    task_id: None,
+                    offset: 0,
+                    list: true,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 1);
+        let listed = result.expect("the list");
+        let tasks = listed.tasks.as_deref().expect("a list read lists");
+        assert_eq!(tasks.len(), 1, "{listed:?}");
+        assert_eq!(tasks[0].task_id, task_id);
+        assert!(tasks[0].state.is_running());
+        assert!(listed.page.is_none(), "no task asked for");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 2,
+                    task_id: Some(task_id.clone()),
+                    offset: 0,
+                    list: false,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 2);
+        let page = result.expect("the read").page.expect("a page");
+        assert_eq!(page.task_id, task_id);
+        assert!(!page.eof);
+        assert!(
+            command_rx.try_recv().is_err(),
+            "the dispatcher answers without the controller"
+        );
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        let _ = thread.stop_terminal_task(&task_id);
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn stop_terminal_task_reports_whether_it_stopped() {
+        let (_home, host, thread, control, task_id) = terminal_fixture();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        for expected in [true, false] {
+            raw_tx
+                .send(UserAction::StopTerminalTask {
+                    task_id: task_id.clone(),
+                })
+                .unwrap();
+            let TuiEvent::TerminalStopped {
+                task_id: stopped,
+                result,
+            } = next_terminal_event(&event_rx)
+            else {
+                unreachable!()
+            };
+            assert_eq!(stopped, task_id);
+            assert_eq!(result, Ok(expected), "a second stop finds it ended");
+        }
+        assert!(command_rx.try_recv().is_err());
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn a_slow_stop_does_not_hold_up_other_actions() {
+        let (release_tx, release_rx) = mpsc::bounded(1);
+        *crate::operation_controller::TERMINAL_STOP_GATE
+            .lock()
+            .unwrap() = Some(release_rx);
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+        // Lets the stop go even if an assertion fails, so the dispatcher can end.
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(release) = self.0.take() {
+                    let _ = release.send(());
+                }
+            }
+        }
+        let release = Release(Some(release_tx));
+        raw_tx
+            .send(UserAction::StopTerminalTask {
+                task_id: "slow".into(),
+            })
+            .unwrap();
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 3,
+                    task_id: None,
+                    offset: 0,
+                    list: true,
+                },
+            ))
+            .unwrap();
+        // The read is answered while the stop still waits.
+        let event = next_terminal_event(&event_rx);
+        assert!(
+            matches!(&event, TuiEvent::TerminalRead { request, .. } if request.token == 3),
+            "{event:?}"
+        );
+        // Let the stop go.
+        drop(release);
+        let event = next_terminal_event(&event_rx);
+        assert!(
+            matches!(&event, TuiEvent::TerminalStopped { task_id, .. } if task_id == "slow"),
+            "{event:?}"
+        );
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn terminal_actions_before_a_session_exist_report_unavailable() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 9,
+                    task_id: Some("any".into()),
+                    offset: 0,
+                    list: false,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 9);
+        assert_eq!(
+            result,
+            Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned())
+        );
+
+        raw_tx
+            .send(UserAction::StopTerminalTask {
+                task_id: "any".into(),
+            })
+            .unwrap();
+        let TuiEvent::TerminalStopped { result, .. } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(
+            result,
+            Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned())
+        );
+        assert!(
+            command_rx.try_recv().is_err(),
+            "nothing waits for the controller"
+        );
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    fn overflowed_side_toggle_refusal() -> TuiEvent {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+
+        for prompt in ["first", "second"] {
+            raw_tx
+                .send(UserAction::Submit(prompt.into(), Default::default()))
+                .unwrap();
+        }
+        raw_tx.send(UserAction::ToggleSideConversation).unwrap();
+
+        let refusal = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        refusal
+    }
+
+    #[test]
+    fn an_overflowed_submit_with_a_token_says_no_turn_started_with_that_token() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        let token = crate::protocol::SubmitToken::new(5);
+
+        raw_tx
+            .send(UserAction::Submit("first".to_string(), Default::default()))
+            .unwrap();
+        raw_tx
+            .send(UserAction::Submit("second".to_string(), Default::default()))
+            .unwrap();
+        raw_tx
+            .send(UserAction::SubmitWithMentions {
+                target: Default::default(),
+                prompt: "third".to_string(),
+                bindings: deepanvil_runtime::mentions::MentionBindings::new("third"),
+                images: Vec::new(),
+                token: Some(token),
+            })
+            .unwrap();
+
+        // The controller will never get it: the renderer, which holds what the
+        // user sends for the turn of that submit, is told so, with its token.
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::SubmissionRejected { prompt, .. }) if prompt == "third"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::TurnNotStarted { token: Some(got) }) if got == token
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn schedule_dispatcher_applies_alarm_control_and_reports_runtime_errors() {
+        use deepanvil_runtime::AlarmError;
+        use deepanvil_runtime::runtime_host::AlarmControl;
+
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.alarms.interactive = true;
+        let thread = host.start_thread(config, "schedule dispatch test").unwrap();
+        let store = thread.alarms().unwrap();
+        store.set_clock(std::sync::Arc::new(|| 1_000_000));
+        let alarm = store.set(1_600_000, "Review the build").unwrap();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let _stop = control.bind_prompt_queue_runtime(thread, &event_tx);
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+
+        for _ in 0..2 {
+            raw_tx
+                .send(UserAction::AlarmControl(AlarmControl::Cancel {
+                    id: alarm.id.clone(),
+                }))
+                .unwrap();
+        }
+        let expected = AlarmError::UnknownId(alarm.id).to_string();
+        assert!(matches!(event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::AlarmControlRejected(message)) if message == expected
+        ));
+        assert!(store.view().alarms.is_empty());
+        assert!(command_rx.is_empty());
+        dispatcher.shutdown().unwrap();
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn recurring_dispatcher_applies_store_controls_and_displays_notices() {
+        use crate::protocol::ScheduleCommand;
+        use deepanvil_runtime::schedules::{
+            Outcome, PausedBy, ScheduleError, TaskState, display_schedule_time,
+        };
+
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.alarms.interactive = true;
+        config.history_mode = HistoryMode::Record;
+        config.subagents.limits.max_running = 1;
+        let limits = config.subagents.limits;
+        host.handle().keep_subagents_in_process();
+        let thread = host.start_thread(config, "schedule dispatch test").unwrap();
+        let store = thread.schedules().unwrap();
+        let now = 1_000_000;
+        store.set_clock(std::sync::Arc::new(move || now));
+        let id = crate::surfaces::schedule::tests::create_task(&store, "Review CI", 10).id;
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, events) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let _stop = control.bind_prompt_queue_runtime(thread.clone(), &event_tx);
+        let (mut dispatcher, commands) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+        let mut state = crate::test_support::test_state();
+        crate::surfaces::schedule::open(&mut state);
+        let mut apply = |command, expected: &str, rejects: bool| {
+            raw_tx.send(UserAction::ScheduleCommand(command)).unwrap();
+            let event = events.recv_timeout(Duration::from_secs(1)).unwrap();
+            match &event {
+                TuiEvent::ScheduleCommandDone(text) => {
+                    assert!(!rejects && text == expected, "{text}")
+                }
+                TuiEvent::ScheduleCommandRejected(text) => {
+                    assert!(rejects && text == expected, "{text}")
+                }
+                _ => panic!("unexpected event: {event:?}"),
+            }
+            state.update(event);
+            assert_eq!(
+                state.command_surface.as_ref().unwrap().notice.as_deref(),
+                Some(expected)
+            );
+        };
+        apply(
+            ScheduleCommand::Pause { id: id.clone() },
+            "s1 paused.",
+            false,
+        );
+        assert_eq!(
+            store.view().tasks[0].state,
+            TaskState::Paused {
+                by: PausedBy::Person
+            }
+        );
+        let next = display_schedule_time(now + 600_000, &chrono::Local);
+        apply(
+            ScheduleCommand::Resume { id: id.clone() },
+            &format!("s1 resumed. Next run: {next}."),
+            false,
+        );
+        assert_eq!(store.view().tasks[0].next_due_at_ms, Some(now + 600_000));
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            &ScheduleError::NotAttached.to_string(),
+            true,
+        );
+        thread
+            .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        thread.set_prompt_queue_event_observer(std::sync::Arc::new(
+            |_: &deepanvil_core::event_schema::EventEnvelope| Ok(()),
+        ));
+        let registry = thread.task_registry();
+        let slot = registry.create_subagent("Occupied slot".into(), None);
+        registry.mark_running(&slot.id).unwrap();
+        assert_eq!(registry.execution_scope(&limits).running(), 1);
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            "s1 could not start a run: no agent slot is free.",
+            false,
+        );
+        assert_eq!(store.runs(&id, 1).unwrap()[0].outcome, Outcome::Skipped);
+        registry.complete(&slot.id, "Done".into()).unwrap();
+
+        let task_dir =
+            deepanvil_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &id).unwrap();
+        let notes = task_dir.join("notes.md");
+        std::fs::create_dir(&notes).unwrap();
+        let reason = store.notes(&id).unwrap_err();
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            &format!("s1 could not start a run: {reason}. The run is recorded as failed."),
+            false,
+        );
+        assert_eq!(store.runs(&id, 1).unwrap()[0].outcome, Outcome::Failed);
+        std::fs::remove_dir(notes).unwrap();
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            "s1 started a run.",
+            false,
+        );
+        apply(
+            ScheduleCommand::Delete { id: id.clone() },
+            "s1 deleted. Its history is kept.",
+            false,
+        );
+        assert!(store.view().tasks.is_empty());
+        let deleted = ScheduleError::Deleted(id.clone()).to_string();
+        apply(ScheduleCommand::Pause { id }, &deleted, true);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic))
+                if diagnostic.detail() == deleted
+        ));
+        assert!(
+            crate::test_support::frame_string(&mut state, 120, 30).contains("has been deleted")
+        );
+        assert!(commands.is_empty());
+        dispatcher.shutdown().unwrap();
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn disconnected_queue_control_reports_operation_rejected() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        drop(command_rx);
+
+        raw_tx
+            .send(UserAction::PromptQueueControl(
+                deepanvil_runtime::prompt_queue::PromptQueueAction::Delete {
+                    expected_revision: deepanvil_runtime::prompt_queue::QueueRevision::ZERO,
+                    id: deepanvil_runtime::prompt_queue::QueuedSubmissionId::new(),
+                },
+                Default::default(),
+            ))
+            .expect("queue control action");
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::OperationRejected(message))
+                if message.contains("queue control rejected")
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+}
