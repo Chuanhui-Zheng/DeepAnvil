@@ -1,0 +1,61 @@
+[package]
+name = "deepanvil-tui"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[dependencies]
+deepanvil-core = { path = "../deepanvil-core" }
+deepanvil-platform = { path = "../deepanvil-platform" }
+deepanvil-mcp = { path = "../deepanvil-mcp" }
+deepanvil-tools = { path = "../deepanvil-tools" }
+deepanvil-approval = { path = "../deepanvil-approval" }
+deepanvil-runtime = { path = "../deepanvil-runtime" }
+deepanvil-file-search = { path = "../deepanvil-file-search" }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ratatui = { workspace = true, features = ["crossterm_0_29", "scrolling-regions", "unstable-rendered-line-info"] }
+ratatui-image = { workspace = true }
+crossterm = { workspace = true }
+ratatui-textarea = { workspace = true }
+qwertty = { workspace = true }
+image = { workspace = true }
+shlex = { workspace = true }
+url = { workspace = true }
+supports-color = { workspace = true }
+tokio = { workspace = true }
+agent-client-protocol = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+pulldown-cmark = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+dirs = { workspace = true }
+crossbeam-channel = { workspace = true }
+syntect = { workspace = true }
+two-face = { workspace = true }
+similar = { workspace = true, features = ["inline"] }
+libc = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+arboard = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+deepanvil-runtime = { path = "../deepanvil-runtime", features = ["test-utils"] }
+deepanvil-computer-use = { path = "../deepanvil-computer-use", features = ["test-utils"] }
+deepanvil-core = { path = "../deepanvil-core", features = ["test-utils"] }
+deepanvil-mcp = { path = "../deepanvil-mcp", features = ["test-utils"] }
+deepanvil-tools = { path = "../deepanvil-tools", features = ["test-utils"] }
