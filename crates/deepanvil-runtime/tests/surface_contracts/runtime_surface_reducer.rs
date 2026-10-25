@@ -4852,3 +4852,812 @@ fn exercise_generation_transition(
                 &label,
                 reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
             );
+
+            let mut wrong_fence = generation.fence.clone();
+            wrong_fence.thread_owner_epoch = ThreadOwnerEpoch::new(2);
+            let wrong_fence_batch = batch(
+                &initial,
+                seed + 2,
+                vec![(
+                    SurfaceScope::Generation {
+                        fence: wrong_fence.clone(),
+                    },
+                    SurfaceEvent::Operation(started(wrong_fence, witness.clone())),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:same_operation_fence"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &wrong_fence_batch),
+            );
+
+            let mut wrong_replayability = witness.clone();
+            wrong_replayability.durable_replayability_digest = digest(249);
+            let wrong_replayability_batch = batch(
+                &initial,
+                seed + 3,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(started(generation.fence.clone(), wrong_replayability)),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:settings_policy_replayability_frozen"),
+                reduce_batch(
+                    SurfaceReduceMode::Live,
+                    &initial,
+                    &wrong_replayability_batch,
+                ),
+            );
+
+            let stopped_generation = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::Interrupted,
+                }),
+            );
+            let omitted_state = foreground_generation_state(operation, stopped_generation.clone());
+            let omitted = batch(
+                &omitted_state,
+                seed + 4,
+                vec![(
+                    generation_scope(&stopped_generation),
+                    SurfaceEvent::Operation(started(stopped_generation.fence, witness)),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:omitted_edge"),
+                reduce_batch(SurfaceReduceMode::Live, &omitted_state, &omitted),
+            );
+        }
+        "Reserved|Stopped(NotStarted)|Operation.GenerationStopped|not_started_reason" => {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let initial = foreground_generation_state(operation.clone(), generation.clone());
+            let stopped = |fence, reason| OperationPatch::GenerationStopped {
+                fence,
+                reason,
+                usage_delta: vector_usage(),
+            };
+            let not_started = GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Interrupted,
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(generation.fence.clone(), not_started.clone())),
+                )],
+            );
+            assert_vector_applied(
+                &label,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(
+                        generation.fence.clone(),
+                        GenerationStopReason::Completed {
+                            status: GenerationCompletionStatus::Success,
+                        },
+                    )),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:not_started_reason"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+
+            let started_generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            let omitted_state = foreground_generation_state(operation, started_generation.clone());
+            let omitted = batch(
+                &omitted_state,
+                seed + 2,
+                vec![(
+                    generation_scope(&started_generation),
+                    SurfaceEvent::Operation(stopped(started_generation.fence, not_started)),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:omitted_edge"),
+                reduce_batch(SurfaceReduceMode::Live, &omitted_state, &omitted),
+            );
+        }
+        "Started|Stopped|Operation.GenerationStopped|stop_reason" => {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            let initial = foreground_generation_state(operation.clone(), generation.clone());
+            let stopped = |fence, reason| OperationPatch::GenerationStopped {
+                fence,
+                reason,
+                usage_delta: vector_usage(),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(
+                        generation.fence.clone(),
+                        GenerationStopReason::Completed {
+                            status: GenerationCompletionStatus::Success,
+                        },
+                    )),
+                )],
+            );
+            assert_vector_applied(
+                &label,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(
+                        generation.fence.clone(),
+                        GenerationStopReason::NotStarted {
+                            reason: NotStartedReason::Interrupted,
+                        },
+                    )),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:stop_reason"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+
+            let reserved_generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let omitted_state = foreground_generation_state(operation, reserved_generation.clone());
+            let omitted = batch(
+                &omitted_state,
+                seed + 2,
+                vec![(
+                    generation_scope(&reserved_generation),
+                    SurfaceEvent::Operation(stopped(
+                        reserved_generation.fence,
+                        GenerationStopReason::Completed {
+                            status: GenerationCompletionStatus::Success,
+                        },
+                    )),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:omitted_edge"),
+                reduce_batch(SurfaceReduceMode::Live, &omitted_state, &omitted),
+            );
+        }
+        "Started|Transferred|Operation.GenerationTransferred|background_fence_matches" => {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            let initial = foreground_generation_state(operation.clone(), generation.clone());
+            let transferred = |background_fence| OperationPatch::GenerationTransferred {
+                fence: generation.fence.clone(),
+                background_fence,
+                task_id: None,
+            };
+            let valid_background = background_fence(&generation.fence, 81);
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(transferred(valid_background)),
+                )],
+            );
+            assert_vector_applied(
+                &label,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            let mut wrong_operation_fence = generation.fence.clone();
+            wrong_operation_fence.generation_id = SurfaceGenerationId::new(1);
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(transferred(background_fence(
+                        &wrong_operation_fence,
+                        81,
+                    ))),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:background_fence_matches"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+
+            let reserved_generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let omitted_state = foreground_generation_state(operation, reserved_generation.clone());
+            let omitted = batch(
+                &omitted_state,
+                seed + 2,
+                vec![(
+                    generation_scope(&reserved_generation),
+                    SurfaceEvent::Operation(OperationPatch::GenerationTransferred {
+                        fence: reserved_generation.fence.clone(),
+                        background_fence: background_fence(&reserved_generation.fence, 81),
+                        task_id: None,
+                    }),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:omitted_edge"),
+                reduce_batch(SurfaceReduceMode::Live, &omitted_state, &omitted),
+            );
+        }
+        "Transferred|Stopped|Operation.GenerationStopped|background_owner_matches" => {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Transferred, None);
+            let owner = background_fence(&generation.fence, 91);
+            let initial =
+                transferred_generation_state(operation.clone(), generation.clone(), owner.clone());
+            let stopped = OperationPatch::GenerationStopped {
+                fence: generation.fence.clone(),
+                reason: GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                },
+                usage_delta: vector_usage(),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    SurfaceScope::Background {
+                        fence: owner.clone(),
+                    },
+                    SurfaceEvent::Operation(stopped.clone()),
+                )],
+            );
+            assert_vector_applied(
+                &label,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    SurfaceScope::Background {
+                        fence: background_fence(&generation.fence, 92),
+                    },
+                    SurfaceEvent::Operation(stopped.clone()),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:background_owner_matches"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+
+            let reserved_generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let omitted_state =
+                transferred_generation_state(operation, reserved_generation.clone(), owner.clone());
+            let omitted = batch(
+                &omitted_state,
+                seed + 2,
+                vec![(
+                    SurfaceScope::Background { fence: owner },
+                    SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                        fence: reserved_generation.fence,
+                        reason: GenerationStopReason::Completed {
+                            status: GenerationCompletionStatus::Success,
+                        },
+                        usage_delta: vector_usage(),
+                    }),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:omitted_edge"),
+                reduce_batch(SurfaceReduceMode::Live, &omitted_state, &omitted),
+            );
+        }
+        unknown => panic!("unrecognized generation transition manifest row: {unknown}"),
+    }
+}
+
+fn exercise_operation_transition(
+    row: &ManifestTransitionRow,
+    index: usize,
+    failures: &mut Vec<String>,
+) {
+    let label = operation_transition_signature(row);
+    let seed = 21_000 + index as u32 * 100;
+    match label.as_str() {
+        "Requested|Admitted|Operation.Admitted|first_generation_reserved" => {
+            let operation = operation_record();
+            let first_generation = generation(&operation);
+            let initial = operation_state(operation.clone(), true);
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Admitted {
+                        operation_id: operation.operation_id.clone(),
+                        logical_turn_id: first_generation.logical_turn_id.clone(),
+                        input: AdmittedInput::NotApplicable,
+                        first_generation: first_generation.clone(),
+                    }),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let mut invalid_generation = first_generation;
+            invalid_generation.phase = GenerationPhase::Started;
+            invalid_generation.started_witness = Some(generation_started_witness(
+                seed + 1,
+                &invalid_generation.replayability,
+            ));
+            let invalid = batch(
+                &initial,
+                seed + 2,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Admitted {
+                        operation_id: operation.operation_id.clone(),
+                        logical_turn_id: invalid_generation.logical_turn_id.clone(),
+                        input: AdmittedInput::NotApplicable,
+                        first_generation: invalid_generation,
+                    }),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:first_generation_reserved"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "Requested|Terminal(NotAdmitted)|Operation.Terminal|no_generation_admitted" => {
+            let operation = operation_record();
+            let initial = operation_state(operation.clone(), true);
+            let finalize_intent_id =
+                SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+            let terminal_commit_id = recorded_commit_id(seed);
+            let record = OperationTerminalRecord {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal: OperationTerminal::NotAdmitted {
+                    reason: NotAdmittedReason::ReservationExpired,
+                },
+                usage: usage(),
+                source_diagnostic_digest: None,
+                settlement_receipts: Vec::new(),
+                completion_proof: SurfaceOperationCompletionProof::unverified(
+                    "test terminal has no verifier proof",
+                ),
+                committed_at: UnixMillis::new(5),
+            };
+            let events = vec![
+                (
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                        operation_id: operation.operation_id.clone(),
+                        finalize_intent_id,
+                        terminal_commit_id,
+                        selected_cause: OperationFinalizationCause::Reservation(
+                            ReservationFinalizerReason::ReservationExpired,
+                        ),
+                        suspended_cause: None,
+                        expected_settlements: Vec::new(),
+                    }),
+                ),
+                (
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record }),
+                ),
+            ];
+            let positive = batch(&initial, seed, events.clone());
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let mut invalid_operation = operation.clone();
+            invalid_operation.generations.push(generation_at(
+                &invalid_operation,
+                0,
+                GenerationPhase::Started,
+                None,
+            ));
+            let invalid_state = operation_state(invalid_operation, true);
+            let invalid = batch(&invalid_state, seed + 2, events);
+            push_if_not_rejected(
+                failures,
+                format!("{label}:no_generation_admitted"),
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "Admitted|Suspended|Operation.SuspendedOrRecoveryRequired|exact_stopped_generation" => {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            operation.generations.push(generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::InterruptedResumable),
+            ));
+            operation.pending_control = Some(PendingControlIntent::Interrupt {
+                generation_fence: operation.generations[0].fence.clone(),
+            });
+            let initial = operation_state(operation.clone(), false);
+            let cause = SuspensionCause::Interrupted {
+                generation_id: SurfaceGenerationId::new(0),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Suspended {
+                        operation_id: operation.operation_id.clone(),
+                        cause: cause.clone(),
+                    }),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Suspended {
+                        operation_id: operation.operation_id.clone(),
+                        cause: SuspensionCause::Interrupted {
+                            generation_id: SurfaceGenerationId::new(1),
+                        },
+                    }),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:exact_stopped_generation"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "Admitted|Finalizing|Operation.FinalizationStarted|all_generations_stopped_or_not_started" =>
+        {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            operation.generations.push(generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                }),
+            ));
+            let initial = operation_state(operation.clone(), false);
+            let patch = |terminal_commit_id| OperationPatch::FinalizationStarted {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(
+                    seed + 1,
+                ))
+                .unwrap(),
+                terminal_commit_id,
+                selected_cause: OperationFinalizationCause::GenerationStop(
+                    GenerationStopReason::Completed {
+                        status: GenerationCompletionStatus::Success,
+                    },
+                ),
+                suspended_cause: None,
+                expected_settlements: Vec::new(),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(patch(recorded_commit_id(seed))),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let mut invalid_operation = operation.clone();
+            invalid_operation.generations[0].phase = GenerationPhase::Started;
+            invalid_operation.generations[0].stop_reason = None;
+            let invalid_state = operation_state(invalid_operation, false);
+            let invalid = batch(
+                &invalid_state,
+                seed + 2,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(patch(recorded_commit_id(seed + 2))),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:all_generations_stopped_or_not_started"),
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "Suspended|Admitted(GenerationStarted)|Operation.GenerationStarted|matching_ResumeStarting,exact_replacement_fence" =>
+        {
+            let mut operation = operation_record();
+            let previous = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::InterruptedResumable),
+            );
+            let replacement = generation_at(&operation, 1, GenerationPhase::Reserved, None);
+            operation.phase = OperationPhase::Suspended {
+                cause: SuspensionCause::Interrupted {
+                    generation_id: previous.fence.generation_id,
+                },
+            };
+            operation.generations = vec![previous.clone(), replacement.clone()];
+            operation.pending_control = Some(PendingControlIntent::ResumeStarting {
+                generation_fence: replacement.fence.clone(),
+            });
+            let initial = operation_state(operation.clone(), false);
+            let start = |fence, event_seed| OperationPatch::GenerationStarted {
+                fence,
+                witness: generation_started_witness(event_seed, &replacement.replayability),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&replacement),
+                    SurfaceEvent::Operation(start(replacement.fence.clone(), seed)),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let mut wrong_intent = operation.clone();
+            wrong_intent.pending_control = Some(PendingControlIntent::ResumeStarting {
+                generation_fence: previous.fence.clone(),
+            });
+            let wrong_intent_state = operation_state(wrong_intent, false);
+            let invalid_intent = batch(
+                &wrong_intent_state,
+                seed + 2,
+                vec![(
+                    generation_scope(&replacement),
+                    SurfaceEvent::Operation(start(replacement.fence.clone(), seed + 2)),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:matching_ResumeStarting"),
+                reduce_batch(
+                    SurfaceReduceMode::Live,
+                    &wrong_intent_state,
+                    &invalid_intent,
+                ),
+            );
+
+            let mut absent_fence = replacement.fence.clone();
+            absent_fence.generation_id = SurfaceGenerationId::new(2);
+            let invalid_fence = batch(
+                &initial,
+                seed + 3,
+                vec![(
+                    SurfaceScope::Generation {
+                        fence: absent_fence.clone(),
+                    },
+                    SurfaceEvent::Operation(start(absent_fence, seed + 3)),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:exact_replacement_fence"),
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid_fence),
+            );
+        }
+        "Suspended|Suspended(SuspensionRebasedAfterUnstartedResume)|Operation.SuspensionRebasedAfterUnstartedResume|replacement_stopped_NotStarted_Interrupted_or_RuntimeRestart,matching_ResumeStarting" =>
+        {
+            let mut operation = operation_record();
+            let previous = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::InterruptedResumable),
+            );
+            let replacement = generation_at(
+                &operation,
+                1,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::Interrupted,
+                }),
+            );
+            let previous_cause = SuspensionCause::Interrupted {
+                generation_id: previous.fence.generation_id,
+            };
+            operation.phase = OperationPhase::Suspended {
+                cause: previous_cause.clone(),
+            };
+            operation.generations = vec![previous, replacement.clone()];
+            operation.pending_control = Some(PendingControlIntent::ResumeStarting {
+                generation_fence: replacement.fence.clone(),
+            });
+            let initial = operation_state(operation.clone(), false);
+            let rebase = OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                operation_id: operation.operation_id.clone(),
+                previous_cause: previous_cause.clone(),
+                replacement_fence: replacement.fence.clone(),
+                rebased_cause: SuspensionCause::Interrupted {
+                    generation_id: replacement.fence.generation_id,
+                },
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(rebase.clone()),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let mut wrong_stop = operation.clone();
+            wrong_stop.generations[1].stop_reason = Some(GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled {
+                    cause: TerminalizationCause::UserCancel,
+                },
+            });
+            let wrong_stop_state = operation_state(wrong_stop, false);
+            let wrong_stop_batch = batch(
+                &wrong_stop_state,
+                seed + 1,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(rebase.clone()),
+                )],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:replacement_stopped_NotStarted_Interrupted_or_RuntimeRestart"),
+                reduce_batch(
+                    SurfaceReduceMode::Live,
+                    &wrong_stop_state,
+                    &wrong_stop_batch,
+                ),
+            );
+
+            let mut missing_intent = operation.clone();
+            missing_intent.pending_control = None;
+            let missing_intent_state = operation_state(missing_intent, false);
+            let missing_intent_batch = batch(
+                &missing_intent_state,
+                seed + 2,
+                vec![(operation_scope(&operation), SurfaceEvent::Operation(rebase))],
+            );
+            push_if_not_rejected(
+                failures,
+                format!("{label}:matching_ResumeStarting"),
+                reduce_batch(
+                    SurfaceReduceMode::Live,
+                    &missing_intent_state,
+                    &missing_intent_batch,
+                ),
+            );
+        }
+        "Suspended|Finalizing(SuspendedFinalizationCause)|Operation.FinalizationStarted|exact_suspended_cause,immutable_selected_cause" =>
+        {
+            let mut operation = operation_record();
+            let stopped = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::InterruptedResumable),
+            );
+            operation.phase = OperationPhase::Suspended {
+                cause: SuspensionCause::Interrupted {
+                    generation_id: stopped.fence.generation_id,
+                },
+            };
+            operation.generations.push(stopped);
+            let initial = operation_state(operation.clone(), false);
+            let selected =
+                SuspendedFinalizationCause::Terminalization(TerminalizationCause::UserCancel);
+            let finalization =
+                |selected_cause, suspended_cause, event_seed| OperationPatch::FinalizationStarted {
+                    operation_id: operation.operation_id.clone(),
+                    finalize_intent_id: SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(
+                        event_seed + 1,
+                    ))
+                    .unwrap(),
+                    terminal_commit_id: recorded_commit_id(event_seed),
+                    selected_cause,
+                    suspended_cause,
+                    expected_settlements: Vec::new(),
+                };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(finalization(
+                        OperationFinalizationCause::Suspended(selected.clone()),
+                        Some(selected.clone()),
+                        seed,
+                    )),
+                )],
+            );
+            assert_operation_vector_applied(
+                &label,
+                failures,
+                &initial,
+                &positive,
+                &operation.operation_id,
+            );
+
+            let wrong_suspended =
+                SuspendedFinalizationCause::Terminalization(TerminalizationCause::GoalPause);
+            for (invariant, patch) in [
+                (
+                    "exact_suspended_cause",
+                    finalization(
+                        OperationFinalizationCause::Suspended(selected.clone()),
+                        Some(wrong_suspended.clone()),
+                        seed + 2,
+                    ),
+                ),
+                (
+                    "immutable_selected_cause",
+                    finalization(
+                        OperationFinalizationCause::Suspended(wrong_suspended),
+                        Some(selected.clone()),
+                        seed + 3,
+                    ),
+                ),
+            ] {
+                let invalid = batch(
+                    &initial,
+                    seed + 10 + invariant.len() as u32,
+                    vec![(operation_scope(&operation), SurfaceEvent::Operation(patch))],
+                );
