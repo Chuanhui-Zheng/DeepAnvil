@@ -6470,3 +6470,811 @@ fn exercise_operation_generation_invariant(
                     SurfaceEvent::Operation(OperationPatch::GenerationReserved {
                         generation: successor,
                     }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+            let mut skipped = generation_at(&operation, 2, GenerationPhase::Reserved, None);
+            skipped.predecessor = Some(predecessor.fence);
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&skipped),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: skipped,
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "GoalGenerationIdentityMatchesGeneration" => {
+            let mut operation = operation_record();
+            let goal_id = SurfaceGoalId::try_new("manifest-goal").unwrap();
+            let goal_run_id = SurfaceGoalRunId::try_new("manifest-goal-run").unwrap();
+            operation.intent.kind = OperationKind::GoalRun {
+                goal_id: goal_id.clone(),
+                goal_run_id: goal_run_id.clone(),
+                initial_objective_revision: GoalObjectiveRevision::new(1),
+            };
+            operation.phase = OperationPhase::Admitted;
+            let predecessor = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                }),
+            );
+            operation.generations.push(predecessor);
+            let mut successor = generation_at(&operation, 1, GenerationPhase::Reserved, None);
+            let input_item_id = SurfaceItemId::new();
+            let presentation = SurfaceInputPresentation::Visible {
+                text: DisplayText::new("continue"),
+            };
+            let correlation_id =
+                SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+            successor.input = GenerationInputState::Pending {
+                input_item_id: input_item_id.clone(),
+                presentation: presentation.clone(),
+                correlation_id: correlation_id.clone(),
+            };
+            successor.goal_identity = Some(goal_generation_identity(
+                &successor,
+                goal_id,
+                goal_run_id,
+                2,
+            ));
+            let initial = operation_state(operation, false);
+            let positive = batch(
+                &initial,
+                seed,
+                vec![
+                    (
+                        generation_scope(&successor),
+                        SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                            generation: successor.clone(),
+                        }),
+                    ),
+                    (
+                        generation_scope(&successor),
+                        SurfaceEvent::Item(ItemPatch::Added {
+                            item: SurfaceItem::UserMessage {
+                                id: input_item_id,
+                                turn_id: successor.logical_turn_id.clone(),
+                                input: SurfaceUserInputState::Pending {
+                                    presentation,
+                                    correlation_id,
+                                },
+                                pinned: false,
+                                origin: SurfaceItemOrigin::GoalContinuation,
+                            },
+                        }),
+                    ),
+                ],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+            let mut mismatched = successor;
+            mismatched.goal_identity.as_mut().unwrap().logical_turn_id = SurfaceTurnId::new();
+            let invalid = batch(
+                &initial,
+                seed + 2,
+                vec![(
+                    generation_scope(&mismatched),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: mismatched,
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "GoalPredecessorAuthorizesAtMostOneSuccessor" => {
+            let predecessor = goal_identity(0, 1);
+            let successor = goal_identity(1, 2);
+            let initial = goal_continuation_state(&predecessor);
+            let first = complete_goal_continuation_batch(&initial, seed, &predecessor, &successor);
+            let after_first = assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &first),
+            );
+
+            let mut conflicting_successor = successor;
+            conflicting_successor.goal_outer_turn_id =
+                SurfaceGoalOuterTurnId::try_new("conflicting-successor").unwrap();
+            let mut conflict = continuation_envelope(&predecessor, &conflicting_successor);
+            conflict.receipt.goal_revision = GoalRevision::try_new(3).unwrap();
+            conflict.receipt.store_commit_id = recorded_commit_id(seed + 1);
+            conflict.receipt.receipt_digest = digest(151);
+            let invalid = batch(
+                &after_first,
+                seed + 1,
+                vec![(
+                    SurfaceScope::Goal {
+                        goal_id: predecessor.goal_id.clone(),
+                        causative_generation: Some(predecessor.operation_fence.clone()),
+                    },
+                    SurfaceEvent::Goal(conflict),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &after_first, &invalid),
+            );
+        }
+        "InputResolutionAfterStartedBeforeExecution" => {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            let item_id = SurfaceItemId::new();
+            let correlation_id =
+                SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+            let mut generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            generation.input = GenerationInputState::Pending {
+                input_item_id: item_id.clone(),
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new("resolve invariant"),
+                },
+                correlation_id: correlation_id.clone(),
+            };
+            operation.generations.push(generation.clone());
+            let fact = SurfaceResolvedInputFact::NonReplayable {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new("resolve invariant"),
+                },
+                live_capsule_incarnation: incarnation(),
+            };
+            let mut active_snapshot = snapshot();
+            active_snapshot.foreground_operation = Some(operation.clone());
+            active_snapshot.items.push(SurfaceItem::UserMessage {
+                id: item_id.clone(),
+                turn_id: generation.logical_turn_id.clone(),
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new("resolve invariant"),
+                    },
+                    correlation_id,
+                },
+                pinned: false,
+                origin: SurfaceItemOrigin::UserInput,
+            });
+            let initial = SurfaceReducerState::new(active_snapshot);
+            let resolution = |fence: SurfaceOperationFence| {
+                vec![
+                    (
+                        SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        SurfaceEvent::Operation(OperationPatch::InputBindingsResolved {
+                            fence,
+                            input_item_id: item_id.clone(),
+                            fact: fact.clone(),
+                        }),
+                    ),
+                    (
+                        generation_scope(&generation),
+                        SurfaceEvent::Item(ItemPatch::InputResolved {
+                            item_id: item_id.clone(),
+                            fact: fact.clone(),
+                        }),
+                    ),
+                ]
+            };
+            let positive = batch(&initial, seed, resolution(generation.fence.clone()));
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            operation.generations[0].phase = GenerationPhase::Reserved;
+            operation.generations[0].started_witness = None;
+            let mut invalid_snapshot = initial.snapshot().clone();
+            invalid_snapshot.foreground_operation = Some(operation);
+            let invalid_state = SurfaceReducerState::new(invalid_snapshot);
+            let invalid = batch(
+                &invalid_state,
+                seed + 2,
+                resolution(generation.fence.clone()),
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "JoinFailedOnlyFromOperationJoinSettlement" => {
+            let (operation, _) = stopped_admitted_operation();
+            let terminal_seed = seed + 2;
+            let finalize_intent_id =
+                SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(terminal_seed + 1)).unwrap();
+            let message = safe_message("operation join failed");
+            let settlement_id =
+                SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(seed + 3)).unwrap();
+            let settlement_receipt = SurfaceSettlementReceipt {
+                settlement_id: settlement_id.clone(),
+                receipt_digest: digest(152),
+            };
+            let join_source = OperationJoinSettlementSource {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                settlement_id: settlement_id.clone(),
+                settlement_receipt_digest: settlement_receipt.receipt_digest.clone(),
+                message: message.clone(),
+            };
+            let mut valid_operation = operation.clone();
+            let valid_finalization = finalization_record(
+                &valid_operation,
+                terminal_seed,
+                OperationFinalizationCause::OperationJoinSettlement(join_source),
+                None,
+                vec![settlement_id],
+                vec![settlement_receipt.clone()],
+            );
+            let valid_intent = valid_finalization.finalize_intent_id.clone();
+            valid_operation.phase = OperationPhase::Finalizing {
+                finalize_intent_id: valid_intent.clone(),
+            };
+            valid_operation.finalization = Some(valid_finalization);
+            let valid_state = operation_state(valid_operation, false);
+            let terminal = |finalize_intent_id, settlement_receipts| {
+                let mut record = invariant_terminal_record(
+                    operation.operation_id.clone(),
+                    finalize_intent_id,
+                    OperationTerminal::JoinFailed {
+                        message: message.clone(),
+                    },
+                    vector_usage(),
+                );
+                record.settlement_receipts = settlement_receipts;
+                record
+            };
+            let positive = batch(
+                &valid_state,
+                terminal_seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: terminal(valid_intent, vec![settlement_receipt]),
+                    }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &valid_state, &positive),
+            );
+
+            let invalid_terminal_seed = seed + 12;
+            let (invalid_state, invalid_intent) = finalizing_invariant_state(
+                &operation,
+                seed + 10,
+                invalid_terminal_seed,
+                OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                }),
+            );
+            let invalid = batch(
+                &invalid_state,
+                invalid_terminal_seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: terminal(invalid_intent, Vec::new()),
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "LiveOperationHasNoTerminalRecord" => {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            let generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            operation.generations.push(generation.clone());
+            let initial = operation_state(operation.clone(), false);
+            let stopped = |fence| OperationPatch::GenerationStopped {
+                fence,
+                reason: GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                },
+                usage_delta: vector_usage(),
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(generation.fence.clone())),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+
+            operation.terminal = Some(invariant_terminal_record(
+                operation.operation_id.clone(),
+                SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap(),
+                OperationTerminal::Cancelled {
+                    reason: CancelReason::User,
+                },
+                vector_usage(),
+            ));
+            let invalid_state = operation_state(operation, false);
+            let invalid = batch(
+                &invalid_state,
+                seed + 2,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(stopped(generation.fence)),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "NoGenerationTransitionAfterStopped" => {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            let generation = generation_at(&operation, 0, GenerationPhase::Started, None);
+            operation.generations.push(generation.clone());
+            let initial = operation_state(operation, false);
+            let stop = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                        fence: generation.fence.clone(),
+                        reason: GenerationStopReason::Completed {
+                            status: GenerationCompletionStatus::Success,
+                        },
+                        usage_delta: vector_usage(),
+                    }),
+                )],
+            );
+            let stopped = assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &stop),
+            );
+            let invalid = batch(
+                &stopped,
+                seed + 1,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(OperationPatch::GenerationStarted {
+                        fence: generation.fence.clone(),
+                        witness: generation_started_witness(seed + 1, &generation.replayability),
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &stopped, &invalid),
+            );
+        }
+        "PredecessorStoppedBeforeSuccessorReserved" => {
+            let (operation, _) = stopped_admitted_operation();
+            let successor = generation_at(&operation, 1, GenerationPhase::Reserved, None);
+            let valid_state = operation_state(operation.clone(), false);
+            let positive = batch(
+                &valid_state,
+                seed,
+                vec![(
+                    generation_scope(&successor),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: successor.clone(),
+                    }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &valid_state, &positive),
+            );
+
+            let mut live_predecessor = operation;
+            live_predecessor.generations[0].phase = GenerationPhase::Started;
+            live_predecessor.generations[0].stop_reason = None;
+            let invalid_state = operation_state(live_predecessor, false);
+            let invalid = batch(
+                &invalid_state,
+                seed + 1,
+                vec![(
+                    generation_scope(&successor),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: successor,
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &invalid_state, &invalid),
+            );
+        }
+        "SameOperationThreadAndOwnerEpoch" => {
+            let (operation, _) = stopped_admitted_operation();
+            let successor = generation_at(&operation, 1, GenerationPhase::Reserved, None);
+            let initial = operation_state(operation, false);
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&successor),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: successor.clone(),
+                    }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+            let mut wrong_owner = successor;
+            wrong_owner.fence.thread_owner_epoch = ThreadOwnerEpoch::new(2);
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&wrong_owner),
+                    SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                        generation: wrong_owner,
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "StartedFreezesSettingsPolicyReplayability" => {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let initial = foreground_generation_state(operation, generation.clone());
+            let witness = generation_started_witness(seed, &generation.replayability);
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(OperationPatch::GenerationStarted {
+                        fence: generation.fence.clone(),
+                        witness: witness.clone(),
+                    }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+            let mut changed = witness;
+            changed.durable_replayability_digest = digest(153);
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(OperationPatch::GenerationStarted {
+                        fence: generation.fence.clone(),
+                        witness: changed,
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "SuspendedNamesExactStoppedGeneration" => {
+            let mut operation = operation_record();
+            operation.phase = OperationPhase::Admitted;
+            let generation = generation_at(
+                &operation,
+                0,
+                GenerationPhase::Stopped,
+                Some(GenerationStopReason::InterruptedResumable),
+            );
+            operation.generations.push(generation.clone());
+            operation.pending_control = Some(PendingControlIntent::Interrupt {
+                generation_fence: generation.fence.clone(),
+            });
+            let initial = operation_state(operation.clone(), false);
+            let suspended = |generation_id| OperationPatch::Suspended {
+                operation_id: operation.operation_id.clone(),
+                cause: SuspensionCause::Interrupted { generation_id },
+            };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(suspended(generation.fence.generation_id)),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
+            let invalid = batch(
+                &initial,
+                seed + 1,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(suspended(SurfaceGenerationId::new(1))),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            );
+        }
+        "TerminalHasExactlyOneRecord" => {
+            let (operation, _) = stopped_admitted_operation();
+            let terminal_seed = seed + 2;
+            let (finalizing, finalize_intent_id) = finalizing_invariant_state(
+                &operation,
+                seed,
+                terminal_seed,
+                OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                }),
+            );
+            let record = invariant_terminal_record(
+                operation.operation_id.clone(),
+                finalize_intent_id,
+                OperationTerminal::Succeeded {
+                    usage: vector_usage(),
+                },
+                vector_usage(),
+            );
+            let positive = batch(
+                &finalizing,
+                terminal_seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: record.clone(),
+                    }),
+                )],
+            );
+            let terminal = assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &finalizing, &positive),
+            );
+            assert_eq!(
+                terminal
+                    .snapshot()
+                    .operation_history
+                    .iter()
+                    .filter(|history| history.operation_id == operation.operation_id)
+                    .count(),
+                1
+            );
+            let invalid = batch(
+                &terminal,
+                terminal_seed + 1,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &terminal, &invalid),
+            );
+        }
+        "TerminalUsageMatchesRecord" => {
+            let (operation, _) = stopped_admitted_operation();
+            let terminal_seed = seed + 2;
+            let (finalizing, finalize_intent_id) = finalizing_invariant_state(
+                &operation,
+                seed,
+                terminal_seed,
+                OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                }),
+            );
+            let terminal_record = |terminal_usage, record_usage| {
+                invariant_terminal_record(
+                    operation.operation_id.clone(),
+                    finalize_intent_id.clone(),
+                    OperationTerminal::Succeeded {
+                        usage: terminal_usage,
+                    },
+                    record_usage,
+                )
+            };
+            let positive = batch(
+                &finalizing,
+                terminal_seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: terminal_record(vector_usage(), vector_usage()),
+                    }),
+                )],
+            );
+            assert_vector_applied(
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &finalizing, &positive),
+            );
+            let invalid = batch(
+                &finalizing,
+                terminal_seed,
+                vec![(
+                    operation_scope(&operation),
+                    SurfaceEvent::Operation(OperationPatch::Terminal {
+                        record: terminal_record(usage(), vector_usage()),
+                    }),
+                )],
+            );
+            invariant_result(
+                failures,
+                invariant,
+                reduce_batch(SurfaceReduceMode::Live, &finalizing, &invalid),
+            );
+        }
+        unknown => panic!("unrecognized operation_generation_invariant: {unknown}"),
+    }
+}
+
+#[test]
+fn operation_generation_invariants_execute_every_manifest_name_once() {
+    const EXPECTED: [&str; 16] = [
+        "AgentLoopOrdinalStrictlyIncreases",
+        "BackgroundFenceMatchesTransferredGeneration",
+        "FirstGenerationIsZeroReserved",
+        "GenerationIdsContiguous",
+        "GoalGenerationIdentityMatchesGeneration",
+        "GoalPredecessorAuthorizesAtMostOneSuccessor",
+        "InputResolutionAfterStartedBeforeExecution",
+        "JoinFailedOnlyFromOperationJoinSettlement",
+        "LiveOperationHasNoTerminalRecord",
+        "NoGenerationTransitionAfterStopped",
+        "PredecessorStoppedBeforeSuccessorReserved",
+        "SameOperationThreadAndOwnerEpoch",
+        "StartedFreezesSettingsPolicyReplayability",
+        "SuspendedNamesExactStoppedGeneration",
+        "TerminalHasExactlyOneRecord",
+        "TerminalUsageMatchesRecord",
+    ];
+    let invariants = manifest_string_inventory("operation_generation_invariants");
+    assert_eq!(
+        invariants.len(),
+        EXPECTED.len(),
+        "operation/generation invariant count drifted"
+    );
+    assert_eq!(
+        invariants.iter().cloned().collect::<BTreeSet<_>>(),
+        EXPECTED.into_iter().map(str::to_owned).collect(),
+        "operation/generation invariant inventory drifted"
+    );
+
+    let mut consumed = BTreeSet::new();
+    let mut failures = Vec::new();
+    for (index, invariant) in invariants.iter().enumerate() {
+        assert!(
+            consumed.insert(invariant.clone()),
+            "duplicate operation/generation invariant: {invariant}"
+        );
+        exercise_operation_generation_invariant(invariant, index, &mut failures);
+    }
+    assert_eq!(consumed.len(), invariants.len());
+    assert!(
+        failures.is_empty(),
+        "operation/generation invariant mutations unexpectedly applied ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn operation_terminal_must_match_the_selected_generation_stop_cause() {
+    let mut operation = operation_record();
+    operation.phase = OperationPhase::Admitted;
+    let message = safe_message("verification failed");
+    operation.generations.push(generation_at(
+        &operation,
+        0,
+        GenerationPhase::Stopped,
+        Some(GenerationStopReason::Completed {
+            status: GenerationCompletionStatus::VerificationFailed {
+                message: message.clone(),
+            },
+        }),
+    ));
+    let terminal_seed = 58_002;
+    let selected_cause =
+        OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+            status: GenerationCompletionStatus::VerificationFailed { message },
+        });
+    let (finalizing, finalize_intent_id) =
+        finalizing_invariant_state(&operation, 58_000, terminal_seed, selected_cause);
+    let invalid = batch(
+        &finalizing,
+        terminal_seed,
+        vec![(
+            operation_scope(&operation),
+            SurfaceEvent::Operation(OperationPatch::Terminal {
+                record: invariant_terminal_record(
+                    operation.operation_id,
+                    finalize_intent_id,
+                    OperationTerminal::Succeeded {
+                        usage: vector_usage(),
+                    },
+                    vector_usage(),
+                ),
+            }),
+        )],
+    );
+
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &finalizing, &invalid),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn operation_terminal_mapping_executes_every_manifest_row_once() {
+    let rows = manifest_operation_terminal_rows();
+    assert_eq!(
+        rows.len(),
+        66,
+        "operation terminal mapping row count drifted"
+    );
+
+    let mut consumed = BTreeSet::new();
+    let mut terminal_rows = 0;
+    let mut nonterminal_rows = 0;
+    let mut failures = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let label = format!("{}|{}|{}", row.source, row.target, row.condition);
+        assert!(
+            consumed.insert(label.clone()),
+            "duplicate operation terminal mapping row: {label}"
+        );
+        let seed = 59_000 + index as u32 * 20;
+        let Some(fixtures) = operation_terminal_fixtures(row, seed) else {
+            nonterminal_rows += 1;
+            continue;
+        };
+        terminal_rows += 1;
+        assert!(
+            !fixtures.is_empty(),
+            "terminal row has no fixtures: {label}"
+        );
+
+        for (fixture_index, fixture) in fixtures.into_iter().enumerate() {
+            let mut operation = fixture.operation;
+            let finalization = finalization_record(
+                &operation,
+                seed,
+                fixture.selected_cause,
+                fixture.suspended_cause,
+                fixture.expected_settlements,
+                fixture.settlement_receipts.clone(),
+            );
+            operation.phase = OperationPhase::Finalizing {
+                finalize_intent_id: finalization.finalize_intent_id.clone(),
+            };
