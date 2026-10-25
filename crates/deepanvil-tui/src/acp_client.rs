@@ -1451,3 +1451,729 @@ mod tests {
                 "Allow for this session",
                 PermissionOptionKind::AllowAlways,
             ),
+            PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
+        ]
+    }
+
+    async fn permission_key(events: &Receiver<TuiEvent>) -> TuiInteractionKey {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(event) = events.try_recv() {
+                    if let TuiEvent::PermissionApprovalNeeded {
+                        key,
+                        permission_kind,
+                        ..
+                    } = event
+                    {
+                        assert_eq!(
+                            permission_kind,
+                            RuntimePermissionRequestKind::CapabilityBoundary
+                        );
+                        assert_eq!(key.kind, TuiInteractionKind::Permission);
+                        return key;
+                    }
+                    panic!("unexpected event while waiting for permission: {event:?}");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permission event")
+    }
+
+    fn png() -> ImageContent {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&[20, 40, 60, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        ImageContent::new(
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+            "image/png",
+        )
+    }
+
+    fn image_submission() -> Submission {
+        let image = png();
+        let (text, images) = ComposerImageState::restore_from_inputs(
+            "inspect [Image #7]",
+            vec![ImageInput {
+                source: ImageSource::Base64 {
+                    media_type: image.mime_type,
+                    data: image.data,
+                },
+                detail: ImageDetail::High,
+            }],
+        );
+        Submission {
+            text,
+            images,
+            bindings: MentionBindings::default(),
+            queued_id: None,
+        }
+    }
+
+    struct Renderer {
+        state: crate::types::AppState,
+        textarea: ratatui_textarea::TextArea<'static>,
+        vim: crate::vim::VimState,
+        theme: crate::theme::Theme,
+        actions: Sender<UserAction>,
+        pending: crate::bridge::PendingWorkflowNotifications,
+        presentation: crate::terminal_presentation::TerminalPresentation,
+    }
+
+    impl Renderer {
+        fn new() -> Self {
+            let (actions, _) = crossbeam_channel::unbounded();
+            Self {
+                state: crate::types::AppState::new(
+                    actions.clone(),
+                    "test".into(),
+                    "mock".into(),
+                    "/tmp".into(),
+                ),
+                textarea: ratatui_textarea::TextArea::default(),
+                vim: crate::vim::VimState::new(false),
+                theme: crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark),
+                actions,
+                pending: crate::bridge::PendingWorkflowNotifications::new(),
+                presentation: crate::terminal_presentation::TerminalPresentation::new(
+                    false,
+                    crate::terminal_presentation::TerminalPresentationProfile {
+                        osc9_supported: false,
+                        tmux_passthrough: false,
+                    },
+                ),
+            }
+        }
+
+        fn drain(&mut self, events: &Receiver<TuiEvent>) {
+            for event in events.try_iter() {
+                crate::runtime_event_actions::handle_runtime_event(
+                    event,
+                    &mut self.state,
+                    &self.actions,
+                    &self.pending,
+                    &mut self.textarea,
+                    &mut self.vim,
+                    &self.theme,
+                    &mut self.presentation,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn permissions_preserve_scope_and_wait_for_prompt_result() {
+        let (client, events, acks) = client();
+        let mut previous = None;
+        for (decision, option) in [
+            (TuiPermissionDecision::AllowOnce, "once"),
+            (TuiPermissionDecision::AllowSession, "session"),
+            (TuiPermissionDecision::Deny, "deny"),
+        ] {
+            let (response, key) = tokio::join!(
+                client.request_permission(permission(permission_options())),
+                async {
+                    let key = permission_key(&events).await;
+                    client.respond(key.clone(), TuiInteractionResponse::Permission(decision));
+                    assert!(
+                        acks.is_empty(),
+                        "local oneshot delivery is not transport commitment"
+                    );
+                    key
+                },
+            );
+            assert_eq!(
+                response.unwrap().outcome,
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option),)
+            );
+            if let Some(previous) = previous {
+                assert_ne!(key.operation_id, previous);
+            }
+            previous = Some(key.operation_id);
+            assert!(client.pending.borrow().is_empty());
+            assert!(
+                acks.is_empty(),
+                "returning a reverse response is not a write receipt"
+            );
+            finish_prompt(
+                &client,
+                Submission::text("prompt".into()),
+                Ok(Ok(PromptResponse::new(StopReason::EndTurn))),
+            );
+            assert_eq!(
+                acks.try_recv().unwrap(),
+                InteractionResponseAck::Committed { key }
+            );
+            events.try_iter().for_each(drop);
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_missing_scope_and_stale_keys_fail_closed() {
+        let (client, events, acks) = client();
+        let options = vec![PermissionOption::new(
+            "once",
+            "Once",
+            PermissionOptionKind::AllowOnce,
+        )];
+        let (response, key) = tokio::join!(client.request_permission(permission(options)), async {
+            let key = permission_key(&events).await;
+            client.respond(
+                key.clone(),
+                TuiInteractionResponse::Permission(TuiPermissionDecision::AllowSession),
+            );
+            key
+        },);
+        assert_eq!(
+            response.unwrap().outcome,
+            RequestPermissionOutcome::Cancelled
+        );
+        assert!(
+            matches!(acks.try_recv().unwrap(), InteractionResponseAck::Failed { key: actual, .. } if actual == key)
+        );
+        assert!(client.pending.borrow().is_empty());
+        client.respond(key.clone(), TuiInteractionResponse::Approval(true));
+        assert!(matches!(acks.try_recv().unwrap(),
+            InteractionResponseAck::NoLongerPending { key: actual, .. } if actual == key));
+        assert_eq!(
+            permission_outcome(&[], TuiPermissionDecision::Deny),
+            Some(RequestPermissionOutcome::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_ids_survive_reconnect_allocator() {
+        let (first, events, _) = client();
+        let (events2, rx2) = crossbeam_channel::unbounded();
+        let (acks2, _) = crossbeam_channel::unbounded();
+        let second = TuiClient::new(events2, acks2, first.ids.clone());
+        *second.session.borrow_mut() = Some(SessionId::new(SESSION));
+        let mut keys = Vec::new();
+        for (client, events) in [(first.as_ref(), &events), (&second, &rx2)] {
+            let (response, key) = tokio::join!(
+                client.request_permission(permission(permission_options())),
+                async {
+                    let key = permission_key(events).await;
+                    client.respond(
+                        key.clone(),
+                        TuiInteractionResponse::Permission(TuiPermissionDecision::AllowOnce),
+                    );
+                    key
+                },
+            );
+            assert!(matches!(
+                response.unwrap().outcome,
+                RequestPermissionOutcome::Selected(_)
+            ));
+            keys.push(key);
+        }
+        assert_ne!(keys[0].operation_id, keys[1].operation_id);
+    }
+
+    #[test]
+    fn utf8_overlaps_are_idempotent_and_conflicts_do_not_mutate() {
+        let mut projection = Projection::default();
+        for (offset, value) in [
+            (0, "a\u{e9}"),
+            (1, "\u{e9}\u{1f680}"),
+            (0, "a\u{e9}"),
+            (3, "\u{1f680}!"),
+            (1, "\u{e9}\u{1f680}!"),
+        ] {
+            projection
+                .text("answer".into(), offset, value.into(), 1)
+                .unwrap();
+        }
+        assert!(matches!(&projection.messages[..],
+            [ChatMessage::Assistant(value)] if value == "a\u{e9}\u{1f680}!"));
+        for (offset, value) in [(2, "x"), (1, "wrong"), (100, "gap")] {
+            assert!(
+                projection
+                    .text("answer".into(), offset, value.into(), 1)
+                    .is_err()
+            );
+        }
+        assert!(
+            projection
+                .text("missing".into(), 4, "gap".into(), 1)
+                .is_err()
+        );
+        assert_eq!(projection.messages.len(), 1);
+        assert!(matches!(&projection.messages[0],
+            ChatMessage::Assistant(value) if value == "a\u{e9}\u{1f680}!"));
+    }
+
+    #[tokio::test]
+    async fn text_gaps_and_invalid_offsets_request_reload() {
+        for bad in [
+            text("answer", 9, "gap"),
+            text("answer", 2, "not a character boundary"),
+            text("answer", 1, "conflict"),
+            note(
+                SessionUpdate::AgentMessageChunk(ContentChunk::new("missing offset".into())),
+                json!({"version": 1, "itemId": "answer"}),
+            ),
+        ] {
+            let (client, events, _) = client();
+            client
+                .session_notification(phase("reset", false))
+                .await
+                .unwrap();
+            client
+                .session_notification(text("answer", 0, "a\u{e9}"))
+                .await
+                .unwrap();
+            client
+                .session_notification(phase("ready", false))
+                .await
+                .unwrap();
+            events.try_iter().for_each(drop);
+            client.session_notification(bad).await.unwrap();
+            client.flush();
+            assert!(client.reload.get());
+            assert!(events.is_empty(), "a corrupt replica must not be published");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_reset_replaces_rows_and_resets_usage() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        for _ in 0..2 {
+            client
+                .session_notification(phase("reset", false))
+                .await
+                .unwrap();
+            client
+                .session_notification(text("answer", 0, "one answer"))
+                .await
+                .unwrap();
+            client
+                .session_notification(text("answer", 0, "one answer"))
+                .await
+                .unwrap();
+            client
+                .session_notification(note(
+                    SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(png()))),
+                    json!({"version": 1, "itemId": "user:image:1", "offset": 0}),
+                ))
+                .await
+                .unwrap();
+            client
+                .session_notification(phase("ready", false))
+                .await
+                .unwrap();
+            renderer.drain(&events);
+            assert_eq!(
+                renderer
+                    .state
+                    .transcript
+                    .messages
+                    .iter()
+                    .filter(|row| matches!(row, ChatMessage::Assistant(_)))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                renderer
+                    .state
+                    .transcript
+                    .messages
+                    .iter()
+                    .filter(|row| matches!(row, ChatMessage::Image(_)))
+                    .count(),
+                1
+            );
+            assert_eq!(renderer.state.transcript.messages.len(), 3);
+        }
+        client
+            .session_notification(SessionNotification::new(
+                SESSION,
+                SessionUpdate::UsageUpdate(UsageUpdate::new(900, 1000)),
+            ))
+            .await
+            .unwrap();
+        client.flush();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.context_used_tokens(), 900);
+        client
+            .session_notification(phase("reset", false))
+            .await
+            .unwrap();
+        client.flush();
+        assert!(
+            events.is_empty(),
+            "reset waits for the complete replacement"
+        );
+        client
+            .session_notification(phase("ready", false))
+            .await
+            .unwrap();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.context_used_tokens(), 0);
+        assert_eq!(renderer.state.usage().input_tokens, 0);
+        assert_eq!(renderer.state.transcript.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attach_shows_the_background_reply_once_live_and_after_replay() {
+        const PREFIX: &str = "Background reply begins. ";
+        const SUFFIX: &str = "The reply ends here.";
+        const REPLY: &str = "Background reply begins. The reply ends here.";
+        for replay in [false, true] {
+            let (client, events, _) = client();
+            let mut renderer = Renderer::new();
+            client
+                .session_notification(phase("reset", false))
+                .await
+                .unwrap();
+            if replay {
+                client
+                    .session_notification(text("reply", 0, REPLY))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("ready", false))
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .session_notification(phase("ready", true))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(text("reply", 0, PREFIX))
+                    .await
+                    .unwrap();
+                client.flush();
+                renderer.drain(&events);
+                client
+                    .session_notification(text("reply", PREFIX.len() as u64, SUFFIX))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("terminal", false))
+                    .await
+                    .unwrap();
+            }
+            renderer.drain(&events);
+            let replies: Vec<_> = renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|row| match row {
+                    ChatMessage::Assistant(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replies, [REPLY]);
+            assert!(!client.reload.get());
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_plan_settings_and_usage_update_existing_owners() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("reset", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(SessionNotification::new(
+                SESSION,
+                SessionUpdate::Plan(Plan::new(vec![
+                    PlanEntry::new("read", PlanEntryPriority::High, PlanEntryStatus::Completed),
+                    PlanEntry::new(
+                        "change",
+                        PlanEntryPriority::Medium,
+                        PlanEntryStatus::InProgress,
+                    ),
+                    PlanEntry::new("verify", PlanEntryPriority::Low, PlanEntryStatus::Pending),
+                ])),
+            ))
+            .await
+            .unwrap();
+        let options = [
+            ("model", "deepseek-v4-pro"),
+            ("mode", "suggest"),
+            ("reasoning", "high"),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            SessionConfigOption::select(
+                key,
+                key,
+                value,
+                Vec::<agent_client_protocol::schema::v1::SessionConfigSelectOption>::new(),
+            )
+        })
+        .collect();
+        client
+            .session_notification(SessionNotification::new(
+                SESSION,
+                SessionUpdate::ConfigOptionUpdate(
+                    agent_client_protocol::schema::v1::ConfigOptionUpdate::new(options).meta(
+                        serde_json::Map::from_iter([(
+                            deepanvil_runtime::acp::READINESS_META.to_string(),
+                            json!({
+                                "version": 1,
+                                "startupWarnings": ["shell unavailable"],
+                            }),
+                        )]),
+                    ),
+                ),
+            ))
+            .await
+            .unwrap();
+        let usage = deepanvil_runtime::surface::UsageTotals {
+            input_tokens: 9000,
+            output_tokens: 700,
+            cache_tokens: 6000,
+            estimated_cost_usd_micros: 125_000,
+            service: deepanvil_runtime::surface::ServiceUsageTotals {
+                cost_usd_micros: 1_725,
+                deepseek_searches: 2,
+                deepseek_fetches: 0,
+                deepseek_ocr_pages: 1,
+            },
+        };
+        client
+            .session_notification(note(
+                SessionUpdate::UsageUpdate(
+                    UsageUpdate::new(4096, 128000).cost(Cost::new(0.125, "USD")),
+                ),
+                json!({"version": 1, "usage": usage}),
+            ))
+            .await
+            .unwrap();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.model_name, "deepseek-v4-pro");
+        assert_eq!(renderer.state.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(renderer.state.approval_mode, ApprovalMode::Suggest);
+        assert_eq!(renderer.state.context_used_tokens(), 4096);
+        assert_eq!(renderer.state.context_limit_tokens(), 128000);
+        assert_eq!(renderer.state.usage().input_tokens, 9000);
+        assert_eq!(renderer.state.usage().output_tokens, 700);
+        assert_eq!(renderer.state.usage().cache_tokens, 6000);
+        assert_eq!(renderer.state.usage().estimated_cost_usd, 0.125);
+        assert_eq!(renderer.state.usage().service.cost_usd, 0.001725);
+        assert_eq!(renderer.state.usage().service.deepseek_searches, 2);
+        assert_eq!(renderer.state.usage().service.deepseek_ocr_pages, 1);
+        assert_eq!(renderer.state.status, crate::types::AppStatus::Running);
+        assert!(renderer.state.transcript.messages.iter().any(
+            |message| matches!(message, ChatMessage::System { text, .. } if text == "shell unavailable")
+        ));
+        assert!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|message| matches!(
+                    message, ChatMessage::PlanUpdate { plan, .. }
+                        if plan.iter().map(|entry| entry.status.clone()).collect::<Vec<_>>()
+                            == [PlanStatus::Completed, PlanStatus::InProgress, PlanStatus::Pending]
+                ))
+        );
+        client
+            .session_notification(SessionNotification::new(
+                SESSION,
+                SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+                    "done",
+                    PlanEntryPriority::High,
+                    PlanEntryStatus::Completed,
+                )])),
+            ))
+            .await
+            .unwrap();
+        client.flush();
+        renderer.drain(&events);
+        assert_eq!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter(|row| matches!(row, ChatMessage::PlanUpdate { .. }))
+                .count(),
+            1
+        );
+        assert!(renderer.state.current_goal().is_none());
+    }
+
+    #[tokio::test]
+    async fn standard_usage_never_invents_token_totals() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", false))
+            .await
+            .unwrap();
+        client
+            .session_notification(SessionNotification::new(
+                SESSION,
+                SessionUpdate::UsageUpdate(
+                    UsageUpdate::new(800, 1000).cost(Cost::new(0.25, "USD")),
+                ),
+            ))
+            .await
+            .unwrap();
+        client.flush();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.usage().input_tokens, 0);
+        assert_eq!(renderer.state.usage().output_tokens, 0);
+        assert_eq!(renderer.state.context_used_tokens(), 800);
+        assert_eq!(renderer.state.usage().estimated_cost_usd, 0.25);
+        for cost in [
+            Cost::new(999.0, "EUR"),
+            Cost::new(-1.0, "USD"),
+            Cost::new(f64::NAN, "USD"),
+        ] {
+            client
+                .session_notification(SessionNotification::new(
+                    SESSION,
+                    SessionUpdate::UsageUpdate(UsageUpdate::new(500, 1000).cost(cost)),
+                ))
+                .await
+                .unwrap();
+        }
+        client.flush();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.context_used_tokens(), 500);
+        assert_eq!(renderer.state.usage().estimated_cost_usd, 0.25);
+    }
+
+    #[tokio::test]
+    async fn terminal_errors_stop_spinner_and_preserve_diagnostics() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(text("answer", 0, "partial answer"))
+            .await
+            .unwrap();
+        client.session_notification(note(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+            json!({"version": 1, "phase": "terminal", "active": false,
+                "error": agent_client_protocol::Error::internal_error().data("provider unavailable")}),
+        )).await.unwrap();
+        renderer.drain(&events);
+        assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+        assert!(renderer.state.approval_dialog.is_none());
+        assert!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(
+                    row, ChatMessage::Error(error) if error.contains("provider unavailable")
+                ))
+        );
+        assert_eq!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter(|row| { matches!(row, ChatMessage::Error(_) | ChatMessage::Diagnostic(_)) })
+                .count(),
+            1,
+            "status fallback must not duplicate the projected ACP error"
+        );
+        client
+            .session_notification(text("answer", 0, "partial answer"))
+            .await
+            .unwrap();
+        client.flush();
+        renderer.drain(&events);
+        assert!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::Error(_)))
+        );
+    }
+
+    /// The terminal metadata a daemon up to v0.5.8 sent for a turn that failed:
+    /// the error as plain text beside the typed terminal.
+    fn legacy_failed_terminal(phase: &str) -> SessionNotification {
+        note(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+            json!({
+                "version": 1,
+                "phase": phase,
+                "active": false,
+                "terminal": {"AbortedByRuntimeRestart": {"last_generation": 0}},
+                "stopReason": null,
+                "error": "ACP operation aborted by runtime restart",
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_older_daemons_failed_turn_ends_the_turn_without_a_reload() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(legacy_failed_terminal("terminal"))
+            .await
+            .unwrap();
+        renderer.drain(&events);
+
+        assert!(!client.reload.get());
+        assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
+        assert!(
+            renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::Diagnostic(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_daemons_snapshot_after_a_failed_turn_finishes_loading() {
+        let (client, _events, _) = client();
+        client
+            .session_notification(legacy_failed_terminal("ready"))
+            .await
+            .unwrap();
+
+        // Asking to reload would load the same snapshot again, forever.
+        assert!(!client.reload.get());
+        assert!(client.projection.borrow().ready);
+    }
+
+    #[tokio::test]
+    async fn typed_terminal_metadata_preserves_failure_class_and_action() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        let terminal = deepanvil_runtime::surface::OperationTerminal::Failed {
+            class: deepanvil_runtime::surface::FailureClass::Provider,
+            message: deepanvil_runtime::surface::SafeDiagnosticText::try_new(
+                "DeepSeek returned 503 Service Unavailable",
+            )
+            .unwrap(),
