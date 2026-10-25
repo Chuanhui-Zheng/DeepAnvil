@@ -1533,3 +1533,770 @@ pub(crate) mod tests {
 
     fn drain_child_refusal(action: UserAction) -> Vec<TuiEvent> {
         let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::bounded(1);
+        let (command_tx, command_rx) = mpsc::bounded(1);
+        let (ack_tx, _ack_rx) = mpsc::bounded(1);
+        let mut pending = super::DispatcherPending {
+            commands: Default::default(),
+            event: None,
+        };
+        event_tx
+            .send(TuiEvent::Notice("occupy mailbox".into()))
+            .unwrap();
+        let routed = super::route_action(
+            action,
+            &command_tx,
+            &event_tx,
+            &ack_tx,
+            &control,
+            &mut pending,
+            1,
+            &super::TerminalReads::inline(),
+        );
+        let initial = event_rx.try_recv();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            assert!(!matches!(
+                pending.flush_event(&event_tx),
+                Err(mpsc::TrySendError::Disconnected(()))
+            ));
+            events.extend(event_rx.try_iter());
+        }
+
+        assert!(routed);
+        assert!(matches!(initial, Ok(TuiEvent::Notice(text)) if text == "occupy mailbox"));
+        assert!(command_rx.is_empty() && pending.commands.is_empty());
+        assert!(pending.event.is_none());
+        events
+    }
+
+    pub(crate) fn paste_test_image(
+        composer: &mut crate::composer_images::ComposerImageState,
+        text: &str,
+    ) -> (String, Vec<crate::composer_images::ComposerImageAttachment>) {
+        use crate::clipboard_image::ClipboardImagePayload;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[0, 0xff, 0, 0xff], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let paste = composer.begin_paste().unwrap();
+        let (insertion, _, _) = composer
+            .complete_paste(
+                paste,
+                text,
+                text.len(),
+                vec![ClipboardImagePayload {
+                    media_type: "image/png".into(),
+                    data: png,
+                    width: 1,
+                    height: 1,
+                    source_name: Some("draft.png".into()),
+                }],
+            )
+            .unwrap();
+        let images = composer.attachments_for_text(&format!("{text}{insertion}"));
+        assert_eq!(images.len(), 1);
+        (insertion, images)
+    }
+
+    #[test]
+    fn full_event_mailbox_retains_complete_child_drafts_in_order() {
+        use crate::composer_images::ComposerImageState;
+        use deepanvil_runtime::mentions::{MentionBinding, MentionBindings, MentionTarget};
+
+        let text = "read @notes";
+        let bindings = MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start: "read ".len(),
+                end: text.len(),
+                visible: "@notes".into(),
+                target: MentionTarget::Resource {
+                    server: "docs".into(),
+                    uri: "notes://draft".into(),
+                },
+            }],
+        );
+        assert!(!bindings.is_empty());
+        let (_, images) = paste_test_image(&mut ComposerImageState::default(), text);
+        let token = crate::protocol::SubmitToken::new(5);
+        let queued = drain_child_refusal(UserAction::QueuePrompt {
+            target: finished_target(),
+            prompt: text.into(),
+            bindings: bindings.clone(),
+            images: images.clone(),
+        });
+        let steered = drain_child_refusal(UserAction::SubmitNow {
+            target: finished_target(),
+            prompt: text.into(),
+            bindings: bindings.clone(),
+            images: images.clone(),
+        });
+        let plain = drain_child_refusal(UserAction::SubmitWithMentions {
+            target: finished_target(),
+            prompt: text.into(),
+            bindings: bindings.clone(),
+            images: images.clone(),
+            token: Some(token),
+        });
+        let follow_ups_restored = [&queued, &steered].into_iter().all(|events| {
+            matches!(events.as_slice(), [TuiEvent::RefusedElsewhere { prompt: Some(prompt), bindings: got_bindings, images: got_images, message }]
+                if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT)
+        });
+        let plain_restored = matches!(plain.as_slice(), [TuiEvent::SubmissionRejected { reset_turn: false, queued_id: None, prompt, bindings: got_bindings, images: got_images, message, .. }, TuiEvent::TurnNotStarted { token: Some(got_token) }]
+            if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT && *got_token == token);
+        assert!(
+            follow_ups_restored && plain_restored,
+            "expected each draft once and the token after the plain rejection; QueuePrompt={queued:?}, SubmitNow={steered:?}, SubmitWithMentions={plain:?}"
+        );
+    }
+
+    #[test]
+    fn a_return_with_a_view_bound_does_not_wait_behind_the_controller() {
+        let on_child = crate::hosted_child::live_child_for_test::ViewOnChild::start();
+        assert!(on_child.view.has_focus());
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let (command_tx, command_rx) = mpsc::bounded(1);
+        let (_shutdown_tx, shutdown_rx) = mpsc::bounded(1);
+        let (_finished_tx, finished_rx) = mpsc::unbounded();
+        let (ack_tx, _ack_rx) = mpsc::unbounded();
+        let prompt = "a turn pending in the controller mailbox";
+        command_tx
+            .send(UserAction::Submit(prompt.into(), Default::default()))
+            .unwrap();
+        let control = on_child.control.clone();
+        let dispatcher = std::thread::spawn(move || {
+            super::run_dispatcher(
+                raw_rx,
+                event_tx,
+                command_tx,
+                ack_tx,
+                (shutdown_rx, finished_rx),
+                control,
+                1,
+            );
+        });
+        raw_tx
+            .send(UserAction::ReturnToParentThread)
+            .expect("return action");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut returned = false;
+        while let Ok(event) = on_child.events.recv_deadline(deadline) {
+            if matches!(
+                event.into_test_payload(),
+                TuiEvent::ReturnedMainProjection(..)
+            ) {
+                returned = true;
+                break;
+            }
+        }
+        drop(raw_tx);
+        dispatcher.join().expect("shutdown dispatcher");
+        let still_focused = on_child.view.has_focus();
+        let commands: Vec<_> = command_rx.try_iter().collect();
+        on_child.shutdown();
+
+        assert!(
+            returned,
+            "Return did not project main while submit was pending"
+        );
+        assert!(!still_focused, "Return did not clear child focus");
+        assert!(
+            matches!(commands.as_slice(), [UserAction::Submit(queued, ..)] if queued == prompt),
+            "expected only the original submit, got {commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_focus_before_any_controller_waits_in_the_command_mailbox() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::FocusChildThread {
+                task_id: "child".to_string(),
+                expected_revision: 7,
+            })
+            .expect("focus action");
+
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::FocusChildThread { task_id, expected_revision: 7 }) if task_id == "child"
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn a_focus_with_a_view_bound_does_not_wait_behind_the_controller() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_background_capacity(1)
+            .expect("runtime host");
+        let attachment = crate::protocol::SessionAttachmentId::new(1);
+        control.bind_view(crate::hosted_view::HostedView::new(
+            host.handle(),
+            event_tx.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::attachment_routing::AttachmentRouting::new(attachment),
+            )),
+            event_tx.clone(),
+            attachment,
+        ));
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+
+        // The controller is busy: nobody takes this from the mailbox.
+        raw_tx
+            .send(UserAction::Submit(
+                "a turn the controller runs".to_string(),
+                Default::default(),
+            ))
+            .expect("submit");
+        raw_tx
+            .send(UserAction::FocusChildThread {
+                task_id: "child".to_string(),
+                expected_revision: 7,
+            })
+            .expect("focus action");
+
+        // The view answered, here by saying there is no conversation yet,
+        // while the submit still sits in the mailbox.
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::OperationRejected(message))
+                if message == "focus a main conversation before selecting a child"
+        ));
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "a turn the controller runs"
+        ));
+        assert!(
+            command_rx.try_recv().is_err(),
+            "the focus never entered the mailbox"
+        );
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn image_paste_io_runs_off_the_command_mailbox_and_returns_typed_payload() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("clipboard.png");
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut Cursor::new(&mut png))
+            .write_image(&[0, 0xff, 0, 0xff], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        std::fs::write(&path, png).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+        raw_tx
+            .send(UserAction::PasteImages {
+                request_id: 7,
+                request: crate::clipboard_image::ImagePasteRequest::Paths(vec![path]),
+            })
+            .unwrap();
+        raw_tx
+            .send(UserAction::Submit(
+                "still responsive".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "still responsive"
+        ));
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(TuiEvent::ClipboardImagePasteCompleted {
+                request_id: 7,
+                result: Ok(images),
+            }) if images.len() == 1
+                && images[0].media_type == "image/png"
+                && (images[0].width, images[0].height) == (1, 1)
+        ));
+        dispatcher.shutdown().unwrap();
+    }
+
+    #[test]
+    fn mcp_actions_run_beside_the_dispatcher_and_free_their_server() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+
+        raw_tx
+            .send(UserAction::McpReconnect {
+                server: "My-Server".to_string(),
+            })
+            .unwrap();
+
+        // With neither a thread nor servers that started with the TUI, there
+        // is nothing to reconnect.
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::Notice(notice))
+                if notice == "failed to reconnect MCP server My-Server: the conversation is unavailable"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::McpActionFinished { server }) if server == "my_server"
+        ));
+        assert!(command_rx.try_recv().is_err());
+        dispatcher.shutdown().unwrap();
+    }
+
+    #[test]
+    fn mcp_prompts_expand_beside_the_dispatcher() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+
+        let attachment = Some(crate::protocol::SessionAttachmentId::new(3));
+        raw_tx
+            .send(UserAction::RunMcpPrompt {
+                target: Default::default(),
+                server: "github".to_string(),
+                prompt: "review_pr".to_string(),
+                arguments: vec![("pr".to_string(), "12".to_string())],
+                attachment,
+                token: 7,
+            })
+            .unwrap();
+
+        // With neither a thread nor servers that started with the TUI, the
+        // worker says so, for the conversation the prompt ran in; the hosted
+        // controller, which a running turn keeps busy, never sees the
+        // prompt.
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::McpPromptExpanded {
+                server,
+                prompt,
+                attachment: reported,
+                token: 7,
+                message: Err(crate::transcript_state::ChatMessage::Error(reason)),
+            }) if server == "github"
+                && prompt == "review_pr"
+                && reported == attachment
+                && reason == "MCP prompt /mcp__github__review_pr failed: the conversation is unavailable"
+        ));
+        assert!(command_rx.try_recv().is_err());
+        dispatcher.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unknown_interaction_response_does_not_enter_full_command_mailbox() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let key = TuiInteractionKey::new(
+            OperationIdAllocator::default().allocate(),
+            "ask",
+            TuiInteractionKind::UserInput,
+        );
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        let interaction_ack_rx = dispatcher.interaction_ack_receiver();
+
+        raw_tx
+            .send(UserAction::Submit("first".to_string(), Default::default()))
+            .expect("queue first command");
+        raw_tx
+            .send(UserAction::Submit("second".to_string(), Default::default()))
+            .expect("queue second command");
+        raw_tx
+            .send(UserAction::RespondToInteraction {
+                key,
+                response: TuiInteractionResponse::UserInput("answer".to_string()),
+            })
+            .expect("queue interaction response");
+
+        assert!(matches!(
+            interaction_ack_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(InteractionResponseAck::NoLongerPending { message, .. })
+                if message.contains("runtime-owned interaction")
+        ));
+        assert!(event_rx.try_recv().is_err());
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "first"
+        ));
+        assert!(matches!(
+            command_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "second"
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn interaction_response_failure_preserves_key_and_exact_error() {
+        let key = TuiInteractionKey::new(
+            OperationIdAllocator::default().allocate(),
+            "retry",
+            TuiInteractionKind::McpElicitation,
+        );
+
+        assert_eq!(
+            interaction_response_ack(key.clone(), Err(io::Error::other("runtime unavailable")),),
+            InteractionResponseAck::Failed {
+                key,
+                message: "runtime unavailable".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn undrained_ack_lane_retains_each_interaction_response() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let first_key = TuiInteractionKey::new(
+            OperationIdAllocator::default().allocate(),
+            "first",
+            TuiInteractionKind::UserInput,
+        );
+        let second_key = TuiInteractionKey::new(
+            OperationIdAllocator::default().allocate(),
+            "second",
+            TuiInteractionKind::UserInput,
+        );
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        let interaction_ack_rx = dispatcher.interaction_ack_receiver();
+
+        for key in [first_key.clone(), second_key.clone()] {
+            raw_tx
+                .send(UserAction::RespondToInteraction {
+                    key,
+                    response: TuiInteractionResponse::UserInput("answer".to_string()),
+                })
+                .expect("queue interaction response");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !raw_tx.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            raw_tx.is_empty(),
+            "dispatcher did not consume both responses"
+        );
+
+        assert!(matches!(
+            interaction_ack_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(InteractionResponseAck::NoLongerPending { key, .. }) if key == first_key
+        ));
+        assert!(matches!(
+            interaction_ack_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(InteractionResponseAck::NoLongerPending { key, .. }) if key == second_key
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn undrained_acknowledgements_do_not_block_interrupt() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control.clone(), 1, 1)
+                .expect("spawn dispatcher");
+        let _interaction_ack_rx = dispatcher.interaction_ack_receiver();
+
+        for id in ["first", "second"] {
+            raw_tx
+                .send(UserAction::RespondToInteraction {
+                    key: TuiInteractionKey::new(
+                        OperationIdAllocator::default().allocate(),
+                        id,
+                        TuiInteractionKind::UserInput,
+                    ),
+                    response: TuiInteractionResponse::UserInput("answer".to_string()),
+                })
+                .expect("queue interaction response");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !raw_tx.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            raw_tx.is_empty(),
+            "dispatcher did not consume both responses"
+        );
+
+        raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !control.has_pending_interrupt() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(control.has_pending_interrupt());
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn acknowledgement_lane_caps_illegal_bursts_without_blocking_interrupt() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control.clone(), 1, 1)
+                .expect("spawn dispatcher");
+        let interaction_ack_rx = dispatcher.interaction_ack_receiver();
+        let ack_capacity =
+            crate::channels::TUI_EVENT_CAPACITY + crate::channels::USER_ACTION_CAPACITY + 1;
+
+        for index in 0..=ack_capacity {
+            raw_tx
+                .send(UserAction::RespondToInteraction {
+                    key: TuiInteractionKey::new(
+                        OperationIdAllocator::default().allocate(),
+                        format!("burst-{index}"),
+                        TuiInteractionKind::UserInput,
+                    ),
+                    response: TuiInteractionResponse::UserInput("answer".to_string()),
+                })
+                .expect("queue interaction response");
+        }
+        raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while (!raw_tx.is_empty() || !control.has_pending_interrupt())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+
+        assert_eq!(interaction_ack_rx.len(), ack_capacity);
+        assert!(control.has_pending_interrupt());
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::Error(message))
+                if message == "TUI interaction acknowledgement queue is full; response result discarded"
+        ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_undrained_acknowledgements() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        let _interaction_ack_rx = dispatcher.interaction_ack_receiver();
+
+        for id in ["first", "second"] {
+            raw_tx
+                .send(UserAction::RespondToInteraction {
+                    key: TuiInteractionKey::new(
+                        OperationIdAllocator::default().allocate(),
+                        id,
+                        TuiInteractionKind::UserInput,
+                    ),
+                    response: TuiInteractionResponse::UserInput("answer".to_string()),
+                })
+                .expect("queue interaction response");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !raw_tx.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            raw_tx.is_empty(),
+            "dispatcher did not consume both responses"
+        );
+
+        let (done_tx, done_rx) = mpsc::bounded(1);
+        std::thread::spawn(move || {
+            let mut dispatcher = dispatcher;
+            let _ = done_tx.send(dispatcher.shutdown());
+        });
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn full_command_mailbox_does_not_block_interrupt() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, _event_rx) = mpsc::unbounded::<TuiEvent>();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control.clone(), 1, 1)
+                .expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::Submit("first".to_string(), Default::default()))
+            .expect("queue first command");
+        raw_tx
+            .send(UserAction::Submit("second".to_string(), Default::default()))
+            .expect("queue second command");
+        raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !control.has_pending_interrupt() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(control.has_pending_interrupt());
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn interrupt_reports_surface_cancel_rejection_instead_of_silently_succeeding() {
+        const CHILD_ENV: &str = "DEEPANVIL_TUI_CANCEL_REJECTION_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "action_dispatcher::tests::interrupt_reports_surface_cancel_rejection_instead_of_silently_succeeding",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("DEEPANVIL_HOME", home.path())
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("DEEPANVIL_INVOKED_AS")
+                .env_remove("DEEPANVIL_NPM_BRIDGE")
+                .output()
+                .expect("run isolated surface cancel test");
+            assert!(
+                output.status.success(),
+                "isolated surface cancel test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = std::path::PathBuf::from(
+            std::env::var_os("DEEPANVIL_HOME").expect("isolated child DEEPANVIL_HOME"),
+        );
+        let host = RuntimeHost::start().expect("runtime host");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home);
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "detached surface cancel")
+            .expect("runtime thread");
+        let typed_thread = thread.typed_surface();
+        let surface = typed_thread.surface();
+        let attachment = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::SubmitOperation,
+                SurfaceCapability::ControlBoundOperation,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            AttachResult::Denied { reason } => {
+                panic!("attach typed TUI surface denied: {reason:?}")
+            }
+            AttachResult::Unavailable { reason } => {
+                panic!("attach typed TUI surface unavailable: {reason:?}")
+            }
+            _ => panic!("attach typed TUI surface returned a non-fresh result"),
+        };
+        let operation_id = SurfaceOperationId::try_from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 7,
+        ])
+        .expect("surface operation id");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        control
+            .install_surface(attachment.client.clone(), operation_id)
+            .expect("install typed surface operation");
+        let _ = surface.detach(
+            &attachment.client,
+            DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+        raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::OperationRejected(message))
+                if message.contains("typed surface cancel")
+        ));
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    }
+
+    #[test]
+    fn full_event_mailbox_retains_dispatcher_outcome_until_drain() {
+        let _env = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let host = RuntimeHost::start().expect("runtime host");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let thread = host
+            .start_thread(config, "retained dispatcher outcome")
+            .expect("runtime thread");
+        let typed_thread = thread.typed_surface();
+        let surface = typed_thread.surface();
+        let attachment = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::SubmitOperation,
+                SurfaceCapability::ControlBoundOperation,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            AttachResult::Denied { reason } => {
+                panic!("attach typed TUI surface denied: {reason:?}")
+            }
+            AttachResult::Unavailable { reason } => {
+                panic!("attach typed TUI surface unavailable: {reason:?}")
+            }
+            _ => panic!("attach typed TUI surface returned a non-fresh result"),
+        };
+        let operation_id = SurfaceOperationId::try_from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 9,
+        ])
+        .expect("surface operation id");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control
+            .begin_surface_activation()
+            .expect("arm typed surface activation");
+        control
+            .install_surface(attachment.client.clone(), operation_id)
+            .expect("install typed surface operation");
+        let _ = surface.detach(
