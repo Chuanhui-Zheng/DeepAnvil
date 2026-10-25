@@ -751,3 +751,756 @@ macro_rules! patch_name_matcher {
     ($function:ident, $type:ident, [$($variant:ident),+ $(,)?]) => {
         fn $function(value: &$type) -> &'static str {
             match value {
+                $($type::$variant { .. } => stringify!($variant),)+
+            }
+        }
+    };
+}
+
+patch_name_matcher!(
+    item_patch_name,
+    ItemPatch,
+    [Added, InputResolved, InputResolutionFailed, Removed]
+);
+patch_name_matcher!(
+    assistant_patch_name,
+    AssistantPatch,
+    [
+        StreamOpened,
+        Delta,
+        ResponseCompleted,
+        ResponseKept,
+        StreamDiscarded
+    ]
+);
+patch_name_matcher!(
+    tool_patch_name,
+    ToolPatch,
+    [
+        Requested,
+        ArgumentsProgress,
+        OutputDelta,
+        InvocationStartedV1,
+        Completed,
+        CapabilityCallChanged,
+        RemoteTerminalLeaseChanged
+    ]
+);
+patch_name_matcher!(
+    interaction_patch_name,
+    InteractionPatch,
+    [
+        Requested,
+        RouteChanged,
+        Resolved,
+        ContinuationDispatchStarted,
+        ContinuationDispatchConsumed,
+        Cancelled,
+        Expired,
+        Transferred
+    ]
+);
+patch_name_matcher!(
+    task_patch_name,
+    TaskPatch,
+    [
+        Upserted,
+        StatusChanged,
+        InteractionChanged,
+        OwnershipChanged,
+        Reconciled
+    ]
+);
+patch_name_matcher!(
+    workflow_patch_name,
+    WorkflowPatch,
+    [
+        Started,
+        Resumed,
+        PhaseStarted,
+        PhaseCompleted,
+        AgentStarted,
+        AgentCached,
+        AgentCompleted,
+        AgentFailed,
+        AgentCancelled,
+        ProgressUpdated,
+        Paused,
+        Stopping,
+        Stopped,
+        AsyncLaunched,
+        Completed,
+        Failed,
+        Cancelled,
+        ResultReady,
+        ResultAcknowledged
+    ]
+);
+patch_name_matcher!(
+    subagent_patch_name,
+    SubagentPatch,
+    [
+        Started,
+        ChildThreadBound,
+        Progress,
+        Completed,
+        Stopped,
+        Settled
+    ]
+);
+patch_name_matcher!(
+    goal_patch_name,
+    GoalPatch,
+    [
+        Created,
+        Edited,
+        Removed,
+        RunStarted,
+        OuterTurnStarted,
+        IntentRequested,
+        IntentAcknowledged,
+        OuterTurnFinished,
+        VerificationCompleted,
+        Transitioned,
+        ContinuationDecided,
+        Paused,
+        Recovered,
+        Completed
+    ]
+);
+patch_name_matcher!(
+    settings_patch_name,
+    SettingsPatch,
+    [Committed, PendingChanged]
+);
+patch_name_matcher!(
+    mcp_patch_name,
+    McpCatalogPatch,
+    [Reconciled, ServerStatusChanged]
+);
+patch_name_matcher!(
+    pinned_patch_name,
+    PinnedContextPatch,
+    [Added, Removed, Reconciled]
+);
+patch_name_matcher!(
+    session_patch_name,
+    SessionPatch,
+    [
+        Materialized,
+        OwnerEpochChanged,
+        MetadataChanged,
+        HealthIssueAdded,
+        HealthIssueCleared,
+        RuntimeFault,
+        Closing,
+        Closed
+    ]
+);
+
+fn subagent_patch_refinements_are_exact(value: &SubagentPatch) {
+    if let SubagentPatch::Started {
+        expected_revision,
+        subagent,
+    } = value
+    {
+        let _: &ExpectedAbsentSubagentRevision = expected_revision;
+        let _: &RunningSurfaceSubagent = subagent;
+    }
+}
+
+fn goal_stop_reason_refinements_are_exact(value: &GoalContinuationStopReason) {
+    if let GoalContinuationStopReason::BudgetLimited { budget } = value {
+        let _: &GoalTokenBudget = budget;
+    }
+}
+
+fn goal_patch_refinements_are_exact(value: &GoalPatch) {
+    if let GoalPatch::Recovered {
+        discarded_continuation,
+        ..
+    } = value
+    {
+        let _: &DiscardedContinuation = discarded_continuation;
+    }
+}
+
+#[test]
+fn subagent_and_goal_projection_refinements_are_exact() {
+    let _: fn(&SubagentPatch) = subagent_patch_refinements_are_exact;
+    let _: fn(&GoalContinuationStopReason) = goal_stop_reason_refinements_are_exact;
+    let _: fn(&GoalPatch) = goal_patch_refinements_are_exact;
+
+    let expected_absent = ExpectedAbsentSubagentRevision;
+    assert_eq!(
+        serde_json::to_value(expected_absent).unwrap(),
+        serde_json::Value::Null
+    );
+    assert!(
+        serde_json::from_value::<ExpectedAbsentSubagentRevision>(serde_json::Value::Null).is_ok()
+    );
+    assert!(
+        serde_json::from_value::<ExpectedAbsentSubagentRevision>(serde_json::json!(1)).is_err()
+    );
+
+    let running = SurfaceSubagent {
+        subagent_id: SurfaceSubagentId::try_new("subagent-1").unwrap(),
+        task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+        revision: SubagentRevision::try_new(1).unwrap(),
+        description: DisplayText::new("focused projection"),
+        child_thread_id: None,
+        batch_id: NonEmptyText::try_new("batch-test").unwrap(),
+        batch_size: 1,
+        status: SurfaceSubagentStatus::Running,
+        activity: None,
+        subagent_activity_history: Vec::new(),
+        turn: None,
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: SurfaceSubagentOwner::Generation {
+            fence: operation_fence(41),
+        },
+        source: SurfaceSubagentSource::new(
+            SurfaceTaskAttemptId::try_new("attempt-41").unwrap(),
+            SurfaceTurnId::new(),
+            1,
+            UnixMillis::new(4_242),
+            SurfaceCommitId::try_from_bytes(uuid_v7_bytes(42)).unwrap(),
+            Sha256Digest::new([41; 32]),
+        ),
+    };
+    let running_refinement = RunningSurfaceSubagent::try_new(running.clone()).unwrap();
+    assert_eq!(running_refinement.as_subagent(), &running);
+    assert_eq!(
+        serde_json::to_value(&running_refinement).unwrap(),
+        serde_json::to_value(&running).unwrap()
+    );
+
+    let mut timestamped = serde_json::to_value(&running).unwrap();
+    timestamped["source"]["occurred_at"] = serde_json::json!(4_242);
+    let timestamped: SurfaceSubagent = serde_json::from_value(timestamped).unwrap();
+    assert_eq!(
+        serde_json::to_value(timestamped).unwrap()["source"]["occurred_at"],
+        serde_json::json!(4_242),
+        "subagent activity time must survive the durable surface wire shape"
+    );
+
+    let mut completed = running;
+    completed.status = SurfaceSubagentStatus::Completed;
+    assert!(RunningSurfaceSubagent::try_new(completed.clone()).is_err());
+    assert!(
+        serde_json::from_value::<RunningSurfaceSubagent>(serde_json::to_value(completed).unwrap())
+            .is_err()
+    );
+
+    let discarded = DiscardedContinuation::new();
+    assert!(discarded.get());
+    assert_eq!(
+        serde_json::to_value(discarded).unwrap(),
+        serde_json::json!(true)
+    );
+    assert!(serde_json::from_value::<DiscardedContinuation>(serde_json::json!(true)).is_ok());
+    assert!(serde_json::from_value::<DiscardedContinuation>(serde_json::json!(false)).is_err());
+
+    let goal_budget = OperationBudget::GoalTokenBudget {
+        goal_id: SurfaceGoalId::try_new("goal-1").unwrap(),
+        limit: 10_000,
+        observed: 10_000,
+    };
+    let goal_budget_refinement = GoalTokenBudget::try_new(goal_budget.clone()).unwrap();
+    assert_eq!(goal_budget_refinement.as_budget(), &goal_budget);
+    assert_eq!(
+        serde_json::to_value(&goal_budget_refinement).unwrap(),
+        serde_json::to_value(&goal_budget).unwrap()
+    );
+    let non_goal_budget = OperationBudget::ModelTokens {
+        limit: Some(10_000),
+        observed: Some(10_000),
+    };
+    assert!(GoalTokenBudget::try_new(non_goal_budget.clone()).is_err());
+    assert!(
+        serde_json::from_value::<GoalTokenBudget>(serde_json::to_value(non_goal_budget).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn every_manifest_patch_inventory_has_an_exhaustive_rust_match() {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
+    ))
+    .unwrap();
+    let inventory = &manifest["closed_inventory"];
+    let expected: &[(&str, &[&str])] = &[
+        (
+            "operation_patch_variants",
+            &[
+                "Requested",
+                "ReservationQueueChanged",
+                "Admitted",
+                "InputBindingsResolved",
+                "InputBindingsFailed",
+                "ControlIntentCommitted",
+                "GenerationReserved",
+                "GenerationStarted",
+                "AgentLoopTurnStarted",
+                "ModelRouteSelected",
+                "VerificationStarted",
+                "VerificationCompleted",
+                "GenerationStopped",
+                "GenerationTransferred",
+                "Suspended",
+                "SuspensionRebasedAfterUnstartedResume",
+                "RecoveryRequired",
+                "FinalizationStarted",
+                "FinalizationSettlementRecorded",
+                "FinalizationDegraded",
+                "Terminal",
+            ],
+        ),
+        (
+            "item_patch_variants",
+            &["Added", "InputResolved", "InputResolutionFailed", "Removed"],
+        ),
+        (
+            "assistant_patch_variants",
+            &[
+                "StreamOpened",
+                "Delta",
+                "ResponseCompleted",
+                "ResponseKept",
+                "StreamDiscarded",
+            ],
+        ),
+        (
+            "tool_patch_variants",
+            &[
+                "Requested",
+                "ArgumentsProgress",
+                "OutputDelta",
+                "Completed",
+                "CapabilityCallChanged",
+                "RemoteTerminalLeaseChanged",
+            ],
+        ),
+        (
+            "interaction_patch_variants",
+            &[
+                "Requested",
+                "RouteChanged",
+                "Resolved",
+                "Cancelled",
+                "Expired",
+                "Transferred",
+            ],
+        ),
+        (
+            "task_patch_variants",
+            &[
+                "Upserted",
+                "StatusChanged",
+                "InteractionChanged",
+                "OwnershipChanged",
+                "Reconciled",
+            ],
+        ),
+        (
+            "workflow_patch_variants",
+            &[
+                "Started",
+                "Resumed",
+                "PhaseStarted",
+                "PhaseCompleted",
+                "AgentStarted",
+                "AgentCached",
+                "AgentCompleted",
+                "AgentFailed",
+                "AgentCancelled",
+                "ProgressUpdated",
+                "Paused",
+                "Stopping",
+                "Stopped",
+                "AsyncLaunched",
+                "Completed",
+                "Failed",
+                "Cancelled",
+                "ResultReady",
+                "ResultAcknowledged",
+            ],
+        ),
+        (
+            "subagent_patch_variants",
+            &[
+                "Started",
+                "Progress",
+                "Completed",
+                "ContinuationCheckpointed",
+                "ContinuationSuspended",
+                "ContinuationResumed",
+                "ContinuationOrphanReconciled",
+                "ContinuationIndeterminate",
+            ],
+        ),
+        (
+            "goal_patch_variants",
+            &[
+                "Created",
+                "Edited",
+                "Removed",
+                "RunStarted",
+                "OuterTurnStarted",
+                "IntentRequested",
+                "IntentAcknowledged",
+                "OuterTurnFinished",
+                "VerificationCompleted",
+                "Transitioned",
+                "ContinuationDecided",
+                "Paused",
+                "Recovered",
+                "Completed",
+            ],
+        ),
+        ("settings_patch_variants", &["Committed", "PendingChanged"]),
+        (
+            "mcp_catalog_patch_variants",
+            &["Reconciled", "ServerStatusChanged"],
+        ),
+        (
+            "pinned_context_patch_variants",
+            &["Added", "Removed", "Reconciled"],
+        ),
+        (
+            "session_patch_variants",
+            &[
+                "Materialized",
+                "OwnerEpochChanged",
+                "MetadataChanged",
+                "HealthIssueAdded",
+                "HealthIssueCleared",
+                "RuntimeFault",
+                "Closing",
+                "Closed",
+            ],
+        ),
+    ];
+    for (key, variants) in expected {
+        let actual = inventory[*key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, *variants, "manifest inventory drift for {key}");
+    }
+
+    let _matchers = (
+        operation_patch_name as fn(&OperationPatch) -> _,
+        item_patch_name as fn(&ItemPatch) -> _,
+        assistant_patch_name as fn(&AssistantPatch) -> _,
+        tool_patch_name as fn(&ToolPatch) -> _,
+        interaction_patch_name as fn(&InteractionPatch) -> _,
+        task_patch_name as fn(&TaskPatch) -> _,
+        workflow_patch_name as fn(&WorkflowPatch) -> _,
+        subagent_patch_name as fn(&SubagentPatch) -> _,
+        goal_patch_name as fn(&GoalPatch) -> _,
+        settings_patch_name as fn(&SettingsPatch) -> _,
+        mcp_patch_name as fn(&McpCatalogPatch) -> _,
+        pinned_patch_name as fn(&PinnedContextPatch) -> _,
+        session_patch_name as fn(&SessionPatch) -> _,
+    );
+}
+
+fn surface_command_name(command: &SurfaceCommand) -> &'static str {
+    match command {
+        SurfaceCommand::ReserveOperation {
+            request_id,
+            caller,
+            intent,
+        } => {
+            let _ = (request_id, caller, intent);
+            "ReserveOperation"
+        }
+        SurfaceCommand::AdmitReserved {
+            request_id,
+            caller,
+            operation_id,
+            admission_lease_id,
+        } => {
+            let _ = (request_id, caller, operation_id, admission_lease_id);
+            "AdmitReserved"
+        }
+        SurfaceCommand::CancelOperation {
+            request_id,
+            caller,
+            operation_id,
+        } => {
+            let _ = (request_id, caller, operation_id);
+            "CancelOperation"
+        }
+        SurfaceCommand::CancelSessionCurrent {
+            request_id,
+            caller,
+            legacy_rpc_id_digest,
+        } => {
+            let _ = (request_id, caller, legacy_rpc_id_digest);
+            "CancelSessionCurrent"
+        }
+        SurfaceCommand::InterruptGeneration {
+            request_id,
+            caller,
+            fence,
+        } => {
+            let _ = (request_id, caller, fence);
+            "InterruptGeneration"
+        }
+        SurfaceCommand::PauseGoalOperation {
+            request_id,
+            caller,
+            goal_fence,
+        } => {
+            let _ = (request_id, caller, goal_fence);
+            "PauseGoalOperation"
+        }
+        SurfaceCommand::ResumeOperation {
+            request_id,
+            caller,
+            operation_id,
+            expected_last_generation,
+            resume_source,
+        } => {
+            let _ = (
+                request_id,
+                caller,
+                operation_id,
+                expected_last_generation,
+                resume_source,
+            );
+            "ResumeOperation"
+        }
+        SurfaceCommand::SteerOperation {
+            request_id,
+            caller,
+            fence,
+            input,
+        } => {
+            let _ = (request_id, caller, fence, input);
+            "SteerOperation"
+        }
+        SurfaceCommand::TransferBackground {
+            request_id,
+            caller,
+            target,
+        } => {
+            let _ = (request_id, caller, target);
+            "TransferBackground"
+        }
+        SurfaceCommand::RespondInteraction {
+            request_id,
+            caller,
+            selector,
+            response,
+        } => {
+            let _ = (request_id, caller, selector, response);
+            "RespondInteraction"
+        }
+        SurfaceCommand::ReconcileMutation { token } => {
+            let _ = token;
+            "ReconcileMutation"
+        }
+        SurfaceCommand::RetryStartCommit { token } => {
+            let _ = token;
+            "RetryStartCommit"
+        }
+        SurfaceCommand::RetryProjection { token } => {
+            let _ = token;
+            "RetryProjection"
+        }
+        SurfaceCommand::RetryFinalization { token } => {
+            let _ = token;
+            "RetryFinalization"
+        }
+        SurfaceCommand::ManualCompact {
+            request_id,
+            caller,
+            expected_context_revision,
+        } => {
+            let _ = (request_id, caller, expected_context_revision);
+            "ManualCompact"
+        }
+        SurfaceCommand::Backtrack {
+            request_id,
+            caller,
+            expected_cursor,
+            target,
+        } => {
+            let _ = (request_id, caller, expected_cursor, target);
+            "Backtrack"
+        }
+        SurfaceCommand::TaskControl {
+            request_id,
+            caller,
+            action,
+        } => {
+            let _ = (request_id, caller, action);
+            "TaskControl"
+        }
+        SurfaceCommand::WorkflowControl {
+            request_id,
+            caller,
+            action,
+        } => {
+            let _ = (request_id, caller, action);
+            "WorkflowControl"
+        }
+        SurfaceCommand::GoalMutation {
+            request_id,
+            caller,
+            action,
+        } => {
+            let _ = (request_id, caller, action);
+            "GoalMutation"
+        }
+        SurfaceCommand::SettingsMutation {
+            request_id,
+            caller,
+            host_incarnation,
+            expected_thread_revision,
+            patch,
+        } => {
+            let _ = (
+                request_id,
+                caller,
+                host_incarnation,
+                expected_thread_revision,
+                patch,
+            );
+            "SettingsMutation"
+        }
+        SurfaceCommand::McpCatalogQuery {
+            request_id,
+            caller,
+            expected_revision,
+            query,
+        } => {
+            let _ = (request_id, caller, expected_revision, query);
+            "McpCatalogQuery"
+        }
+        SurfaceCommand::PinnedContextMutation {
+            request_id,
+            caller,
+            action,
+        } => {
+            let _ = (request_id, caller, action);
+            "PinnedContextMutation"
+        }
+    }
+}
+
+fn surface_host_command_name(command: &SurfaceHostCommand) -> &'static str {
+    match command {
+        SurfaceHostCommand::ListSessions { request_id, page } => {
+            let _ = (request_id, page);
+            "ListSessions"
+        }
+        SurfaceHostCommand::SearchSessions { request_id, search } => {
+            let _ = (request_id, search);
+            "SearchSessions"
+        }
+        SurfaceHostCommand::ReadSessionMetadata {
+            request_id,
+            thread_id,
+        } => {
+            let _ = (request_id, thread_id);
+            "ReadSessionMetadata"
+        }
+        SurfaceHostCommand::ReadSession {
+            request_id,
+            thread_id,
+            include_messages,
+            include_turns,
+        } => {
+            let _ = (request_id, thread_id, include_messages, include_turns);
+            "ReadSession"
+        }
+        SurfaceHostCommand::ReadThreadPage {
+            request_id,
+            thread_id,
+            query,
+            read_token,
+            cursor,
+            limit,
+        } => {
+            let _ = (request_id, thread_id, query, read_token, cursor, limit);
+            "ReadThreadPage"
+        }
+        SurfaceHostCommand::CreateThread { request_id, spec } => {
+            let _ = (request_id, spec);
+            "CreateThread"
+        }
+        SurfaceHostCommand::OpenThread {
+            request_id,
+            thread_id,
+            mode,
+            expected_settings_digest,
+        } => {
+            let _ = (request_id, thread_id, mode, expected_settings_digest);
+            "OpenThread"
+        }
+        SurfaceHostCommand::LoadThread {
+            request_id,
+            thread_id,
+            expected_settings_digest,
+            settings_overrides,
+            mcp_servers,
+        } => {
+            let _ = (
+                request_id,
+                thread_id,
+                expected_settings_digest,
+                settings_overrides,
+                mcp_servers,
+            );
+            "LoadThread"
+        }
+        SurfaceHostCommand::ForkThread {
+            request_id,
+            source_thread_id,
+            source_read_token,
+            title,
+            settings_overrides,
+        } => {
+            let _ = (
+                request_id,
+                source_thread_id,
+                source_read_token,
+                title,
+                settings_overrides,
+            );
+            "ForkThread"
+        }
+        SurfaceHostCommand::ResolveRunningThread {
+            request_id,
+            thread_id,
+            mode,
+        } => {
+            let _ = (request_id, thread_id, mode);
+            "ResolveRunningThread"
+        }
+        SurfaceHostCommand::ResumeLatestActiveGoal {
+            request_id,
+            expected_goal_store_revision,
+        } => {
+            let _ = (request_id, expected_goal_store_revision);
+            "ResumeLatestActiveGoal"
+        }
+        SurfaceHostCommand::UpdateSessionMetadata {
+            request_id,
+            thread_id,
+            precondition,
+            patch,
+        } => {
+            let _ = (request_id, thread_id, precondition, patch);
+            "UpdateSessionMetadata"
+        }
