@@ -3234,3 +3234,812 @@ fn subagent_transitions_are_generated_from_manifest_and_terminals_absorb() {
                     owner: subagent_owner(),
                     source: subagent_source(2),
                     status: match terminal {
+                        SurfaceSubagentStatus::Completed => {
+                            SurfaceSubagentTerminalStatus::Completed
+                        }
+                        SurfaceSubagentStatus::Failed => SurfaceSubagentTerminalStatus::Failed,
+                        SurfaceSubagentStatus::Blocked => SurfaceSubagentTerminalStatus::Blocked,
+                        SurfaceSubagentStatus::Cancelled => {
+                            SurfaceSubagentTerminalStatus::Cancelled
+                        }
+                        SurfaceSubagentStatus::Running => SurfaceSubagentTerminalStatus::Failed,
+                    },
+                    output: None,
+                    error: None,
+                    usage: None,
+                    subagent_activity_history: Vec::new(),
+                    continuation: None,
+                },
+            };
+            let pair = (
+                source
+                    .map(subagent_status_name)
+                    .unwrap_or("Absent")
+                    .to_owned(),
+                if source == Some(SurfaceSubagentStatus::Running)
+                    && target == SurfaceSubagentStatus::Running
+                {
+                    "Running(Progress)".to_owned()
+                } else {
+                    subagent_status_name(target).to_owned()
+                },
+            );
+            let batch = batch(
+                &state,
+                seed,
+                vec![(
+                    SurfaceScope::Generation {
+                        fence: operation_fence(),
+                    },
+                    SurfaceEvent::Subagent(patch),
+                )],
+            );
+            seed += 1;
+            let result = reduce_batch(SurfaceReduceMode::Live, &state, &batch);
+            if allowed.contains(&pair) {
+                assert_eq!(applied(result).snapshot().subagents[0].status, target);
+            } else {
+                rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+            }
+        }
+    }
+
+    for terminal in [
+        SurfaceSubagentStatus::Completed,
+        SurfaceSubagentStatus::Failed,
+        SurfaceSubagentStatus::Blocked,
+        SurfaceSubagentStatus::Cancelled,
+    ] {
+        let mut snapshot = snapshot();
+        snapshot.subagents.push(subagent(terminal, 1));
+        let state = SurfaceReducerState::new(snapshot);
+        let patch = SubagentPatch::Progress {
+            subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+            expected_revision: SubagentRevision::try_new(1).unwrap(),
+            next_revision: SubagentRevision::try_new(2).unwrap(),
+            owner: subagent_owner(),
+            source: subagent_source(2),
+            activity: DisplayText::new("illegal reopen"),
+            turn: None,
+            usage: None,
+            subagent_activity_history: Vec::new(),
+            continuation: None,
+        };
+        let batch = batch(
+            &state,
+            seed,
+            vec![(
+                SurfaceScope::Generation {
+                    fence: operation_fence(),
+                },
+                SurfaceEvent::Subagent(patch),
+            )],
+        );
+        seed += 1;
+        rejected(
+            reduce_batch(SurfaceReduceMode::Live, &state, &batch),
+            SurfaceReducerErrorCode::IllegalTransition,
+        );
+    }
+}
+
+#[test]
+fn subagent_progress_advances_the_durable_activity_time() {
+    let mut initial = snapshot();
+    initial
+        .subagents
+        .push(subagent(SurfaceSubagentStatus::Running, 1));
+    let state = SurfaceReducerState::new(initial);
+    let patch = SubagentPatch::Progress {
+        subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+        expected_revision: SubagentRevision::try_new(1).unwrap(),
+        next_revision: SubagentRevision::try_new(2).unwrap(),
+        owner: subagent_owner(),
+        source: subagent_source(2),
+        activity: DisplayText::new("running tests"),
+        turn: Some(2),
+        usage: None,
+        subagent_activity_history: Vec::new(),
+        continuation: None,
+    };
+    let next = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &state,
+        &batch(
+            &state,
+            10_900,
+            vec![(
+                SurfaceScope::Generation {
+                    fence: operation_fence(),
+                },
+                SurfaceEvent::Subagent(patch),
+            )],
+        ),
+    ));
+
+    assert_eq!(next.snapshot().subagents[0].source.occurred_at.get(), 2);
+}
+
+#[test]
+fn actor_stopped_subagent_absorbs_late_child_progress() {
+    let attempt_id = SurfaceTaskAttemptId::try_new("manifest-attempt").unwrap();
+    let owner = SurfaceSubagentOwner::DetachedTask {
+        owner: SurfaceTaskOwnerRef::new(
+            SurfaceTaskId::try_new("manifest-task").unwrap(),
+            TaskRevision::try_new(1).unwrap(),
+            attempt_id.clone(),
+            digest(42),
+        ),
+    };
+    let mut initial = snapshot();
+    let mut running = subagent(SurfaceSubagentStatus::Running, 1);
+    running.owner = owner.clone();
+    running.source.attempt_id = attempt_id;
+    initial.subagents.push(running);
+    let state = SurfaceReducerState::new(initial);
+    let stopped = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &state,
+        &batch(
+            &state,
+            10_901,
+            vec![(
+                SurfaceScope::Thread,
+                SurfaceEvent::Subagent(SubagentPatch::Stopped {
+                    subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                    expected_revision: SubagentRevision::try_new(1).unwrap(),
+                    next_revision: SubagentRevision::try_new(2).unwrap(),
+                    owner: owner.clone(),
+                    subagent_activity_history: vec![deepanvil_core::task_types::SubagentActivityEntry {
+                        occurred_at_ms: 2,
+                        activity: "stopped by user".to_string(),
+                        turn: None,
+                    }],
+                    continuation: None,
+                }),
+            )],
+        ),
+    ));
+    assert_eq!(
+        stopped.snapshot().subagents[0].status,
+        SurfaceSubagentStatus::Cancelled
+    );
+
+    let late_progress = batch(
+        &stopped,
+        10_902,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Subagent(SubagentPatch::Progress {
+                subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                expected_revision: SubagentRevision::try_new(2).unwrap(),
+                next_revision: SubagentRevision::try_new(3).unwrap(),
+                owner,
+                source: subagent_source(2),
+                activity: DisplayText::new("late child output"),
+                turn: Some(1),
+                usage: None,
+                subagent_activity_history: Vec::new(),
+                continuation: None,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &stopped, &late_progress),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn a_registry_settled_subagent_takes_the_registry_outcome_and_absorbs_its_relay() {
+    let attempt_id = SurfaceTaskAttemptId::try_new("manifest-attempt").unwrap();
+    let owner = SurfaceSubagentOwner::DetachedTask {
+        owner: SurfaceTaskOwnerRef::new(
+            SurfaceTaskId::try_new("manifest-task").unwrap(),
+            TaskRevision::try_new(1).unwrap(),
+            attempt_id.clone(),
+            digest(42),
+        ),
+    };
+    let mut initial = snapshot();
+    let mut running = subagent(SurfaceSubagentStatus::Running, 1);
+    running.owner = owner.clone();
+    running.source.attempt_id = attempt_id;
+    let source_before = running.source.clone();
+    initial.subagents.push(running);
+    let state = SurfaceReducerState::new(initial);
+    let settled = applied(reduce_batch(
+        SurfaceReduceMode::Live,
+        &state,
+        &batch(
+            &state,
+            10_903,
+            vec![(
+                SurfaceScope::Thread,
+                SurfaceEvent::Subagent(SubagentPatch::Settled {
+                    subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                    expected_revision: SubagentRevision::try_new(1).unwrap(),
+                    next_revision: SubagentRevision::try_new(2).unwrap(),
+                    owner: owner.clone(),
+                    status: SurfaceSubagentTerminalStatus::Completed,
+                    output: Some(DisplayText::new("the child's report")),
+                    error: None,
+                    usage: None,
+                    subagent_activity_history: Vec::new(),
+                    continuation: None,
+                }),
+            )],
+        ),
+    ));
+    let subagent = &settled.snapshot().subagents[0];
+    assert_eq!(subagent.status, SurfaceSubagentStatus::Completed);
+    assert_eq!(
+        subagent.output.as_ref().map(DisplayText::as_str),
+        Some("the child's report")
+    );
+    assert_eq!(subagent.revision.get(), 2);
+    assert_eq!(
+        subagent.source, source_before,
+        "an actor fact does not move the child's source cursor"
+    );
+
+    let late_frame = batch(
+        &settled,
+        10_904,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Subagent(SubagentPatch::Progress {
+                subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                expected_revision: SubagentRevision::try_new(2).unwrap(),
+                next_revision: SubagentRevision::try_new(3).unwrap(),
+                owner,
+                source: subagent_source(2),
+                activity: DisplayText::new("late relay frame"),
+                turn: Some(1),
+                usage: None,
+                subagent_activity_history: Vec::new(),
+                continuation: None,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &settled, &late_frame),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+fn task_status_name(status: SurfaceTaskStatus) -> &'static str {
+    match status {
+        SurfaceTaskStatus::Queued => "Queued",
+        SurfaceTaskStatus::Running => "Running",
+        SurfaceTaskStatus::Paused => "Paused",
+        SurfaceTaskStatus::Stopping => "Stopping",
+        SurfaceTaskStatus::Stopped => "Stopped",
+        SurfaceTaskStatus::Completed => "Completed",
+        SurfaceTaskStatus::Failed => "Failed",
+        SurfaceTaskStatus::Blocked => "Blocked",
+        SurfaceTaskStatus::ApprovalRequired => "ApprovalRequired",
+        SurfaceTaskStatus::Cancelled => "Cancelled",
+    }
+}
+
+fn all_task_statuses() -> [SurfaceTaskStatus; 10] {
+    [
+        SurfaceTaskStatus::Queued,
+        SurfaceTaskStatus::Running,
+        SurfaceTaskStatus::Paused,
+        SurfaceTaskStatus::Stopping,
+        SurfaceTaskStatus::Stopped,
+        SurfaceTaskStatus::Completed,
+        SurfaceTaskStatus::Failed,
+        SurfaceTaskStatus::Blocked,
+        SurfaceTaskStatus::ApprovalRequired,
+        SurfaceTaskStatus::Cancelled,
+    ]
+}
+
+fn task_transition_result(
+    source: Option<SurfaceTaskStatus>,
+    target: SurfaceTaskStatus,
+    seed: u32,
+) -> SurfaceReduceResult {
+    let mut snapshot = snapshot();
+    if let Some(source) = source {
+        snapshot.tasks.push(task(source, 1));
+    }
+    let state = SurfaceReducerState::new(snapshot);
+    let patch = if source.is_none() {
+        TaskPatch::Upserted {
+            expected_revision: None,
+            task: task(target, 1),
+        }
+    } else {
+        TaskPatch::StatusChanged {
+            task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+            expected_revision: TaskRevision::try_new(1).unwrap(),
+            next_revision: TaskRevision::try_new(2).unwrap(),
+            status: target,
+            completed_at: None,
+            result: None,
+            error: None,
+        }
+    };
+    let batch = batch(
+        &state,
+        seed,
+        vec![(SurfaceScope::Thread, SurfaceEvent::Task(patch))],
+    );
+    reduce_batch(SurfaceReduceMode::Live, &state, &batch)
+}
+
+#[test]
+fn task_transitions_are_generated_from_manifest_and_terminals_absorb() {
+    let allowed = manifest_pairs("task_status_transitions");
+    assert_eq!(allowed.len(), 33);
+    let mut seed = 1_000_u32;
+    for target in all_task_statuses() {
+        let pair = ("Absent".to_owned(), task_status_name(target).to_owned());
+        let result = task_transition_result(None, target, seed);
+        seed += 1;
+        if allowed.contains(&pair) {
+            let state = applied(result);
+            assert_eq!(state.snapshot().tasks[0].status, target);
+        } else {
+            rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+        }
+    }
+    for source in all_task_statuses() {
+        for target in all_task_statuses() {
+            let pair = (
+                task_status_name(source).to_owned(),
+                task_status_name(target).to_owned(),
+            );
+            let result = task_transition_result(Some(source), target, seed);
+            seed += 1;
+            if allowed.contains(&pair) {
+                let state = applied(result);
+                assert_eq!(state.snapshot().tasks[0].status, target);
+                assert_eq!(state.snapshot().tasks[0].revision.get(), 2);
+            } else {
+                rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+            }
+        }
+    }
+
+    let terminals = [
+        SurfaceTaskStatus::Stopped,
+        SurfaceTaskStatus::Completed,
+        SurfaceTaskStatus::Failed,
+        SurfaceTaskStatus::Blocked,
+        SurfaceTaskStatus::Cancelled,
+    ];
+    for terminal in terminals {
+        for target in all_task_statuses() {
+            assert!(!allowed.contains(&(
+                task_status_name(terminal).to_owned(),
+                task_status_name(target).to_owned()
+            )));
+        }
+    }
+}
+
+#[test]
+fn task_revision_must_be_exact_and_contiguous() {
+    let mut snapshot = snapshot();
+    snapshot.tasks.push(task(SurfaceTaskStatus::Running, 3));
+    let state = SurfaceReducerState::new(snapshot);
+    for (expected, next) in [(2, 4), (3, 5), (4, 5)] {
+        let patch = TaskPatch::StatusChanged {
+            task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+            expected_revision: TaskRevision::try_new(expected).unwrap(),
+            next_revision: TaskRevision::try_new(next).unwrap(),
+            status: SurfaceTaskStatus::Paused,
+            completed_at: None,
+            result: None,
+            error: None,
+        };
+        let batch = batch(
+            &state,
+            (5_000 + expected + next) as u32,
+            vec![(SurfaceScope::Thread, SurfaceEvent::Task(patch))],
+        );
+        rejected(
+            reduce_batch(SurfaceReduceMode::Live, &state, &batch),
+            SurfaceReducerErrorCode::StaleRevision,
+        );
+    }
+}
+
+/// How the runtime publishes a command that outlived its call once it ends:
+/// its Shell task created running and settled, in one Thread batch.
+fn shell_task_settled(
+    status: SurfaceTaskStatus,
+    error: Option<&str>,
+) -> Vec<(SurfaceScope, SurfaceEvent)> {
+    let mut created = task(SurfaceTaskStatus::Running, 1);
+    created.task_id = SurfaceTaskId::try_new("shell-task").unwrap();
+    created.task_type = SurfaceTaskType::Shell;
+    created.description = DisplayText::new("sleep 1; exit 3");
+    vec![
+        (
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Upserted {
+                expected_revision: None,
+                task: created,
+            }),
+        ),
+        (
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::StatusChanged {
+                task_id: SurfaceTaskId::try_new("shell-task").unwrap(),
+                expected_revision: TaskRevision::try_new(1).unwrap(),
+                next_revision: TaskRevision::try_new(2).unwrap(),
+                status,
+                completed_at: Some(UnixMillis::new(20)),
+                result: None,
+                error: error.map(DisplayText::new),
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn a_shell_task_is_created_and_settled_in_one_batch_live_and_rematerialized() {
+    let initial = state();
+    for (seed, status, error) in [
+        (5_950, SurfaceTaskStatus::Failed, Some("exit code 3")),
+        (5_951, SurfaceTaskStatus::Completed, None),
+        (5_952, SurfaceTaskStatus::Stopped, None),
+    ] {
+        let settled = batch(&initial, seed, shell_task_settled(status, error));
+        for mode in [
+            SurfaceReduceMode::Live,
+            SurfaceReduceMode::Rematerialization,
+        ] {
+            let state = applied(reduce_batch(mode, &initial, &settled));
+            let [task] = state.snapshot().tasks.as_slice() else {
+                panic!("one task: {:?}", state.snapshot().tasks.len());
+            };
+            assert_eq!(task.task_type, SurfaceTaskType::Shell);
+            assert_eq!(task.status, status);
+            assert_eq!(task.revision.get(), 2);
+            assert_eq!(task.completed_at, Some(UnixMillis::new(20)));
+            assert_eq!(task.error, error.map(DisplayText::new));
+            assert!(matches!(
+                reduce_batch(SurfaceReduceMode::Rematerialization, &state, &settled),
+                SurfaceReduceResult::AlreadyApplied { cursor, .. } if cursor == settled.cursor_after
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_running_shell_task_cannot_be_running_again() {
+    let mut snapshot = snapshot();
+    let mut running = task(SurfaceTaskStatus::Running, 1);
+    running.task_type = SurfaceTaskType::Shell;
+    snapshot.tasks.push(running);
+    let state = SurfaceReducerState::new(snapshot);
+    let again = batch(
+        &state,
+        5_953,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::StatusChanged {
+                task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+                expected_revision: TaskRevision::try_new(1).unwrap(),
+                next_revision: TaskRevision::try_new(2).unwrap(),
+                status: SurfaceTaskStatus::Running,
+                completed_at: None,
+                result: None,
+                error: None,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &state, &again),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn manifest_contains_every_required_reducer_inventory() {
+    for key in [
+        "task_status_transitions",
+        "workflow_run_status_transitions",
+        "workflow_phase_status_transitions",
+        "workflow_agent_attempt_transitions",
+        "subagent_status_transitions",
+    ] {
+        assert!(!manifest_pairs(key).is_empty(), "missing {key}");
+    }
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(
+        manifest["goal_continuation_retry_contract"]["key"],
+        "predecessor.operation_fence"
+    );
+    assert_eq!(
+        manifest["closed_inventory"]["surface_commit_batch_limits"]["event_limit"],
+        SURFACE_COMMIT_BATCH_EVENT_LIMIT
+    );
+    assert_eq!(
+        manifest["closed_inventory"]["surface_commit_batch_limits"]["canonical_encoded_byte_limit"],
+        SURFACE_COMMIT_BATCH_BYTE_LIMIT
+    );
+    assert_eq!(BTreeSet::from(["Live", "Rematerialization"]).len(), 2);
+}
+
+fn reservation_lease(operation_id: &SurfaceOperationId) -> ReservationLease {
+    serde_json::from_value(serde_json::json!({
+        "lease_id": SurfaceAdmissionLeaseId::try_from_bytes(uuid_v7_bytes(11_001)).unwrap(),
+        "operation_id": operation_id,
+        "reservation_sequence": 1,
+        "issuing_host_incarnation": HostIncarnation::try_from_bytes(uuid_v7_bytes(11_002)).unwrap(),
+        "issued_at": {
+            "clock_id": HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(11_003)).unwrap(),
+            "tick": 1
+        },
+        "duration": SURFACE_RESERVATION_LEASE_MS
+    }))
+    .unwrap()
+}
+
+fn replayability() -> Replayability {
+    Replayability::NonReplayable {
+        reason: NonReplayableReason::HistoryDisabled,
+        live_capsule: LiveOperationCapsule::Available {
+            incarnation: incarnation(),
+        },
+    }
+}
+
+fn operation_record() -> OperationRecord {
+    let operation_id = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(11_000)).unwrap();
+    OperationRecord {
+        operation_id: operation_id.clone(),
+        request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(11_004)).unwrap(),
+        intent: OperationIntent {
+            origin: OperationOrigin::TuiUser,
+            kind: OperationKind::ManualCompaction {
+                reason: ManualCompactionReason::Manual,
+            },
+            initial_replayability: replayability(),
+            busy_disposition: BusyDisposition::Queue,
+            interrupt_settlement: InterruptSettlement::SuspendUntilExplicitControl,
+            legacy_visibility: LegacyVisibility::PublishAfterAdmitted,
+            settings_revision: SettingsRevision::try_new(1).unwrap(),
+            policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+            required_capabilities: BTreeSet::new(),
+            capability_fingerprint: digest(70),
+            settings_receipt: OperationSettingsPreparationReceipt::Current {
+                settings_revision: SettingsRevision::try_new(1).unwrap(),
+                policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+            },
+        },
+        phase: OperationPhase::Requested,
+        reservation: reservation_lease(&operation_id),
+        ready_for_admission: true,
+        initial_logical_turn_id: None,
+        initial_input_item_id: None,
+        generations: Vec::new(),
+        agent_loop_turns: Vec::new(),
+        pending_control: None,
+        finalization: None,
+        terminal: None,
+    }
+}
+
+fn generation(operation: &OperationRecord) -> GenerationRecord {
+    GenerationRecord {
+        fence: SurfaceOperationFence {
+            thread_id: thread_id(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: operation.operation_id.clone(),
+            generation_id: SurfaceGenerationId::new(0),
+        },
+        logical_turn_id: SurfaceTurnId::new(),
+        input: GenerationInputState::NotApplicable,
+        predecessor: None,
+        attempt: GenerationAttempt::Initial,
+        goal_identity: None,
+        replayability: replayability(),
+        required_capabilities: BTreeSet::new(),
+        capability_fingerprint: digest(70),
+        phase: GenerationPhase::Reserved,
+        started_witness: None,
+        stop_reason: None,
+    }
+}
+
+fn operation_scope(operation: &OperationRecord) -> SurfaceScope {
+    SurfaceScope::Operation {
+        operation_id: operation.operation_id.clone(),
+    }
+}
+
+fn generation_scope(generation: &GenerationRecord) -> SurfaceScope {
+    SurfaceScope::Generation {
+        fence: generation.fence.clone(),
+    }
+}
+
+fn manifest_string_inventory(key: &str) -> Vec<String> {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("manifest {key} is not an array"))
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("manifest {key}[{index}] is not a string"))
+                .to_owned()
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManifestTransitionRow {
+    source: String,
+    target: String,
+    event: String,
+    invariants: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManifestOperationTerminalRow {
+    source: String,
+    target: String,
+    condition: String,
+}
+
+fn manifest_operation_terminal_rows() -> Vec<ManifestOperationTerminalRow> {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest["operation_terminal_mapping"]
+        .as_array()
+        .expect("operation_terminal_mapping is not an array")
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let values = row
+                .as_array()
+                .unwrap_or_else(|| panic!("operation_terminal_mapping[{index}] is not an array"));
+            assert_eq!(
+                values.len(),
+                3,
+                "operation_terminal_mapping[{index}] has an unexpected width"
+            );
+            let cell = |cell_index: usize| {
+                values[cell_index]
+                    .as_str()
+                    .unwrap_or_else(|| {
+                        panic!("operation_terminal_mapping[{index}][{cell_index}] is not a string")
+                    })
+                    .to_owned()
+            };
+            ManifestOperationTerminalRow {
+                source: cell(0),
+                target: cell(1),
+                condition: cell(2),
+            }
+        })
+        .collect()
+}
+
+fn manifest_transition_rows(key: &str) -> Vec<ManifestTransitionRow> {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("manifest {key} is not an array"))
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let values = row
+                .as_array()
+                .unwrap_or_else(|| panic!("manifest {key}[{index}] is not an array"));
+            assert_eq!(
+                values.len(),
+                4,
+                "manifest {key}[{index}] has an unexpected width"
+            );
+            let cell = |cell_index: usize| {
+                values[cell_index]
+                    .as_str()
+                    .unwrap_or_else(|| {
+                        panic!("manifest {key}[{index}][{cell_index}] is not a string")
+                    })
+                    .to_owned()
+            };
+            let invariants = values[3]
+                .as_array()
+                .unwrap_or_else(|| panic!("manifest {key}[{index}][3] is not an array"))
+                .iter()
+                .enumerate()
+                .map(|(invariant_index, invariant)| {
+                    invariant.as_str().unwrap_or_else(|| {
+                        panic!("manifest {key}[{index}][3][{invariant_index}] is not a string")
+                    })
+                })
+                .map(str::to_owned)
+                .collect();
+            ManifestTransitionRow {
+                source: cell(0),
+                target: cell(1),
+                event: cell(2),
+                invariants,
+            }
+        })
+        .collect()
+}
+
+fn operation_state(operation: OperationRecord, queued: bool) -> SurfaceReducerState {
+    let mut initial = snapshot();
+    if queued {
+        initial.queued_operations.push(operation);
+    } else {
+        initial.foreground_operation = Some(operation);
+    }
+    SurfaceReducerState::new(initial)
+}
+
+fn generation_started_witness(
+    seed: u32,
+    replayability: &Replayability,
+) -> GenerationStartedWitness {
+    GenerationStartedWitness {
+        started_commit_id: recorded_commit_id(seed),
+        settings_revision: SettingsRevision::try_new(1).unwrap(),
+        policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        durable_replayability_digest: canonical_replayability_digest(replayability),
+        capability_fingerprint: digest(70),
+    }
+}
+
+fn generation_at(
+    operation: &OperationRecord,
+    generation_id: u64,
+    phase: GenerationPhase,
+    stop_reason: Option<GenerationStopReason>,
+) -> GenerationRecord {
+    let mut generation = generation(operation);
+    generation.fence.generation_id = SurfaceGenerationId::new(generation_id);
+    generation.phase = phase;
+    generation.predecessor = (generation_id > 0).then(|| SurfaceOperationFence {
+        generation_id: SurfaceGenerationId::new(generation_id - 1),
+        ..generation.fence.clone()
+    });
+    generation.started_witness = matches!(
+        phase,
+        GenerationPhase::Started | GenerationPhase::Transferred
+    )
+    .then(|| generation_started_witness(20_000 + generation_id as u32, &generation.replayability));
+    generation.stop_reason = stop_reason;
+    generation
+}
+
+fn background_fence(fence: &SurfaceOperationFence, token: u8) -> SurfaceBackgroundFence {
+    // The public surface intentionally exposes no opaque-token constructor. Keep this
+    // integration-only fixture local; transmute also compile-checks the 32-byte layout.
+    let background_owner_token =
+        unsafe { std::mem::transmute::<[u8; 32], SurfaceBackgroundOwnerToken>([token; 32]) };
+    SurfaceBackgroundFence {
+        operation_fence: fence.clone(),
+        background_owner_token,
+    }
+}
+
+fn safe_message(value: &str) -> SafeDiagnosticText {
+    SafeDiagnosticText::try_new(value).unwrap()
+}
+
+fn vector_usage() -> UsageTotals {
+    UsageTotals {
+        input_tokens: 11,
+        output_tokens: 7,
+        cache_tokens: 3,
+        estimated_cost_usd_micros: 19,
+        service: Default::default(),
+    }
+}
+
