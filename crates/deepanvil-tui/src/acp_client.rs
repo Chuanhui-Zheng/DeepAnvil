@@ -725,3 +725,729 @@ impl ClientHandler for TuiClient {
                 );
             }
             SessionUpdate::ToolCallUpdate(call) => {
+                projection.tool(call.tool_call_id.to_string(), call.fields);
+            }
+            SessionUpdate::Plan(plan) => projection.plan(plan),
+            SessionUpdate::UsageUpdate(update) => projection.usage(update, &meta),
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                projection
+                    .pending_startup_warnings
+                    .extend(readiness_warnings(update.meta.as_ref()));
+                projection.settings.update(update.config_options);
+            }
+            SessionUpdate::CurrentModeUpdate(update) => {
+                projection.settings.mode = approval_mode(&update.current_mode_id.to_string());
+            }
+            _ => {}
+        }
+        if projection.settings != settings_before
+            && let Some(event) = projection.settings.event()
+        {
+            let _ = self.events.send(event);
+        }
+        let startup_warnings = if projection.ready {
+            std::mem::take(&mut projection.pending_startup_warnings)
+        } else {
+            Vec::new()
+        };
+        drop(projection);
+        if let Some(event) = lifecycle {
+            self.flush();
+            let _ = self.events.send(event);
+        }
+        for warning in startup_warnings {
+            let _ = self.events.send(TuiEvent::StartupWarning(warning));
+        }
+        Ok(())
+    }
+}
+
+impl TuiClient {
+    fn content(
+        &self,
+        projection: &mut Projection,
+        content: ContentBlock,
+        meta: &ProjectionMeta,
+        kind: u8,
+    ) {
+        let Some((id, offset)) = meta
+            .item_id
+            .as_ref()
+            .zip(meta.offset.and_then(|offset| usize::try_from(offset).ok()))
+        else {
+            self.reload.set(true);
+            return;
+        };
+        match content {
+            ContentBlock::Text(text) => {
+                if projection
+                    .text(id.clone(), offset, text.text, kind)
+                    .is_err()
+                {
+                    self.reload.set(true);
+                }
+            }
+            ContentBlock::Image(image) if offset == 0 => projection.image(id.clone(), image),
+            _ => {
+                projection
+                    .messages
+                    .push(ChatMessage::Error("Unsupported ACP content block".into()));
+                projection.dirty = true;
+            }
+        }
+    }
+}
+
+fn stop_status(reason: &StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "success",
+        StopReason::Cancelled => "cancelled",
+        StopReason::Refusal => "refused",
+        StopReason::MaxTokens => "token limit",
+        StopReason::MaxTurnRequests => "turn limit",
+        _ => "stopped",
+    }
+}
+
+struct Submission {
+    text: String,
+    bindings: MentionBindings,
+    images: Vec<ComposerImageAttachment>,
+    queued_id: Option<u64>,
+}
+
+impl Submission {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            bindings: MentionBindings::default(),
+            images: Vec::new(),
+            queued_id: None,
+        }
+    }
+
+    fn content(&self) -> Result<Vec<ContentBlock>, String> {
+        if !self.bindings.is_empty() {
+            return Err(
+                "Bound mentions are not supported by this ACP attachment; input was not sent"
+                    .into(),
+            );
+        }
+        if self.images.len() > MAX_COMPOSER_IMAGE_COUNT {
+            return Err("ACP prompt exceeds the image attachment count limit".into());
+        }
+        let text = ComposerImageState::text_without_labels(&self.text, &self.images);
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(text.into());
+        }
+        let mut bytes = 0;
+        for input in ComposerImageState::image_inputs(&self.images) {
+            let ImageSource::Base64 { media_type, data } = input.source else {
+                return Err(
+                    "ACP prompts require inline images; URL/file images were not sent".into(),
+                );
+            };
+            let image = ImageContent::new(data, media_type);
+            bytes += validate_image(&image, bytes)?;
+            content.push(ContentBlock::Image(image));
+        }
+        if content.is_empty() {
+            return Err("ACP prompt is empty; input was not sent".into());
+        }
+        Ok(content)
+    }
+}
+
+fn validate_image(image: &ImageContent, used_bytes: usize) -> Result<usize, String> {
+    let remaining = MAX_COMPOSER_IMAGE_BYTES.saturating_sub(used_bytes);
+    if image.data.len() > remaining.div_ceil(3).saturating_mul(4) {
+        return Err("ACP inline images exceed the 5 MiB limit".into());
+    }
+    if !matches!(
+        image.mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        return Err("Unsupported ACP image media type".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .map_err(|_| "Invalid ACP image base64".to_string())?;
+    if bytes.len() > remaining {
+        return Err("ACP inline images exceed the 5 MiB limit".into());
+    }
+    let reader = image::ImageReader::new(io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "Invalid ACP image".to_string())?;
+    if reader
+        .format()
+        .is_none_or(|format| format.to_mime_type() != image.mime_type)
+    {
+        return Err("ACP image data does not match its media type".into());
+    }
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| "Invalid ACP image".to_string())?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_COMPOSER_IMAGE_PIXELS
+    {
+        return Err("ACP image exceeds the preview pixel limit".into());
+    }
+    Ok(bytes.len())
+}
+
+struct PendingPrompt {
+    submission: Submission,
+    task: tokio::task::JoinHandle<agent_client_protocol::Result<PromptResponse>>,
+}
+
+fn submit(
+    connection: &Connection,
+    id: &SessionId,
+    submission: Submission,
+    pending: &mut Option<PendingPrompt>,
+    client: &TuiClient,
+) {
+    if pending.is_some() || client.projection.borrow().active {
+        client.reject_submission(
+            submission,
+            "An ACP turn is already running; input was not sent".into(),
+        );
+        let _ = client.events.send(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        return;
+    }
+    let content = match submission.content() {
+        Ok(content) => content,
+        Err(error) => {
+            client.reject_submission(submission, error);
+            return;
+        }
+    };
+    client.projection.borrow_mut().terminal_seen = false;
+    client.permissions_cancelled.set(false);
+    let agent = connection.agent.clone();
+    let id = id.clone();
+    *pending = Some(PendingPrompt {
+        submission,
+        task: tokio::task::spawn_local(async move {
+            agent.prompt(PromptRequest::new(id, content)).await
+        }),
+    });
+}
+
+fn finish_prompt(
+    client: &TuiClient,
+    submission: Submission,
+    result: Result<agent_client_protocol::Result<PromptResponse>, tokio::task::JoinError>,
+) {
+    match result {
+        Ok(Ok(response)) => {
+            client.settle_permissions(true, "");
+            client.finish_turn(stop_status(&response.stop_reason));
+            if response.stop_reason == StopReason::Refusal {
+                client.reject_submission(submission, "ACP agent refused this prompt".into());
+            }
+        }
+        result => {
+            let message = match result {
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => format!("ACP prompt task failed: {error}"),
+                _ => unreachable!(),
+            };
+            client.cancel_permissions("ACP prompt ended before permission was resolved");
+            client.settle_permissions(
+                false,
+                "ACP prompt failed; permission delivery is unconfirmed",
+            );
+            let (terminal_seen, terminal_diagnostic_seen) = {
+                let projection = client.projection.borrow();
+                (
+                    projection.terminal_seen,
+                    projection.terminal_diagnostic_seen,
+                )
+            };
+            if terminal_seen {
+                if !terminal_diagnostic_seen {
+                    client.record_error(message);
+                    client.flush();
+                }
+                return;
+            }
+            client.finish_turn("failed");
+            client.reject_submission(submission, message);
+        }
+    }
+}
+
+fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
+    match action {
+        UserAction::Submit(text, ..) => {
+            client.reject_submission(Submission::text(text), message.into())
+        }
+        UserAction::SubmitWithMentions {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::QueuePrompt {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::SubmitNow {
+            prompt,
+            bindings,
+            images,
+            ..
+        } => {
+            client.reject_submission(
+                Submission {
+                    text: prompt,
+                    bindings,
+                    images,
+                    queued_id: None,
+                },
+                message.into(),
+            );
+        }
+        UserAction::SubmitQueued {
+            id,
+            prompt,
+            bindings,
+            images,
+            ..
+        } => {
+            client.reject_submission(
+                Submission {
+                    text: prompt,
+                    bindings,
+                    images,
+                    queued_id: Some(id),
+                },
+                message.into(),
+            );
+        }
+        UserAction::PasteImages { request_id, .. } => {
+            let _ = client.events.send(TuiEvent::ClipboardImagePasteCompleted {
+                request_id,
+                result: Err(message.into()),
+            });
+        }
+        UserAction::RespondToInteraction { key, .. } => {
+            client.acknowledge(InteractionResponseAck::NoLongerPending {
+                key,
+                message: message.into(),
+            });
+        }
+        // An ACP agent gives no recap. The one the TUI asks for on its own
+        // when focus returns is dropped; `/recap` says it is unavailable here
+        // instead of waiting for a summary that never comes.
+        UserAction::SetModel(encoded) => {
+            if let Some(id) = crate::hosted_settings::QueuedSettings::reply_id(&encoded) {
+                let _ = client.events.send(TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message.into()),
+                });
+            } else {
+                client.reject_operation(message.into());
+            }
+        }
+        UserAction::RequestAutomaticRecap { .. } => {}
+        UserAction::RequestRecap => {
+            // It answers the `/recap` still only requested, which no request
+            // id or attachment names yet.
+            let _ = client.events.send(TuiEvent::RecapSkipped {
+                request_id: deepanvil_runtime::recap::RecapRequestId(0),
+                attachment: crate::protocol::SessionAttachmentId::new(1),
+                reason: deepanvil_runtime::recap::RecapSkipReason::Ineligible,
+            });
+        }
+        _ => client.reject_operation(message.into()),
+    }
+}
+
+async fn while_detached<T>(
+    future: impl Future<Output = io::Result<T>>,
+    client: &TuiClient,
+    actions: &Receiver<UserAction>,
+    stop: &AtomicBool,
+) -> io::Result<T> {
+    tokio::pin!(future);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "ACP client stopped",
+            ));
+        }
+        while let Ok(action) = actions.try_recv() {
+            if matches!(action, UserAction::Cancel) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "ACP client stopped",
+                ));
+            }
+            reject_action(
+                client,
+                action,
+                "ACP is disconnected or loading; input was not sent",
+            );
+        }
+        tokio::select! {
+            result = &mut future => return result,
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    }
+}
+
+fn retry_delay(attempts: &mut u32) -> Option<Duration> {
+    if *attempts >= MAX_RECONNECT_ATTEMPTS {
+        return None;
+    }
+    let delay = Duration::from_millis(250 * (1_u64 << *attempts));
+    *attempts += 1;
+    Some(delay)
+}
+
+async fn control_request(
+    agent: &AgentHandle,
+    session: SessionId,
+    action: UserAction,
+) -> Result<(), String> {
+    tokio::time::timeout(CONTROL_TIMEOUT, async {
+        match action {
+            UserAction::SetModel(value) => {
+                let (model, effort, mode) =
+                    match crate::slash_command_actions::decode_settings_intent(&value) {
+                        Some(intent)
+                            if intent.approval_mode != Some(ApprovalMode::FullAuto)
+                                || intent.full_access_confirmed =>
+                        {
+                            (intent.model, intent.reasoning_effort, intent.approval_mode)
+                        }
+                        Some(_) => return Err("Full Access requires confirmation.".into()),
+                        None => {
+                            deepanvil_core::model::validate_model(&value)
+                                .map_err(|error| error.to_string())?;
+                            (
+                                Some(deepanvil_core::model::canonical_model_name(&value).to_string()),
+                                None,
+                                None,
+                            )
+                        }
+                    };
+                if let Some(mode) = mode {
+                    agent
+                        .set_session_config_option(SetSessionConfigOptionRequest::new(
+                            session.clone(),
+                            "mode",
+                            mode.as_str(),
+                        ))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let model_changed = model.is_some();
+                if let Some(model) = model {
+                    agent
+                        .set_session_model(SetSessionModelRequest::new(session.clone(), model))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                if let Some(effort) = effort {
+                    agent
+                        .set_session_config_option(SetSessionConfigOptionRequest::new(
+                            session,
+                            "reasoning",
+                            effort.as_str(),
+                        ))
+                        .await
+                        .map_err(|error| {
+                            if model_changed {
+                                format!("ACP model changed, but reasoning update failed: {error}")
+                            } else {
+                                format!("ACP reasoning update failed: {error}")
+                            }
+                        })?;
+                }
+                Ok(())
+            }
+            UserAction::Interrupt => agent
+                .cancel(CancelNotification::new(session))
+                .await
+                .map_err(|error| error.to_string()),
+            _ => Err("Unsupported ACP control request".into()),
+        }
+    })
+    .await
+    .map_err(|_| "ACP control request timed out; outcome is unconfirmed".to_string())?
+}
+
+pub(crate) fn run(
+    options: AttachOptions,
+    cwd: PathBuf,
+    actions: Receiver<UserAction>,
+    events: Sender<TuiEvent>,
+    acks: Sender<InteractionResponseAck>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tokio::task::LocalSet::new().block_on(&runtime, async {
+        let mut selector = options.session;
+        let ids = Rc::new(OperationIdAllocator::new());
+        let mut attempts = 0;
+        while !stop.load(Ordering::Acquire) {
+            let client = Rc::new(TuiClient::new(events.clone(), acks.clone(), ids.clone()));
+            if selector != "new" {
+                *client.session.borrow_mut() = Some(SessionId::new(selector.clone()));
+            }
+            let capabilities = ClientCapabilities::new().meta(serde_json::Map::from_iter([
+                (PROJECTION_META.into(), serde_json::json!({"version": 1})),
+            ]));
+            let attached = while_detached(async {
+                let connection = Connection::connect(&options.socket, client.clone(), capabilities).await?;
+                let attached = connection.attach_with_metadata(&cwd, &selector).await?;
+                tokio::time::timeout(CONTROL_TIMEOUT, async {
+                    while !client.projection.borrow().ready {
+                        if connection.is_closed() || client.reload.get() {
+                            return Err(io::Error::other("ACP snapshot delivery was interrupted"));
+                        }
+                        tokio::time::sleep(POLL_INTERVAL).await;
+                    }
+                    Ok(())
+                }).await??;
+                Ok((connection, attached))
+            }, &client, &actions, &stop).await;
+            let (connection, attached) = match attached {
+                Ok(attached) => attached,
+                Err(error) => {
+                    client.disconnect(&mut None);
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        return Ok(());
+                    }
+                    // Never repeat session/new when its response might be lost.
+                    let delay = (selector != "new").then(|| retry_delay(&mut attempts)).flatten();
+                    let Some(delay) = delay else {
+                        client.reject_operation(format!("ACP attachment failed: {error}"));
+                        return Err(error);
+                    };
+                    let _ = events.send(TuiEvent::Notice(format!(
+                        "ACP reconnect attempt {attempts}/{MAX_RECONNECT_ATTEMPTS}: {error}"
+                    )));
+                    if while_detached(async { tokio::time::sleep(delay).await; Ok(()) },
+                        &client, &actions, &stop).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            for warning in attached.startup_warnings {
+                let _ = events.send(TuiEvent::StartupWarning(warning));
+            }
+            let id = attached.session_id;
+            selector = id.to_string();
+            *client.session.borrow_mut() = Some(id.clone());
+            client.flush();
+            let connected_at = tokio::time::Instant::now();
+            let mut prompt: Option<PendingPrompt> = None;
+            let mut control: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+            let mut settings_reply = None;
+            loop {
+                if connected_at.elapsed() >= Duration::from_secs(10) {
+                    attempts = 0;
+                }
+                if stop.load(Ordering::Acquire) {
+                    client.disconnect(&mut prompt);
+                    if let Some(control) = control { control.abort(); }
+                    return Ok(());
+                }
+                // Checked before the prompt: a prompt the daemon hung up on is
+                // a lost turn, not a failed one, and the hangup shows here first.
+                if connection.is_closed() || client.reload.get() {
+                    client.disconnect(&mut prompt);
+                    if let Some(control) = control.take() { control.abort(); }
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result: Err("ACP disconnected during the settings change.".into()) });
+                    }
+                    let Some(delay) = retry_delay(&mut attempts) else {
+                        client.reject_operation("ACP reconnect limit reached; attach again explicitly".into());
+                        return Err(io::Error::other("ACP reconnect limit reached"));
+                    };
+                    let _ = events.send(TuiEvent::Notice("ACP disconnected; reloading the authoritative session. The last prompt will not be resent.".into()));
+                    drop(connection);
+                    if while_detached(async { tokio::time::sleep(delay).await; Ok(()) },
+                        &client, &actions, &stop).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                    break;
+                }
+                if prompt.as_ref().is_some_and(|prompt| prompt.task.is_finished()) {
+                    let pending = prompt.take().expect("finished prompt");
+                    finish_prompt(&client, pending.submission, pending.task.await);
+                }
+                if control.as_ref().is_some_and(|task| task.is_finished()) {
+                    let result = control.take().expect("finished control").await
+                        .map_err(|error| format!("ACP control task failed: {error}"))
+                        .and_then(|result| result);
+                    client.flush();
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result });
+                    } else if let Err(error) = result {
+                        client.reject_operation(error);
+                    }
+                }
+                while let Ok(action) = actions.try_recv() {
+                    match action {
+                        UserAction::Cancel => {
+                            client.disconnect(&mut prompt);
+                            if let Some(control) = control { control.abort(); }
+                            return Ok(());
+                        }
+                        UserAction::RespondToInteraction { key, response } => {
+                            client.respond(key, response);
+                        }
+                        UserAction::Submit(text, ..) =>
+                            submit(&connection, &id, Submission::text(text), &mut prompt, &client),
+                        UserAction::SubmitWithMentions { prompt: text, bindings, images, .. } =>
+                            submit(&connection, &id, Submission { text, bindings, images, queued_id: None }, &mut prompt, &client),
+                        action @ (UserAction::SetModel(_) | UserAction::Interrupt) => {
+                            if control.is_some() {
+                                reject_action(&client, action, "An ACP settings/cancel request is already pending");
+                                continue;
+                            }
+                            if matches!(action, UserAction::Interrupt) {
+                                client.cancel_permissions("ACP permission cancelled by user");
+                            }
+                            settings_reply = match &action {
+                                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded),
+                                _ => None,
+                            };
+                            let agent = connection.agent.clone();
+                            let session = id.clone();
+                            control = Some(tokio::task::spawn_local(async move {
+                                control_request(&agent, session, action).await
+                            }));
+                        }
+                        UserAction::PasteImages { request_id, request } => {
+                            let events = events.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let result = crate::clipboard_image::read_image_request(request)
+                                    .map_err(|error| error.to_string());
+                                let _ = events.send(TuiEvent::ClipboardImagePasteCompleted { request_id, result });
+                            });
+                        }
+                        action => reject_action(&client, action,
+                            "This action is unavailable on the ACP attachment; prompts, inline images, permissions, model selection and interrupt are supported."),
+                    }
+                }
+                client.flush();
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::schema::v1::{
+        ContentChunk, Cost, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionInfoUpdate,
+        ToolCallUpdate, UsageUpdate,
+    };
+    use image::ImageEncoder as _;
+    use serde_json::json;
+
+    const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn client() -> (
+        Rc<TuiClient>,
+        Receiver<TuiEvent>,
+        Receiver<InteractionResponseAck>,
+    ) {
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (acks, ack_rx) = crossbeam_channel::unbounded();
+        let client = Rc::new(TuiClient::new(
+            events,
+            acks,
+            Rc::new(OperationIdAllocator::new()),
+        ));
+        *client.session.borrow_mut() = Some(SessionId::new(SESSION));
+        (client, event_rx, ack_rx)
+    }
+
+    #[test]
+    fn recap_on_an_acp_attachment_is_unavailable_rather_than_an_error() {
+        let (client, events, _acks) = client();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = crate::types::AppState::new(tx, "test".into(), "acp".into(), "/tmp".into());
+
+        // The recap the TUI asks for on its own when focus returns is
+        // skipped quietly: the agent has no recap to give.
+        reject_action(
+            &client,
+            UserAction::RequestAutomaticRecap { focus_cycle: 1 },
+            "unavailable",
+        );
+        // `/recap` says so instead of waiting for a summary forever.
+        state.recap = crate::types::RecapState::Requested;
+        reject_action(&client, UserAction::RequestRecap, "unavailable");
+
+        for event in events.try_iter() {
+            assert!(
+                !matches!(event, TuiEvent::OperationRejected(_) | TuiEvent::Error(_)),
+                "{event:?}"
+            );
+            state.update(event);
+        }
+        assert!(matches!(
+            &state.recap,
+            crate::types::RecapState::Notice(message) if message == "unavailable for this conversation"
+        ));
+    }
+
+    // These are the negotiated observer.rs v1 fields, carried on ordinary SDK
+    // notifications. No test-only protocol or extra metadata is introduced.
+    fn note(update: SessionUpdate, meta: serde_json::Value) -> SessionNotification {
+        SessionNotification::new(SESSION, update)
+            .meta(serde_json::Map::from_iter([(PROJECTION_META.into(), meta)]))
+    }
+
+    fn phase(name: &str, active: bool) -> SessionNotification {
+        note(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+            json!({"version": 1, "phase": name, "active": active}),
+        )
+    }
+
+    fn text(id: &str, offset: u64, value: &str) -> SessionNotification {
+        note(
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(value.into())),
+            json!({"version": 1, "itemId": id, "offset": offset}),
+        )
+    }
+
+    fn permission(options: Vec<PermissionOption>) -> RequestPermissionRequest {
+        RequestPermissionRequest::new(
+            SESSION,
+            ToolCallUpdate::new("tool-1", ToolCallUpdateFields::new().title("Write a file")),
+            options,
+        )
+    }
+
+    fn permission_options() -> Vec<PermissionOption> {
+        vec![
+            PermissionOption::new("once", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new(
+                "session",
+                "Allow for this session",
+                PermissionOptionKind::AllowAlways,
+            ),
