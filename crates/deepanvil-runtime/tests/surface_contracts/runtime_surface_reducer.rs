@@ -2425,3 +2425,812 @@ fn duplicate_rules_distinguish_live_exact_rematerialization_and_conflicts() {
     changed_digest.batch_digest = digest(51);
     rejected(
         reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_digest,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let mut changed_boundary = batch.clone();
+    changed_boundary.cursor_before.next_seq = SequenceNumber::new(99);
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_boundary,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let mut changed_count = batch.clone();
+    changed_count.event_count = 1;
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_count,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let mut changed_order = batch.clone();
+    let mut events = changed_order.events.as_slice().to_vec();
+    events.swap(0, 1);
+    for (ordinal, event) in events.iter_mut().enumerate() {
+        event.ordinal = ordinal as u32;
+    }
+    changed_order.events = NonEmptyVec::try_new(events).unwrap();
+    changed_order.batch_digest = canonical_batch_digest(&changed_order);
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_order,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let mut changed_membership = batch.clone();
+    let mut events = changed_membership.events.as_slice().to_vec();
+    events[1].event = plan_event(3, "changed membership");
+    changed_membership.events = NonEmptyVec::try_new(events).unwrap();
+    changed_membership.batch_digest = canonical_batch_digest(&changed_membership);
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_membership,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+
+    let mut changed_event_id = batch.clone();
+    let mut events = changed_event_id.events.as_slice().to_vec();
+    events[1].event_id = SurfaceEventId::try_from_bytes(uuid_v7_bytes(50_999)).unwrap();
+    changed_event_id.events = NonEmptyVec::try_new(events).unwrap();
+    changed_event_id.batch_digest = canonical_batch_digest(&changed_event_id);
+    rejected(
+        reduce_batch(
+            SurfaceReduceMode::Rematerialization,
+            &applied_state,
+            &changed_event_id,
+        ),
+        SurfaceReducerErrorCode::DuplicateTransition,
+    );
+}
+
+fn task(status: SurfaceTaskStatus, revision: u64) -> SurfaceTask {
+    SurfaceTask {
+        task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+        revision: TaskRevision::try_new(revision).unwrap(),
+        task_type: SurfaceTaskType::MainSession,
+        status,
+        backgrounded: false,
+        description: DisplayText::new("manifest task"),
+        created_at: UnixMillis::new(1),
+        started_at: Some(UnixMillis::new(2)),
+        completed_at: None,
+        parent_operation: None,
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: None,
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    }
+}
+
+#[test]
+fn task_parent_must_exist_and_cannot_reference_itself() {
+    let initial = state();
+    let mut missing_parent = task(SurfaceTaskStatus::Running, 1);
+    missing_parent.task_id = SurfaceTaskId::try_new("child-task").unwrap();
+    missing_parent.parent_task_id = Some(SurfaceTaskId::try_new("missing-task").unwrap());
+    let missing = batch(
+        &initial,
+        5_901,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Upserted {
+                expected_revision: None,
+                task: missing_parent,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &missing),
+        SurfaceReducerErrorCode::MissingIdentity,
+    );
+
+    let mut self_parent = task(SurfaceTaskStatus::Running, 1);
+    self_parent.task_id = SurfaceTaskId::try_new("self-task").unwrap();
+    self_parent.parent_task_id = Some(self_parent.task_id.clone());
+    let self_cycle = batch(
+        &initial,
+        5_902,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::Upserted {
+                expected_revision: None,
+                task: self_parent,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &self_cycle),
+        SurfaceReducerErrorCode::IllegalTransition,
+    );
+}
+
+#[test]
+fn task_permission_interaction_epochs_are_atomic() {
+    let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(61_001)).unwrap();
+    let mut initial_snapshot = snapshot();
+    initial_snapshot
+        .tasks
+        .push(task(SurfaceTaskStatus::Running, 1));
+    let initial = SurfaceReducerState::new(initial_snapshot);
+
+    let request = batch(
+        &initial,
+        61_002,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::InteractionChanged {
+                task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+                expected_revision: TaskRevision::try_new(1).unwrap(),
+                next_revision: TaskRevision::try_new(2).unwrap(),
+                status: SurfaceTaskStatus::ApprovalRequired,
+                pending_interaction_id: Some(interaction_id.clone()),
+            }),
+        )],
+    );
+    let after_request = applied(reduce_batch(SurfaceReduceMode::Live, &initial, &request));
+    let requested_task = &after_request.snapshot().tasks[0];
+    assert_eq!(requested_task.revision.get(), 2);
+    assert_eq!(
+        requested_task.pending_interaction_id.as_ref(),
+        Some(&interaction_id)
+    );
+    assert_eq!(requested_task.status, SurfaceTaskStatus::ApprovalRequired);
+
+    let stale_resolution = batch(
+        &after_request,
+        61_003,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Task(TaskPatch::InteractionChanged {
+                task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+                expected_revision: TaskRevision::try_new(1).unwrap(),
+                next_revision: TaskRevision::try_new(2).unwrap(),
+                status: SurfaceTaskStatus::Running,
+                pending_interaction_id: None,
+            }),
+        )],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &after_request, &stale_resolution),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+    assert_eq!(after_request.snapshot().tasks[0].revision.get(), 2);
+    assert_eq!(
+        after_request.snapshot().tasks[0]
+            .pending_interaction_id
+            .as_ref(),
+        Some(&interaction_id)
+    );
+
+    // A batch containing a valid request followed by a stale duplicate is
+    // rejected as a whole; the caller's state remains at the pre-batch epoch.
+    let duplicate_request = batch(
+        &initial,
+        61_004,
+        vec![
+            (
+                SurfaceScope::Thread,
+                SurfaceEvent::Task(TaskPatch::InteractionChanged {
+                    task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+                    expected_revision: TaskRevision::try_new(1).unwrap(),
+                    next_revision: TaskRevision::try_new(2).unwrap(),
+                    status: SurfaceTaskStatus::ApprovalRequired,
+                    pending_interaction_id: Some(interaction_id.clone()),
+                }),
+            ),
+            (
+                SurfaceScope::Thread,
+                SurfaceEvent::Task(TaskPatch::InteractionChanged {
+                    task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+                    expected_revision: TaskRevision::try_new(1).unwrap(),
+                    next_revision: TaskRevision::try_new(2).unwrap(),
+                    status: SurfaceTaskStatus::ApprovalRequired,
+                    pending_interaction_id: Some(interaction_id),
+                }),
+            ),
+        ],
+    );
+    rejected(
+        reduce_batch(SurfaceReduceMode::Live, &initial, &duplicate_request),
+        SurfaceReducerErrorCode::StaleRevision,
+    );
+    assert!(initial.snapshot().tasks[0].pending_interaction_id.is_none());
+    assert_eq!(initial.snapshot().tasks[0].revision.get(), 1);
+}
+
+fn operation_fence() -> SurfaceOperationFence {
+    SurfaceOperationFence {
+        thread_id: thread_id(),
+        thread_owner_epoch: ThreadOwnerEpoch::new(1),
+        operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(6_000)).unwrap(),
+        generation_id: SurfaceGenerationId::new(0),
+    }
+}
+
+fn subagent_owner() -> SurfaceSubagentOwner {
+    SurfaceSubagentOwner::Generation {
+        fence: operation_fence(),
+    }
+}
+
+fn subagent_source(sequence: u64) -> SurfaceSubagentSource {
+    SurfaceSubagentSource::new(
+        SurfaceTaskAttemptId::try_new("manifest-attempt").unwrap(),
+        subagent_turn_id(),
+        sequence,
+        UnixMillis::new(sequence as i64),
+        SurfaceCommitId::try_from_bytes(uuid_v7_bytes(6_100u32.wrapping_add(sequence as u32)))
+            .unwrap(),
+        digest(sequence as u8),
+    )
+}
+
+fn workflow(status: SurfaceWorkflowStatus) -> SurfaceWorkflow {
+    SurfaceWorkflow {
+        workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+        task_id: SurfaceTaskId::try_new("workflow-task").unwrap(),
+        revision: WorkflowRevision::try_new(1).unwrap(),
+        name: NonEmptyText::try_new("manifest workflow").unwrap(),
+        status,
+        phases: Vec::new(),
+        agents: Vec::new(),
+        result: None,
+        error: None,
+        parent: None,
+    }
+}
+
+fn workflow_status_name(status: SurfaceWorkflowStatus) -> &'static str {
+    match status {
+        SurfaceWorkflowStatus::Queued => "Queued",
+        SurfaceWorkflowStatus::Running => "Running",
+        SurfaceWorkflowStatus::Paused => "Paused",
+        SurfaceWorkflowStatus::Stopping => "Stopping",
+        SurfaceWorkflowStatus::Stopped => "Stopped",
+        SurfaceWorkflowStatus::Completed => "Completed",
+        SurfaceWorkflowStatus::Failed => "Failed",
+        SurfaceWorkflowStatus::Cancelled => "Cancelled",
+        SurfaceWorkflowStatus::AsyncLaunched => "AsyncLaunched",
+    }
+}
+
+fn all_workflow_statuses() -> [SurfaceWorkflowStatus; 9] {
+    [
+        SurfaceWorkflowStatus::Queued,
+        SurfaceWorkflowStatus::Running,
+        SurfaceWorkflowStatus::Paused,
+        SurfaceWorkflowStatus::Stopping,
+        SurfaceWorkflowStatus::Stopped,
+        SurfaceWorkflowStatus::Completed,
+        SurfaceWorkflowStatus::Failed,
+        SurfaceWorkflowStatus::Cancelled,
+        SurfaceWorkflowStatus::AsyncLaunched,
+    ]
+}
+
+fn workflow_transition_result(
+    source: Option<SurfaceWorkflowStatus>,
+    target: SurfaceWorkflowStatus,
+    seed: u32,
+) -> SurfaceReduceResult {
+    let mut snapshot = snapshot();
+    if let Some(source) = source {
+        snapshot.workflows.push(workflow(source));
+    }
+    let state = SurfaceReducerState::new(snapshot);
+    let fence = SurfaceWorkflowFence {
+        workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+        workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+        parent: None,
+    };
+    let patch = if source.is_none() {
+        WorkflowPatch::Started {
+            workflow: workflow(target),
+        }
+    } else {
+        let next_revision = WorkflowRevision::try_new(2).unwrap();
+        match target {
+            SurfaceWorkflowStatus::Running => WorkflowPatch::Resumed {
+                fence,
+                next_revision,
+            },
+            SurfaceWorkflowStatus::Paused => WorkflowPatch::Paused {
+                fence,
+                next_revision,
+                reason: DisplayText::new("pause"),
+            },
+            SurfaceWorkflowStatus::Stopping => WorkflowPatch::Stopping {
+                fence,
+                next_revision,
+                reason: DisplayText::new("stop requested"),
+            },
+            SurfaceWorkflowStatus::Stopped => WorkflowPatch::Stopped {
+                fence,
+                next_revision,
+                reason: DisplayText::new("stopped"),
+            },
+            SurfaceWorkflowStatus::Completed => WorkflowPatch::Completed {
+                fence,
+                next_revision,
+            },
+            SurfaceWorkflowStatus::Failed => WorkflowPatch::Failed {
+                fence,
+                next_revision,
+                error: DisplayText::new("failed"),
+            },
+            SurfaceWorkflowStatus::Cancelled => WorkflowPatch::Cancelled {
+                fence,
+                next_revision,
+                reason: DisplayText::new("cancelled"),
+            },
+            SurfaceWorkflowStatus::AsyncLaunched => WorkflowPatch::AsyncLaunched {
+                fence,
+                next_revision,
+            },
+            SurfaceWorkflowStatus::Queued => WorkflowPatch::Resumed {
+                fence,
+                next_revision,
+            },
+        }
+    };
+    let batch = batch(
+        &state,
+        seed,
+        vec![(SurfaceScope::Thread, SurfaceEvent::Workflow(patch))],
+    );
+    reduce_batch(SurfaceReduceMode::Live, &state, &batch)
+}
+
+#[test]
+fn workflow_run_transitions_are_generated_from_manifest_and_include_stopping() {
+    let allowed = manifest_pairs("workflow_run_status_transitions");
+    assert!(allowed.contains(&("Running".to_owned(), "Stopping".to_owned())));
+    assert!(allowed.contains(&("Paused".to_owned(), "Stopping".to_owned())));
+    assert!(allowed.contains(&("AsyncLaunched".to_owned(), "Stopping".to_owned())));
+    assert!(allowed.contains(&("Stopping".to_owned(), "Stopped".to_owned())));
+    assert!(!allowed.contains(&("Running".to_owned(), "Stopped".to_owned())));
+
+    let mut seed = 7_000;
+    for target in all_workflow_statuses() {
+        let pair = ("Absent".to_owned(), workflow_status_name(target).to_owned());
+        let result = workflow_transition_result(None, target, seed);
+        seed += 1;
+        if allowed.contains(&pair) {
+            assert_eq!(applied(result).snapshot().workflows[0].status, target);
+        } else {
+            rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+        }
+    }
+    for source in all_workflow_statuses() {
+        for target in all_workflow_statuses() {
+            if target == SurfaceWorkflowStatus::Queued {
+                assert!(
+                    !allowed
+                        .contains(&(workflow_status_name(source).to_owned(), "Queued".to_owned()))
+                );
+                continue;
+            }
+            let pair = (
+                workflow_status_name(source).to_owned(),
+                workflow_status_name(target).to_owned(),
+            );
+            let result = workflow_transition_result(Some(source), target, seed);
+            seed += 1;
+            if allowed.contains(&pair) {
+                let state = applied(result);
+                assert_eq!(state.snapshot().workflows[0].status, target);
+                assert_eq!(state.snapshot().workflows[0].revision.get(), 2);
+            } else {
+                rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+            }
+        }
+    }
+
+    for terminal in [
+        SurfaceWorkflowStatus::Stopped,
+        SurfaceWorkflowStatus::Completed,
+        SurfaceWorkflowStatus::Failed,
+        SurfaceWorkflowStatus::Cancelled,
+    ] {
+        for target in all_workflow_statuses() {
+            assert!(!allowed.contains(&(
+                workflow_status_name(terminal).to_owned(),
+                workflow_status_name(target).to_owned()
+            )));
+        }
+    }
+}
+
+fn workflow_phase(name: &str, status: SurfaceWorkflowStatus) -> SurfaceWorkflowPhase {
+    SurfaceWorkflowPhase {
+        name: NonEmptyText::try_new(name).unwrap(),
+        status,
+        started_at: Some(UnixMillis::new(1)),
+        completed_at: None,
+        agent_count: 0,
+        summary: None,
+        error: None,
+    }
+}
+
+fn phase_transition_result(
+    source: Option<SurfaceWorkflowStatus>,
+    target: SurfaceWorkflowStatus,
+    seed: u32,
+) -> SurfaceReduceResult {
+    let mut snapshot = snapshot();
+    let mut workflow = workflow(SurfaceWorkflowStatus::Running);
+    if let Some(source) = source {
+        workflow.phases.push(workflow_phase("phase-1", source));
+    }
+    snapshot.workflows.push(workflow);
+    let state = SurfaceReducerState::new(snapshot);
+    let fence = SurfaceWorkflowFence {
+        workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+        workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+        parent: None,
+    };
+    let phase = workflow_phase("phase-1", target);
+    let patch = if source.is_none() {
+        WorkflowPatch::PhaseStarted {
+            fence,
+            next_revision: WorkflowRevision::try_new(2).unwrap(),
+            phase,
+        }
+    } else {
+        WorkflowPatch::PhaseCompleted {
+            fence,
+            next_revision: WorkflowRevision::try_new(2).unwrap(),
+            phase,
+        }
+    };
+    let batch = batch(
+        &state,
+        seed,
+        vec![(SurfaceScope::Thread, SurfaceEvent::Workflow(patch))],
+    );
+    reduce_batch(SurfaceReduceMode::Live, &state, &batch)
+}
+
+#[test]
+fn workflow_phase_transitions_are_generated_from_manifest() {
+    let allowed = manifest_pairs("workflow_phase_status_transitions");
+    let statuses = [
+        SurfaceWorkflowStatus::Running,
+        SurfaceWorkflowStatus::Completed,
+        SurfaceWorkflowStatus::Failed,
+        SurfaceWorkflowStatus::Stopped,
+        SurfaceWorkflowStatus::Cancelled,
+    ];
+    let mut seed = 8_000;
+    for target in statuses {
+        let pair = ("Absent".to_owned(), workflow_status_name(target).to_owned());
+        let result = phase_transition_result(None, target, seed);
+        seed += 1;
+        if allowed.contains(&pair) {
+            assert_eq!(
+                applied(result).snapshot().workflows[0].phases[0].status,
+                target
+            );
+        } else {
+            rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+        }
+    }
+    for source in statuses {
+        for target in statuses {
+            let pair = (
+                workflow_status_name(source).to_owned(),
+                workflow_status_name(target).to_owned(),
+            );
+            let result = phase_transition_result(Some(source), target, seed);
+            seed += 1;
+            if allowed.contains(&pair) {
+                assert_eq!(
+                    applied(result).snapshot().workflows[0].phases[0].status,
+                    target
+                );
+            } else {
+                rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+            }
+        }
+    }
+}
+
+fn agent_status_name(status: SurfaceWorkflowAgentStatus) -> &'static str {
+    match status {
+        SurfaceWorkflowAgentStatus::Pending => "Pending",
+        SurfaceWorkflowAgentStatus::Running => "Running",
+        SurfaceWorkflowAgentStatus::Cached => "Cached",
+        SurfaceWorkflowAgentStatus::Completed => "Completed",
+        SurfaceWorkflowAgentStatus::Failed => "Failed",
+        SurfaceWorkflowAgentStatus::Cancelled => "Cancelled",
+    }
+}
+
+fn workflow_agent(status: SurfaceWorkflowAgentStatus) -> SurfaceWorkflowAgent {
+    SurfaceWorkflowAgent {
+        agent_id: SurfaceSubagentId::try_new("workflow-agent").unwrap(),
+        phase: NonEmptyText::try_new("phase-1").unwrap(),
+        status,
+        attempt: 0,
+        output: None,
+        error: None,
+        usage: None,
+    }
+}
+
+#[test]
+fn workflow_progress_snapshot_replaces_phase_and_agent_projection() {
+    let mut snapshot = snapshot();
+    let mut running = workflow(SurfaceWorkflowStatus::Running);
+    running
+        .phases
+        .push(workflow_phase("phase-1", SurfaceWorkflowStatus::Queued));
+    snapshot.workflows.push(running);
+    let state = SurfaceReducerState::new(snapshot);
+    let fence = SurfaceWorkflowFence {
+        workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+        workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+        parent: None,
+    };
+    let mut completed_phase = workflow_phase("phase-1", SurfaceWorkflowStatus::Completed);
+    completed_phase.completed_at = Some(UnixMillis::new(2));
+    completed_phase.agent_count = 1;
+    let completed_agent = workflow_agent(SurfaceWorkflowAgentStatus::Completed);
+    let batch = batch(
+        &state,
+        8_500,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Workflow(WorkflowPatch::ProgressUpdated {
+                fence,
+                next_revision: WorkflowRevision::try_new(2).unwrap(),
+                phases: vec![completed_phase.clone()],
+                agents: vec![completed_agent.clone()],
+            }),
+        )],
+    );
+
+    let reduced = applied(reduce_batch(SurfaceReduceMode::Live, &state, &batch));
+    let workflow = &reduced.snapshot().workflows[0];
+    assert_eq!(workflow.revision.get(), 2);
+    assert_eq!(workflow.phases, vec![completed_phase]);
+    assert_eq!(workflow.agents, vec![completed_agent]);
+}
+
+#[test]
+fn workflow_progress_snapshot_cannot_drop_a_committed_attempt() {
+    let mut snapshot = snapshot();
+    let mut running = workflow(SurfaceWorkflowStatus::Running);
+    running
+        .agents
+        .push(workflow_agent(SurfaceWorkflowAgentStatus::Failed));
+    snapshot.workflows.push(running);
+    let state = SurfaceReducerState::new(snapshot);
+    let mut retried = workflow_agent(SurfaceWorkflowAgentStatus::Running);
+    retried.attempt = 1;
+    let batch = batch(
+        &state,
+        8_600,
+        vec![(
+            SurfaceScope::Thread,
+            SurfaceEvent::Workflow(WorkflowPatch::ProgressUpdated {
+                fence: SurfaceWorkflowFence {
+                    workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+                    workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+                    parent: None,
+                },
+                next_revision: WorkflowRevision::try_new(2).unwrap(),
+                phases: Vec::new(),
+                agents: vec![retried],
+            }),
+        )],
+    );
+    assert!(matches!(
+        reduce_batch(SurfaceReduceMode::Live, &state, &batch),
+        SurfaceReduceResult::Rejected { .. }
+    ));
+    assert_eq!(state.snapshot().workflows[0].agents.len(), 1);
+    assert_eq!(state.snapshot().workflows[0].agents[0].attempt, 0);
+}
+
+fn agent_transition_result(
+    source: Option<SurfaceWorkflowAgentStatus>,
+    target: SurfaceWorkflowAgentStatus,
+    seed: u32,
+) -> SurfaceReduceResult {
+    let mut snapshot = snapshot();
+    let mut workflow = workflow(SurfaceWorkflowStatus::Running);
+    if let Some(source) = source {
+        workflow.agents.push(workflow_agent(source));
+    }
+    snapshot.workflows.push(workflow);
+    let state = SurfaceReducerState::new(snapshot);
+    let fence = SurfaceWorkflowFence {
+        workflow_run_id: SurfaceWorkflowRunId::try_new("manifest-workflow").unwrap(),
+        workflow_revision: WorkflowRevision::try_new(1).unwrap(),
+        parent: None,
+    };
+    let agent = workflow_agent(target);
+    let next_revision = WorkflowRevision::try_new(2).unwrap();
+    let patch = match target {
+        SurfaceWorkflowAgentStatus::Pending | SurfaceWorkflowAgentStatus::Running => {
+            WorkflowPatch::AgentStarted {
+                fence,
+                next_revision,
+                agent,
+            }
+        }
+        SurfaceWorkflowAgentStatus::Cached => WorkflowPatch::AgentCached {
+            fence,
+            next_revision,
+            agent,
+        },
+        SurfaceWorkflowAgentStatus::Completed => WorkflowPatch::AgentCompleted {
+            fence,
+            next_revision,
+            agent,
+        },
+        SurfaceWorkflowAgentStatus::Failed => WorkflowPatch::AgentFailed {
+            fence,
+            next_revision,
+            agent,
+        },
+        SurfaceWorkflowAgentStatus::Cancelled => WorkflowPatch::AgentCancelled {
+            fence,
+            next_revision,
+            agent,
+        },
+    };
+    let batch = batch(
+        &state,
+        seed,
+        vec![(SurfaceScope::Thread, SurfaceEvent::Workflow(patch))],
+    );
+    reduce_batch(SurfaceReduceMode::Live, &state, &batch)
+}
+
+#[test]
+fn workflow_agent_attempt_transitions_are_generated_from_manifest() {
+    let allowed = manifest_pairs("workflow_agent_attempt_transitions");
+    let statuses = [
+        SurfaceWorkflowAgentStatus::Pending,
+        SurfaceWorkflowAgentStatus::Running,
+        SurfaceWorkflowAgentStatus::Cached,
+        SurfaceWorkflowAgentStatus::Completed,
+        SurfaceWorkflowAgentStatus::Failed,
+        SurfaceWorkflowAgentStatus::Cancelled,
+    ];
+    let mut seed = 9_000;
+    for target in statuses {
+        let pair = ("Absent".to_owned(), agent_status_name(target).to_owned());
+        let result = agent_transition_result(None, target, seed);
+        seed += 1;
+        if allowed.contains(&pair) {
+            assert_eq!(
+                applied(result).snapshot().workflows[0].agents[0].status,
+                target
+            );
+        } else {
+            rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+        }
+    }
+    for source in statuses {
+        for target in statuses {
+            let pair = (
+                agent_status_name(source).to_owned(),
+                agent_status_name(target).to_owned(),
+            );
+            let result = agent_transition_result(Some(source), target, seed);
+            seed += 1;
+            if allowed.contains(&pair) {
+                assert_eq!(
+                    applied(result).snapshot().workflows[0].agents[0].status,
+                    target
+                );
+            } else {
+                rejected(result, SurfaceReducerErrorCode::IllegalTransition);
+            }
+        }
+    }
+}
+
+fn subagent(status: SurfaceSubagentStatus, revision: u64) -> SurfaceSubagent {
+    SurfaceSubagent {
+        subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+        task_id: SurfaceTaskId::try_new("manifest-task").unwrap(),
+        revision: SubagentRevision::try_new(revision).unwrap(),
+        description: DisplayText::new("manifest subagent"),
+        child_thread_id: None,
+        batch_id: NonEmptyText::try_new("batch-test").unwrap(),
+        batch_size: 1,
+        status,
+        activity: None,
+        subagent_activity_history: Vec::new(),
+        turn: None,
+        usage: None,
+        output: None,
+        error: None,
+        continuation: None,
+        owner: subagent_owner(),
+        source: subagent_source(revision),
+    }
+}
+
+fn subagent_status_name(status: SurfaceSubagentStatus) -> &'static str {
+    match status {
+        SurfaceSubagentStatus::Running => "Running",
+        SurfaceSubagentStatus::Completed => "Completed",
+        SurfaceSubagentStatus::Failed => "Failed",
+        SurfaceSubagentStatus::Blocked => "Blocked",
+        SurfaceSubagentStatus::Cancelled => "Cancelled",
+    }
+}
+
+#[test]
+fn subagent_transitions_are_generated_from_manifest_and_terminals_absorb() {
+    let allowed = manifest_pairs("subagent_status_transitions");
+    let statuses = [
+        SurfaceSubagentStatus::Running,
+        SurfaceSubagentStatus::Completed,
+        SurfaceSubagentStatus::Failed,
+        SurfaceSubagentStatus::Blocked,
+        SurfaceSubagentStatus::Cancelled,
+    ];
+    let mut seed = 10_000;
+    for source in [None, Some(SurfaceSubagentStatus::Running)] {
+        for target in statuses {
+            let mut snapshot = snapshot();
+            if let Some(source) = source {
+                snapshot.subagents.push(subagent(source, 1));
+            }
+            let state = SurfaceReducerState::new(snapshot);
+            let patch = match (source, target) {
+                (None, SurfaceSubagentStatus::Running) => SubagentPatch::Started {
+                    expected_revision: ExpectedAbsentSubagentRevision,
+                    subagent: RunningSurfaceSubagent::try_new(subagent(target, 1)).unwrap(),
+                },
+                (Some(SurfaceSubagentStatus::Running), SurfaceSubagentStatus::Running) => {
+                    SubagentPatch::Progress {
+                        subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                        expected_revision: SubagentRevision::try_new(1).unwrap(),
+                        next_revision: SubagentRevision::try_new(2).unwrap(),
+                        owner: subagent_owner(),
+                        source: subagent_source(2),
+                        activity: DisplayText::new("progress"),
+                        turn: Some(1),
+                        usage: None,
+                        subagent_activity_history: Vec::new(),
+                        continuation: None,
+                    }
+                }
+                (_, terminal) => SubagentPatch::Completed {
+                    subagent_id: SurfaceSubagentId::try_new("manifest-subagent").unwrap(),
+                    expected_revision: SubagentRevision::try_new(1).unwrap(),
+                    next_revision: SubagentRevision::try_new(2).unwrap(),
+                    owner: subagent_owner(),
+                    source: subagent_source(2),
+                    status: match terminal {
