@@ -4043,3 +4043,812 @@ fn vector_usage() -> UsageTotals {
     }
 }
 
+fn recorded_commit_id(seed: u32) -> SurfaceCommitId {
+    match commit_class(seed) {
+        CommitClass::Recorded { commit_id, .. } => commit_id,
+        CommitClass::Ephemeral { .. } => unreachable!(),
+    }
+}
+
+fn finalization_record(
+    operation: &OperationRecord,
+    seed: u32,
+    selected_cause: OperationFinalizationCause,
+    suspended_cause: Option<SuspendedFinalizationCause>,
+    expected_settlements: Vec<SurfaceSettlementId>,
+    settled: Vec<SurfaceSettlementReceipt>,
+) -> OperationFinalizationRecord {
+    let finalize_intent_id =
+        SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+    let terminal_commit_id = recorded_commit_id(seed);
+    OperationFinalizationRecord {
+        finalize_intent_id: finalize_intent_id.clone(),
+        terminal_commit_id: terminal_commit_id.clone(),
+        started_at: FinalizationStartedAtCursor {
+            operation_id: operation.operation_id.clone(),
+            finalize_intent_id,
+            terminal_commit_id,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed + 2)).unwrap(),
+            cursor: cursor(0),
+            commit_class: commit_class(seed),
+            batch_digest: digest((seed % 251) as u8),
+        },
+        selected_cause,
+        suspended_cause,
+        expected_settlements,
+        settled,
+    }
+}
+
+fn assert_vector_applied(label: &str, result: SurfaceReduceResult) -> SurfaceReducerState {
+    match result {
+        SurfaceReduceResult::Applied { state } => state,
+        SurfaceReduceResult::Rejected { error } => panic!(
+            "manifest vector {label} did not apply: {:?}: {}",
+            error.code,
+            error.message.as_str()
+        ),
+        SurfaceReduceResult::AlreadyApplied { .. } => {
+            panic!("manifest vector {label} unexpectedly replayed")
+        }
+    }
+}
+
+fn assert_operation_vector_applied(
+    label: &str,
+    failures: &mut Vec<String>,
+    initial: &SurfaceReducerState,
+    positive: &SurfaceCommitBatch,
+    operation_id: &SurfaceOperationId,
+) {
+    assert_vector_applied(
+        label,
+        reduce_batch(SurfaceReduceMode::Live, initial, positive),
+    );
+
+    let mut omitted_snapshot = initial.snapshot().clone();
+    let operation = omitted_snapshot
+        .queued_operations
+        .iter_mut()
+        .chain(omitted_snapshot.foreground_operation.iter_mut())
+        .chain(omitted_snapshot.operation_history.iter_mut())
+        .find(|operation| operation.operation_id == *operation_id)
+        .unwrap_or_else(|| panic!("manifest vector {label} lacks its source operation"));
+    operation.phase = OperationPhase::Terminal;
+    let omitted_state = SurfaceReducerState::new(omitted_snapshot);
+    push_if_not_rejected(
+        failures,
+        format!("{label}:omitted_edge"),
+        reduce_batch(SurfaceReduceMode::Live, &omitted_state, positive),
+    );
+}
+
+fn terminal_record_for(
+    operation: &OperationRecord,
+    terminal: OperationTerminal,
+    usage: UsageTotals,
+    settlement_receipts: Vec<SurfaceSettlementReceipt>,
+) -> OperationTerminalRecord {
+    OperationTerminalRecord {
+        operation_id: operation.operation_id.clone(),
+        finalize_intent_id: operation
+            .finalization
+            .as_ref()
+            .unwrap()
+            .finalize_intent_id
+            .clone(),
+        terminal,
+        usage,
+        source_diagnostic_digest: None,
+        settlement_receipts,
+        completion_proof: SurfaceOperationCompletionProof::unverified(
+            "test terminal has no verifier proof",
+        ),
+        committed_at: UnixMillis::new(5),
+    }
+}
+
+struct OperationTerminalFixture {
+    operation: OperationRecord,
+    selected_cause: OperationFinalizationCause,
+    suspended_cause: Option<SuspendedFinalizationCause>,
+    terminal: OperationTerminal,
+    expected_settlements: Vec<SurfaceSettlementId>,
+    settlement_receipts: Vec<SurfaceSettlementReceipt>,
+}
+
+fn noncurrent_replayability() -> Replayability {
+    Replayability::NonReplayable {
+        reason: NonReplayableReason::Missing,
+        live_capsule: LiveOperationCapsule::Unavailable,
+    }
+}
+
+fn generation_terminal_fixture(
+    reason: GenerationStopReason,
+    terminal: OperationTerminal,
+    replayability: Replayability,
+) -> OperationTerminalFixture {
+    let mut operation = operation_record();
+    operation.phase = OperationPhase::Admitted;
+    operation.intent.initial_replayability = replayability.clone();
+    let mut generation = generation_at(
+        &operation,
+        0,
+        GenerationPhase::Stopped,
+        Some(reason.clone()),
+    );
+    generation.replayability = replayability;
+    operation.generations.push(generation);
+    OperationTerminalFixture {
+        operation,
+        selected_cause: OperationFinalizationCause::GenerationStop(reason),
+        suspended_cause: None,
+        terminal,
+        expected_settlements: Vec::new(),
+        settlement_receipts: Vec::new(),
+    }
+}
+
+fn terminalization_terminal(cause: TerminalizationCause) -> OperationTerminal {
+    match cause {
+        TerminalizationCause::UserCancel => OperationTerminal::Cancelled {
+            reason: CancelReason::User,
+        },
+        TerminalizationCause::GoalPause => OperationTerminal::Cancelled {
+            reason: CancelReason::GoalPause,
+        },
+        TerminalizationCause::HostShutdown => OperationTerminal::Shutdown {
+            reason: SurfaceShutdownReason::HostShutdown,
+        },
+        TerminalizationCause::ThreadClose => OperationTerminal::Shutdown {
+            reason: SurfaceShutdownReason::ThreadClose,
+        },
+    }
+}
+
+fn budget_for_terminal_source(source: &str, seed: u32) -> Option<OperationBudget> {
+    match source {
+        "Completed(BudgetExhausted(ModelTokens))" => Some(OperationBudget::ModelTokens {
+            limit: Some(100),
+            observed: Some(100),
+        }),
+        "Completed(BudgetExhausted(TurnRequests(AgentLoop)))" => {
+            Some(OperationBudget::TurnRequests {
+                scope: TurnRequestBudgetScope::AgentLoop,
+                limit: 12,
+                observed: 12,
+            })
+        }
+        "Completed(BudgetExhausted(TurnRequests(Subagent)))" => {
+            Some(OperationBudget::TurnRequests {
+                scope: TurnRequestBudgetScope::Subagent,
+                limit: 7,
+                observed: 7,
+            })
+        }
+        "Completed(BudgetExhausted(GoalTokenBudget))" => Some(OperationBudget::GoalTokenBudget {
+            goal_id: SurfaceGoalId::try_new(format!("terminal-goal-{seed}")).unwrap(),
+            limit: 1_000,
+            observed: 1_000,
+        }),
+        "Completed(BudgetExhausted(WorkflowTokenBudget))" => {
+            Some(OperationBudget::WorkflowTokenBudget {
+                workflow_run_id: SurfaceWorkflowRunId::try_new(format!("terminal-workflow-{seed}"))
+                    .unwrap(),
+                limit: 2_000,
+                observed: 2_000,
+            })
+        }
+        "Completed(BudgetExhausted(MonetaryBudgetUsdMicros))" => {
+            Some(OperationBudget::MonetaryBudgetUsdMicros {
+                limit: 3_000,
+                observed: 3_000,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn execution_failure_class_for_source(source: &str) -> Option<GenerationExecutionFailureClass> {
+    match source {
+        "ExecutionFailed(Provider)" => Some(GenerationExecutionFailureClass::Provider),
+        "ExecutionFailed(Tool)" => Some(GenerationExecutionFailureClass::Tool),
+        "ExecutionFailed(Hook)" => Some(GenerationExecutionFailureClass::Hook),
+        "ExecutionFailed(Workflow)" => Some(GenerationExecutionFailureClass::Workflow),
+        "ExecutionFailed(InputResolution)" => {
+            Some(GenerationExecutionFailureClass::InputResolution)
+        }
+        "ExecutionFailed(ClientCapabilityUnavailable)" => {
+            Some(GenerationExecutionFailureClass::ClientCapabilityUnavailable)
+        }
+        "ExecutionFailed(LegacyApprovalRequired)" => {
+            Some(GenerationExecutionFailureClass::LegacyApprovalRequired)
+        }
+        "ExecutionFailed(RuntimeInvariant)" => {
+            Some(GenerationExecutionFailureClass::RuntimeInvariant)
+        }
+        "ExecutionFailed(ExternalEffectAmbiguous)" => {
+            Some(GenerationExecutionFailureClass::ExternalEffectAmbiguous)
+        }
+        "ExecutionFailed(RemoteResourceCleanupAmbiguous)" => {
+            Some(GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous)
+        }
+        _ => None,
+    }
+}
+
+fn failure_class_for_generation(class: GenerationExecutionFailureClass) -> FailureClass {
+    match class {
+        GenerationExecutionFailureClass::Provider => FailureClass::Provider,
+        GenerationExecutionFailureClass::Tool => FailureClass::Tool,
+        GenerationExecutionFailureClass::Hook => FailureClass::Hook,
+        GenerationExecutionFailureClass::Workflow => FailureClass::Workflow,
+        GenerationExecutionFailureClass::InputResolution => FailureClass::InputResolution,
+        GenerationExecutionFailureClass::ClientCapabilityUnavailable => {
+            FailureClass::ClientCapabilityUnavailable
+        }
+        GenerationExecutionFailureClass::LegacyApprovalRequired => {
+            FailureClass::LegacyApprovalRequired
+        }
+        GenerationExecutionFailureClass::RuntimeInvariant => FailureClass::RuntimeInvariant,
+        GenerationExecutionFailureClass::ExternalEffectAmbiguous => {
+            FailureClass::ExternalEffectAmbiguous
+        }
+        GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous => {
+            FailureClass::RemoteResourceCleanupAmbiguous
+        }
+    }
+}
+
+fn reservation_terminal_fixture(
+    reason: ReservationFinalizerReason,
+    terminal_reason: NotAdmittedReason,
+) -> OperationTerminalFixture {
+    OperationTerminalFixture {
+        operation: operation_record(),
+        selected_cause: OperationFinalizationCause::Reservation(reason),
+        suspended_cause: None,
+        terminal: OperationTerminal::NotAdmitted {
+            reason: terminal_reason,
+        },
+        expected_settlements: Vec::new(),
+        settlement_receipts: Vec::new(),
+    }
+}
+
+fn suspended_terminal_fixture(
+    cause: SuspendedFinalizationCause,
+    terminal: OperationTerminal,
+) -> OperationTerminalFixture {
+    let mut operation = operation_record();
+    operation.phase = OperationPhase::Suspended {
+        cause: SuspensionCause::Interrupted {
+            generation_id: SurfaceGenerationId::new(0),
+        },
+    };
+    let stopped = generation_at(
+        &operation,
+        0,
+        GenerationPhase::Stopped,
+        Some(GenerationStopReason::InterruptedResumable),
+    );
+    operation.generations.push(stopped);
+    OperationTerminalFixture {
+        operation,
+        selected_cause: OperationFinalizationCause::Suspended(cause.clone()),
+        suspended_cause: Some(cause),
+        terminal,
+        expected_settlements: Vec::new(),
+        settlement_receipts: Vec::new(),
+    }
+}
+
+fn operation_terminal_fixtures(
+    row: &ManifestOperationTerminalRow,
+    seed: u32,
+) -> Option<Vec<OperationTerminalFixture>> {
+    if row.target.starts_with("ContinueGoal")
+        || row.target.starts_with("Suspended")
+        || row.target.starts_with("Finalizing")
+    {
+        return None;
+    }
+
+    let current = replayability();
+    let fixtures = match row.source.as_str() {
+        "Completed(Success)" => {
+            let mut fixture = generation_terminal_fixture(
+                GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                },
+                OperationTerminal::Succeeded {
+                    usage: vector_usage(),
+                },
+                current,
+            );
+            if row.target == "Terminal(decision.terminal)" {
+                fixture.operation.intent.kind = OperationKind::GoalRun {
+                    goal_id: SurfaceGoalId::try_new(format!("terminal-goal-{seed}")).unwrap(),
+                    goal_run_id: SurfaceGoalRunId::try_new(format!("terminal-run-{seed}")).unwrap(),
+                    initial_objective_revision: GoalObjectiveRevision::new(1),
+                };
+            }
+            vec![fixture]
+        }
+        "Completed(Blocked)" => {
+            let blocker = deepanvil_core::goal_runtime::BlockerSummary {
+                question: None,
+                kind: deepanvil_core::goal_runtime::BlockerKind::MissingAuthority,
+                summary: "write permission needed".to_string(),
+                fingerprint: "blocked-mapping".to_string(),
+                evidence: Vec::new(),
+            };
+            vec![generation_terminal_fixture(
+                GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Blocked {
+                        blocker: blocker.clone(),
+                    },
+                },
+                OperationTerminal::Blocked {
+                    blocker,
+                    usage: usage(),
+                },
+                current,
+            )]
+        }
+        "Completed(VerificationFailed)" => {
+            let message = safe_message("verification failed");
+            vec![generation_terminal_fixture(
+                GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::VerificationFailed {
+                        message: message.clone(),
+                    },
+                },
+                OperationTerminal::Failed {
+                    class: FailureClass::Verification,
+                    message,
+                },
+                current,
+            )]
+        }
+        source if budget_for_terminal_source(source, seed).is_some() => {
+            let budget = budget_for_terminal_source(source, seed).unwrap();
+            vec![generation_terminal_fixture(
+                GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::BudgetExhausted {
+                        budget: budget.clone(),
+                    },
+                },
+                OperationTerminal::BudgetExhausted { budget },
+                current,
+            )]
+        }
+        "Cancelled(UserCancel)" => vec![generation_terminal_fixture(
+            GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::UserCancel,
+            },
+            terminalization_terminal(TerminalizationCause::UserCancel),
+            current,
+        )],
+        "Cancelled(GoalPause)" => vec![generation_terminal_fixture(
+            GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::GoalPause,
+            },
+            terminalization_terminal(TerminalizationCause::GoalPause),
+            current,
+        )],
+        "Cancelled(HostShutdown)" => vec![generation_terminal_fixture(
+            GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::HostShutdown,
+            },
+            terminalization_terminal(TerminalizationCause::HostShutdown),
+            current,
+        )],
+        "Cancelled(ThreadClose)" => vec![generation_terminal_fixture(
+            GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::ThreadClose,
+            },
+            terminalization_terminal(TerminalizationCause::ThreadClose),
+            current,
+        )],
+        "InterruptedResumable" => vec![generation_terminal_fixture(
+            GenerationStopReason::InterruptedResumable,
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: SurfaceGenerationId::new(0),
+            },
+            noncurrent_replayability(),
+        )],
+        "ProviderSuspended" => vec![generation_terminal_fixture(
+            GenerationStopReason::ProviderSuspended,
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: SurfaceGenerationId::new(0),
+            },
+            noncurrent_replayability(),
+        )],
+        "RuntimeRestart" => vec![generation_terminal_fixture(
+            GenerationStopReason::RuntimeRestart,
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: SurfaceGenerationId::new(0),
+            },
+            current,
+        )],
+        "ProjectionFailure" => {
+            let message = safe_message("projection failed");
+            vec![generation_terminal_fixture(
+                GenerationStopReason::ProjectionFailure {
+                    message: message.clone(),
+                },
+                OperationTerminal::Failed {
+                    class: FailureClass::Persistence,
+                    message,
+                },
+                current,
+            )]
+        }
+        source if execution_failure_class_for_source(source).is_some() => {
+            let class = execution_failure_class_for_source(source).unwrap();
+            let message = safe_message("execution failed");
+            vec![generation_terminal_fixture(
+                GenerationStopReason::ExecutionFailed {
+                    class,
+                    message: message.clone(),
+                },
+                OperationTerminal::Failed {
+                    class: failure_class_for_generation(class),
+                    message,
+                },
+                current,
+            )]
+        }
+        "Panicked" => {
+            let message = safe_message("generation panicked");
+            vec![generation_terminal_fixture(
+                GenerationStopReason::Panicked {
+                    message: message.clone(),
+                },
+                OperationTerminal::Panicked { message },
+                current,
+            )]
+        }
+        "NotStarted(Cancelled(UserCancel))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled {
+                    cause: TerminalizationCause::UserCancel,
+                },
+            },
+            terminalization_terminal(TerminalizationCause::UserCancel),
+            current,
+        )],
+        "NotStarted(Cancelled(GoalPause))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled {
+                    cause: TerminalizationCause::GoalPause,
+                },
+            },
+            terminalization_terminal(TerminalizationCause::GoalPause),
+            current,
+        )],
+        "NotStarted(Cancelled(HostShutdown))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled {
+                    cause: TerminalizationCause::HostShutdown,
+                },
+            },
+            terminalization_terminal(TerminalizationCause::HostShutdown),
+            current,
+        )],
+        "NotStarted(Cancelled(ThreadClose))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled {
+                    cause: TerminalizationCause::ThreadClose,
+                },
+            },
+            terminalization_terminal(TerminalizationCause::ThreadClose),
+            current,
+        )],
+        "NotStarted(Interrupted)" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Interrupted,
+            },
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: SurfaceGenerationId::new(0),
+            },
+            noncurrent_replayability(),
+        )],
+        "NotStarted(RuntimeRestart)" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::RuntimeRestart,
+            },
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: SurfaceGenerationId::new(0),
+            },
+            noncurrent_replayability(),
+        )],
+        "NotStarted(ReservationExpired)" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::ReservationExpired,
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ReservationExpired,
+            },
+            current,
+        )],
+        "NotStarted(AdmissionRejected(ConfigurationConflict))" => {
+            vec![generation_terminal_fixture(
+                GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::AdmissionRejected {
+                        reason: AdmissionRejectionReason::ConfigurationConflict,
+                    },
+                },
+                OperationTerminal::NotAdmitted {
+                    reason: NotAdmittedReason::ConfigurationConflict,
+                },
+                current,
+            )]
+        }
+        "NotStarted(AdmissionRejected(PolicyConflict))" => {
+            vec![generation_terminal_fixture(
+                GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::AdmissionRejected {
+                        reason: AdmissionRejectionReason::PolicyConflict,
+                    },
+                },
+                OperationTerminal::NotAdmitted {
+                    reason: NotAdmittedReason::PolicyConflict,
+                },
+                current,
+            )]
+        }
+        "NotStarted(StartCommitFailure)" => {
+            let message = safe_message("start commit failed");
+            vec![generation_terminal_fixture(
+                GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::StartCommitFailure {
+                        message: message.clone(),
+                    },
+                },
+                OperationTerminal::Failed {
+                    class: FailureClass::Persistence,
+                    message,
+                },
+                current,
+            )]
+        }
+        "NotStarted(MissingLiveInputCapsule)" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::MissingLiveInputCapsule,
+            },
+            OperationTerminal::Failed {
+                class: FailureClass::RuntimeInvariant,
+                message: safe_message(
+                    "non-replayable operation input capsule is unavailable before generation start",
+                ),
+            },
+            current,
+        )],
+        "NotStarted(Shutdown(HostShutdown))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Shutdown {
+                    reason: SurfaceShutdownReason::HostShutdown,
+                },
+            },
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::HostShutdown,
+            },
+            current,
+        )],
+        "NotStarted(Shutdown(ThreadClose))" => vec![generation_terminal_fixture(
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Shutdown {
+                    reason: SurfaceShutdownReason::ThreadClose,
+                },
+            },
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::ThreadClose,
+            },
+            current,
+        )],
+        "ReservationFinalizer(ReservationExpired)" => vec![reservation_terminal_fixture(
+            ReservationFinalizerReason::ReservationExpired,
+            NotAdmittedReason::ReservationExpired,
+        )],
+        "ReservationFinalizer(AdmissionRejected(ConfigurationConflict))" => {
+            vec![reservation_terminal_fixture(
+                ReservationFinalizerReason::AdmissionRejected {
+                    reason: AdmissionRejectionReason::ConfigurationConflict,
+                },
+                NotAdmittedReason::ConfigurationConflict,
+            )]
+        }
+        "ReservationFinalizer(AdmissionRejected(PolicyConflict))" => {
+            vec![reservation_terminal_fixture(
+                ReservationFinalizerReason::AdmissionRejected {
+                    reason: AdmissionRejectionReason::PolicyConflict,
+                },
+                NotAdmittedReason::PolicyConflict,
+            )]
+        }
+        "ReservationFinalizer(CancelledBeforeAdmission)" => {
+            vec![reservation_terminal_fixture(
+                ReservationFinalizerReason::CancelledBeforeAdmission,
+                NotAdmittedReason::CancelledBeforeAdmission,
+            )]
+        }
+        "ReservationFinalizer(RuntimeRestart)" => vec![reservation_terminal_fixture(
+            ReservationFinalizerReason::RuntimeRestart,
+            NotAdmittedReason::RuntimeRestart,
+        )],
+        "ReservationFinalizer(HostShutdown)" => vec![reservation_terminal_fixture(
+            ReservationFinalizerReason::HostShutdown,
+            NotAdmittedReason::HostShutdown,
+        )],
+        "ReservationFinalizer(ThreadClose)" => vec![reservation_terminal_fixture(
+            ReservationFinalizerReason::ThreadClose,
+            NotAdmittedReason::ThreadClose,
+        )],
+        "OperationJoinSettlement" => {
+            let operation = operation_record();
+            let finalize_intent_id =
+                SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+            let settlement_id =
+                SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(seed + 2)).unwrap();
+            let receipt = SurfaceSettlementReceipt {
+                settlement_id: settlement_id.clone(),
+                receipt_digest: digest(143),
+            };
+            let message = safe_message("operation join failed");
+            vec![OperationTerminalFixture {
+                selected_cause: OperationFinalizationCause::OperationJoinSettlement(
+                    OperationJoinSettlementSource {
+                        operation_id: operation.operation_id.clone(),
+                        finalize_intent_id,
+                        settlement_id: settlement_id.clone(),
+                        settlement_receipt_digest: receipt.receipt_digest.clone(),
+                        message: message.clone(),
+                    },
+                ),
+                suspended_cause: None,
+                terminal: OperationTerminal::JoinFailed { message },
+                expected_settlements: vec![settlement_id],
+                settlement_receipts: vec![receipt],
+                operation,
+            }]
+        }
+        "SuspendedFinalization(ResumeStartCommitFailure)" => {
+            let message = safe_message("resume start commit failed");
+            vec![suspended_terminal_fixture(
+                SuspendedFinalizationCause::ResumeStartCommitFailure {
+                    message: message.clone(),
+                },
+                OperationTerminal::Failed {
+                    class: FailureClass::Persistence,
+                    message,
+                },
+            )]
+        }
+        "SuspendedFinalization(RecoveryAbortNonReplayable)" => {
+            vec![suspended_terminal_fixture(
+                SuspendedFinalizationCause::RecoveryAbortNonReplayable {
+                    last_generation: SurfaceGenerationId::new(0),
+                },
+                OperationTerminal::AbortedByRuntimeRestart {
+                    last_generation: SurfaceGenerationId::new(0),
+                },
+            )]
+        }
+        "SuspendedFinalization(Terminalization(cause))" => [
+            TerminalizationCause::UserCancel,
+            TerminalizationCause::GoalPause,
+            TerminalizationCause::HostShutdown,
+            TerminalizationCause::ThreadClose,
+        ]
+        .into_iter()
+        .map(|cause| {
+            suspended_terminal_fixture(
+                SuspendedFinalizationCause::Terminalization(cause),
+                terminalization_terminal(cause),
+            )
+        })
+        .collect(),
+        unknown => panic!(
+            "unrecognized terminal-producing operation_terminal_mapping row: {unknown}|{}|{}",
+            row.target, row.condition
+        ),
+    };
+    Some(fixtures)
+}
+
+fn mismatched_terminal(terminal: &OperationTerminal) -> OperationTerminal {
+    if matches!(terminal, OperationTerminal::Panicked { .. }) {
+        OperationTerminal::Cancelled {
+            reason: CancelReason::User,
+        }
+    } else {
+        OperationTerminal::Panicked {
+            message: safe_message("wrong terminal mapping"),
+        }
+    }
+}
+
+fn push_if_not_rejected(
+    failures: &mut Vec<String>,
+    label: impl Into<String>,
+    result: SurfaceReduceResult,
+) {
+    if !matches!(result, SurfaceReduceResult::Rejected { .. }) {
+        failures.push(label.into());
+    }
+}
+
+fn operation_transition_signature(row: &ManifestTransitionRow) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        row.source,
+        row.target,
+        row.event,
+        row.invariants.join(",")
+    )
+}
+
+fn generation_transition_signature(row: &ManifestTransitionRow) -> String {
+    operation_transition_signature(row)
+}
+
+fn foreground_generation_state(
+    mut operation: OperationRecord,
+    generation: GenerationRecord,
+) -> SurfaceReducerState {
+    operation.phase = OperationPhase::Admitted;
+    operation.generations = vec![generation];
+    operation_state(operation, false)
+}
+
+fn transferred_generation_state(
+    mut operation: OperationRecord,
+    generation: GenerationRecord,
+    fence: SurfaceBackgroundFence,
+) -> SurfaceReducerState {
+    operation.phase = OperationPhase::Admitted;
+    operation.generations = vec![generation];
+    let mut initial = snapshot();
+    initial.operation_history.push(operation);
+    initial
+        .background_operations
+        .push(SurfaceBackgroundOperation {
+            operation_id: fence.operation_fence.operation_id.clone(),
+            fence,
+            task_id: None,
+            transferred_at: cursor(0),
+            finalizing_degraded: false,
+        });
+    SurfaceReducerState::new(initial)
+}
+
+fn exercise_generation_transition(
+    row: &ManifestTransitionRow,
+    index: usize,
+    failures: &mut Vec<String>,
+) {
+    let label = generation_transition_signature(row);
+    let seed = 31_000 + index as u32 * 100;
+    match label.as_str() {
+        "Reserved|Started|Operation.GenerationStarted|same_operation_fence,settings_policy_replayability_frozen" =>
+        {
+            let operation = operation_record();
+            let generation = generation_at(&operation, 0, GenerationPhase::Reserved, None);
+            let initial = foreground_generation_state(operation.clone(), generation.clone());
+            let witness = generation_started_witness(seed, &generation.replayability);
+            let started = |fence, witness| OperationPatch::GenerationStarted { fence, witness };
+            let positive = batch(
+                &initial,
+                seed,
+                vec![(
+                    generation_scope(&generation),
+                    SurfaceEvent::Operation(started(generation.fence.clone(), witness.clone())),
+                )],
+            );
+            assert_vector_applied(
+                &label,
+                reduce_batch(SurfaceReduceMode::Live, &initial, &positive),
+            );
