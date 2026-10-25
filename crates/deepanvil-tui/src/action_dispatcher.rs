@@ -766,3 +766,770 @@ fn route_action(
             task_id,
             expected_revision,
         } => match controller.view() {
+            Some(view) => view.handle(
+                crate::hosted_child::HostedChildAction::Focus {
+                    task_id,
+                    expected_revision,
+                },
+                controller,
+            ),
+            None => match enqueue_action(
+                UserAction::FocusChildThread {
+                    task_id,
+                    expected_revision,
+                },
+                command_tx,
+                &mut pending.commands,
+                backlog_capacity,
+            ) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => return false,
+                EnqueueResult::Overflow(action) => {
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            },
+        },
+        UserAction::ReturnToParentThread => match controller.view() {
+            Some(view) => view.handle(crate::hosted_child::HostedChildAction::Return, controller),
+            None => match enqueue_action(
+                UserAction::ReturnToParentThread,
+                command_tx,
+                &mut pending.commands,
+                backlog_capacity,
+            ) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => return false,
+                EnqueueResult::Overflow(action) => {
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            },
+        },
+        UserAction::FocusScheduleRun(request) => match controller.view() {
+            Some(view) => view.handle(
+                crate::hosted_child::HostedChildAction::ScheduleRun(request),
+                controller,
+            ),
+            None => match enqueue_action(
+                UserAction::FocusScheduleRun(request),
+                command_tx,
+                &mut pending.commands,
+                backlog_capacity,
+            ) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => return false,
+                EnqueueResult::Overflow(action) => {
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            },
+        },
+        action @ (UserAction::McpReconnect { .. }
+        | UserAction::McpLogin { .. }
+        | UserAction::McpLogout { .. }) => {
+            // The worker asks for the servers when it gets to them: a login
+            // started before the first message reconnects the server in the
+            // conversation it finishes in.
+            let servers = controller.clone();
+            if let Err(not_started) = crate::mcp_server_actions::spawn_mcp_server_action(
+                action,
+                move || servers.mcp_servers(),
+                controller.mcp_credentials_path(),
+                event_tx.clone(),
+            ) {
+                // No worker will free the server: its finish must arrive,
+                // ahead of the notice, which may be dropped.
+                if !deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    TuiEvent::McpActionFinished {
+                        server: not_started.server,
+                    },
+                ) {
+                    return false;
+                }
+                let _ = event_tx.try_send(TuiEvent::Notice(not_started.notice));
+            }
+        }
+        UserAction::McpAcceptToolDefinition { tool, digest } => {
+            // Off the dispatcher: the definitions store is locked while it
+            // is written, and another DeepAnvil may hold it for a moment.
+            let servers = controller.mcp_servers();
+            let notices = event_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("deepanvil-tui-mcp-accept".to_string())
+                .spawn(move || {
+                    let acceptance =
+                        crate::mcp_server_actions::accept_tool_definition(servers, &tool, &digest);
+                    if acceptance.accepted {
+                        let _ = notices.send(TuiEvent::McpToolDefinitionAccepted { tool, digest });
+                    }
+                    let _ = notices.send(TuiEvent::Notice(acceptance.notice));
+                });
+        }
+        UserAction::RunMcpPrompt {
+            target,
+            server,
+            prompt,
+            arguments,
+            attachment,
+            token,
+        } => {
+            if let Err(not_started) = crate::mcp_prompt_actions::spawn_mcp_prompt_expansion(
+                server,
+                prompt,
+                arguments,
+                attachment,
+                token,
+                if target.is_agent_view() {
+                    controller
+                        .view()
+                        .and_then(|view| view.agent_mcp_servers(&target))
+                } else if controller
+                    .view()
+                    .is_none_or(|view| view.accepts_dispatch(&target, controller))
+                {
+                    controller.mcp_servers()
+                } else {
+                    None
+                },
+                event_tx.clone(),
+            ) {
+                // No worker will report on the prompt, so this must arrive.
+                if !deliver_dispatcher_outcome(event_tx, pending, *not_started) {
+                    return false;
+                }
+            }
+        }
+        UserAction::Cancel => return false,
+        action => {
+            let arms_surface_activation = matches!(
+                &action,
+                UserAction::Submit(..)
+                    | UserAction::SubmitWithMentions { .. }
+                    | UserAction::ImplementApprovedPlan { .. }
+                    | UserAction::SubmitWorkflowNotification(_)
+                    | UserAction::Compact
+                    | UserAction::ResumeOperation { .. }
+                    | UserAction::GoalSet(_)
+                    | UserAction::GoalResume
+                    | UserAction::ResolveBackgroundApproval { .. }
+            );
+            let armed_here = if arms_surface_activation {
+                controller.begin_surface_activation().unwrap_or(false)
+            } else {
+                false
+            };
+            match enqueue_action(action, command_tx, &mut pending.commands, backlog_capacity) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => return false,
+                EnqueueResult::Overflow(action) => {
+                    if armed_here {
+                        controller.cancel_surface_activation();
+                    }
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn apply_schedule_command(
+    thread: Option<&deepanvil_runtime::runtime_host::RuntimeThreadHandle>,
+    command: crate::protocol::ScheduleCommand,
+) -> TuiEvent {
+    use crate::protocol::ScheduleCommand;
+    use deepanvil_runtime::schedules::{
+        PausedBy, RunNowOutcome, ScheduleError, ScheduleStore, display_schedule_time,
+    };
+
+    if let ScheduleCommand::ClearHistory(request) = command {
+        let result = thread
+            .filter(|thread| request.owner.as_deref() == Some(thread.thread_id()))
+            .ok_or(ScheduleError::NotAttached)
+            .and_then(|thread| thread.clear_schedule_history(&request.task_id))
+            .map_err(|error| error.to_string());
+        return TuiEvent::ScheduleHistoryCleared { request, result };
+    }
+
+    let apply = || -> Result<String, ScheduleError> {
+        let thread = thread.ok_or(ScheduleError::NotAttached)?;
+        let store = || thread.schedules().ok_or(ScheduleError::NotAttached);
+        match command {
+            ScheduleCommand::Pause { id } => {
+                let store: std::sync::Arc<ScheduleStore> = store()?;
+                store.pause(&id, PausedBy::Person)?;
+                Ok(format!("{id} paused."))
+            }
+            ScheduleCommand::Resume { id } => {
+                let store: std::sync::Arc<ScheduleStore> = store()?;
+                let task = store.resume(&id, &chrono::Local)?;
+                let due = task.next_due_at_ms.expect("resume returns a next due time");
+                let next = display_schedule_time(due, &chrono::Local);
+                Ok(format!("{id} resumed. Next run: {next}."))
+            }
+            ScheduleCommand::Delete { id } => {
+                store()?.delete(&id)?;
+                Ok(format!("{id} deleted. Its history is kept."))
+            }
+            ScheduleCommand::RunNow { id } => Ok(match thread.schedule_run_now(&id)? {
+                RunNowOutcome::Started { .. } => format!("{id} started a run."),
+                RunNowOutcome::Skipped { .. } => {
+                    format!("{id} could not start a run: no agent slot is free.")
+                }
+                RunNowOutcome::Failed { reason, .. } => {
+                    format!("{id} could not start a run: {reason}. The run is recorded as failed.")
+                }
+            }),
+            ScheduleCommand::ClearHistory(_) => unreachable!("clear has a typed result"),
+        }
+    };
+    match apply() {
+        Ok(message) => TuiEvent::ScheduleCommandDone(message),
+        Err(error) => TuiEvent::ScheduleCommandRejected(error.to_string()),
+    }
+}
+
+pub(crate) fn read_schedule(
+    thread: Option<&deepanvil_runtime::runtime_host::RuntimeThreadHandle>,
+    request: crate::protocol::ScheduleReadRequest,
+) -> TuiEvent {
+    use crate::protocol::{ScheduleReadKind, ScheduleReadResult, ScheduleRunRow};
+    use deepanvil_runtime::schedules::{ScheduleError, ScheduleStore};
+
+    let result = (|| {
+        let thread = thread
+            .filter(|thread| request.owner.as_deref() == Some(thread.thread_id()))
+            .ok_or(ScheduleError::NotAttached)?;
+        let store = thread.schedules().ok_or(ScheduleError::NotAttached)?;
+        match &request.kind {
+            ScheduleReadKind::Size => store
+                .records_size(&request.task_id)
+                .map(ScheduleReadResult::Size),
+            ScheduleReadKind::ClearPreview => store
+                .clear_history_preview(&request.task_id)
+                .map(ScheduleReadResult::ClearPreview),
+            ScheduleReadKind::Page { before } => {
+                let records = store.runs_page(
+                    &request.task_id,
+                    before.as_deref(),
+                    crate::surfaces::schedule::RUN_PAGE_SIZE,
+                )?;
+                let rows = records
+                    .into_iter()
+                    .map(|record| {
+                        let conversation_bytes = record
+                            .run_session
+                            .as_deref()
+                            .map(ScheduleStore::run_conversation_bytes)
+                            .transpose()?
+                            .flatten();
+                        Ok(ScheduleRunRow {
+                            record,
+                            conversation_bytes,
+                        })
+                    })
+                    .collect::<Result<_, ScheduleError>>()?;
+                let size = before
+                    .is_none()
+                    .then(|| store.records_size(&request.task_id))
+                    .transpose()?;
+                Ok(ScheduleReadResult::Page { rows, size })
+            }
+        }
+    })()
+    .map_err(|error| error.to_string());
+    TuiEvent::ScheduleRead { request, result }
+}
+
+/// Answers background command reads off the dispatcher thread, one at a
+/// time. Without a worker they are answered in place.
+struct TerminalReads(Option<Sender<crate::protocol::TerminalReadRequest>>);
+
+impl TerminalReads {
+    fn start(controller: &TuiSurfaceTaskControl, event_tx: &Sender<TuiEvent>) -> Self {
+        let (requests_tx, requests) = crossbeam_channel::unbounded();
+        let reader = controller.clone();
+        let events = event_tx.clone();
+        let started = thread::Builder::new()
+            .name("deepanvil-tui-terminal-reads".to_string())
+            .spawn(move || {
+                for request in requests {
+                    let result = read_terminal(&reader, &request);
+                    if events
+                        .send(TuiEvent::TerminalRead { request, result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .is_ok();
+        Self(started.then_some(requests_tx))
+    }
+
+    #[cfg(test)]
+    fn inline() -> Self {
+        Self(None)
+    }
+
+    /// Hands a read to the worker, or gives it back to be answered in place.
+    fn send(
+        &self,
+        request: crate::protocol::TerminalReadRequest,
+    ) -> Result<(), crate::protocol::TerminalReadRequest> {
+        match &self.0 {
+            Some(requests) => requests.send(request).map_err(|error| error.into_inner()),
+            None => Err(request),
+        }
+    }
+}
+
+fn read_terminal(
+    controller: &TuiSurfaceTaskControl,
+    request: &crate::protocol::TerminalReadRequest,
+) -> Result<crate::protocol::TerminalReadResult, String> {
+    controller
+        .read_terminal(request)
+        .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()))
+}
+
+fn stop_terminal(controller: &TuiSurfaceTaskControl, task_id: &str) -> Result<bool, String> {
+    controller
+        .stop_terminal_task(task_id)
+        .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()))
+}
+
+fn deliver_dispatcher_outcome(
+    event_tx: &Sender<TuiEvent>,
+    pending: &mut DispatcherPending,
+    outcome: impl Into<DispatcherOutcome>,
+) -> bool {
+    debug_assert!(pending.event.is_none());
+    pending.event = Some(outcome.into());
+    !matches!(
+        pending.flush_event(event_tx),
+        Err(TrySendError::Disconnected(()))
+    )
+}
+
+pub(crate) fn stop_scheduled_run(
+    thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    task_id: &str,
+    origin: deepanvil_runtime::surface::StopOrigin,
+    target: Option<&crate::protocol::SubmissionTarget>,
+) -> TuiEvent {
+    use crate::protocol::MessageTarget;
+    use crate::surface_client::TaskStopDisposition;
+    use deepanvil_runtime::runtime_host::ScheduleControl;
+    use deepanvil_runtime::surface::StopOrigin;
+
+    let ended = |label: &str| match origin {
+        StopOrigin::AgentsPanel => {
+            TuiEvent::Notice(TaskStopDisposition::AlreadyEnded.notice(label))
+        }
+        StopOrigin::AgentConversation => TuiEvent::CommandRefused {
+            text: crate::hosted_view::FINISHED_AGENT.to_owned(),
+            action: None,
+        },
+    };
+    let Some(run) = crate::hosted_child::scheduled_run(thread, task_id) else {
+        return ended("the task");
+    };
+    if origin == StopOrigin::AgentConversation
+        && !matches!(target.map(|target| &target.destination), Some(MessageTarget::Agent { thread, .. })
+            if run.thread_id.as_ref() == Some(thread))
+    {
+        return TuiEvent::CommandRefused {
+            text: "the conversation is unavailable".to_owned(),
+            action: None,
+        };
+    }
+    let label = crate::background_tasks::task_notice_label(
+        &[crate::surface_projection::scheduled_run_summary(&run)],
+        task_id,
+    );
+    match thread.schedule_control(ScheduleControl::StopRun {
+        run_id: run.run_id.clone(),
+    }) {
+        Ok(view) if view.live.iter().any(|entry| entry.run_id == run.run_id) => {
+            TuiEvent::Notice(TaskStopDisposition::Stopping.notice(&label))
+        }
+        Ok(_) => ended(&label),
+        Err(error) => TuiEvent::Error(error.to_string()),
+    }
+}
+
+fn interaction_response_ack(
+    key: TuiInteractionKey,
+    result: io::Result<bool>,
+) -> InteractionResponseAck {
+    match result {
+        Ok(true) => InteractionResponseAck::Committed { key },
+        Ok(false) => InteractionResponseAck::NoLongerPending {
+            key,
+            message: "runtime-owned interaction is no longer pending".to_string(),
+        },
+        Err(error) => InteractionResponseAck::Failed {
+            key,
+            message: error.to_string(),
+        },
+    }
+}
+
+enum EnqueueResult {
+    Queued,
+    Disconnected,
+    Overflow(UserAction),
+}
+
+fn enqueue_action(
+    action: UserAction,
+    command_tx: &Sender<UserAction>,
+    backlog: &mut VecDeque<UserAction>,
+    backlog_capacity: usize,
+) -> EnqueueResult {
+    if backlog.is_empty() {
+        match command_tx.try_send(action) {
+            Ok(()) => return EnqueueResult::Queued,
+            Err(TrySendError::Full(action)) => backlog.push_back(action),
+            Err(TrySendError::Disconnected(_)) => return EnqueueResult::Disconnected,
+        }
+    } else if backlog.len() < backlog_capacity {
+        backlog.push_back(action);
+    } else {
+        return EnqueueResult::Overflow(action);
+    }
+    EnqueueResult::Queued
+}
+
+fn reject_overflowed_action(
+    event_tx: &Sender<TuiEvent>,
+    pending: &mut DispatcherPending,
+    action: UserAction,
+) -> bool {
+    deliver_dispatcher_outcome(
+        event_tx,
+        pending,
+        reject_action(
+            action,
+            false,
+            "TUI command queue is full; command rejected".to_string(),
+        ),
+    )
+}
+
+fn at_submission_attachment(
+    target: &crate::protocol::SubmissionTarget,
+    event: TuiEvent,
+) -> TuiEvent {
+    match target.attachment {
+        Some(attachment) => TuiEvent::Attached(Box::new(crate::protocol::AttachedTuiEvent {
+            attachment: Some(attachment),
+            event,
+        })),
+        None => event,
+    }
+}
+
+pub(crate) fn refuse_controller_submission(event_tx: &Sender<TuiEvent>, action: UserAction) {
+    let outcome = reject_stamped_action(action, "the conversation is unavailable".to_owned());
+    let _ = event_tx.send(outcome.event);
+    if let Some(ack) = outcome.acknowledgement {
+        let _ = event_tx.send(ack);
+    }
+}
+
+pub(crate) fn queue_routing_refusal(
+    error: &deepanvil_runtime::prompt_queue::PromptQueueMutationError,
+) -> bool {
+    use deepanvil_runtime::prompt_queue::PromptQueueMutationError;
+    matches!(
+        error,
+        PromptQueueMutationError::AgentFinished { .. }
+            | PromptQueueMutationError::RuntimeUnavailable
+    )
+}
+
+fn reject_stamped_action(action: UserAction, message: String) -> DispatcherOutcome {
+    match action {
+        UserAction::QueuePrompt {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::SubmitNow {
+            prompt,
+            bindings,
+            images,
+            ..
+        } => TuiEvent::RefusedElsewhere {
+            prompt: Some(prompt),
+            bindings,
+            images,
+            message,
+        }
+        .into(),
+        UserAction::PromptQueueControl(_, target) => at_submission_attachment(
+            &target,
+            TuiEvent::RefusedElsewhere {
+                prompt: None,
+                bindings: Default::default(),
+                images: Vec::new(),
+                message,
+            },
+        )
+        .into(),
+        action => reject_action(action, true, message),
+    }
+}
+
+fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> DispatcherOutcome {
+    // A plain submit, with the token it carried: the controller never gets it.
+    let plain_submit = match &action {
+        UserAction::Submit(..) => Some(None),
+        UserAction::SubmitWithMentions { token, .. } => Some(*token),
+        _ => None,
+    };
+    let token = plain_submit.flatten();
+    let reset_turn = !matches!(
+        action,
+        UserAction::QueuePrompt { .. } | UserAction::SubmitNow { .. }
+    ) && !action
+        .submission_target()
+        .is_some_and(|target| target.is_agent_view());
+    let event = match action {
+        UserAction::Submit(prompt, ..) => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
+            reset_turn,
+            queued_id: None,
+            prompt,
+            bindings: deepanvil_runtime::mentions::MentionBindings::default(),
+            images: Vec::new(),
+            message,
+        },
+        UserAction::SubmitWithMentions {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::QueuePrompt {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::SubmitNow {
+            prompt,
+            bindings,
+            images,
+            ..
+        } => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
+            reset_turn,
+            queued_id: None,
+            prompt,
+            bindings,
+            images,
+            message,
+        },
+        UserAction::SubmitQueued {
+            id,
+            prompt,
+            bindings,
+            images,
+            ..
+        } => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
+            reset_turn,
+            queued_id: Some(id),
+            prompt,
+            bindings,
+            images,
+            message,
+        },
+        UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
+        UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::ClearHistory(request)) => {
+            TuiEvent::ScheduleHistoryCleared {
+                request,
+                result: Err(message),
+            }
+        }
+        UserAction::ScheduleCommand(_) => TuiEvent::ScheduleCommandRejected(message),
+        UserAction::ToggleSideConversation => TuiEvent::SideConversationToggleRejected {
+            message,
+            ends_operation: false,
+        },
+        UserAction::PromptQueueControl(..)
+        | UserAction::PasteImages { .. }
+        | UserAction::ImplementApprovedPlan { .. }
+        | UserAction::NewSession
+        | UserAction::NewSessionIn { .. }
+        | UserAction::ForkCurrentSession { .. }
+        | UserAction::RenameCurrentSession { .. }
+        | UserAction::ResumeSavedSession { .. }
+        | UserAction::ForkSavedSession { .. }
+        | UserAction::RenameSavedSession { .. }
+        | UserAction::ArchiveSavedSession { .. }
+        | UserAction::UnarchiveSavedSession { .. }
+        | UserAction::DeleteSavedSession { .. }
+        | UserAction::SubmitWorkflowNotification(_)
+        | UserAction::RunWorkflow { .. }
+        | UserAction::Compact
+        | UserAction::GoalShow
+        | UserAction::GoalSet(_)
+        | UserAction::GoalEdit(_)
+        | UserAction::GoalClear
+        | UserAction::GoalPause
+        | UserAction::GoalResume => TuiEvent::OperationRejected(message),
+        UserAction::SetModel(encoded) => {
+            match crate::hosted_settings::QueuedSettings::reply_id(&encoded) {
+                Some(id) => TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message),
+                },
+                None => TuiEvent::Error(message),
+            }
+        }
+        _ => TuiEvent::Error(message),
+    };
+    // A message the controller never gets is one it did not start a turn for;
+    // said after the rejection, as the controller says it. The renderer holds
+    // what the user sends for the turn of a message with a token, and goes on
+    // only when it hears one way or the other.
+    DispatcherOutcome {
+        event,
+        acknowledgement: plain_submit.map(|token| TuiEvent::TurnNotStarted { token }),
+    }
+}
+
+fn dispatch_image_paste(
+    request_id: u64,
+    request: crate::clipboard_image::ImagePasteRequest,
+    event_tx: &Sender<TuiEvent>,
+) {
+    let worker_event_tx = event_tx.clone();
+    let spawn = thread::Builder::new()
+        .name("deepanvil-clipboard-image".to_string())
+        .spawn(move || {
+            let result = crate::clipboard_image::read_image_request(request)
+                .map_err(|error| error.to_string());
+            let _ =
+                worker_event_tx.send(TuiEvent::ClipboardImagePasteCompleted { request_id, result });
+        });
+    if let Err(error) = spawn {
+        let _ = event_tx.try_send(TuiEvent::ClipboardImagePasteCompleted {
+            request_id,
+            result: Err(format!("failed to start clipboard image reader: {error}")),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    use crossbeam_channel as mpsc;
+    use image::ImageEncoder as _;
+    use deepanvil_core::cancel::OperationIdAllocator;
+    use deepanvil_core::config::HistoryMode;
+    use deepanvil_runtime::runtime_host::RuntimeHost;
+    use deepanvil_runtime::surface::{
+        AttachResult, DetachRequest, FreshAttachRequest, SurfaceAttachmentRole, SurfaceCapability,
+        SurfaceOperationId, SurfaceRequestId,
+    };
+
+    use super::{InteractionResponseAck, TuiActionDispatcher, interaction_response_ack};
+    use crate::operation_controller::TuiSurfaceTaskControl;
+    use crate::protocol::{
+        TuiEvent, TuiInteractionKey, TuiInteractionKind, TuiInteractionResponse, UserAction,
+    };
+    use crate::transcript_state::ChatMessage;
+    use crate::types::{AppState, AppStatus};
+
+    #[test]
+    fn a_refused_message_comes_back_with_its_text() {
+        let plain = drain_child_refusal(UserAction::Submit("one".into(), finished_target()));
+        assert!(matches!(
+            plain.as_slice(),
+            [TuiEvent::SubmissionRejected { prompt, message, .. }, TuiEvent::TurnNotStarted { token: None }]
+                if prompt == "one" && message == crate::hosted_view::FINISHED_AGENT
+        ));
+        let follow_up = drain_child_refusal(UserAction::QueuePrompt {
+            target: finished_target(),
+            prompt: "two".to_string(),
+            bindings: Default::default(),
+            images: Vec::new(),
+        });
+        assert!(matches!(
+            follow_up.as_slice(),
+            [TuiEvent::RefusedElsewhere { prompt: Some(prompt), message, .. }]
+                if prompt == "two" && message == crate::hosted_view::FINISHED_AGENT
+        ));
+    }
+
+    #[test]
+    fn a_message_typed_in_an_agents_view_reaches_that_agent() {
+        crate::hosted_child::tests::with_bound_agent(|control, target, child| {
+            let (raw_tx, raw_rx) = mpsc::unbounded();
+            let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+            let (mut dispatcher, command_rx) =
+                TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1)
+                    .expect("spawn dispatcher");
+
+            let mut stale = target.clone();
+            let crate::protocol::MessageTarget::Agent { thread, .. } = &mut stale.destination
+            else {
+                panic!("expected a bound agent");
+            };
+            *thread = uuid::Uuid::now_v7().to_string();
+            raw_tx
+                .send(UserAction::Submit("stale draft".into(), stale))
+                .unwrap();
+            raw_tx
+                .send(UserAction::Submit("hello".to_string(), target))
+                .expect("submit");
+
+            raw_tx
+                .send(UserAction::OpenToolImages {
+                    call_id: "barrier".into(),
+                })
+                .unwrap();
+            assert!(matches!(
+                command_rx.recv_timeout(Duration::from_secs(5)),
+                Ok(UserAction::OpenToolImages { .. })
+            ));
+            let queue = child
+                .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List)
+                .unwrap();
+            assert_eq!(queue.items.len(), 1);
+            assert_eq!(queue.items[0].input.text, "hello");
+            let events: Vec<_> = event_rx.try_iter().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [TuiEvent::SubmissionRejected { prompt, message, .. }, TuiEvent::TurnNotStarted { token: None }]
+                        if prompt == "stale draft" && message == "the conversation is unavailable"
+                ),
+                "{events:?}"
+            );
+            dispatcher.shutdown().expect("shutdown dispatcher");
+        });
+    }
+
+    fn finished_target() -> crate::protocol::SubmissionTarget {
+        crate::protocol::SubmissionTarget {
+            destination: crate::protocol::MessageTarget::ReadOnly,
+            ..Default::default()
+        }
+    }
+
+    fn drain_child_refusal(action: UserAction) -> Vec<TuiEvent> {
+        let control = TuiSurfaceTaskControl::isolated_for_test();
