@@ -621,3 +621,625 @@ mod tests {
             "/rewind takes no arguments."
         );
     }
+
+    #[test]
+    fn parses_base_url_command() {
+        assert_eq!(parse("/base-url"), Some(SlashCommand::BaseUrl(None)));
+        assert_eq!(
+            parse("/base-url https://api.siliconflow.cn/v1"),
+            Some(SlashCommand::BaseUrl(Some(
+                "https://api.siliconflow.cn/v1".to_string()
+            )))
+        );
+        assert_eq!(
+            parse("/base-url reset"),
+            Some(SlashCommand::BaseUrl(Some("reset".to_string())))
+        );
+        assert!(
+            all_commands()
+                .iter()
+                .any(|(command, _)| *command == "/base-url")
+        );
+    }
+
+    #[test]
+    fn parses_mode_commands() {
+        assert_eq!(parse("/mode"), Some(SlashCommand::Mode(None)));
+        assert_eq!(
+            parse("/mode auto-edit"),
+            Some(SlashCommand::Mode(Some("auto-edit".to_string())))
+        );
+    }
+
+    #[test]
+    fn parses_plan_commands() {
+        assert_eq!(parse("/plan"), Some(SlashCommand::Plan(None)));
+        assert_eq!(
+            parse("/plan off"),
+            Some(SlashCommand::Plan(Some("off".to_string())))
+        );
+    }
+
+    #[test]
+    fn fixed_arity_commands_reject_trailing_arguments() {
+        for command in [
+            "/new now",
+            "/clear now",
+            "/model auto extra",
+            "/base-url https://a.example https://b.example",
+            "/compact now",
+            "/status now",
+            "/cancel-operation now",
+            "/cost now",
+            "/config show",
+            "/mcp now",
+            "/mode auto-edit extra",
+            "/plan off extra",
+            "/workflows now",
+            "/agents now",
+            "/skills now",
+            "/trust add extra",
+        ] {
+            assert_eq!(parse(command), None, "accepted malformed {command}");
+        }
+    }
+
+    #[test]
+    fn resume_is_the_only_saved_session_slash_command() {
+        assert!(parse("/resume").is_some());
+        assert_eq!(parse("/history"), None);
+        let commands = all_commands();
+        assert_eq!(
+            commands
+                .iter()
+                .find(|(command, _)| *command == "/resume")
+                .map(|(_, description)| *description),
+            Some("Resume a saved conversation")
+        );
+        assert!(!commands.iter().any(|(command, _)| *command == "/history"));
+    }
+
+    #[test]
+    fn new_and_clear_resolve_to_the_same_new_conversation_command() {
+        assert_eq!(parse("/new"), Some(SlashCommand::New));
+        assert_eq!(parse("/clear"), Some(SlashCommand::New));
+    }
+
+    #[test]
+    fn slash_menu_exposes_new_without_duplicate_clear_alias() {
+        let commands = all_commands();
+        assert_eq!(
+            commands
+                .iter()
+                .find(|(command, _)| *command == "/new")
+                .map(|(_, description)| *description),
+            Some("Start a new conversation")
+        );
+        assert!(!commands.iter().any(|(command, _)| *command == "/clear"));
+    }
+
+    #[test]
+    fn memory_page_command_opens_the_agents_memory() {
+        assert!(parse("/memory").is_some());
+        assert!(parse("/memory extra").is_none());
+        assert!(all_commands().contains(&("/memory", "Open the agent's memory")));
+    }
+
+    #[test]
+    fn schedule_is_a_slash_menu_command_under_tasks() {
+        assert_eq!(parse("/schedule"), Some(SlashCommand::Schedule));
+        assert_eq!(parse("/schedule extra"), None);
+        assert!(all_commands().contains(&(
+            "/schedule",
+            "Show this conversation's alarms and recurring tasks"
+        )));
+        assert_eq!(command_group("/schedule"), "Tasks");
+    }
+
+    #[test]
+    fn worktree_and_branch_are_slash_menu_commands_under_session() {
+        assert_eq!(parse("/worktree"), Some(SlashCommand::Worktree));
+        assert_eq!(parse("/worktree extra"), None);
+        assert_eq!(parse("/branch"), Some(SlashCommand::Branch));
+        assert_eq!(parse("/branch main"), None);
+        assert!(
+            all_commands().contains(&("/worktree", "Choose where the next conversation works"))
+        );
+        assert!(all_commands().contains(&("/branch", "Switch or create a local git branch")));
+        assert_eq!(command_group("/worktree"), "Session");
+        assert_eq!(command_group("/branch"), "Session");
+    }
+
+    #[test]
+    fn clear_alias_is_reserved_from_dynamic_command_collisions() {
+        assert!(builtin_command_names().contains("clear"));
+    }
+
+    #[test]
+    fn a_known_command_with_the_wrong_arguments_says_how_to_write_it() {
+        // `/recap now` said "unknown slash command `/recap`".
+        assert_eq!(
+            invalid_slash_command_message("/recap now"),
+            "/recap takes no arguments."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/workflows all"),
+            "/workflows takes no arguments."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/model a b"),
+            "Use /model or /model <name>."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/base-url a b"),
+            "Use /base-url, /base-url <url>, or /base-url reset."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/queue clear"),
+            "Use /queue, /queue pause, or /queue start."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/trust everything"),
+            "Use /trust, /trust add, or /trust remove."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/remember"),
+            "Use /remember <note>."
+        );
+        assert_eq!(
+            invalid_slash_command_message("/goal edit"),
+            "Use /goal edit <objective>."
+        );
+        assert!(
+            invalid_slash_command_message("/recapp").contains("unknown slash command `/recapp`")
+        );
+    }
+
+    #[test]
+    fn parses_operation_cancellation_command() {
+        assert_eq!(
+            parse("/cancel-operation"),
+            Some(SlashCommand::CancelOperation)
+        );
+    }
+
+    #[test]
+    fn parses_session_lifecycle_commands_with_optional_arguments() {
+        assert_eq!(parse("/fork"), Some(SlashCommand::Fork(None)));
+        assert_eq!(
+            parse("/fork auth experiment"),
+            Some(SlashCommand::Fork(Some("auth experiment".to_string())))
+        );
+        assert_eq!(parse("/rename"), Some(SlashCommand::Rename(None)));
+        assert_eq!(
+            parse("/rename release triage"),
+            Some(SlashCommand::Rename(Some("release triage".to_string())))
+        );
+        assert_eq!(parse("/status"), Some(SlashCommand::Status));
+        assert_eq!(parse("/scripts"), Some(SlashCommand::Scripts));
+        assert!(
+            all_commands().contains(&("/scripts", "Show what the model is told about run_script"))
+        );
+        assert_eq!(parse("/copy"), Some(SlashCommand::Copy(None)));
+        assert_eq!(
+            parse("/copy 2"),
+            Some(SlashCommand::Copy(Some("2".to_string())))
+        );
+    }
+
+    #[test]
+    fn console_is_a_discoverable_command_without_arguments() {
+        assert!(parse("/console").is_some());
+        assert!(parse("/console now").is_none());
+        assert!(all_commands().contains(&("/console", "Open or close the console")));
+    }
+
+    #[test]
+    fn slash_menu_exposes_the_public_session_lifecycle_commands() {
+        let command_names = all_commands()
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>();
+
+        for command in ["/fork", "/rename", "/status", "/copy"] {
+            assert!(command_names.contains(&command), "missing {command}");
+        }
+    }
+
+    #[test]
+    fn parses_goal_commands() {
+        assert_eq!(
+            parse("/goal"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Show))
+        );
+        assert_eq!(
+            parse("/goal ship it"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Set(
+                "ship it".to_string()
+            )))
+        );
+        assert_eq!(
+            parse("/goal edit better goal"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Edit(
+                "better goal".to_string()
+            )))
+        );
+        assert_eq!(
+            parse("/goal clear"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Clear))
+        );
+        assert_eq!(
+            parse("/goal pause"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Pause))
+        );
+        assert_eq!(
+            parse("/goal resume"),
+            Some(SlashCommand::Goal(GoalSlashCommand::Resume))
+        );
+        assert_eq!(parse("/goal edit"), None);
+    }
+
+    #[test]
+    fn parses_queue_commands() {
+        assert_eq!(
+            parse("/queue"),
+            Some(SlashCommand::Queue(QueueSlashCommand::List))
+        );
+        assert_eq!(
+            parse("/queue list"),
+            Some(SlashCommand::Queue(QueueSlashCommand::List))
+        );
+        assert_eq!(
+            parse("/queue pause"),
+            Some(SlashCommand::Queue(QueueSlashCommand::Pause))
+        );
+        assert_eq!(
+            parse("/queue start"),
+            Some(SlashCommand::Queue(QueueSlashCommand::Start))
+        );
+        assert_eq!(parse("/queue invalid"), None);
+    }
+
+    #[test]
+    fn parses_trust_commands() {
+        assert_eq!(
+            parse("/trust"),
+            Some(SlashCommand::Trust(TrustSlashCommand::Show))
+        );
+        assert_eq!(
+            parse("/trust show"),
+            Some(SlashCommand::Trust(TrustSlashCommand::Show))
+        );
+        assert_eq!(
+            parse("/trust add"),
+            Some(SlashCommand::Trust(TrustSlashCommand::Add))
+        );
+        assert_eq!(
+            parse("/trust remove"),
+            Some(SlashCommand::Trust(TrustSlashCommand::Remove))
+        );
+        assert_eq!(parse("/trust unknown"), None);
+    }
+
+    #[test]
+    fn parses_workflows_command() {
+        assert_eq!(parse("/workflows"), Some(SlashCommand::WorkflowList));
+    }
+
+    #[test]
+    fn parses_saved_workflow_command() {
+        assert_eq!(
+            parse("/workflow:security-audit target=src maxAgents=8"),
+            Some(SlashCommand::WorkflowRun {
+                name: "security-audit".to_string(),
+                args: Some("target=src maxAgents=8".to_string()),
+            })
+        );
+        assert_eq!(parse("/workflow:"), None);
+
+        let command_names = all_commands()
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>();
+        assert!(command_names.contains(&"/workflow:<name>"));
+    }
+
+    #[test]
+    fn project_workflow_commands_discover_both_directories_without_duplicates() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(".deepanvil/workflows");
+        let current = temp.path().join(".deepanvil/workflows");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        for path in [
+            legacy.join("review.js"),
+            legacy.join("audit.js"),
+            current.join("review.js"),
+            current.join("plan.js"),
+        ] {
+            std::fs::write(path, "export const meta = {};").unwrap();
+        }
+        let discovered = discover_saved_workflows(temp.path());
+        let project: Vec<_> = discovered
+            .iter()
+            .filter(|(_, scope)| *scope == "project")
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(project, ["plan", "review", "audit"]);
+    }
+
+    #[test]
+    fn available_commands_include_project_saved_workflows() {
+        let temp = tempfile::tempdir().unwrap();
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        std::fs::write(
+            workflow_dir.join("security-audit.js"),
+            "export const meta = {};",
+        )
+        .unwrap();
+
+        let command_names = available_commands(temp.path(), &[])
+            .into_iter()
+            .map(|(command, _)| command)
+            .collect::<Vec<_>>();
+        assert!(command_names.contains(&"/workflow:<name>".to_string()));
+        assert!(command_names.contains(&"/workflow:security-audit".to_string()));
+    }
+
+    #[test]
+    fn available_commands_include_user_saved_workflows_from_the_deepanvil_home() {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let workflow_dir = home.path().join("workflows");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        std::fs::write(
+            workflow_dir.join("nightly-review.js"),
+            "export default 'ok';",
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+
+        let command_names = available_commands(cwd.path(), &[])
+            .into_iter()
+            .map(|(command, _)| command)
+            .collect::<Vec<_>>();
+
+        assert!(command_names.contains(&"/workflow:nightly-review".to_string()));
+    }
+
+    #[test]
+    fn saved_workflow_aliases_are_available_only_without_builtin_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        std::fs::write(
+            workflow_dir.join("security-audit.js"),
+            "export default 'ok';",
+        )
+        .unwrap();
+        std::fs::write(workflow_dir.join("model.js"), "export default 'ok';").unwrap();
+
+        let command_names = available_commands(temp.path(), &[])
+            .into_iter()
+            .map(|(command, _)| command)
+            .collect::<Vec<_>>();
+
+        assert!(command_names.contains(&"/security-audit".to_string()));
+        assert!(command_names.contains(&"/workflow:security-audit".to_string()));
+        assert!(command_names.contains(&"/workflow:model".to_string()));
+        assert_eq!(
+            command_names
+                .iter()
+                .filter(|command| command.as_str() == "/model")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn parse_with_cwd_accepts_saved_workflow_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        std::fs::write(
+            workflow_dir.join("security-audit.js"),
+            "export default 'ok';",
+        )
+        .unwrap();
+        std::fs::write(workflow_dir.join("model.js"), "export default 'ok';").unwrap();
+
+        assert_eq!(
+            parse_with_cwd("/security-audit target=src", temp.path(), &[]),
+            Some(SlashCommand::WorkflowRun {
+                name: "security-audit".to_string(),
+                args: Some("target=src".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_with_cwd("/model", temp.path(), &[]),
+            Some(SlashCommand::Model(None))
+        );
+    }
+
+    #[test]
+    fn parses_agents_command() {
+        assert_eq!(parse("/agents"), Some(SlashCommand::AgentDashboard));
+    }
+
+    #[test]
+    fn parses_tasks_command() {
+        assert_eq!(parse("/tasks"), Some(SlashCommand::TaskWorkspace));
+        assert!(
+            all_commands()
+                .iter()
+                .any(|(command, _)| *command == "/tasks")
+        );
+    }
+
+    #[test]
+    fn parses_child_follow_up_with_non_empty_prompt_only() {
+        assert_eq!(
+            parse("/task-follow-up child-1 inspect the failing test"),
+            Some(SlashCommand::TaskFollowUp {
+                task_id: "child-1".to_string(),
+                prompt: "inspect the failing test".to_string(),
+            })
+        );
+        assert_eq!(parse("/task-follow-up child-1   "), None);
+        assert_eq!(parse("/task-follow-up   inspect"), None);
+    }
+
+    #[test]
+    fn parses_config_command() {
+        assert_eq!(parse("/config"), Some(SlashCommand::Config));
+        assert_eq!(parse("/config show"), None);
+    }
+
+    #[test]
+    fn parses_mcp_command() {
+        assert_eq!(parse("/mcp"), Some(SlashCommand::Mcp));
+        assert!(all_commands().contains(&("/mcp", "Manage MCP servers")));
+    }
+
+    fn mcp_prompt(server: &str, name: &str, arguments: &[(&str, bool)]) -> McpPromptView {
+        McpPromptView {
+            server: server.to_string(),
+            name: name.to_string(),
+            description: None,
+            arguments: arguments
+                .iter()
+                .map(|(name, required)| ((*name).to_string(), *required))
+                .collect(),
+        }
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn positional_arguments_map_with_the_last_taking_the_rest() {
+        let prompt = mcp_prompt("docs", "search", &[("a", true), ("b", true)]);
+
+        assert_eq!(
+            map_prompt_arguments(&prompt, "1 two words"),
+            Ok(pairs(&[("a", "1"), ("b", "two words")]))
+        );
+        // Any run of whitespace ends a word; the last argument keeps the
+        // rest as typed, line breaks included.
+        assert_eq!(
+            map_prompt_arguments(&prompt, "  1 \t two  words\nand more  "),
+            Ok(pairs(&[("a", "1"), ("b", "two  words\nand more")]))
+        );
+        // An optional argument left out is not sent at all, not even as "".
+        let review = mcp_prompt("github", "review_pr", &[("pr", true), ("branch", false)]);
+        assert_eq!(
+            map_prompt_arguments(&review, "123"),
+            Ok(pairs(&[("pr", "123")]))
+        );
+        assert_eq!(
+            map_prompt_arguments(&review, "123 main"),
+            Ok(pairs(&[("pr", "123"), ("branch", "main")]))
+        );
+        assert_eq!(
+            map_prompt_arguments(&mcp_prompt("docs", "status", &[]), "  "),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn an_unknown_mcp_command_is_not_parsed_as_a_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let prompts = [
+            mcp_prompt("github", "review_pr", &[("pr", true)]),
+            mcp_prompt("github", "two words", &[]),
+        ];
+        let parse = |input: &str| parse_with_cwd(input, temp.path(), &prompts);
+
+        assert_eq!(
+            parse("/mcp__github__review_pr 12  and more"),
+            Some(SlashCommand::McpPrompt {
+                server: "github".to_string(),
+                prompt: "review_pr".to_string(),
+                args: "12  and more".to_string(),
+            })
+        );
+        for input in [
+            "/mcp__github__review",
+            "/mcp__github__review_pr_all",
+            "/mcp__gitlab__review_pr 12",
+            // The server is named as the catalog names it, as in tool names.
+            "/mcp__GitHub__review_pr 12",
+            // A prompt whose name holds whitespace cannot be typed.
+            "/mcp__github__two words",
+            "/mcp__github__two",
+            "/mcp__github__",
+            "/mcp__",
+        ] {
+            assert_eq!(parse(input), None, "{input}");
+        }
+        assert_eq!(
+            invalid_slash_command_message("/mcp__github__review 12"),
+            "unknown slash command `/mcp__github__review`. Type / to view available commands."
+        );
+        // `/mcp` still opens the panel, and takes no arguments.
+        assert_eq!(parse("/mcp"), Some(SlashCommand::Mcp));
+        assert_eq!(parse("/mcp review_pr"), None);
+    }
+
+    #[test]
+    fn parses_remember_command() {
+        assert_eq!(
+            parse("/remember prefers rust"),
+            Some(SlashCommand::Remember("prefers rust".to_string()))
+        );
+    }
+
+    #[test]
+    fn removed_terminal_aliases_are_not_slash_commands() {
+        assert_eq!(parse("/help"), None);
+        assert_eq!(parse("/exit"), None);
+
+        let command_names = all_commands()
+            .iter()
+            .map(|(command, _)| *command)
+            .collect::<Vec<_>>();
+        assert!(!command_names.contains(&"/help"));
+        assert!(!command_names.contains(&"/clear"));
+        assert!(!command_names.contains(&"/exit"));
+    }
+
+    #[test]
+    fn exposes_presets_and_accepts_custom_models() {
+        assert_eq!(
+            available_models(),
+            &["auto", "deepseek-flash", "deepseek-v4-pro"]
+        );
+        assert!(validate_model("auto").is_ok());
+        assert!(validate_model("deepseek-flash").is_ok());
+        assert!(validate_model("deepseek-v4-flash").is_ok());
+        assert!(validate_model("deepseek-v4-flash-vision-exp").is_ok());
+        assert!(validate_model("deepseek-v4-pro").is_ok());
+        assert!(validate_model("deepseek-v4.1-flash-expires-on-0910").is_ok());
+        assert!(validate_model("vendor/private-model:2026-09").is_ok());
+        assert!(validate_model("").is_err());
+        assert!(validate_model(" model").is_err());
+    }
+
+    #[test]
+    fn parse_side_conversation_with_optional_question() {
+        assert_eq!(parse("/side"), Some(SlashCommand::Side(None)));
+        assert_eq!(
+            parse("/side compare the two approaches"),
+            Some(SlashCommand::Side(Some(
+                "compare the two approaches".to_string()
+            )))
+        );
+    }
+}
+use std::path::Path;
+
+use crate::surface_projection::McpPromptView;
