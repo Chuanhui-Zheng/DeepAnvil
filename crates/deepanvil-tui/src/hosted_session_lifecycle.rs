@@ -835,3 +835,839 @@ pub(crate) fn handle_hosted_session_action(
                 .as_ref()
                 .and_then(RuntimeThreadHandle::session_id)
                 .is_some_and(|current| current == session_id)
+            {
+                let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(
+                    "cannot archive the current conversation".to_string(),
+                ));
+                return;
+            }
+            match TuiHostActions::archive_saved_session(&session_id) {
+                Ok(()) => refresh_saved_session_picker(
+                    root_event_tx,
+                    "Archived saved conversation.".to_string(),
+                ),
+                Err(error) => {
+                    let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
+                        "failed to archive conversation: {error}"
+                    )));
+                }
+            }
+        }
+        HostedSessionAction::UnarchiveSaved { session_id } => {
+            match RuntimeSurfaceHostHandle::unarchive_saved_session(&session_id) {
+                Ok(_) => refresh_saved_session_picker(
+                    root_event_tx,
+                    "Unarchived saved conversation.".into(),
+                ),
+                Err(error) => {
+                    let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
+                        "failed to unarchive conversation: {error}"
+                    )));
+                }
+            }
+        }
+        HostedSessionAction::DeleteSaved { session_id } => {
+            if thread
+                .as_ref()
+                .and_then(RuntimeThreadHandle::session_id)
+                .is_some_and(|current| current == session_id)
+            {
+                let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(
+                    "cannot delete the current conversation".to_string(),
+                ));
+                return;
+            }
+            match TuiHostActions::delete_saved_session(&session_id) {
+                Ok(()) => refresh_saved_session_picker(
+                    root_event_tx,
+                    "Deleted saved conversation.".to_string(),
+                ),
+                Err(error) => {
+                    let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
+                        "failed to delete conversation: {error}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_latest_active_goal_hosted(
+    thread: &mut Option<RuntimeThreadHandle>,
+    host: &RuntimeHostHandle,
+    config: &Arc<Mutex<RunConfig>>,
+    preloaded: &Arc<Mutex<Option<history::SessionTranscript>>>,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+    pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
+) {
+    if matches!(config.lock().unwrap().history_mode, HistoryMode::Disabled) {
+        send_goal_history_error(event_tx);
+        return;
+    }
+    let goal = match RuntimeSurfaceHostHandle::latest_active_saved_goal() {
+        Ok(Some(goal)) => goal,
+        Ok(None) => {
+            let _ = event_tx.send(TuiEvent::GoalStatus(None));
+            return;
+        }
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(format!("failed to read goals: {error}")));
+            return;
+        }
+    };
+    let transcript = match RuntimeSurfaceHostHandle::load_saved_session(&goal.session_id) {
+        Ok(transcript) => transcript,
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "failed to load goal session {}: {error}",
+                goal.session_id
+            )));
+            return;
+        }
+    };
+    let mut cfg = match config_for_saved_folder(
+        &config_for_attachment(config, control),
+        &transcript.meta.cwd,
+        control,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(error));
+            return;
+        }
+    };
+    cfg.history_mode = HistoryMode::Resume(goal.session_id.clone());
+    let request = offer_prestarted_mcp(
+        RuntimeThreadStartRequest::new(cfg.clone(), &goal.objective).with_preloaded(transcript),
+        control,
+        &cfg.mcp_servers,
+    );
+    let resumed = match host.start_thread_with_request(request) {
+        Ok(thread) => thread,
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "failed to initialize resumed goal session: {error}"
+            )));
+            return;
+        }
+    };
+    let resumed_actions = TuiSurfaceActions::new(resumed.typed_surface());
+    let active_goal = match resumed_actions.goal(&goal.session_id) {
+        Ok(Some(goal)) => goal,
+        Ok(None) => {
+            let _ = event_tx.send(TuiEvent::Error(
+                "goal disappeared while restoring its session".to_string(),
+            ));
+            let _ = resumed.shutdown();
+            return;
+        }
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "failed to project goal in restored session: {error}"
+            )));
+            let _ = resumed.shutdown();
+            return;
+        }
+    };
+    notify_recovered_background_approvals_for_tui(
+        &TuiSurfaceActions::new(resumed.typed_surface()),
+        event_tx,
+    );
+    if let Err(error) = install_hosted_session(
+        thread,
+        resumed,
+        cfg,
+        config,
+        preloaded,
+        pending_workflow_notifications,
+        control,
+    ) {
+        let _ = event_tx.send(TuiEvent::Error(error));
+        return;
+    }
+    report_workspace_folder(config, event_tx);
+    // This thread is not announced (`announce_runtime_ready`), which would
+    // hand it the MCP servers that started with the TUI: it takes them here.
+    control.hand_over_prestart_mcp(thread.as_ref().expect("restored goal thread"));
+    if let Some(runtime_thread) = thread.as_ref() {
+        let actions = TuiSurfaceActions::new(runtime_thread.typed_surface());
+        if let Err(error) = actions.resume_goal_and_run_with_started(
+            goal_continuation_prompt(&active_goal.objective, 1),
+            control,
+            event_tx,
+            || {
+                let _ = event_tx.send(TuiEvent::Notice(
+                    "Resumed latest active goal in a restored session.".to_string(),
+                ));
+            },
+        ) {
+            emit_hosted_operation_error(event_tx, error, &HostedOperationKind::GoalRun);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crossbeam_channel as mpsc;
+    use deepanvil_core::config::HistoryMode;
+
+    use super::*;
+
+    #[test]
+    fn a_conversation_from_another_project_resumes_where_it_did_before() {
+        let launch = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
+        let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
+            .expect("other-project resume remains allowed");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[test]
+    fn a_moved_projects_conversation_still_resumes() {
+        let launch = tempfile::tempdir().unwrap();
+        let moved = launch.path().join("moved-project/removed");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
+        let prepared = config_for_saved_folder(&config, moved.to_str().unwrap(), &control)
+            .expect("moved project resume remains allowed");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[test]
+    fn continue_with_another_projects_latest_conversation_stays_in_the_launch_folder() {
+        let launch = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
+        let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
+            .expect("continue remains in the launch folder");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn another_projects_conversation_keeps_the_callers_spelling() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("launch");
+        let alias = launch.join("alias");
+        let other = root.path().join("other");
+        std::fs::create_dir(&launch).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        if let Err(error) = symlink(&launch, &alias) {
+            if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create launch folder symlink: {error}");
+        }
+
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(alias);
+        config.runtime_workspace_roots = Some(vec![launch.clone()]);
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let prepared = config_for_saved_folder(&config, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(prepared.cwd, config.cwd);
+        assert_eq!(
+            prepared.runtime_workspace_roots,
+            config.runtime_workspace_roots
+        );
+    }
+
+    #[test]
+    fn a_worktree_conversation_resumes_in_its_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = root.path().join("project/.deepanvil/worktrees/wt-test");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let prepared = config_for_saved_folder(&config, worktree.to_str().unwrap(), &control)
+            .expect("same-project worktree resumes");
+        assert_eq!(prepared.cwd, Some(worktree.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn another_projects_conversation_starts_in_the_launch_folder_after_a_worktree_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".deepanvil/worktrees/wt-test");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let worktree_config =
+            config_for_saved_folder(&config, worktree.to_str().unwrap(), &control).unwrap();
+        let other_config =
+            config_for_saved_folder(&worktree_config, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(other_config.cwd, Some(launch.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn the_launch_folder_stays_put_after_the_caller_moves_into_a_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".deepanvil/worktrees/wt-test");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+
+        let mut caller = crate::test_support::test_run_config();
+        caller.cwd = Some(worktree);
+        let prepared = config_for_saved_folder(&caller, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(prepared.cwd, Some(launch.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_removed_worktree_conversation_is_refused_at_launch_with_the_folder_message() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        std::fs::create_dir_all(&launch).unwrap();
+        let missing = launch.join(".deepanvil/worktrees/removed");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let error = config_for_saved_folder(&config, missing.to_str().unwrap(), &control)
+            .expect_err("missing same-project worktree");
+        assert_eq!(error, missing_conversation_folder(&missing));
+    }
+
+    #[test]
+    fn a_launch_fork_keeps_its_own_title() {
+        let launch = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let transcript = history::create_meta(launch.path(), "mock", None, "source title");
+        let title = saved_session_title(
+            &HistoryMode::Fork(transcript.session_id),
+            &transcript.title,
+            "launch title",
+        );
+        assert_eq!(title, "launch title");
+    }
+
+    #[test]
+    fn no_current_session_is_switchable() {
+        assert!(super::ensure_current_session_switchable(None).is_ok());
+    }
+
+    #[test]
+    fn new_session_install_waits_for_full_access_publication() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let old = host
+            .start_thread(run_config.clone(), "old session")
+            .unwrap();
+        let started = host
+            .start_thread(run_config.clone(), "new session")
+            .unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        control.bind_hosted_settings_config(config.clone());
+        let (event_tx, event_rx) = mpsc::bounded(0);
+        control.bind_prompt_queue_runtime(old.clone(), &event_tx);
+        let first = {
+            let control = control.clone();
+            let old = old.clone();
+            let config = config.clone();
+            std::thread::spawn(move || {
+                control.apply_ordered_settings(
+                    Some(&old),
+                    &config,
+                    &event_tx,
+                    vec![deepanvil_runtime::surface::RuntimeSettingsPatch::EnableFullAccess],
+                    None,
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while config.lock().unwrap().approval_mode
+            != deepanvil_core::approval_types::ApprovalMode::FullAuto
+        {
+            assert!(std::time::Instant::now() < deadline, "Full Access commit");
+            std::thread::yield_now();
+        }
+        let (installing_tx, installing_rx) = mpsc::bounded(1);
+        let install = {
+            let config = config.clone();
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let mut thread = Some(old);
+                installing_tx.send(()).unwrap();
+                super::install_hosted_session(
+                    &mut thread,
+                    started,
+                    run_config,
+                    &config,
+                    &Arc::new(Mutex::new(None)),
+                    &crate::bridge::PendingWorkflowNotifications::new(),
+                    &control,
+                )
+                .unwrap();
+                thread.unwrap()
+            })
+        };
+        installing_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        let mut installed_before_publication = false;
+        while std::time::Instant::now() < deadline {
+            installed_before_publication |= config.lock().unwrap().approval_mode
+                != deepanvil_core::approval_types::ApprovalMode::FullAuto;
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            TuiEvent::SettingsUpdated { .. }
+        ));
+        assert!(first.join().unwrap());
+        let new = install.join().unwrap();
+        let final_mode = config.lock().unwrap().approval_mode;
+        new.shutdown().unwrap();
+        runtime.shutdown().unwrap();
+        assert!(
+            !installed_before_publication,
+            "new session replaced config during old Full Access publication"
+        );
+        assert_eq!(final_mode, deepanvil_core::approval_types::ApprovalMode::Suggest);
+    }
+
+    #[test]
+    fn full_access_for_replaced_session_cannot_write_new_session_config() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let old = host
+            .start_thread(run_config.clone(), "old session")
+            .unwrap();
+        let started = host
+            .start_thread(run_config.clone(), "new session")
+            .unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        control.bind_hosted_settings_config(config.clone());
+        control.bind_prompt_queue_runtime(old.clone(), &event_tx);
+        let mut thread = Some(old.clone());
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+
+        super::install_hosted_session(
+            &mut thread,
+            started,
+            run_config,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+        )
+        .unwrap();
+        // This is the dispatcher's captured old target, before the new
+        // attachment is announced. It must not mirror into the new config.
+        let applied = control.apply_ordered_settings(
+            Some(&old),
+            &config,
+            &event_tx,
+            vec![deepanvil_runtime::surface::RuntimeSettingsPatch::EnableFullAccess],
+            None,
+        );
+        let mode = config.lock().unwrap().approval_mode;
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        let settings_events = events
+            .iter()
+            .filter(|event| matches!(event, TuiEvent::SettingsUpdated { .. }))
+            .count();
+        thread.unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+        assert!(
+            !applied,
+            "old Full Access request was applied after replacement"
+        );
+        assert_eq!(mode, deepanvil_core::approval_types::ApprovalMode::Suggest);
+        assert_eq!(settings_events, 0);
+        assert!(matches!(
+            events.as_slice(),
+            [TuiEvent::Error(message)] if message == "settings target is no longer in view"
+        ));
+    }
+
+    #[test]
+    fn latest_goal_recovery_rejects_disabled_history_without_starting_thread() {
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.history_mode = HistoryMode::Disabled;
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let host = runtime.handle();
+        runtime.shutdown().expect("runtime host shutdown");
+        let mut thread = None;
+
+        super::resume_latest_active_goal_hosted(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &event_tx,
+            &control,
+            &pending,
+        );
+
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TuiEvent::Error(message))
+                if message == crate::hosted_goal::goal_history_error_message()
+        ));
+        assert!(thread.is_none());
+        assert!(preloaded.lock().expect("preloaded state").is_none());
+    }
+
+    #[test]
+    fn rename_current_without_thread_uses_focused_session_action_owner() {
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let (root_event_tx, event_rx) = mpsc::unbounded();
+        let mut event_tx = root_event_tx.clone();
+        let mut attachment = crate::protocol::SessionAttachmentId::new(1);
+        let initial_attachment = attachment;
+        let routing = Arc::new(Mutex::new(
+            crate::attachment_routing::AttachmentRouting::new(attachment),
+        ));
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let host = runtime.handle();
+        runtime.shutdown().expect("runtime host shutdown");
+        let mut thread = None;
+
+        handle_hosted_session_action(
+            HostedSessionAction::RenameCurrent {
+                title: "renamed".to_string(),
+            },
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &root_event_tx,
+            &mut event_tx,
+            &mut attachment,
+            &routing,
+            &control,
+        );
+
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TuiEvent::OperationRejected(message))
+                if message == "current conversation is not resumable yet"
+        ));
+        assert!(thread.is_none());
+        assert_eq!(attachment, initial_attachment);
+        assert!(matches!(
+            config.lock().expect("config").history_mode,
+            HistoryMode::Record
+        ));
+        assert!(preloaded.lock().expect("preloaded state").is_none());
+    }
+
+    #[test]
+    fn destructive_saved_actions_reject_the_current_recorded_session_on_root() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.history_mode = HistoryMode::Record;
+        run_config.show_session_picker = true;
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let host = runtime.handle();
+        let current = host
+            .start_thread(run_config.clone(), "protected conversation")
+            .expect("recorded runtime thread");
+        let session_id = current
+            .session_id()
+            .expect("recorded session id")
+            .to_string();
+        let thread_id = current.thread_id().to_string();
+        let transcript = RuntimeSurfaceHostHandle::load_saved_session(&session_id)
+            .expect("current transcript is loadable before action");
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(Some(transcript)));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let (root_event_tx, root_event_rx) = mpsc::unbounded();
+        let (attached_event_tx, attached_event_rx) = mpsc::unbounded();
+        let mut event_tx = attached_event_tx;
+        let mut attachment = crate::protocol::SessionAttachmentId::new(7);
+        let initial_attachment = attachment;
+        let routing = Arc::new(Mutex::new(
+            crate::attachment_routing::AttachmentRouting::new(attachment),
+        ));
+        let mut thread = Some(current);
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+
+        for (action, expected) in [
+            (
+                HostedSessionAction::ArchiveSaved {
+                    session_id: session_id.clone(),
+                },
+                "cannot archive the current conversation",
+            ),
+            (
+                HostedSessionAction::DeleteSaved {
+                    session_id: session_id.clone(),
+                },
+                "cannot delete the current conversation",
+            ),
+        ] {
+            handle_hosted_session_action(
+                action,
+                &mut thread,
+                &host,
+                &config,
+                &preloaded,
+                &pending,
+                &root_event_tx,
+                &mut event_tx,
+                &mut attachment,
+                &routing,
+                &control,
+            );
+
+            assert!(matches!(
+                root_event_rx.try_recv(),
+                Ok(TuiEvent::SavedSessionActionFailed(message)) if message == expected
+            ));
+            assert!(root_event_rx.try_recv().is_err());
+            assert!(attached_event_rx.try_recv().is_err());
+            assert_eq!(
+                thread.as_ref().map(RuntimeThreadHandle::thread_id),
+                Some(thread_id.as_str())
+            );
+            assert_eq!(attachment, initial_attachment);
+            assert!(matches!(
+                config.lock().expect("config").history_mode,
+                HistoryMode::Record
+            ));
+            assert!(config.lock().expect("config").show_session_picker);
+            assert_eq!(
+                preloaded
+                    .lock()
+                    .expect("preloaded state")
+                    .as_ref()
+                    .map(|saved| saved.meta.session_id.as_str()),
+                Some(session_id.as_str())
+            );
+            assert_eq!(
+                RuntimeSurfaceHostHandle::load_saved_session(&session_id)
+                    .expect("current transcript remains loadable")
+                    .meta
+                    .session_id,
+                session_id
+            );
+            let saved = RuntimeSurfaceHostHandle::list_saved_sessions(100)
+                .expect("saved session list remains readable")
+                .into_iter()
+                .find(|saved| saved.session_id == session_id)
+                .expect("current session remains in the active list");
+            assert!(!saved.archived);
+        }
+
+        thread
+            .take()
+            .expect("current thread")
+            .shutdown()
+            .expect("current thread shutdown");
+        runtime.shutdown().expect("runtime host shutdown");
+    }
+
+    #[test]
+    fn new_session_in_starts_the_thread_in_that_folder() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".deepanvil/worktrees/wt-target");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let mut thread = None;
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+
+        let (_projection, stopped) = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &worktree,
+        )
+        .expect("start_new_hosted_session_in succeeds");
+        assert_eq!(stopped, 0);
+
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let current_cfg = config.lock().unwrap().clone();
+        assert_eq!(
+            current_cfg.cwd.as_deref(),
+            Some(canonical_worktree.as_path())
+        );
+        assert_eq!(
+            current_cfg.tools.workspace_read_root.as_deref(),
+            Some(canonical_worktree.as_path())
+        );
+        let active = thread.take().expect("installed thread");
+        let snapshot = TuiSurfaceActions::new(active.typed_surface())
+            .read_snapshot()
+            .unwrap();
+        assert_eq!(
+            snapshot.settings.effective.cwd.as_path(),
+            canonical_worktree.as_path()
+        );
+        active.shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn new_session_in_is_refused_while_work_is_active() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&launch).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let active = host
+            .start_thread(run_config.clone(), "busy session")
+            .unwrap();
+        let thread_id = active.thread_id().to_string();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let run_thread = active.typed_surface();
+        let run_control = control.clone();
+        let worker = std::thread::spawn(move || {
+            crate::surface_client::run(
+                &run_thread,
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new("mock_stream_delay_ms 5000"),
+                run_config,
+                &run_control,
+                &event_tx,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while TuiSurfaceActions::new(active.typed_surface())
+            .read_snapshot()
+            .expect("snapshot")
+            .foreground_operation
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active turn did not publish foreground_operation in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut thread = Some(active);
+
+        let error = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &other,
+        )
+        .expect_err("active work must refuse NewSessionIn");
+        assert_eq!(error, "current conversation has active work");
+        assert_eq!(
+            thread.as_ref().map(RuntimeThreadHandle::thread_id),
+            Some(thread_id.as_str())
+        );
+        assert_eq!(
+            config.lock().unwrap().cwd.as_deref(),
+            Some(launch.as_path())
+        );
+
+        let _ = control.interrupt_current();
+        let _ = worker.join();
+        thread.take().unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn new_session_in_a_missing_folder_is_refused() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let missing = root.path().join("missing-worktree");
+        std::fs::create_dir_all(&launch).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let active = host.start_thread(run_config, "idle session").unwrap();
+        let thread_id = active.thread_id().to_string();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let mut thread = Some(active);
+
+        let error = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &missing,
+        )
+        .expect_err("missing folder must refuse NewSessionIn");
+        assert_eq!(error, super::missing_conversation_folder(&missing));
+        assert_eq!(
+            thread.as_ref().map(RuntimeThreadHandle::thread_id),
+            Some(thread_id.as_str())
+        );
+        assert_eq!(
+            config.lock().unwrap().cwd.as_deref(),
+            Some(launch.as_path())
+        );
+
+        thread.take().unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+}
