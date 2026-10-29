@@ -3690,3 +3690,741 @@ metadata instead of paired new header
             vec!["\"\"\"open string", "\"\"\"open string", "value = 1"]
         );
         assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            vec![
+                "1 1   \"\"\"open string",
+                "    \\ No newline at end of file",
+                "  2 + value = 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregate_parser_byte_limit_is_strict_and_boundary_remains_eligible() {
+        let theme = dark_theme();
+        let exact_source = padded_rust_line(MAX_HIGHLIGHT_LINE_BYTES - 1);
+        let over_source = padded_rust_line(MAX_HIGHLIGHT_LINE_BYTES);
+        let exact_diff = format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1,128 @@\n{}",
+            (0..(MAX_HIGHLIGHT_BYTES / MAX_HIGHLIGHT_LINE_BYTES))
+                .map(|_| format!("+{exact_source}\n"))
+                .collect::<String>()
+        );
+        let over_diff = format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1,128 @@\n+{over_source}\n{}",
+            (1..(MAX_HIGHLIGHT_BYTES / MAX_HIGHLIGHT_LINE_BYTES))
+                .map(|_| format!("+{exact_source}\n"))
+                .collect::<String>()
+        );
+
+        let exact_parsed = parse_unified_diff(&exact_diff);
+        assert_eq!(exact_parsed.aggregate_source_bytes, MAX_HIGHLIGHT_BYTES);
+        assert_eq!(exact_parsed.aggregate_source_lines, 128);
+        assert!(super::syntax_is_eligible(&exact_parsed));
+        let exact = render_unified_diff(&exact_diff, &theme, None);
+        let exact_source = find_rendered_line(&exact, "+let value");
+        assert!(exact_source.spans.len() > 2);
+
+        let over_parsed = parse_unified_diff(&over_diff);
+        assert_eq!(over_parsed.aggregate_source_bytes, MAX_HIGHLIGHT_BYTES + 1);
+        assert_eq!(over_parsed.aggregate_source_lines, 128);
+        assert!(!super::syntax_is_eligible(&over_parsed));
+        let over = render_unified_diff(&over_diff, &theme, None);
+        let rendered_over_source = find_rendered_line(&over, "+let value");
+        assert_plain_source(rendered_over_source, "    +", &over_source, theme.diff_add);
+    }
+
+    #[test]
+    fn aggregate_source_line_limit_is_strict_and_boundary_remains_eligible() {
+        let theme = dark_theme();
+        let first = "let value = \"syntax\";";
+        let exact_diff = format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1,{MAX_HIGHLIGHT_LINES} @@\n+{first}\n{}",
+            "+x\n".repeat(MAX_HIGHLIGHT_LINES - 1)
+        );
+        let over_diff = format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1,{} @@\n+{first}\n{}",
+            MAX_HIGHLIGHT_LINES + 1,
+            "+x\n".repeat(MAX_HIGHLIGHT_LINES)
+        );
+
+        assert_eq!(
+            parse_unified_diff(&exact_diff).aggregate_source_lines,
+            MAX_HIGHLIGHT_LINES
+        );
+        let exact = render_unified_diff(&exact_diff, &theme, None);
+        assert!(find_rendered_line(&exact, "+let value").spans.len() > 2);
+
+        assert_eq!(
+            parse_unified_diff(&over_diff).aggregate_source_lines,
+            MAX_HIGHLIGHT_LINES + 1
+        );
+        let over = render_unified_diff(&over_diff, &theme, None);
+        assert_plain_source(
+            find_rendered_line(&over, "+let value"),
+            "    +",
+            first,
+            theme.diff_add,
+        );
+    }
+
+    #[test]
+    fn source_line_byte_limit_is_strict_and_boundary_remains_eligible() {
+        let theme = dark_theme();
+        let exact_source = padded_rust_line(MAX_HIGHLIGHT_LINE_BYTES);
+        let over_source = format!("{exact_source}x");
+        let exact_diff = format!("--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{exact_source}\n");
+        let over_diff = format!("--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{over_source}\n");
+
+        let exact = render_unified_diff(&exact_diff, &theme, None);
+        assert!(find_rendered_line(&exact, "+let value").spans.len() > 2);
+
+        let over = render_unified_diff(&over_diff, &theme, None);
+        assert_plain_source(
+            find_rendered_line(&over, "+let value"),
+            "    +",
+            &over_source,
+            theme.diff_add,
+        );
+    }
+
+    #[test]
+    fn aggregate_guardrails_also_disable_refined_overlays() {
+        let theme = dark_theme();
+        let over_source = padded_rust_line(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        let diff = format!("--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{over_source}\n");
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                over_source.clone(),
+                Style::default().fg(ratatui::style::Color::Magenta),
+            )],
+        );
+
+        let rendered = render_unified_diff(&diff, &theme, Some(&refined));
+
+        assert_plain_source(
+            find_rendered_line(&rendered, "+let value"),
+            "    +",
+            &over_source,
+            theme.diff_add,
+        );
+    }
+
+    #[test]
+    fn unknown_extension_uses_plain_class_colors() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.unknown
++++ b/value.unknown
+@@ -1,2 +1,2 @@
+-old value
++new value
+ shared value
+";
+
+        let lines = render_unified_diff(diff, &theme, None);
+
+        assert_plain_source(
+            find_rendered_line(&lines, "-old value"),
+            "    -",
+            "old value",
+            theme.diff_remove,
+        );
+        assert_plain_source(
+            find_rendered_line(&lines, "+new value"),
+            "    +",
+            "new value",
+            theme.diff_add,
+        );
+        assert_plain_source(
+            find_rendered_line(&lines, "shared value"),
+            "     ",
+            "shared value",
+            theme.muted,
+        );
+    }
+
+    #[test]
+    fn truncation_consumes_eighty_original_lines_and_keeps_exact_marker() {
+        let theme = dark_theme();
+        let diff = (0..81)
+            .map(|index| format!("metadata {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let lines = render_unified_diff(&diff, &theme, None);
+
+        assert_eq!(lines.len(), 81);
+        assert_eq!(rendered_text(&lines[0]), "    metadata 00");
+        assert_eq!(rendered_text(&lines[79]), "    metadata 79");
+        assert_eq!(rendered_text(&lines[80]), "    [... diff truncated ...]");
+        assert_eq!(lines[80].spans[0].style.fg, Some(theme.muted));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| rendered_text(line).contains("metadata 80"))
+        );
+    }
+
+    #[test]
+    fn malformed_hunk_header_stays_plain_metadata_without_panicking() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ malformed coordinates @@
++let value = 1;
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!parsed.is_structurally_valid());
+        assert_eq!(parsed.raw_fallback.as_deref(), Some(diff));
+        assert!(parsed.hunks.is_empty());
+        assert_eq!(
+            parsed.prelude,
+            vec![
+                "--- a/value.rs",
+                "+++ b/value.rs",
+                "@@ malformed coordinates @@",
+                "+let value = 1;",
+            ]
+        );
+        let lines = render_unified_diff(diff, &theme, None);
+        let malformed = find_rendered_line(&lines, "@@ malformed");
+        assert_eq!(malformed.spans[0].style.fg, Some(theme.border));
+    }
+
+    #[test]
+    fn crlf_structural_endings_are_not_kept_in_source_content() {
+        let parsed = parse_unified_diff(
+            "--- a/value.rs\r\n+++ b/value.rs\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n",
+        );
+        let source = parsed.hunks[0].source_lines().collect::<Vec<_>>();
+
+        assert_eq!(source[0].content, "old");
+        assert_eq!(source[1].content, "new");
+    }
+
+    #[test]
+    fn refined_styles_overlay_only_exact_new_side_content() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,2 +1,2 @@
+-let old = 1;
++let new = 2;
+ shared();
+";
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                "let new = 2;",
+                Style::default().fg(ratatui::style::Color::Magenta),
+            )],
+        );
+        refined.insert(
+            2,
+            vec![Span::styled(
+                "wrong text",
+                Style::default().fg(ratatui::style::Color::Cyan),
+            )],
+        );
+
+        let rendered = render_unified_diff(diff, &theme, Some(&refined));
+        let deleted = find_rendered_line(&rendered, "-let old");
+        let inserted = find_rendered_line(&rendered, "+let new");
+        let context = find_rendered_line(&rendered, "shared()");
+
+        assert_eq!(
+            inserted.spans[1].style.fg,
+            Some(ratatui::style::Color::Magenta)
+        );
+        assert_ne!(
+            deleted.spans[1].style.fg,
+            Some(ratatui::style::Color::Magenta)
+        );
+        assert_ne!(context.spans[1].style.fg, Some(ratatui::style::Color::Cyan));
+
+        let mut delete_only: RefinedDiffStyles = HashMap::new();
+        delete_only.insert(
+            1,
+            vec![Span::styled(
+                "let old = 1;",
+                Style::default().fg(ratatui::style::Color::Yellow),
+            )],
+        );
+        let delete_rendered = render_unified_diff(diff, &theme, Some(&delete_only));
+        assert_ne!(
+            find_rendered_line(&delete_rendered, "-let old").spans[1]
+                .style
+                .fg,
+            Some(ratatui::style::Color::Yellow)
+        );
+    }
+
+    #[test]
+    fn full_file_python_scope_warms_refined_field_styles_from_line_one() {
+        let theme = dark_theme();
+        let file_text = "\
+class Item:
+    \"\"\"Summary.
+    \"\"\"
+    field = 1
+";
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -3,2 +3,2 @@
+     \"\"\"
+-    field = 0
++    field = 1
+";
+        let parsed = parse_unified_diff(diff);
+
+        let refined = compute_file_scoped_styles(
+            Path::new("item.py"),
+            file_text,
+            &parsed.hunks,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("verified full-file styles");
+        let cold = render_parsed_diff(&parsed, &theme, None);
+        let warm = render_parsed_diff(&parsed, &theme, Some(&refined));
+        let cold_field = find_rendered_line(&cold, "+    field = 1");
+        let warm_field = find_rendered_line(&warm, "+    field = 1");
+        let direct = highlight_sequence(
+            "item.py",
+            &[
+                "class Item:",
+                "    \"\"\"Summary.",
+                "    \"\"\"",
+                "    field = 1",
+            ],
+            &theme,
+        );
+
+        assert_eq!(refined.len(), 2);
+        assert!(refined.contains_key(&3));
+        assert!(refined.contains_key(&4));
+        assert_ne!(warm_field.spans[1..], cold_field.spans[1..]);
+        assert_eq!(refined.get(&4), Some(&direct[3]));
+        assert_same_styled_text(&warm_field.spans[1..], &direct[3]);
+    }
+
+    #[test]
+    fn file_text_drift_rejects_the_entire_full_file_style_map() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(
+            "\
+--- a/item.py
++++ b/item.py
+@@ -3,2 +3,2 @@
+     \"\"\"
+-    field = 0
++    field = 1
+",
+        );
+        let drifted_file_text = "\
+class Item:
+    \"\"\"Summary.
+    \"\"\"
+    field = 2
+";
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("item.py"),
+                drifted_file_text,
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_refinement_preserves_delete_line_spans() {
+        let theme = dark_theme();
+        let file_text = "\
+class Item:
+    \"\"\"Summary.
+    \"\"\"
+    field = 1
+";
+        let parsed = parse_unified_diff(
+            "\
+--- a/item.py
++++ b/item.py
+@@ -3,2 +3,2 @@
+     \"\"\"
+-    field = 0
++    field = 1
+",
+        );
+        let refined = compute_file_scoped_styles(
+            Path::new("item.py"),
+            file_text,
+            &parsed.hunks,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("verified full-file styles");
+
+        let cold = render_parsed_diff(&parsed, &theme, None);
+        let warm = render_parsed_diff(&parsed, &theme, Some(&refined));
+
+        assert_eq!(
+            find_rendered_line(&warm, "-    field = 0").spans,
+            find_rendered_line(&cold, "-    field = 0").spans
+        );
+    }
+
+    #[test]
+    fn full_file_duplicate_new_lines_reject_conflicts_and_dedupe_identical_text() {
+        let theme = dark_theme();
+        let hunks_with = |second_content: &str| {
+            ["value = 1", second_content]
+                .into_iter()
+                .map(|content| DiffHunk {
+                    header: "@@ -1 +1 @@".to_owned(),
+                    entries: vec![DiffHunkEntry::Source(DiffSourceLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(1),
+                        new_line: Some(1),
+                        content: content.to_owned(),
+                    })],
+                })
+                .collect::<Vec<_>>()
+        };
+        let conflicting = hunks_with("value = 2");
+        let identical = hunks_with("value = 1");
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.py"),
+                "value = 1\n",
+                &conflicting,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+
+        let deduped = compute_file_scoped_styles(
+            Path::new("value.py"),
+            "value = 1\n",
+            &identical,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("identical duplicate");
+        assert_eq!(deduped.len(), 1);
+        assert!(deduped.contains_key(&1));
+    }
+
+    #[test]
+    fn full_file_invalid_new_line_none_is_rejected() {
+        let theme = dark_theme();
+        let hunks = vec![DiffHunk {
+            header: "@@ -1 +1 @@".to_owned(),
+            entries: vec![DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(1),
+                new_line: None,
+                content: "value = 1".to_owned(),
+            })],
+        }];
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.py"),
+                "value = 1\n",
+                &hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_invalid_new_line_zero_is_rejected() {
+        let theme = dark_theme();
+        let hunks = vec![DiffHunk {
+            header: "@@ -0,0 +0 @@".to_owned(),
+            entries: vec![DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(0),
+                content: "value = 1".to_owned(),
+            })],
+        }];
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.py"),
+                "value = 1\n",
+                &hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_invalid_new_line_mixed_with_valid_rejects_entire_map() {
+        let theme = dark_theme();
+        let hunks = vec![DiffHunk {
+            header: "@@ -1,2 +1,2 @@".to_owned(),
+            entries: vec![
+                DiffHunkEntry::Source(DiffSourceLine {
+                    kind: DiffLineKind::Insert,
+                    old_line: None,
+                    new_line: Some(1),
+                    content: "value = 1".to_owned(),
+                }),
+                DiffHunkEntry::Source(DiffSourceLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(2),
+                    new_line: None,
+                    content: "ignored = 2".to_owned(),
+                }),
+            ],
+        }];
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.py"),
+                "value = 1\nignored = 2\n",
+                &hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_missing_expected_line_beyond_eof_is_rejected() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(
+            "\
+--- a/value.py
++++ b/value.py
+@@ -2 +2 @@
+ expected = 2
+",
+        );
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.py"),
+                "only_line = 1\n",
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_delete_only_hunks_produce_an_empty_style_map() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(
+            "\
+--- a/value.py
++++ /dev/null
+@@ -1 +0,0 @@
+-removed = 1
+",
+        );
+
+        let refined = compute_file_scoped_styles(
+            Path::new("value.py"),
+            "",
+            &parsed.hunks,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("delete-only diff");
+
+        assert!(refined.is_empty());
+    }
+
+    #[test]
+    fn full_file_guardrails_reject_total_bytes_above_limit() {
+        let theme = dark_theme();
+        let source_line = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES - 1);
+        let parsed = parse_unified_diff(&format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{source_line}\n"
+        ));
+        let exact_bytes =
+            format!("{source_line}\n").repeat(MAX_HIGHLIGHT_BYTES / MAX_HIGHLIGHT_LINE_BYTES);
+        let over_bytes =
+            format!("{source_line}\n").repeat(MAX_HIGHLIGHT_BYTES / MAX_HIGHLIGHT_LINE_BYTES + 1);
+
+        assert_eq!(exact_bytes.len(), MAX_HIGHLIGHT_BYTES);
+        assert_eq!(exact_bytes.lines().count(), 128);
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.rs"),
+                &exact_bytes,
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_some()
+        );
+        assert!(over_bytes.len() > MAX_HIGHLIGHT_BYTES);
+        assert!(over_bytes.lines().count() < MAX_HIGHLIGHT_LINES);
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.rs"),
+                &over_bytes,
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_guardrails_reject_lines_above_byte_limit() {
+        let theme = dark_theme();
+        let exact_line = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES);
+        let exact_parsed = parse_unified_diff(&format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{exact_line}\n"
+        ));
+        let overlong_line = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        let overlong_parsed = parse_unified_diff(&format!(
+            "--- /dev/null\n+++ b/value.rs\n@@ -0,0 +1 @@\n+{overlong_line}\n"
+        ));
+
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.rs"),
+                &exact_line,
+                &exact_parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_some()
+        );
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.rs"),
+                &overlong_line,
+                &overlong_parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_guardrails_reject_too_many_lines() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(
+            "\
+--- /dev/null
++++ b/value.rs
+@@ -0,0 +1 @@
++x
+",
+        );
+        let mut over_lines = "x\n".repeat(MAX_HIGHLIGHT_LINES);
+        over_lines.push('x');
+
+        assert_eq!(over_lines.lines().count(), MAX_HIGHLIGHT_LINES + 1);
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("value.rs"),
+                &over_lines,
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_walk_stops_immediately_after_the_highest_needed_line() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(
+            "\
+--- a/value.py
++++ b/value.py
+@@ -2 +2 @@
+ wanted = 2
+",
+        );
+        let pathological_tail = "\"\"\"unterminated content after the requested range";
+        let file_text = format!("prefix = 1\nwanted = 2\n{pathological_tail}\n");
+        let mut highlighted_lines = 0usize;
+
+        let refined = super::compute_file_scoped_styles_with(
+            Path::new("value.py"),
+            &file_text,
+            &parsed.hunks,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+            |highlighter, text| {
+                assert_ne!(text, pathological_tail);
+                highlighted_lines += 1;
+                highlighter.highlight_line(text)
+            },
+        )
+        .expect("bounded full-file pass");
+
+        assert_eq!(highlighted_lines, 2);
+        assert_eq!(refined.len(), 1);
+        assert!(refined.contains_key(&2));
+    }
+
+    #[test]
+    fn full_file_styles_preserve_whitespace_and_strip_structural_crlf() {
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(concat!(
+            "--- a/value.py\r\n",
+            "+++ b/value.py\r\n",
+            "@@ -1,2 +1,2 @@\r\n",
+            " value = 1\r\n",
+            "     field = 2  \r\n",
+        ));
+        let refined = compute_file_scoped_styles(
+            Path::new("value.py"),
+            "value = 1\r\n    field = 2  ",
+            &parsed.hunks,
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("CRLF full-file styles");
+
+        assert_eq!(refined.len(), 2);
+        assert_eq!(
+            refined[&2]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "    field = 2  "
+        );
+        assert!(
+            refined
+                .values()
+                .flatten()
+                .all(|span| !span.content.contains('\r'))
+        );
+    }
+}
