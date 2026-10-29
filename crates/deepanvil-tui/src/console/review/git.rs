@@ -1538,3 +1538,773 @@ fn verify_root(
         .git_dir
         .as_ref()
         .zip(current)
+        .is_some_and(|(expected, current)| {
+            expected.path == current.path && expected.identity == current.identity
+        })
+    {
+        Ok(())
+    } else {
+        Err(
+            "The repository directory changed or is unavailable. Refresh Review to continue."
+                .into(),
+        )
+    }
+}
+
+const STAGED_CHANGED: &str = "The staged changes changed. Review them and commit again.";
+const COMMIT_CHANGED: &str =
+    "The branch or staged changes changed. Review the changes and commit again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CommitTarget {
+    reference: String,
+    tip: Option<String>,
+    tree: String,
+}
+
+impl CommitTarget {
+    fn read(
+        workspace: &Path,
+        run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+    ) -> Result<Self, String> {
+        let branch = checked(
+            run(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
+            "find the branch",
+        )?;
+        let reference = match branch.exit_code {
+            Some(0) => std::str::from_utf8(&branch.stdout)
+                .ok()
+                .and_then(|text| text.strip_suffix('\n'))
+                .filter(|text| text.starts_with("refs/heads/") && !branch.stdout_omitted)
+                .ok_or("Git could not find the branch.")?,
+            Some(1) => "HEAD",
+            _ => return Err("Git could not find the branch.".into()),
+        };
+        let tip = read_commit_ref(workspace, reference, run)?;
+        let operation = "read the staged tree";
+        let tree = require_success(
+            checked(run(workspace, &["write-tree"]), operation)?,
+            operation,
+        )?;
+        let tree = std::str::from_utf8(tree.stdout.trim_ascii())
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or("Git could not read the staged tree.")?;
+        Ok(Self {
+            reference: reference.into(),
+            tip,
+            tree: tree.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CommitScope {
+    pub(super) target: CommitTarget,
+    pub(super) repository: String,
+    pub(super) count: usize,
+    pub(super) outside: Vec<String>,
+}
+
+impl CommitScope {
+    fn read(
+        workspace: &Path,
+        prefix: &str,
+        target: CommitTarget,
+        run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+    ) -> Result<Self, String> {
+        let operation = "find the repository root";
+        let root = require_success(
+            checked(run(workspace, &["rev-parse", "--show-toplevel"]), operation)?,
+            operation,
+        )?;
+        let repository = String::from_utf8_lossy(&root.stdout);
+        let repository = repository
+            .strip_suffix('\n')
+            .filter(|_| !root.stdout_omitted)
+            .ok_or("Git could not find the repository root.")?;
+        let args = match target.tip.as_deref() {
+            Some(tip) => vec![
+                "diff-tree",
+                "--no-commit-id",
+                "--no-relative",
+                "--no-renames",
+                "--name-only",
+                "-r",
+                "-z",
+                tip,
+                &target.tree,
+                "--",
+            ],
+            None => vec![
+                "ls-tree",
+                "--full-tree",
+                "--name-only",
+                "-r",
+                "-z",
+                &target.tree,
+            ],
+        };
+        let operation = "list the staged files";
+        let files = require_success(checked(run(workspace, &args), operation)?, operation)?;
+        if files.stdout_omitted {
+            return Err("Too many staged files to show in the commit form.".into());
+        }
+        let mut count = 0;
+        let mut outside = Vec::new();
+        for path in files
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            count += 1;
+            if !path.starts_with(prefix.as_bytes()) {
+                outside.push(crate::command_surface::single_line(
+                    &String::from_utf8_lossy(path),
+                ));
+            }
+        }
+        if count == 0 {
+            return Err("Nothing is staged. s stages the selected file.".into());
+        }
+        Ok(Self {
+            target,
+            repository: crate::command_surface::single_line(repository),
+            count,
+            outside,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            target: CommitTarget {
+                reference: "refs/heads/review-demo".into(),
+                tip: None,
+                tree: "a".repeat(40),
+            },
+            repository: "/workspace/demo".into(),
+            count: 1,
+            outside: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn commit_target(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    displayed: CommitTarget,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<CommitTarget, String> {
+    verify_root(workspace, root, &mut run)?;
+    let current = CommitTarget::read(workspace, &mut run)?;
+    if current.reference != displayed.reference || current.tip != displayed.tip {
+        return Err(COMMIT_CHANGED.into());
+    }
+    if current.tree != displayed.tree {
+        return Err(STAGED_CHANGED.into());
+    }
+    Ok(displayed)
+}
+
+fn commit(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    target: &CommitTarget,
+    message: &str,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    verify_write_root(workspace, root)?;
+    let reflog_action = format!("deepanvil-review {}", uuid::Uuid::new_v4());
+    if !CommitTarget::read(workspace, &mut git).is_ok_and(|current| current == *target) {
+        return Err(COMMIT_CHANGED.into());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Commit cancelled.".into());
+    }
+    let output = run_git_write_controlled(
+        workspace,
+        GitWrite::Commit {
+            message,
+            reflog_action: Some(&reflog_action),
+        },
+        WRITE_LABEL,
+        timeout,
+        || cancelled.load(Ordering::Relaxed),
+    )
+    .map_err(|error| format!("Could not commit: {error}"))?;
+    if !output.success && !output.timed_out && !output.cancelled {
+        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
+    }
+    if let Some((sha, summary)) = attributed_commit(workspace, &target.reference, &reflog_action) {
+        let suffix = if output.timed_out {
+            " (a hook timed out)"
+        } else if output.cancelled {
+            " (cancelled after the commit)"
+        } else {
+            ""
+        };
+        return Ok(format!("Committed {sha} {summary}{suffix}"));
+    }
+    if output.cancelled
+        && read_commit_ref(workspace, &target.reference, &mut git).ok() == Some(target.tip.clone())
+    {
+        return Err("Commit cancelled.".into());
+    }
+    Ok("The commit may have succeeded. Check git log.".into())
+}
+
+fn read_commit_ref(
+    workspace: &Path,
+    reference: &str,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<Option<String>, String> {
+    let operation = "read the commit ref";
+    let output = checked(
+        run(workspace, &["rev-parse", "--verify", "--quiet", reference]),
+        operation,
+    )?;
+    if output.exit_code == Some(1) {
+        return Ok(None);
+    }
+    let output = require_success(output, operation)?;
+    std::str::from_utf8(output.stdout.trim_ascii())
+        .ok()
+        .filter(|id| is_object_id(id))
+        .map(|id| Some(id.to_owned()))
+        .ok_or_else(|| format!("Git could not {operation}."))
+}
+
+fn attributed_commit(workspace: &Path, reference: &str, action: &str) -> Option<(String, String)> {
+    let output = git(
+        workspace,
+        &[
+            "--no-replace-objects",
+            "reflog",
+            "show",
+            "-n",
+            "128",
+            "--no-notes",
+            "--format=%h%x00%s%x00%gs",
+            reference,
+            "--",
+        ],
+    )
+    .ok()?;
+    if !output.success || output.stdout_omitted {
+        return None;
+    }
+    let prefix = format!("{action}: ");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (sha, rest) = line.split_once('\0')?;
+            let (summary, reflog_subject) = rest.split_once('\0')?;
+            reflog_subject
+                .starts_with(&prefix)
+                .then(|| (sha.to_owned(), crate::command_surface::single_line(summary)))
+        })
+}
+
+fn write_result(output: io::Result<GitCommandResult>, operation: &str) -> Result<(), String> {
+    let output = output.map_err(|error| format!("Could not {operation}: {error}"))?;
+    if output.success && !output.timed_out {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr
+        .lines()
+        .map(crate::command_surface::single_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    match (output.timed_out, stderr.trim()) {
+        (true, "") => Err(format!("Git timed out while trying to {operation}.")),
+        (true, stderr) => Err(format!(
+            "Git timed out while trying to {operation}.\n{stderr}"
+        )),
+        (false, "") => Err(format!("Git could not {operation}.")),
+        (false, stderr) => Err(stderr.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_push_names_only_destinations_git_reported_updating() {
+        let output = b"To https://review-user@first.example.invalid/repo\n\
+            =\tHEAD:refs/heads/main\t[up to date]\nDone\n\
+            To user@second.example.invalid:repo\n\
+            *\tHEAD:refs/heads/main\t[new branch]\nDone\n\
+            To ssh://user@third.example.invalid:1234/repo\n\
+            \x20\tHEAD:refs/heads/main\told..new\nDone\n\
+            To file:///tmp/fourth.git\n!\tHEAD:refs/heads/main\t[rejected]\n";
+        assert_eq!(
+            cancelled_push_notice(output),
+            "Push cancelled. second.example.invalid, third.example.invalid may already have the new commit."
+        );
+        assert_eq!(
+            push_destination_label("https://review-user@first.example.invalid/repo"),
+            "first.example.invalid"
+        );
+        assert_eq!(
+            push_destination_label("file:///tmp/fourth.git"),
+            "fourth.git"
+        );
+    }
+
+    fn git_available(workspace: &std::path::Path) -> bool {
+        git(workspace, &["--version"]).is_ok_and(|output| output.success)
+    }
+
+    fn repo_git(workspace: &std::path::Path, args: &[&str]) {
+        assert!(git(workspace, args).unwrap().success, "{args:?}");
+    }
+
+    fn ready(workspace: &std::path::Path) -> ReviewSnapshot {
+        read_snapshot(workspace, git).unwrap().expect("repository")
+    }
+
+    #[test]
+    fn review_lists_changed_and_untracked_files_with_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = directory.path().canonicalize().unwrap();
+        let workspace = canonical.as_path();
+        if !git_available(workspace) {
+            return;
+        }
+        repo_git(workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("tracked.txt"), "before\n").unwrap();
+        repo_git(workspace, &["add", "tracked.txt"]);
+        repo_git(
+            workspace,
+            &[
+                "-c",
+                "user.name=DeepAnvil Test",
+                "-c",
+                "user.email=deepanvil@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        std::fs::write(workspace.join("tracked.txt"), "after\nsecond\n").unwrap();
+        std::fs::write(workspace.join("new.txt"), "new\n").unwrap();
+        std::fs::write(workspace.join("binary"), [0, 1]).unwrap();
+        let snapshot = ready(workspace);
+        assert_eq!((snapshot.insertions, snapshot.deletions), (3, 1));
+        assert!(snapshot.files.iter().any(|file| file.path == "tracked.txt"
+            && file.status == ReviewStatus::Modified
+            && file.insertions == 2
+            && file.deletions == 1));
+        assert!(snapshot.files.iter().any(|file| file.path == "new.txt"
+            && file.status == ReviewStatus::Untracked
+            && file.insertions == 1));
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|file| file.path == "binary" && file.binary)
+        );
+        let tracked = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .unwrap();
+        assert!(
+            read_diff(workspace, tracked, git)
+                .unwrap()
+                .contains("+second")
+        );
+    }
+
+    // Review's open .git handle prevents Windows from renaming and replacing the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn refreshing_an_open_diff_uses_the_replaced_workspace() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use super::super::{ReviewState, handle_key, with_worker};
+        use crate::protocol::TuiEvent;
+        use crate::types::AppState;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let replacement = root.join("replacement");
+        for (path, edit) in [
+            (&workspace, "original workspace edit\n"),
+            (&replacement, "replacement workspace edit\n"),
+        ] {
+            std::fs::create_dir(path).unwrap();
+            if !git_available(path) {
+                return;
+            }
+            repo_git(path, &["init", "-q"]);
+            std::fs::write(path.join("notes.txt"), "original notes\n").unwrap();
+            repo_git(path, &["add", "notes.txt"]);
+            std::fs::write(path.join("notes.txt"), edit).unwrap();
+        }
+
+        let before = ready(&workspace);
+        let tracked = before.files.iter().find(|file| !file.staged).unwrap();
+        assert_eq!(tracked.path, "notes.txt");
+        let diff = read_diff(&workspace, tracked, git).unwrap();
+        assert!(diff.contains("+original workspace edit"), "{diff}");
+
+        let (events, results) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            workspace.display().to_string(),
+        );
+        state.console_event_tx = Some(events);
+        state.console = Some(Default::default());
+        state.console.as_mut().unwrap().review.state = ReviewState::Ready(Box::new(before));
+        std::fs::rename(&workspace, root.join("moved")).unwrap();
+        std::fs::rename(&replacement, &workspace).unwrap();
+        let timeout = std::time::Duration::from_secs(4);
+        with_worker(|| {
+            handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            let stale = results.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                &stale,
+                TuiEvent::ReviewDiffLoaded { result: Err(error), .. }
+                    if error.contains("Refresh Review")
+            ));
+            state.update(stale);
+
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            );
+            let review = &state.console.as_ref().unwrap().review;
+            assert!(
+                review
+                    .diff
+                    .as_ref()
+                    .is_some_and(|diff| diff.result.is_none())
+            );
+            state.update(results.recv_timeout(timeout).unwrap());
+            state.update(results.recv_timeout(timeout).unwrap());
+            let review = &state.console.as_ref().unwrap().review;
+            let diff = review
+                .diff
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert!(diff.contains("+replacement workspace edit"), "{diff}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_shows_untracked_changes_in_a_symlinked_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let repository = parent.join("repo");
+        let workspace = parent.join("workspace");
+        std::fs::create_dir(&repository).unwrap();
+        std::os::unix::fs::symlink(&repository, &workspace).unwrap();
+        if !git_available(&workspace) {
+            return;
+        }
+        repo_git(&workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("todo.md"), "Write the review\n").unwrap();
+
+        let snapshot = ready(&workspace);
+        let [file] = snapshot.files.as_slice() else {
+            panic!("expected one file, got {:?}", snapshot.files);
+        };
+        assert_eq!(file.path, "todo.md");
+        assert_eq!((file.insertions, file.deletions), (1, 0));
+        assert_eq!((snapshot.insertions, snapshot.deletions), (1, 0));
+        assert!(!snapshot.partial_stats);
+        let diff = read_diff(&workspace, file, git).unwrap();
+        assert!(diff.contains("+Write the review"), "{diff}");
+    }
+
+    #[test]
+    fn nested_workspace_review_only_lists_its_own_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().canonicalize().unwrap();
+        if !git_available(&repo) {
+            return;
+        }
+        let workspace = repo.join("nested");
+        let outside = repo.join("outside");
+        repo_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        for path in [&workspace, &outside] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("tracked.txt"), "first line\n").unwrap();
+            std::fs::write(path.join("old.txt"), "rename this file content\n").unwrap();
+        }
+        repo_git(&repo, &["add", "."]);
+        repo_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=DeepAnvil Test",
+                "-c",
+                "user.email=deepanvil@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        for (prefix, path) in [("nested", &workspace), ("outside", &outside)] {
+            std::fs::write(path.join("tracked.txt"), format!("{prefix} edited\n")).unwrap();
+            std::fs::write(path.join("new.txt"), format!("{prefix} untracked\n")).unwrap();
+            std::fs::write(path.join("ignored.txt"), format!("{prefix} ignored\n")).unwrap();
+            repo_git(
+                &repo,
+                &[
+                    "mv",
+                    &format!("{prefix}/old.txt"),
+                    &format!("{prefix}/renamed.txt"),
+                ],
+            );
+        }
+        let snapshot = ready(&workspace);
+        let rows: Vec<_> = snapshot
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("renamed.txt", ReviewStatus::Renamed),
+                ("tracked.txt", ReviewStatus::Modified),
+                ("new.txt", ReviewStatus::Untracked)
+            ]
+        );
+        assert_eq!((snapshot.insertions, snapshot.deletions), (2, 1));
+        for (file, marker) in snapshot.files.iter().zip([
+            "rename from old.txt",
+            "+nested edited",
+            "+nested untracked",
+        ]) {
+            let diff = read_diff(&workspace, file, git).unwrap();
+            assert!(diff.contains(marker) && !diff.contains("outside"), "{diff}");
+        }
+    }
+
+    #[test]
+    fn unborn_review_shows_changes_staged_for_the_first_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = directory.path().canonicalize().unwrap();
+        let workspace = canonical.as_path();
+        if !git_available(workspace) {
+            return;
+        }
+        repo_git(workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("staged.txt"), "staged\n").unwrap();
+        repo_git(workspace, &["add", "staged.txt"]);
+        let snapshot = ready(workspace);
+        assert_eq!(snapshot.files[0].status, ReviewStatus::Added);
+        assert_eq!(snapshot.insertions, 1);
+        assert!(
+            read_diff(workspace, &snapshot.files[0], git)
+                .unwrap()
+                .contains("+staged")
+        );
+    }
+
+    #[test]
+    fn unborn_sha256_review_shows_staged_and_unstaged_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !git(&workspace, &["init", "-q", "--object-format=sha256"])
+            .is_ok_and(|output| output.success)
+        {
+            return;
+        }
+        std::fs::write(workspace.join("staged.txt"), "staged\n").unwrap();
+        repo_git(&workspace, &["add", "staged.txt"]);
+        std::fs::write(workspace.join("staged.txt"), "staged\nunstaged\n").unwrap();
+        let snapshot = ready(&workspace);
+        assert_eq!((snapshot.insertions, snapshot.deletions), (2, 0));
+        let [staged, unstaged] = snapshot.files.as_slice() else {
+            panic!("expected both groups, got {:?}", snapshot.files);
+        };
+        assert!(staged.staged && !unstaged.staged);
+        let staged_diff = read_diff(&workspace, staged, git).unwrap();
+        let unstaged_diff = read_diff(&workspace, unstaged, git).unwrap();
+        assert!(staged_diff.contains("+staged") && !staged_diff.contains("unstaged"));
+        assert!(unstaged_diff.contains("+unstaged") && !unstaged_diff.contains("+staged"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_marks_files_unreadable_when_the_workspace_directory_moves_after_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let workspace = root.join("workspace");
+        let other = root.join("other");
+        for (path, contents) in [(&workspace, "original\n"), (&other, "outside\noutside\n")] {
+            std::fs::create_dir(path).unwrap();
+            if !git_available(path) {
+                return;
+            }
+            repo_git(path, &["init", "-q"]);
+            std::fs::write(path.join("notes.txt"), contents).unwrap();
+        }
+        let listed = read_snapshot(&workspace, |path, args| {
+            let output = git(path, args)?;
+            if args.first() == Some(&"status") {
+                std::fs::rename(&workspace, root.join("moved"))?;
+                std::os::unix::fs::symlink(&other, &workspace)?;
+            }
+            Ok(output)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.files[0].path, "notes.txt");
+        assert!(listed.files[0].unreadable);
+        assert_eq!(
+            listed.files[0].insertions, 0,
+            "the original workspace was moved"
+        );
+        assert!(listed.partial_stats);
+        assert!(
+            read_diff(&workspace, &listed.files[0], git)
+                .unwrap_err()
+                .contains("Could not read the file")
+        );
+    }
+
+    #[test]
+    fn review_outside_a_repository_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        if !git_available(directory.path()) {
+            return;
+        }
+        assert!(read_snapshot(directory.path(), git).unwrap().is_none());
+    }
+
+    #[test]
+    fn review_caps_files_and_diff_and_reports_timeouts() {
+        let status: String = (0..10_000)
+            .map(|index| format!(" M file-{index:05}\0"))
+            .collect();
+        let output = |stdout: Vec<u8>| crate::git_command::GitCommandResult {
+            stderr: Vec::new(),
+            success: true,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            output_omitted: false,
+            stdout_omitted: false,
+            stdout,
+        };
+        let workspace = std::path::Path::new(".");
+        let snapshot = read_snapshot(workspace, |_, args| {
+            Ok(output(match args {
+                ["rev-parse", "--is-inside-work-tree"] => b"true\n".to_vec(),
+                ["status", ..] => status.as_bytes().to_vec(),
+                _ => Vec::new(),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((snapshot.files.len(), snapshot.more_files), (500, 9500));
+        let diff = read_diff(workspace, &snapshot.files[0], |_, args| {
+            Ok(output(if args[0] == "rev-parse" {
+                vec![]
+            } else {
+                vec![b'x'; MAX_DIFF_BYTES + 1]
+            }))
+        })
+        .unwrap();
+        assert!(diff.ends_with("… diff truncated"));
+        assert!(diff.len() <= MAX_DIFF_BYTES + "\n… diff truncated".len());
+        let failure = read_snapshot(workspace, |_, _| {
+            Ok(crate::git_command::GitCommandResult {
+                timed_out: true,
+                cancelled: false,
+                ..output(Vec::new())
+            })
+        })
+        .unwrap_err();
+        assert!(failure.contains("timed out"), "{failure}");
+    }
+
+    #[test]
+    fn review_keeps_available_rows_when_git_omits_part_of_the_file_list() {
+        let status: String = (0..600)
+            .map(|index| format!(" M {index:05}-{}\0", "p".repeat(110)))
+            .collect();
+        let snapshot = read_snapshot(std::path::Path::new("."), |_, args| {
+            let (stdout, output_omitted) = match args {
+                ["rev-parse", "--is-inside-work-tree"] => (b"true\n".to_vec(), false),
+                ["status", ..] => (format!("{status} M partial-record").into_bytes(), true),
+                _ => (Vec::new(), false),
+            };
+            Ok(GitCommandResult {
+                stderr: Vec::new(),
+                success: true,
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                output_omitted,
+                stdout_omitted: output_omitted,
+                stdout,
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(snapshot.files.len(), 500);
+        assert_eq!(snapshot.more_files, 100);
+        assert!(snapshot.partial_status);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_displays_untracked_link_targets_without_opening_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        if !git_available(&workspace) {
+            return;
+        }
+        repo_git(&workspace, &["init", "-q"]);
+        std::fs::write(
+            directory.path().join("outside.txt"),
+            "Outside file contents",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../outside.txt", workspace.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", workspace.join("dangling")).unwrap();
+        let snapshot = ready(&workspace);
+        for (name, target) in [("link", "../outside.txt"), ("dangling", "missing")] {
+            let file = snapshot
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .unwrap();
+            let diff = read_diff(&workspace, file, git).unwrap();
+            assert!(
+                diff.contains(&format!("+{target}")) && diff.contains("120000"),
+                "{diff}"
+            );
+            assert!(!diff.contains("Outside file contents"));
+        }
+    }
+}
