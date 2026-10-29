@@ -2952,3 +2952,741 @@ diff --git a/c.py b/c.py
 +new_c
 ",
             "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+@@ -3 +3 @@
+-old_b
++new_b
+",
+        ] {
+            assert_malformed_raw_fallback(diff);
+        }
+    }
+
+    #[test]
+    fn standalone_git_extended_header_after_hunk_forces_raw_fallback() {
+        assert_malformed_raw_fallback(
+            "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+index 333..444 100644
+--- a/b.py
++++ b/b.py
+@@ -1 +1 @@
+-old_b
++new_b
+",
+        );
+    }
+
+    #[test]
+    fn headerless_fragment_keeps_legacy_add_remove_and_hunk_colors() {
+        let theme = dark_theme();
+
+        let rendered = render_unified_diff("-old\n+new\n@@ marker", &theme, None);
+
+        assert_eq!(rendered.len(), 3);
+        assert_eq!(rendered_text(&rendered[0]), "    -old");
+        assert_eq!(rendered[0].spans[0].style.fg, Some(theme.diff_remove));
+        assert_eq!(rendered_text(&rendered[1]), "    +new");
+        assert_eq!(rendered[1].spans[0].style.fg, Some(theme.diff_add));
+        assert_eq!(rendered_text(&rendered[2]), "    @@ marker");
+        assert_eq!(rendered[2].spans[0].style.fg, Some(theme.border));
+    }
+
+    #[test]
+    fn multiple_file_sections_disable_syntax_and_refined_overlays() {
+        let theme = dark_theme();
+        let first_insert = "fn first() { let value = 1; }";
+        let diff = format!(
+            "\
+--- a/first.rs
++++ b/first.rs
+@@ -1 +1 @@
+-fn old() {{}}
++{first_insert}
+--- a/second.py
++++ b/second.py
+@@ -1 +1 @@
+-value = 0
++value = 1
+"
+        );
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                first_insert,
+                Style::default().fg(ratatui::style::Color::Magenta),
+            )],
+        );
+
+        let rendered = render_unified_diff(&diff, &theme, Some(&refined));
+        let first = find_rendered_line(&rendered, "+fn first");
+        let second = find_rendered_line(&rendered, "+value = 1");
+
+        assert_plain_source(first, "    +", first_insert, theme.diff_add);
+        assert_plain_source(second, "    +", "value = 1", theme.diff_add);
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(ratatui::style::Color::Magenta))
+        );
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            vec![
+                "    --- a/first.rs",
+                "    +++ b/first.rs",
+                "⋮ ⋮   ",
+                "1   - fn old() {}",
+                "  1 + fn first() { let value = 1; }",
+                "    --- a/second.py",
+                "    +++ b/second.py",
+                "⋮ ⋮   ",
+                "1   - value = 0",
+                "  1 + value = 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_new_header_after_completed_hunk_marks_whole_diff_malformed() {
+        let theme = dark_theme();
+        let inserted = "fn current() { let value = 1; }";
+        let diff = format!(
+            "\
+--- a/current.rs
++++ b/current.rs
+@@ -1 +1 @@
+-fn old() {{}}
++{inserted}
++++ b/other.rs
+"
+        );
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                inserted,
+                Style::default().fg(ratatui::style::Color::Magenta),
+            )],
+        );
+
+        let parsed = parse_unified_diff(&diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, Some(&refined));
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(rendered.iter().all(|line| line.spans.len() == 1));
+        assert_eq!(rendered[4].spans[0].style.fg, Some(theme.diff_add));
+        assert_eq!(rendered[5].spans[0].style.fg, Some(theme.muted));
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(ratatui::style::Color::Magenta))
+        );
+    }
+
+    #[test]
+    fn unpaired_old_header_after_completed_hunk_marks_whole_diff_malformed() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/current.rs
++++ b/current.rs
+@@ -1 +1 @@
+-fn old() {}
++fn current() {}
+--- a/other.rs
+metadata instead of paired new header
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert_eq!(parsed.raw_fallback.as_deref(), Some(diff));
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(rendered.iter().all(|line| line.spans.len() == 1));
+        assert_eq!(rendered[5].spans[0].style.fg, Some(theme.muted));
+    }
+
+    #[test]
+    fn timestamped_second_file_header_pair_is_valid_but_syntax_ineligible() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/one.py\t2026-07-24 10:00:00
++++ b/one.py\t2026-07-24 10:01:00
+@@ -1 +1 @@
+-value = 0
++value = 1
+--- a/two.py\t2026-07-24 10:02:00
++++ b/two.py\t2026-07-24 10:03:00
+@@ -1 +1 @@
+-other = 0
++other = 1
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_multiple_files);
+        assert!(!parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            vec![
+                "    --- a/one.py\t2026-07-24 10:00:00",
+                "    +++ b/one.py\t2026-07-24 10:01:00",
+                "⋮ ⋮   ",
+                "1   - value = 0",
+                "  1 + value = 1",
+                "    --- a/two.py\t2026-07-24 10:02:00",
+                "    +++ b/two.py\t2026-07-24 10:03:00",
+                "⋮ ⋮   ",
+                "1   - other = 0",
+                "  1 + other = 1",
+            ]
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+value = 1"),
+            "    +",
+            "value = 1",
+            theme.diff_add,
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+other = 1"),
+            "    +",
+            "other = 1",
+            theme.diff_add,
+        );
+    }
+
+    #[test]
+    fn parsed_diff_file_scoped_styles_reject_multiple_files() {
+        let theme = dark_theme();
+        let file_text = "value = 1\n";
+        let parsed = parse_unified_diff(
+            "\
+--- a/first.py
++++ b/first.py
+@@ -1 +1 @@
+ value = 1
+--- a/second.py
++++ b/second.py
+@@ -1 +1 @@
+ value = 1
+",
+        );
+
+        assert!(parsed.has_multiple_files);
+        assert!(
+            compute_file_scoped_styles(
+                Path::new("first.py"),
+                file_text,
+                &parsed.hunks,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_some(),
+            "low-level hunk API intentionally has no ParsedDiff ambiguity guard"
+        );
+        assert!(
+            compute_parsed_diff_file_scoped_styles(
+                Path::new("first.py"),
+                file_text,
+                &parsed,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn destination_extension_wins_for_rename_and_dev_null_uses_real_path() {
+        let renamed = parse_unified_diff(
+            "\
+--- a/src/value.unknown\t2026-07-24
++++ b/src/value.py\t2026-07-24
+@@ -1 +1 @@
+-old
++new
+",
+        );
+        let added = parse_unified_diff(
+            "\
+--- /dev/null
++++ b/src/added.rs
+@@ -0,0 +1 @@
++fn added() {}
+",
+        );
+        let deleted = parse_unified_diff(
+            "\
+--- a/src/deleted.py
++++ /dev/null
+@@ -1 +0,0 @@
+-print('deleted')
+",
+        );
+
+        assert_eq!(renamed.destination_path.as_deref(), Some("src/value.py"));
+        assert_eq!(added.destination_path.as_deref(), Some("src/added.rs"));
+        assert_eq!(deleted.destination_path.as_deref(), Some("src/deleted.py"));
+    }
+
+    #[test]
+    fn file_header_markers_inside_hunks_are_source_lines() {
+        let parsed = parse_unified_diff(
+            "\
+--- a/value.txt
++++ b/value.txt
+@@ -1 +1 @@
+--- old heading
++++ new heading
+",
+        );
+        let source = parsed.hunks[0].source_lines().collect::<Vec<_>>();
+
+        assert_eq!(source[0].kind, DiffLineKind::Delete);
+        assert_eq!(source[0].content, "-- old heading");
+        assert_eq!(source[1].kind, DiffLineKind::Insert);
+        assert_eq!(source[1].content, "++ new heading");
+    }
+
+    #[test]
+    fn metadata_lines_remain_in_exact_render_order() {
+        let theme = dark_theme();
+        let diff = concat!(
+            "diff --git a/value.rs b/value.rs\n",
+            "--- a/value.rs\n",
+            "+++ b/value.rs\n",
+            "@@ -1 +1 @@\n",
+            "-let value = 1;\n",
+            "\\ No newline at end of file\n",
+            "+let value = 2;\n",
+            "malformed metadata\n",
+        );
+
+        let parsed = parse_unified_diff(diff);
+        assert!(matches!(
+            &parsed.hunks[0].entries[1],
+            DiffHunkEntry::Metadata(line) if line == "\\ No newline at end of file"
+        ));
+        let rendered = render_unified_diff(diff, &theme, None)
+            .iter()
+            .map(rendered_text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            rendered,
+            vec![
+                "    diff --git a/value.rs b/value.rs",
+                "    --- a/value.rs",
+                "    +++ b/value.rs",
+                "    @@ -1 +1 @@",
+                "    -let value = 1;",
+                "    \\ No newline at end of file",
+                "    +let value = 2;",
+                "    malformed metadata",
+            ]
+        );
+    }
+
+    #[test]
+    fn impossible_source_marker_marks_hunk_malformed_and_renders_all_lines_plain() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,0 +1 @@
+-bogus
++let valid = 1;
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rendered[3].spans.len(), 1);
+        assert_eq!(rendered[3].spans[0].style.fg, Some(theme.diff_remove));
+        assert_eq!(rendered[4].spans.len(), 1);
+        assert_eq!(rendered[4].spans[0].style.fg, Some(theme.diff_add));
+    }
+
+    #[test]
+    fn premature_next_hunk_marks_whole_diff_malformed_without_dropping_lines() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,2 +1,2 @@
+ shared();
+@@ -10 +10 @@
+-let old = 1;
++let new = 2;
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(rendered.iter().all(|line| line.spans.len() == 1));
+        assert_eq!(rendered[2].spans[0].style.fg, Some(theme.border));
+        assert_eq!(rendered[4].spans[0].style.fg, Some(theme.border));
+    }
+
+    #[test]
+    fn source_marker_after_completed_hunk_marks_diff_malformed() {
+        let theme = dark_theme();
+        let diff = "\
+--- /dev/null
++++ b/value.rs
+@@ -0,0 +1 @@
++let first = 1;
++let extra = 2;
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+
+        let rendered = render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rendered[3].spans.len(), 1);
+        assert_eq!(rendered[4].spans.len(), 1);
+        assert_eq!(rendered[4].spans[0].style.fg, Some(theme.diff_add));
+    }
+
+    #[test]
+    fn valid_zero_count_insertion_and_deletion_hunks_remain_eligible() {
+        let insertion = parse_unified_diff(
+            "\
+--- /dev/null
++++ b/added.rs
+@@ -0,0 +1 @@
++fn added() {}
+",
+        );
+        let deletion = parse_unified_diff(
+            "\
+--- a/deleted.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-fn deleted() {}
+",
+        );
+
+        for parsed in [&insertion, &deletion] {
+            assert!(!parsed.has_malformed_hunk);
+            assert!(super::syntax_is_eligible(parsed));
+            assert_eq!(parsed.hunks.len(), 1);
+            assert_eq!(parsed.hunks[0].source_lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn incomplete_hunk_at_eof_is_malformed_without_panicking() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@
++let replacement = 1;
+";
+
+        let parsed = parse_unified_diff(diff);
+        assert!(parsed.has_malformed_hunk);
+        assert!(!super::syntax_is_eligible(&parsed));
+        assert_eq!(
+            render_parsed_diff(&parsed, &theme, None)
+                .iter()
+                .map(rendered_text)
+                .collect::<Vec<_>>(),
+            diff.lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn rust_source_render_keeps_exact_prefix_and_tokenizes_content_without_marker() {
+        let theme = dark_theme();
+        let lines = render_unified_diff(RUST_DIFF, &theme, None);
+        let inserted = find_rendered_line(&lines, "+fn new");
+
+        assert_eq!(inserted.spans[0].content.as_ref(), "  1 + ");
+        assert_eq!(inserted.spans[0].style.fg, Some(theme.diff_add));
+        assert_eq!(
+            inserted.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "fn new() { let value = \"new\"; }"
+        );
+        assert!(
+            !inserted.spans[1..]
+                .iter()
+                .any(|span| span.content.starts_with('+'))
+        );
+        let token_foregrounds = inserted.spans[1..]
+            .iter()
+            .filter_map(|span| span.style.fg)
+            .collect::<HashSet<_>>();
+        assert!(token_foregrounds.len() >= 2);
+    }
+
+    #[test]
+    fn old_and_new_hunk_parsers_are_independent() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1,2 +1,2 @@
+-\"\"\"old string
+-still old
++value = 1
++print(value)
+";
+
+        let lines = render_unified_diff(diff, &theme, None);
+        let deleted = find_rendered_line(&lines, "-still old");
+        let value = find_rendered_line(&lines, "+value = 1");
+        let print = find_rendered_line(&lines, "+print(value)");
+        let old_expected =
+            highlight_sequence("item.py", &["\"\"\"old string", "still old"], &theme);
+        let new_expected = highlight_sequence("item.py", &["value = 1", "print(value)"], &theme);
+        let leaked = highlight_sequence(
+            "item.py",
+            &["\"\"\"old string", "still old", "value = 1"],
+            &theme,
+        );
+
+        assert_same_styled_text(&deleted.spans[1..], &old_expected[1]);
+        assert_same_styled_text(&value.spans[1..], &new_expected[0]);
+        assert_same_styled_text(&print.spans[1..], &new_expected[1]);
+        assert_different_styled_text(&value.spans[1..], &leaked[2]);
+    }
+
+    #[test]
+    fn context_advances_both_parsers_before_delete_and_insert() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1,2 +1,2 @@
+ \"\"\"shared
+-old tail\"\"\"
++new tail\"\"\"
+";
+
+        let lines = render_unified_diff(diff, &theme, None);
+        let deleted = find_rendered_line(&lines, "-old tail");
+        let inserted = find_rendered_line(&lines, "+new tail");
+        let old_expected =
+            highlight_sequence("item.py", &["\"\"\"shared", "old tail\"\"\""], &theme);
+        let new_expected =
+            highlight_sequence("item.py", &["\"\"\"shared", "new tail\"\"\""], &theme);
+        let fresh_old = highlight_sequence("item.py", &["old tail\"\"\""], &theme);
+        let fresh_new = highlight_sequence("item.py", &["new tail\"\"\""], &theme);
+
+        assert_same_styled_text(&deleted.spans[1..], &old_expected[1]);
+        assert_same_styled_text(&inserted.spans[1..], &new_expected[1]);
+        assert_different_styled_text(&deleted.spans[1..], &fresh_old[0]);
+        assert_different_styled_text(&inserted.spans[1..], &fresh_new[0]);
+    }
+
+    #[test]
+    fn one_parser_failure_falls_back_the_entire_hunk() {
+        let theme = dark_theme();
+        let hunk = super::DiffHunk {
+            header: "@@ -1 +1 @@".to_owned(),
+            entries: vec![
+                DiffHunkEntry::Source(super::DiffSourceLine {
+                    kind: DiffLineKind::Insert,
+                    old_line: None,
+                    new_line: Some(1),
+                    content: "let new = 2;".to_owned(),
+                }),
+                DiffHunkEntry::Source(super::DiffSourceLine {
+                    kind: DiffLineKind::Delete,
+                    old_line: Some(1),
+                    new_line: None,
+                    content: "let old = 1;".to_owned(),
+                }),
+            ],
+        };
+        let mut highlighted_new = false;
+
+        let rendered = super::render_hunk_with(
+            &hunk,
+            hunk.entries.len(),
+            &theme,
+            None,
+            1,
+            Instant::now() + INLINE_DIFF_DEADLINE,
+            |side, content| match side {
+                super::DiffSide::New => {
+                    highlighted_new = true;
+                    Some(vec![Span::styled(
+                        content.to_owned(),
+                        Style::default().fg(ratatui::style::Color::Magenta),
+                    )])
+                }
+                super::DiffSide::Old => {
+                    assert!(
+                        highlighted_new,
+                        "old-side failure must happen after a successful new-side line"
+                    );
+                    None
+                }
+            },
+        );
+
+        assert_plain_source(&rendered[0], "  1 + ", "let new = 2;", theme.diff_add);
+        assert_plain_source(&rendered[1], "1   - ", "let old = 1;", theme.diff_remove);
+    }
+
+    #[test]
+    fn parsed_render_does_not_highlight_hunk_entries_beyond_visible_budget() {
+        let theme = dark_theme();
+        let diff = format!(
+            "--- a/value.rs\n+++ b/value.rs\n@@ -0,0 +1,100 @@\n{}",
+            (0..100)
+                .map(|index| format!("+let value_{index} = {index};\n"))
+                .collect::<String>()
+        );
+        let parsed = parse_unified_diff(&diff);
+        let mut highlight_calls = 0usize;
+        let visible_source_entries =
+            super::MAX_RENDERED_DIFF_LINES - parsed.prelude.len() - parsed.hunks.len();
+
+        let rendered = super::render_parsed_diff_with(
+            &parsed,
+            &theme,
+            super::MAX_RENDERED_DIFF_LINES,
+            |hunk, entry_budget, gutter_width| {
+                super::render_hunk_with(
+                    hunk,
+                    entry_budget,
+                    &theme,
+                    None,
+                    gutter_width,
+                    Instant::now() + INLINE_DIFF_DEADLINE,
+                    |_side, content| {
+                        highlight_calls += 1;
+                        Some(vec![Span::raw(content.to_owned())])
+                    },
+                )
+            },
+        );
+
+        assert_eq!(rendered.len(), 81);
+        assert_eq!(rendered_text(&rendered[79]), "     77 + let value_76 = 76;");
+        assert_eq!(rendered_text(&rendered[80]), "    [... diff truncated ...]");
+        assert_eq!(highlight_calls, visible_source_entries);
+    }
+
+    #[test]
+    fn hunk_boundary_resets_multiline_parser_state() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1 +1 @@
+ \"\"\"open string
+@@ -20,0 +20 @@
++value = 1
+";
+
+        // Pin the inline deadline: in a cold test process the first hunk's
+        // syntect start-up can exceed INLINE_DIFF_DEADLINE, which would send
+        // the second hunk into the plain fallback and hide the parser-state
+        // behavior this test is about.
+        let lines = render_parsed_diff_with_inline_deadline(
+            &parse_unified_diff(diff),
+            &theme,
+            None,
+            Instant::now() + Duration::from_secs(60),
+        );
+        let inserted = find_rendered_line(&lines, "+value = 1");
+        let fresh = highlight_sequence("item.py", &["value = 1"], &theme);
+        let leaked = highlight_sequence("item.py", &["\"\"\"open string", "value = 1"], &theme);
+
+        assert_same_styled_text(&inserted.spans[1..], &fresh[0]);
+        assert_different_styled_text(&inserted.spans[1..], &leaked[1]);
+    }
+
+    #[test]
+    fn standard_metadata_does_not_advance_parser_state() {
+        let theme = dark_theme();
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1 +1,2 @@
+ \"\"\"open string
+\\ No newline at end of file
++value = 1
+";
+
+        let parsed = parse_unified_diff(diff);
+        let mut highlighted_content = Vec::new();
+        let rendered = super::render_hunk_with(
+            &parsed.hunks[0],
+            parsed.hunks[0].entries.len(),
+            &theme,
+            None,
+            1,
+            Instant::now() + INLINE_DIFF_DEADLINE,
+            |_side, content| {
+                highlighted_content.push(content.to_owned());
+                Some(vec![Span::raw(content.to_owned())])
+            },
+        );
+
+        assert!(parsed.is_structurally_valid());
+        assert_eq!(
+            highlighted_content,
+            vec!["\"\"\"open string", "\"\"\"open string", "value = 1"]
+        );
+        assert_eq!(
