@@ -1718,3 +1718,862 @@ impl HistoryReplay {
                         });
                     }
                     let mut parser = ProposedPlanStreamParser::default();
+                    let segments = parser.push(content);
+                    for segment in segments.into_iter().chain(parser.finish()) {
+                        match segment {
+                            ProposedPlanSegment::Agent(text) => match rows.last_mut() {
+                                Some(ChatMessage::Assistant(previous)) => previous.push_str(&text),
+                                _ => rows.push(ChatMessage::Assistant(text)),
+                            },
+                            ProposedPlanSegment::Plan(text) => match rows.last_mut() {
+                                Some(ChatMessage::ProposedPlan(previous)) => {
+                                    previous.push_str(&text)
+                                }
+                                _ => rows.push(ChatMessage::ProposedPlan(text)),
+                            },
+                        }
+                    }
+                    if let Some(reason) = cut_short {
+                        rows.push(ChatMessage::AssistantCutShort(*reason));
+                    }
+                    return rows;
+                }
+                let drawn = !self.drawn_only || deepanvil_runtime::saved_view::is_drawn(&message);
+                let rows = self.convert(message, |id| {
+                    last_result_positions
+                        .get(id)
+                        .is_some_and(|result_position| *result_position > position)
+                });
+                if drawn { rows } else { Vec::new() }
+            })
+            .collect()
+    }
+
+    fn convert(
+        &mut self,
+        message: Message,
+        has_later_result: impl Fn(&str) -> bool,
+    ) -> Vec<ChatMessage> {
+        if let Message::Assistant { tool_calls, .. } = &message {
+            for call in tool_calls {
+                if call.function_name == crate::script_run::SCRIPT_TOOL {
+                    self.scripts.insert(
+                        call.id.clone(),
+                        crate::script_run::script_from_arguments(&call.arguments),
+                    );
+                }
+                self.tool_names.insert(
+                    call.id.clone(),
+                    HistoryToolCall {
+                        name: call.function_name.clone(),
+                        target: tool_target_from_arguments(&call.function_name, &call.arguments),
+                        memory_heading: deepanvil_core::memory_display::memory_row(
+                            &call.function_name,
+                            &call.arguments,
+                            true,
+                        ),
+                    },
+                );
+            }
+        }
+        if let Some(note) = self.workflow_results.note_for(&message) {
+            return vec![note];
+        }
+        let tool_call_id = match &message {
+            Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        };
+        let mut messages = chat_messages_from_history(message, has_later_result);
+        if let Some(id) = tool_call_id.clone()
+            && let Some(call) = self.tool_names.remove(&id)
+            && let Some(ChatMessage::ToolCall {
+                name: slot,
+                target: target_slot,
+                memory_heading,
+                status,
+                diff,
+                kind,
+                ..
+            }) = messages.first_mut()
+        {
+            if let Some(saved) = self.saved_diffs.remove(&id)
+                && saved.tool_name == call.name
+                && status == "completed"
+            {
+                *diff = Some(saved.text);
+                *kind = Some("file_change".to_owned());
+            }
+            *slot = call.name;
+            *target_slot = call.target;
+            *memory_heading = call.memory_heading;
+        }
+        if let Some(id) = tool_call_id
+            && let Some(source) = self.scripts.remove(&id)
+            && let Some(ChatMessage::ToolCall {
+                target,
+                status,
+                output,
+                ..
+            }) = messages.first_mut()
+        {
+            let end = crate::script_run::ScriptEnd::from_status(
+                status,
+                output.take().unwrap_or_default(),
+            );
+            let body = crate::script_run::ScriptRun::saved(source, "", end).body();
+            *output = (!body.is_empty()).then_some(body);
+            *target = None;
+        }
+        messages
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use deepanvil_core::config::HistoryMode;
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+
+    use super::*;
+
+    #[test]
+    fn persisted_image_analysis_is_not_a_user_turn_in_the_transcript() {
+        let header = format!(
+            "{}{}]",
+            deepanvil_core::conversation::IMAGE_ANALYSIS_MESSAGE_PREFIX,
+            "a".repeat(64)
+        );
+        let record = r#"{"trust":"untrusted_observation_data","description":"Save button","query":"inspect","image_count":1,"provenance":null}"#;
+        let analysis = Message::user(format!("{header}\n{record}"));
+        assert!(
+            chat_messages_from_history(analysis, |_| false).is_empty(),
+            "a persisted analysis is runtime context, not a user turn"
+        );
+
+        // Text that merely mentions the format stays the user's own turn.
+        let prose = Message::user("[Image analysis:please explain this syntax".to_string());
+        assert!(matches!(
+            chat_messages_from_history(prose, |_| false).as_slice(),
+            [ChatMessage::User(text)] if text == "[Image analysis:please explain this syntax"
+        ));
+
+        // A pinned user prompt (headless `--save-history`) is a real turn.
+        let pinned = Message::pinned_user("do the thing".to_string());
+        assert!(matches!(
+            chat_messages_from_history(pinned, |_| false).as_slice(),
+            [ChatMessage::User(text)] if text == "do the thing"
+        ));
+    }
+
+    #[test]
+    fn prompt_queue_watcher_spawn_failure_emits_error() {
+        let (_queue_tx, queue_updates) =
+            tokio::sync::watch::channel(deepanvil_runtime::prompt_queue::PromptQueueSnapshot::default());
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let event_sink = Arc::new(Mutex::new(Some(event_tx.clone())));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        start_prompt_queue_watcher(queue_updates, event_sink, stop, |_| {
+            Err(std::io::Error::other("injected spawn failure"))
+        });
+
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TuiEvent::Error(message))
+                if message == "failed to start prompt queue watcher: injected spawn failure"
+        ));
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn runtime_queue_event_projection_preserves_incremental_output() {
+        let event = EventEnvelope {
+            version: "1".to_string(),
+            run_id: "run".to_string(),
+            seq: 1,
+            timestamp_ms: 0,
+            event_type: EventType::AssistantMessageDelta,
+            payload: serde_json::json!({"text": "hello"}),
+        };
+        assert!(matches!(
+            runtime_event_to_tui(&event),
+            Some(TuiEvent::MessageDelta(text)) if text == "hello"
+        ));
+
+        let failed_tool = EventEnvelope {
+            event_type: EventType::ToolCallCompleted,
+            payload: serde_json::json!({
+                "id": "tool-1",
+                "name": "shell",
+                "status": "failed",
+                "error": "permission denied"
+            }),
+            ..event.clone()
+        };
+        assert!(matches!(
+            runtime_event_to_tui(&failed_tool),
+            Some(TuiEvent::ToolCompleted { output, .. }) if output == "permission denied"
+        ));
+
+        let completed_response_payload = serde_json::to_value(
+            deepanvil_core::thread_item_projection::CompletedModelResponse::new(
+                deepanvil_core::thread_item_projection::ModelResponseIdentity::new(
+                    deepanvil_core::thread_identity::TurnId::new(),
+                ),
+                Some("final answer".to_string()),
+                Some("final reasoning".to_string()),
+                Vec::new(),
+            ),
+        )
+        .expect("completed model response should serialize");
+        let completed_response = EventEnvelope {
+            event_type: EventType::ModelResponseCompleted,
+            payload: completed_response_payload,
+            ..event
+        };
+        assert!(matches!(
+            runtime_event_to_tui(&completed_response),
+            Some(TuiEvent::AssistantResponseCompleted(Some(message), Some(reasoning)))
+                if message == "final answer" && reasoning == "final reasoning"
+        ));
+    }
+
+    #[test]
+    fn a_turn_the_runtime_starts_is_announced_by_its_turn_id() {
+        let started = |payload| EventEnvelope {
+            version: "1".to_string(),
+            run_id: "run".to_string(),
+            seq: 1,
+            timestamp_ms: 0,
+            event_type: EventType::TurnStarted,
+            payload,
+        };
+        // Every round of a turn the runtime started names the turn, so the
+        // transcript can tell a new turn from its next tool round.
+        assert!(matches!(
+            runtime_event_to_tui(&started(serde_json::json!({
+                "turn_id": "turn_queued",
+                "turn": 2
+            }))),
+            Some(TuiEvent::RuntimeTurnStarted { turn_id, wake: None }) if turn_id == "turn_queued"
+        ));
+        assert!(matches!(
+            runtime_event_to_tui(&started(serde_json::json!({ "turn": 2 }))),
+            Some(TuiEvent::TurnStarted { turn: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_raw_turn_start_names_the_wakes_reason() {
+        use deepanvil_runtime::runtime_host::{
+            ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT, RuntimeWake,
+        };
+        use deepanvil_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
+
+        for (prompt, expected) in [
+            (Some(ALARM_WAKE_PROMPT), Some(RuntimeWake::Alarm)),
+            (
+                Some(CHILD_RESULTS_WAKE_PROMPT),
+                Some(RuntimeWake::ChildResults),
+            ),
+            (
+                Some(WORKFLOW_RESULT_PROMPT),
+                Some(RuntimeWake::WorkflowResult),
+            ),
+            (Some("typed by the user"), None),
+            (None, None),
+        ] {
+            let mut payload = serde_json::json!({"turn_id": "wake"});
+            if let Some(prompt) = prompt {
+                payload["prompt"] = serde_json::json!(prompt);
+            }
+            let event = EventEnvelope {
+                version: "1".into(),
+                run_id: "run".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event_type: EventType::TurnStarted,
+                payload,
+            };
+            assert!(matches!(runtime_event_to_tui(&event),
+                Some(TuiEvent::RuntimeTurnStarted { turn_id, wake }) if turn_id == "wake" && wake == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn a_previewed_conversation_does_not_show_a_wake_as_the_persons_message() {
+        use deepanvil_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
+
+        for (prompt, expected) in [
+            (ALARM_WAKE_PROMPT, "Alarm due"),
+            (
+                CHILD_RESULTS_WAKE_PROMPT,
+                "Background agents finished; continuing with their results.",
+            ),
+        ] {
+            let messages = HistoryReplay::default().convert_all(vec![Message::user(prompt.into())]);
+            assert!(
+                matches!(messages.as_slice(),
+                    [ChatMessage::System { text, expanded: false }] if text == expected
+                ),
+                "{messages:?}"
+            );
+        }
+        assert!(
+            HistoryReplay::default()
+                .convert_all(vec![Message::system(
+                    "<alarm id=\"a1\">check CI</alarm>".into()
+                )])
+                .is_empty()
+        );
+    }
+
+    fn observe_alarm_hold_notifications(
+        first_hold: Option<deepanvil_runtime::AlarmHold>,
+    ) -> Vec<(String, String)> {
+        use deepanvil_runtime::{Alarm, AlarmHold, AlarmsView};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let first = AlarmsView {
+            hold: first_hold,
+            ..AlarmsView::default()
+        };
+        let (updates_tx, updates) = tokio::sync::watch::channel(first.clone());
+        let (event_tx, events) = mpsc::unbounded();
+        let (notify_tx, notifications) = mpsc::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut worker = None;
+        start_alarms_watcher(
+            updates,
+            Arc::new(Mutex::new(Some(event_tx))),
+            stop.clone(),
+            move |title, message| {
+                notify_tx
+                    .send((title.to_owned(), message.to_owned()))
+                    .unwrap()
+            },
+            |watch| {
+                worker = Some(std::thread::spawn(watch));
+                Ok(())
+            },
+        );
+        let expect_view = |view| {
+            let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(&event, TuiEvent::AlarmsUpdated(Some(actual)) if *actual == view),
+                "{event:?}"
+            );
+        };
+        expect_view(first);
+        for count in [1, 2] {
+            let held = AlarmsView {
+                alarms: vec![
+                    Alarm {
+                        id: "a1".into(),
+                        note: "check CI".into(),
+                        set_at_ms: 0,
+                        due_at_ms: 60_000
+                    };
+                    count
+                ],
+                hold: Some(AlarmHold::Limit),
+                read_only: false,
+            };
+            updates_tx.send_replace(held.clone());
+            expect_view(held);
+            if count == 1 && first_hold != Some(AlarmHold::Limit) {
+                assert!(matches!(
+                    events.recv_timeout(Duration::from_secs(2)),
+                    Ok(TuiEvent::AlarmLimitReached)
+                ));
+            }
+        }
+        stop.store(true, Ordering::Release);
+        worker.unwrap().join().unwrap();
+        assert!(events.try_recv().is_err());
+        notifications.try_iter().collect()
+    }
+
+    #[test]
+    fn a_hold_at_the_limit_notifies_once() {
+        assert_eq!(
+            observe_alarm_hold_notifications(None),
+            [(
+                "DeepAnvil".into(),
+                "Alarms are held after 20 wakes without you.".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_hold_already_set_when_the_watcher_starts_is_not_announced() {
+        assert!(observe_alarm_hold_notifications(Some(deepanvil_runtime::AlarmHold::Limit)).is_empty());
+    }
+
+    #[test]
+    fn legacy_task_snapshot_events_are_not_forwarded_to_tui() {
+        let event = EventEnvelope {
+            version: "1".to_string(),
+            run_id: "run".to_string(),
+            seq: 1,
+            timestamp_ms: 0,
+            event_type: EventType::WorkflowTasksUpdated,
+            payload: serde_json::json!({"tasks": []}),
+        };
+        assert!(runtime_event_to_tui(&event).is_none());
+    }
+
+    #[test]
+    fn hosted_session_startup_accepts_latest_and_uuid_selectors_only() {
+        let preloaded = Arc::new(Mutex::new(None));
+        assert!(typed_history_startup_eligible(
+            &HistoryMode::Resume("latest".to_string()),
+            &preloaded,
+        ));
+        assert!(typed_history_startup_eligible(
+            &HistoryMode::Resume("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            &preloaded,
+        ));
+        assert!(!typed_history_startup_eligible(
+            &HistoryMode::Resume("named-session".to_string()),
+            &preloaded,
+        ));
+    }
+
+    fn image() -> deepanvil_core::conversation::ImageInput {
+        deepanvil_core::conversation::ImageInput {
+            source: deepanvil_core::conversation::ImageSource::Url {
+                url: "https://example.com/image.png".to_string(),
+            },
+            detail: deepanvil_core::conversation::ImageDetail::High,
+        }
+    }
+
+    fn saved_in(
+        turn_id: &deepanvil_core::thread_identity::TurnId,
+        message: Message,
+    ) -> deepanvil_runtime::saved_view::SavedMessage {
+        deepanvil_runtime::saved_view::SavedMessage {
+            id: None,
+            turn_id: Some(turn_id.clone()),
+            message,
+        }
+    }
+
+    fn row<'a>(
+        message: ChatMessage,
+        turn_id: Option<&'a deepanvil_core::thread_identity::TurnId>,
+    ) -> crate::surface_projection::PositionedHistoryRow<'a> {
+        crate::surface_projection::PositionedHistoryRow {
+            message,
+            position: None,
+            system_text: None,
+            turn_id,
+        }
+    }
+
+    /// Each prompt's images come from the message saved in its turn, though
+    /// the saved conversation holds a summary where the first turns were.
+    #[test]
+    fn images_go_under_the_prompt_of_their_turn() {
+        let [first, second] = [(); 2].map(|()| deepanvil_core::thread_identity::TurnId::new());
+        let rows = vec![
+            row(
+                ChatMessage::User("inspect [Image #1]".to_string()),
+                Some(&first),
+            ),
+            row(ChatMessage::Assistant("done".to_string()), Some(&first)),
+            row(
+                ChatMessage::User("and this [Image #1]".to_string()),
+                Some(&second),
+            ),
+        ];
+        let saved = SavedTurns::from_messages(vec![
+            saved_in(
+                &first,
+                Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+            ),
+            saved_in(
+                &second,
+                Message::user_with_images("and this [Image #1]".to_string(), vec![image()]),
+            ),
+        ]);
+
+        let enriched = messages_of(with_saved_details(rows, saved));
+        assert!(
+            matches!(
+                enriched.as_slice(),
+                [
+                    ChatMessage::User(_),
+                    ChatMessage::Image(one),
+                    ChatMessage::Assistant(_),
+                    ChatMessage::User(_),
+                    ChatMessage::Image(two),
+                ] if one.label == "[Image #1]" && two.label == "[Image #1]"
+            ),
+            "{enriched:?}"
+        );
+
+        // A prompt whose turn saved no image shows none, wherever it is.
+        let rows = vec![row(
+            ChatMessage::User("inspect [Image #1]".to_string()),
+            Some(&second),
+        )];
+        let saved = SavedTurns::from_messages(vec![saved_in(
+            &first,
+            Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+        )]);
+        let enriched = messages_of(with_saved_details(rows, saved));
+        assert!(
+            matches!(enriched.as_slice(), [ChatMessage::User(_)]),
+            "{enriched:?}"
+        );
+    }
+
+    /// A wake turn's prompt is read back as a note, so it holds none of the
+    /// images of the person's messages in that turn.
+    #[test]
+    fn images_are_matched_past_a_turn_the_thread_woke_for() {
+        let woke = deepanvil_core::thread_identity::TurnId::new();
+        let rows = vec![
+            row(
+                ChatMessage::System {
+                    text: crate::state_reducer::CHILD_RESULTS_WAKE_NOTE.to_string(),
+                    expanded: false,
+                },
+                Some(&woke),
+            ),
+            row(
+                ChatMessage::Assistant("the agents found it".to_string()),
+                Some(&woke),
+            ),
+            row(
+                ChatMessage::User("inspect [Image #1]".to_string()),
+                Some(&woke),
+            ),
+        ];
+        let saved = SavedTurns::from_messages(vec![
+            saved_in(
+                &woke,
+                Message::user(deepanvil_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT.to_string()),
+            ),
+            saved_in(
+                &woke,
+                Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+            ),
+        ]);
+
+        let enriched = messages_of(with_saved_details(rows, saved));
+        assert!(
+            matches!(
+                enriched.as_slice(),
+                [
+                    ChatMessage::System { .. },
+                    ChatMessage::Assistant(_),
+                    ChatMessage::User(_),
+                    ChatMessage::Image(image),
+                ] if image.label == "[Image #1]"
+            ),
+            "{enriched:?}"
+        );
+    }
+
+    #[test]
+    fn hosted_session_empty_history_emits_the_existing_payload() {
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        emit_empty_history_snapshot(&event_tx, "Unable to restore saved conversation.");
+
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(crate::protocol::TuiEvent::HistoryLoaded {
+                messages,
+                plan: None,
+                label,
+                ..
+            }) if messages.is_empty() && label == "Unable to restore saved conversation."
+        ));
+    }
+
+    #[test]
+    fn agent_notices_without_items_do_not_hide_the_saved_transcript() {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "legacy").unwrap();
+        writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        writer
+            .append_message(&Message::user("saved user".into()))
+            .unwrap();
+        writer.complete("completed").unwrap();
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks[0].status = deepanvil_runtime::surface::SurfaceTaskStatus::Completed;
+        assert!(snapshot.items.is_empty());
+        let (sender, events) = mpsc::unbounded();
+        emit_history_from_snapshot(
+            &snapshot,
+            &HistoryMode::Resume("latest".into()),
+            None,
+            &sender,
+        )
+        .unwrap();
+        let TuiEvent::HistoryLoaded { messages, .. } = events.recv().unwrap() else {
+            panic!("no history")
+        };
+        assert!(
+            matches!(messages.as_slice(), [ChatMessage::User(user), ChatMessage::System {text: launch,..}, ChatMessage::System {text: end,..}] if user == "saved user" && launch == "Delegating to 1 agent" && end == "Agent completed: child"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn hosted_session_attached_projection_resets_before_history() {
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let attachment = SessionAttachmentId::new(7);
+        let projection = SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(1),
+            session_id: Some("session".to_string()),
+            title: "Session".to_string(),
+            usage_revision: 0,
+            usage: deepanvil_core::cost_types::UsageTotals::default(),
+            context_revision: 0,
+            context_used_tokens: 0,
+            context_limit_tokens: 0,
+            workflow_tasks: Vec::new(),
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        };
+
+        project_hosted_thread_attached(
+            projection,
+            HostedConversation {
+                agent_lines: Default::default(),
+                messages: vec![ChatMessage::User("hello".to_string())],
+                plan: None,
+            },
+            None,
+            attachment,
+            &event_tx,
+        )
+        .unwrap();
+
+        let first = event_rx.recv().unwrap();
+        let second = event_rx.recv().unwrap();
+        assert!(matches!(
+            first,
+            TuiEvent::Attached(attached)
+                if attached.attachment == Some(attachment)
+                    && matches!(attached.event, TuiEvent::SessionProjectionReset(_))
+        ));
+        assert!(matches!(
+            second,
+            TuiEvent::Attached(attached)
+                if attached.attachment == Some(attachment)
+                    && matches!(attached.event, TuiEvent::ConversationReprojected { .. })
+        ));
+    }
+
+    fn replayed_script_row(arguments: &str, content: &str, status: &str) -> ChatMessage {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_1".into(),
+                function_name: "run_script".into(),
+                arguments: arguments.into(),
+            }],
+            pinned: false,
+        };
+        let terminal = (status != "completed").then(|| {
+            serde_json::from_value::<deepanvil_core::tool_types::ToolTerminal>(serde_json::json!({
+                "status": status,
+                "error": null,
+                "exit_code": null,
+                "truncated": false,
+            }))
+            .expect("terminal")
+        });
+        let result = Message::Tool {
+            tool_call_id: "call_1".into(),
+            content: content.into(),
+            images: Vec::new(),
+            terminal,
+            pinned: false,
+        };
+        let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
+        rows.remove(0)
+    }
+
+    #[test]
+    fn a_replayed_result_shows_external_text_without_its_marker() {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        use deepanvil_core::external_content::{ExternalSource, mark};
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_1".into(),
+                function_name: "web_fetch".into(),
+                arguments: r#"{"url":"https://example.com/a"}"#.into(),
+            }],
+            pinned: false,
+        };
+        let result = Message::Tool {
+            tool_call_id: "call_1".into(),
+            content: format!("{}\n[output truncated]", mark(&source, "Page text")),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
+        let ChatMessage::ToolCall { output, .. } = rows.remove(0) else {
+            panic!("tool call")
+        };
+        assert_eq!(output.as_deref(), Some("Page text\n[output truncated]"));
+    }
+
+    #[test]
+    fn history_replay_rebuilds_a_script_row_from_its_arguments_and_result() {
+        let row = replayed_script_row(r#"{"script":"return 1;"}"#, "1", "completed");
+        let ChatMessage::ToolCall {
+            name,
+            target,
+            output,
+            ..
+        } = row
+        else {
+            panic!("tool call")
+        };
+        assert_eq!(name, "run_script");
+        assert_eq!(target, None);
+        assert_eq!(
+            output.as_deref(),
+            Some(concat!(
+                "Script\n 1 │ return 1;\n",
+                "Calls were not recorded for this run\n",
+                "Returned to the model · 1 B\n",
+                " 1",
+            ))
+        );
+    }
+
+    #[test]
+    fn history_replay_rebuilds_a_failed_script_row() {
+        let row = replayed_script_row(r#"{"script":"return 1;"}"#, "Error: boom", "failed");
+        let ChatMessage::ToolCall { output, .. } = row else {
+            panic!("tool call")
+        };
+        let output = output.expect("output");
+        assert!(output.ends_with("Failed\n Error: boom"), "{output}");
+    }
+
+    #[test]
+    fn a_run_script_request_event_is_followed_by_its_script() {
+        let event = EventEnvelope {
+            version: "1".to_string(),
+            run_id: "run".to_string(),
+            seq: 1,
+            timestamp_ms: 0,
+            event_type: EventType::ToolCallRequested,
+            payload: serde_json::json!({
+                "id": "s1",
+                "name": "run_script",
+                "raw_arguments": r#"{"script":"return 1;"}"#,
+            }),
+        };
+        assert!(matches!(
+            runtime_event_to_tui(&event),
+            Some(TuiEvent::ToolRequested { id, name, .. }) if id == "s1" && name == "run_script"
+        ));
+        assert!(matches!(
+            runtime_event_script(&event),
+            Some(TuiEvent::ToolScript { id, script }) if id == "s1" && script == "return 1;"
+        ));
+
+        let other = EventEnvelope {
+            payload: serde_json::json!({
+                "id": "b1",
+                "name": "read_file",
+                "raw_arguments": r#"{"script":"return 1;"}"#,
+            }),
+            ..event.clone()
+        };
+        assert!(runtime_event_script(&other).is_none());
+        let not_json = EventEnvelope {
+            payload: serde_json::json!({
+                "id": "s2",
+                "name": "run_script",
+                "raw_arguments": "not json",
+            }),
+            ..event
+        };
+        assert!(runtime_event_script(&not_json).is_none());
+    }
+
+    #[test]
+    fn alarm_and_schedule_rows_describe_arguments_in_wake_events() {
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
+            let event = EventEnvelope {
+                version: "1".into(),
+                run_id: "wake".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event_type: EventType::ToolCallRequested,
+                payload: serde_json::json!({
+                    "id": "call-1",
+                    "name": tool,
+                    "target": tool,
+                    "raw_arguments": arguments,
+                }),
+            };
+            let projected = runtime_event_to_tui(&event);
+            assert!(
+                matches!(&projected, Some(TuiEvent::ToolRequested { name, target, .. })
+                if name == tool && target.as_deref() == expected.or(Some(tool))),
+                "{arguments} {projected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_rows_replay_saved_calls_with_their_own_results() {
+        use deepanvil_core::conversation::RawToolCall;
+
+        let args = r#"{"action":"create","name":"release","description":"Check CI"}"#;
+        let call = |id: &str| RawToolCall {
+            id: id.into(),
+            function_name: "memory_write".into(),
+            arguments: args.into(),
+        };
+        let result = |id: &str, status: &str, content: &str| Message::Tool {
+            tool_call_id: id.into(),
+            content: content.into(),
+            images: Vec::new(),
+            terminal: Some(
+                serde_json::from_value(serde_json::json!({
+                    "status": status, "truncated": false
+                }))
+                .unwrap(),
+            ),
+            pinned: false,
+        };
+        let rows = HistoryReplay::default().convert_all(vec![
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![call("success"), call("failure")],
