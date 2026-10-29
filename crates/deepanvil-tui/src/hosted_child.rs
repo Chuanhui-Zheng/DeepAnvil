@@ -976,3 +976,980 @@ fn focus_child(
             reject(event_tx, &error);
             return;
         }
+    };
+
+    // Never resume a child to focus it. A finished child may be read from
+    // disk after its binding has been checked again.
+    let child_thread = host.resolve_live_thread(&binding.child_thread_id).ok();
+    if child_thread
+        .as_ref()
+        .is_some_and(|child| child.parent_thread_id() != Some(parent_thread.thread_id()))
+    {
+        reject(
+            event_tx,
+            "the selected child is not owned by this conversation",
+        );
+        return;
+    }
+
+    // The host lookup can race the child's terminal commit. Read the parent
+    // surface again and require the task to be bound to the same thread
+    // before changing what is on screen.
+    let current_snapshot = match read_parent_snapshot(&parent_thread) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            reject(
+                event_tx,
+                &format!("failed to recheck parent surface: {error}"),
+            );
+            return;
+        }
+    };
+    let mut live_run = None;
+    let decision = if scheduled {
+        scheduled_child_binding(&parent_thread, &task_id).map(|(run, binding)| {
+            live_run = Some(run);
+            (binding, ChildOpen::Interactive)
+        })
+    } else {
+        resolve_child_open(&current_snapshot, &task_id, expected_revision)
+    };
+    let (current_binding, open) = match decision {
+        Ok(decision) => decision,
+        Err(error) => {
+            reject(event_tx, &error);
+            return;
+        }
+    };
+    if current_binding.child_thread_id != binding.child_thread_id
+        || first_run.as_ref().map(|run| &run.run_id) != live_run.as_ref().map(|run| &run.run_id)
+    {
+        reject(
+            event_tx,
+            "child focus became stale: the bound conversation changed",
+        );
+        return;
+    }
+
+    let parent_attachment = *session_attachment;
+    let parent_event_tx = event_tx.clone();
+    if let ChildOpen::Finished { revision } = open {
+        let mut finished = HostedChildFocus {
+            parent_thread,
+            parent_event_tx,
+            parent_attachment,
+            interactive: None,
+            task_id,
+            bound_thread_id: binding.child_thread_id,
+            child_event_tx: event_tx.clone(),
+            child_attachment: parent_attachment,
+            schedule_run: None,
+        };
+        show_finished_child(
+            &mut finished,
+            &current_snapshot,
+            revision,
+            child_thread.as_ref(),
+            attachment_routing,
+            root_event_tx,
+            control,
+        );
+        *focus = Some(finished);
+        return;
+    }
+    let Some(child_thread) = child_thread else {
+        reject(
+            event_tx,
+            "the selected child no longer has a live conversation",
+        );
+        return;
+    };
+    let child_attachment = AttachmentRouting::allocate_next(attachment_routing);
+    let child_event_tx = spawn_attached_event_sender_with_routing(
+        root_event_tx.clone(),
+        child_attachment,
+        Some(attachment_routing.clone()),
+    );
+    let agent = live_run.as_ref().map_or_else(
+        || FocusedAgent::from_parent(&task_id, &current_snapshot),
+        |run| FocusedAgent {
+            task_id: task_id.clone(),
+            started_at_ms: u64::try_from(run.started_at_ms).ok(),
+        },
+    );
+    let (mut child_bridge, child_projection, child_messages, child_interactions) =
+        match HostedChildEventBridge::prepare(
+            &child_thread,
+            agent,
+            child_attachment,
+            child_event_tx.clone(),
+            control,
+        ) {
+            Ok(batch) => batch,
+            Err(error) => {
+                reject(event_tx, &error);
+                return;
+            }
+        };
+
+    #[cfg(test)]
+    let defer_bridge_start = BEFORE_CHILD_RESET
+        .take()
+        .is_some_and(|before_reset| before_reset(&child_bridge));
+    AttachmentRouting::switch_attachment(
+        attachment_routing,
+        root_event_tx,
+        child_attachment,
+        Some(parent_attachment),
+        false,
+    );
+    if let Some(request) = &schedule_run {
+        let _ = send_attached_event(
+            root_event_tx,
+            child_attachment,
+            TuiEvent::ScheduleRunOpened(request.clone()),
+        );
+    }
+    *thread = Some(child_thread.clone());
+    *event_tx = child_event_tx.clone();
+    *session_attachment = child_attachment;
+
+    if let Err(error) = project_hosted_child_attached(
+        task_id.clone(),
+        &current_snapshot,
+        child_projection,
+        child_messages,
+        child_attachment,
+        root_event_tx,
+        Some(crate::protocol::ChildInputContext {
+            owner: parent_thread.thread_id().to_owned(),
+            thread_id: child_thread.thread_id().to_owned(),
+            surface: child_thread.typed_surface(),
+            roots: child_bridge.roots.clone(),
+            scheduled_label: live_run
+                .as_ref()
+                .map(crate::surface_projection::scheduled_run_label),
+        }),
+    ) {
+        // Projection is the commit point for a focus transition. If the
+        // child snapshot cannot be installed, restore the parent attachment
+        // and leave the controller's active-thread state untouched.
+        AttachmentRouting::switch_attachment(
+            attachment_routing,
+            root_event_tx,
+            parent_attachment,
+            None,
+            true,
+        );
+        *thread = Some(parent_thread.clone());
+        *event_tx = parent_event_tx.clone();
+        *session_attachment = parent_attachment;
+        *focus = None;
+        reject(
+            event_tx,
+            &format!("failed to project child conversation: {error}"),
+        );
+        return;
+    }
+    if let Some(status) = control
+        .pending_queue_interactions(parent_thread.thread_id())
+        .iter()
+        .find_map(crate::attachment_routing::side_parent_status_for_event)
+    {
+        let _ = send_attached_event(
+            root_event_tx,
+            child_attachment,
+            TuiEvent::SideParentStatusChanged(status),
+        );
+    }
+    child_bridge.follow_main_catalog(&parent_thread, child_event_tx.clone());
+    *focus = Some(HostedChildFocus {
+        parent_thread,
+        parent_event_tx,
+        parent_attachment,
+        task_id,
+        bound_thread_id: binding.child_thread_id,
+        child_event_tx,
+        child_attachment,
+        interactive: Some((child_thread, child_bridge)),
+        schedule_run,
+    });
+    // Start the relay only after the child reset is queued so hydration and
+    // live child events cannot race ahead of the visible focus transition.
+    for interaction in child_interactions {
+        let _ = send_attached_event(root_event_tx, child_attachment, interaction);
+    }
+    if let Some(current) = focus.as_ref()
+        && let Some((_, bridge)) = &current.interactive
+    {
+        #[cfg(test)]
+        if !defer_bridge_start {
+            bridge.start();
+        }
+        #[cfg(not(test))]
+        bridge.start();
+        if let Ok(parent) = read_parent_snapshot(&current.parent_thread)
+            && finished_revision(&parent, &current.task_id).is_some()
+        {
+            let _ = send_attached_event(
+                root_event_tx,
+                current.child_attachment,
+                TuiEvent::BackgroundTasksUpdated(
+                    crate::surface_projection::workflow_task_summaries(&parent),
+                ),
+            );
+        }
+    }
+}
+
+pub(crate) const READ_ONLY: &str = "This agent has finished. Its conversation is read-only.";
+pub(crate) const RUN_READ_ONLY: &str = "This run has ended. Its conversation is read-only.";
+const CHECKPOINT: &str =
+    "This agent's conversation could not be loaded. Showing its last checkpoint.";
+
+#[cfg(test)]
+type BeforeChildReset = Box<dyn FnOnce(&HostedChildEventBridge) -> bool>;
+#[cfg(test)]
+thread_local! { static BEFORE_CHILD_RESET: std::cell::Cell<Option<BeforeChildReset>> = const { std::cell::Cell::new(None) }; }
+
+fn finished_revision(parent: &SurfaceSnapshot, task_id: &str) -> Option<u64> {
+    parent
+        .tasks
+        .iter()
+        .find(|task| {
+            task.task_id.as_str() == task_id
+                && ended(crate::surface_projection::task_status(task.status))
+        })
+        .map(|task| task.revision.get())
+}
+
+fn show_finished_child(
+    focus: &mut HostedChildFocus,
+    parent: &SurfaceSnapshot,
+    revision: u64,
+    live: Option<&RuntimeThreadHandle>,
+    routing: &Arc<Mutex<AttachmentRouting>>,
+    root: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+) {
+    let live_view = live.and_then(|child| {
+        let snapshot = read_parent_snapshot(child).ok()?;
+        let (projection, conversation) =
+            hosted_projection_batch_from_snapshot(child, &snapshot, HistoryTarget::Conversation);
+        Some((Some(Box::new(projection)), conversation))
+    });
+    let (projection, mut conversation, closed_queue) = match live_view {
+        Some((projection, conversation))
+            if sole_task_binding(&focus.parent_thread, &focus.task_id, &focus.bound_thread_id) =>
+        {
+            // Finishing retires the live event sender. Read the watch directly
+            // so a close published before the task ends survives that switch.
+            let queue = live
+                .map(|child| child.subscribe_prompt_queue().borrow().clone())
+                .filter(|snapshot| snapshot.closed.is_some());
+            (projection, conversation, queue)
+        }
+        Some(_) => (
+            None,
+            checkpoint_conversation(task_checkpoint(
+                &focus.parent_thread,
+                &focus.task_id,
+                revision,
+            )),
+            None,
+        ),
+        None => (
+            None,
+            saved_or_checkpoint(
+                &focus.parent_thread,
+                &focus.task_id,
+                revision,
+                &focus.bound_thread_id,
+            ),
+            None,
+        ),
+    };
+    let notice = if focus.schedule_run.is_some() {
+        RUN_READ_ONLY
+    } else {
+        READ_ONLY
+    };
+    finish_conversation(&mut conversation, notice);
+    present_finished_child(
+        focus,
+        parent,
+        projection,
+        conversation,
+        closed_queue,
+        routing,
+        root,
+        control,
+    );
+}
+
+fn finish_conversation(conversation: &mut HostedConversation, notice: &str) {
+    for message in &mut conversation.messages {
+        if let crate::transcript_state::ChatMessage::Diagnostic(diagnostic) = message {
+            diagnostic.for_read_only_child();
+        }
+    }
+    conversation
+        .messages
+        .push(crate::transcript_state::ChatMessage::System {
+            text: notice.to_owned(),
+            expanded: false,
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_finished_child(
+    focus: &mut HostedChildFocus,
+    parent: &SurfaceSnapshot,
+    projection: Option<Box<SurfaceProjectionState>>,
+    conversation: HostedConversation,
+    closed_queue: Option<deepanvil_runtime::prompt_queue::PromptQueueSnapshot>,
+    routing: &Arc<Mutex<AttachmentRouting>>,
+    root: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+) {
+    let attachment = AttachmentRouting::allocate_next(routing);
+    focus.child_attachment = attachment;
+    focus.child_event_tx =
+        spawn_attached_event_sender_with_routing(root.clone(), attachment, Some(routing.clone()));
+    AttachmentRouting::switch_attachment(
+        routing,
+        root,
+        attachment,
+        Some(focus.parent_attachment),
+        false,
+    );
+    if let Some(request) = &focus.schedule_run {
+        let _ = send_attached_event(
+            root,
+            attachment,
+            TuiEvent::ScheduleRunOpened(request.clone()),
+        );
+    }
+    // Keep parent events ordered with the reset. Main may have finished while
+    // we were loading the child's transcript from the earlier snapshot.
+    {
+        let Ok(_routing) = routing.lock() else {
+            return;
+        };
+        let main_status = control
+            .pending_queue_interactions(focus.parent_thread.thread_id())
+            .iter()
+            .find_map(crate::attachment_routing::side_parent_status_for_event)
+            .unwrap_or_else(|| {
+                let latest = read_parent_snapshot(&focus.parent_thread).ok();
+                main_status_for_child(latest.as_ref().unwrap_or(parent))
+            });
+        let _ = send_attached_event(
+            root,
+            attachment,
+            TuiEvent::FinishedChildProjection {
+                task_id: focus.task_id.clone(),
+                main_status,
+                projection,
+                closed_queue,
+            },
+        );
+    }
+    let _ = send_attached_event(root, attachment, conversation.into_event(None));
+    let _ = send_attached_event(
+        root,
+        attachment,
+        TuiEvent::MainMcpCatalogWhileVisiting(
+            crate::surface_projection::McpCatalogView::from_surface(&parent.mcp_catalog),
+        ),
+    );
+}
+
+fn saved_or_checkpoint(
+    parent: &RuntimeThreadHandle,
+    task_id: &str,
+    revision: u64,
+    child_id: &str,
+) -> HostedConversation {
+    let saved = crate::hosted_session::load_saved_history_fallback(child_id)
+        .ok()
+        .filter(|_| sole_task_binding(parent, task_id, child_id));
+    cold_conversation(parent.thread_id(), child_id, saved, || {
+        task_checkpoint(parent, task_id, revision)
+    })
+}
+
+fn sole_task_binding(parent: &RuntimeThreadHandle, task_id: &str, child_id: &str) -> bool {
+    let registry = parent.task_registry();
+    // An unavailable capacity means the registry snapshot could not be read; list masks that error.
+    if registry.session_id() != parent.thread_id()
+        || !registry
+            .execution_scope(&Default::default())
+            .capacity()
+            .available
+    {
+        return false;
+    }
+    !registry
+        .list()
+        .iter()
+        .any(|row| row.id != task_id && row.subagent_child_thread_id.as_deref() == Some(child_id))
+        && registry
+            .summary(task_id)
+            .is_some_and(|row| row.subagent_child_thread_id.as_deref() == Some(child_id))
+}
+
+fn task_checkpoint(
+    parent: &RuntimeThreadHandle,
+    task_id: &str,
+    revision: u64,
+) -> Vec<deepanvil_runtime::surface::TaskTranscriptItem> {
+    let request = crate::protocol::TaskTranscriptRequest {
+        task_id: task_id.to_string(),
+        expected_revision: revision,
+    };
+    match crate::surface_client::read_task_transcript(&parent.typed_surface(), &request) {
+        crate::protocol::TaskTranscriptResult::Found(record)
+            if record.task_id.as_str() == task_id && record.checkpoint_revision != 0 =>
+        {
+            record.items
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn cold_conversation(
+    parent_id: &str,
+    child_id: &str,
+    transcript: Option<deepanvil_runtime::history::SessionTranscript>,
+    checkpoint: impl FnOnce() -> Vec<deepanvil_runtime::surface::TaskTranscriptItem>,
+) -> HostedConversation {
+    if let Some(mut saved) = transcript.filter(|saved| {
+        saved.meta.session_id == child_id && saved.meta.parent_id.as_deref() == Some(parent_id)
+    }) {
+        let replay =
+            crate::hosted_session::HistoryReplay::with_saved_diffs(saved.saved_tool_diffs());
+        let terminal = saved
+            .semantic_events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == deepanvil_core::event_schema::EventType::SessionCompleted)
+            .and_then(|event| event.payload.get("terminal"))
+            .and_then(|terminal| {
+                serde_json::from_value::<deepanvil_core::budget::OperationTerminal>(terminal.clone())
+                    .ok()
+            });
+        let cancellation = match terminal {
+            Some(deepanvil_core::budget::OperationTerminal::Cancelled {
+                reason: deepanvil_core::budget::CancelReason::User,
+                ..
+            }) => crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+                &deepanvil_runtime::surface::OperationTerminal::Cancelled {
+                    reason: deepanvil_runtime::surface::CancelReason::User,
+                },
+            )
+            .map(crate::transcript_state::ChatMessage::Diagnostic),
+            _ => None,
+        };
+        saved.messages.retain(|message| {
+            !matches!(message, Message::User { content, .. } if is_delegated_child_context(content))
+        });
+        let mut messages = replay.convert_all(saved.messages);
+        messages.extend(cancellation);
+        return HostedConversation {
+            messages,
+            plan: saved.plan,
+            agent_lines: Default::default(),
+        };
+    }
+    checkpoint_conversation(checkpoint())
+}
+
+fn checkpoint_conversation(
+    items: Vec<deepanvil_runtime::surface::TaskTranscriptItem>,
+) -> HostedConversation {
+    use crate::transcript_state::ChatMessage;
+    use deepanvil_core::tool_types::ToolStatus;
+    use deepanvil_runtime::surface::{TaskTranscriptItem, TaskTranscriptToolStatus};
+    let mut messages = vec![ChatMessage::System {
+        text: CHECKPOINT.to_owned(),
+        expanded: false,
+    }];
+    for item in items {
+        let row = match item {
+            TaskTranscriptItem::User { content } => ChatMessage::User(content.as_str().to_owned()),
+            TaskTranscriptItem::Assistant { content } => {
+                ChatMessage::Assistant(content.as_str().to_owned())
+            }
+            TaskTranscriptItem::ToolCall { id, name } => checkpoint_tool(
+                id.as_str(),
+                name.as_str(),
+                ToolStatus::Running.as_str().into(),
+                None,
+            ),
+            TaskTranscriptItem::ToolResult {
+                id,
+                content,
+                status,
+            } => {
+                let status = match status {
+                    TaskTranscriptToolStatus::Completed => ToolStatus::Completed,
+                    TaskTranscriptToolStatus::Failed => ToolStatus::Failed,
+                    TaskTranscriptToolStatus::Denied => ToolStatus::Denied,
+                    TaskTranscriptToolStatus::NotImplemented => ToolStatus::NotImplemented,
+                    TaskTranscriptToolStatus::Cancelled => ToolStatus::Cancelled,
+                    TaskTranscriptToolStatus::Indeterminate => ToolStatus::Indeterminate,
+                }
+                .as_str()
+                .to_owned();
+                let output = Some(content.as_str().to_owned());
+                let call = messages.iter_mut().rev().find(|message| {
+                    matches!(message, ChatMessage::ToolCall { id: call, .. } if call == id.as_str())
+                });
+                if let Some(ChatMessage::ToolCall {
+                    status: old,
+                    output: text,
+                    ..
+                }) = call
+                {
+                    *old = status;
+                    *text = output;
+                    continue;
+                }
+                checkpoint_tool(id.as_str(), "tool", status, output)
+            }
+        };
+        messages.push(row);
+    }
+    HostedConversation {
+        messages,
+        plan: None,
+        agent_lines: Default::default(),
+    }
+}
+
+fn checkpoint_tool(
+    id: &str,
+    name: &str,
+    status: String,
+    output: Option<String>,
+) -> crate::transcript_state::ChatMessage {
+    crate::transcript_state::ChatMessage::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        target: None,
+        status,
+        output,
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    }
+}
+
+fn return_to_parent(
+    thread: &mut Option<RuntimeThreadHandle>,
+    focus: &mut Option<HostedChildFocus>,
+    root_event_tx: &mpsc::Sender<TuiEvent>,
+    event_tx: &mut mpsc::Sender<TuiEvent>,
+    session_attachment: &mut SessionAttachmentId,
+    attachment_routing: &Arc<Mutex<AttachmentRouting>>,
+    control: &TuiSurfaceTaskControl,
+) {
+    let Some(mut child_focus) = focus.take() else {
+        return;
+    };
+    let projected = snapshot_for_return(
+        attachment_routing,
+        root_event_tx,
+        child_focus.parent_attachment,
+        || {
+            read_parent_snapshot(&child_focus.parent_thread)
+                .map_err(|error| format!("failed to return to parent conversation: {error}"))
+        },
+    )
+    .and_then(|parent_snapshot| {
+        project_returned_main(
+            &child_focus.parent_thread,
+            &parent_snapshot,
+            child_focus.parent_attachment,
+            root_event_tx,
+            control,
+            attachment_routing,
+        )
+        .map_err(|error| format!("failed to project parent conversation: {error}"))
+    });
+    if let Err(error) = projected {
+        // Restore the child attachment as the active route before returning;
+        // otherwise the focus record and event routing would disagree.
+        // Keeping the focus record lets a subsequent return retry without
+        // accepting a raw thread id.
+        AttachmentRouting::switch_attachment(
+            attachment_routing,
+            root_event_tx,
+            child_focus.child_attachment,
+            Some(child_focus.parent_attachment),
+            false,
+        );
+        AttachmentRouting::cancel_deferred_parent_events(attachment_routing, root_event_tx);
+        reject(event_tx, &error);
+        *focus = Some(child_focus);
+        return;
+    }
+    *thread = Some(child_focus.parent_thread.clone());
+    *event_tx = child_focus.parent_event_tx.clone();
+    *session_attachment = child_focus.parent_attachment;
+    if let Some((_, bridge)) = child_focus.interactive.as_mut() {
+        bridge.stop();
+    }
+    AttachmentRouting::release_deferred_parent_events(attachment_routing, root_event_tx);
+    let _ = send_attached_event(
+        root_event_tx,
+        child_focus.parent_attachment,
+        TuiEvent::ChildFocusChanged { task_id: None },
+    );
+    if let Some(request) = child_focus.schedule_run {
+        let _ = send_attached_event(
+            root_event_tx,
+            child_focus.parent_attachment,
+            TuiEvent::ScheduleRunReturned(request),
+        );
+    }
+}
+
+fn reject(event_tx: &mpsc::Sender<TuiEvent>, message: &str) {
+    let _ = event_tx.send(TuiEvent::OperationRejected(message.to_string()));
+}
+
+pub(crate) fn snapshot_for_return(
+    routing: &Arc<Mutex<AttachmentRouting>>,
+    sender: &mpsc::Sender<TuiEvent>,
+    attachment: SessionAttachmentId,
+    read: impl FnOnce() -> Result<SurfaceSnapshot, String>,
+) -> Result<SurfaceSnapshot, String> {
+    routing
+        .lock()
+        .map_err(|error| error.to_string())?
+        .defer_parent(attachment);
+    let snapshot = read()?;
+    AttachmentRouting::switch_attachment_deferred(routing, sender, attachment, None);
+    Ok(snapshot)
+}
+
+pub(crate) fn project_returned_main(
+    thread: &RuntimeThreadHandle,
+    snapshot: &SurfaceSnapshot,
+    attachment: SessionAttachmentId,
+    sender: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+    routing: &Arc<Mutex<AttachmentRouting>>,
+) -> Result<(), String> {
+    project_returned_main_with_label(thread, snapshot, attachment, sender, control, routing, None)
+}
+
+pub(crate) fn project_returned_main_with_label(
+    thread: &RuntimeThreadHandle,
+    snapshot: &SurfaceSnapshot,
+    attachment: SessionAttachmentId,
+    sender: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+    routing: &Arc<Mutex<AttachmentRouting>>,
+    label: Option<&str>,
+) -> Result<(), String> {
+    let (projection, conversation) =
+        hosted_projection_batch_from_snapshot(thread, snapshot, HistoryTarget::Conversation);
+    let owner = snapshot
+        .foreground_operation
+        .as_ref()
+        .filter(|owner| owner.terminal.is_none());
+    let recovery = owner.and_then(|owner| {
+        control
+            .follow_recovery(&owner.operation_id)
+            .map(|message| (&owner.operation_id, message))
+    });
+    let requests = register_requested_interactions(snapshot, control);
+    let reader_live = owner
+        .and_then(|owner| control.main_reader(&owner.operation_id))
+        .is_some_and(|reader| reader.seed(&snapshot.cursor));
+    let seed = routing
+        .lock()
+        .map_err(|error| error.to_string())?
+        .snapshot_projected(
+            attachment,
+            snapshot,
+            &requests,
+            recovery.map(|(owner, _)| owner.clone()),
+            reader_live,
+        );
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::ReturnedMainProjection(Box::new(projection), seed),
+    )
+    .map_err(|error| error.to_string())?;
+    send_attached_event(sender, attachment, conversation.into_event(label))
+        .map_err(|error| error.to_string())?;
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::BackgroundReplySnapshot(snapshot.cursor.clone()),
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(generation) = snapshot
+        .foreground_operation
+        .as_ref()
+        .or_else(|| snapshot.operation_history.last())
+        .and_then(|operation| operation.generations.last())
+    {
+        send_attached_event(
+            sender,
+            attachment,
+            TuiEvent::RuntimeTurnRestored(generation.logical_turn_id.clone()),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    let mut streams =
+        TuiSurfaceProjection::for_conversation(snapshot, main_started_at_ms(thread, snapshot));
+    for event in streams.hydrate_conversation() {
+        send_attached_event(sender, attachment, event).map_err(|error| error.to_string())?;
+    }
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::MentionRuntimeReady(thread.typed_surface()),
+    )
+    .map_err(|error| error.to_string())?;
+    if let Ok(queue) = thread.prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::List) {
+        send_attached_event(sender, attachment, TuiEvent::PromptQueueUpdated(queue))
+            .map_err(|error| error.to_string())?;
+    }
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::AlarmsUpdated(thread.alarms().map(|store| store.view())),
+    )
+    .map_err(|error| error.to_string())?;
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::SchedulesUpdated(thread.schedules().map(|store| store.view())),
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some((owner, message)) = recovery {
+        send_attached_event(
+            sender,
+            attachment,
+            TuiEvent::TerminalRecoveryNeeded(message.into()).at_operation_cursor(
+                true,
+                &snapshot.cursor,
+                owner,
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    for event in requests {
+        send_attached_event(sender, attachment, event).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn main_started_at_ms(thread: &RuntimeThreadHandle, snapshot: &SurfaceSnapshot) -> Option<u64> {
+    let operation = snapshot
+        .foreground_operation
+        .as_ref()
+        .filter(|op| op.terminal.is_none())?;
+    let generation_start = |generation: &deepanvil_runtime::surface::GenerationRecord| {
+        let task_id = operation
+            .agent_loop_turns
+            .iter()
+            .filter(|turn| turn.fence == generation.fence)
+            .find_map(|turn| turn.admitted_main_task_id.as_ref())?;
+        let start = snapshot
+            .tasks
+            .iter()
+            .find(|row| {
+                &row.task_id == task_id
+                    && row.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession
+            })
+            .and_then(|row| row.started_at)
+            .map(|time| time.get())
+            .or_else(|| {
+                // Remove the cache fallback once admission publishes the main task's start on the surface.
+                thread
+                    .task_registry()
+                    .get_cached(task_id.as_str())
+                    .filter(|row| row.task_type == deepanvil_core::task_types::TaskType::MainSession)
+                    .and_then(|row| row.started_at_ms)
+            })?;
+        u64::try_from(start).ok()
+    };
+    let (first, later) = operation.generations.split_first()?;
+    generation_start(first).or_else(|| later.iter().rev().find_map(generation_start))
+}
+
+fn read_parent_snapshot(thread: &RuntimeThreadHandle) -> Result<SurfaceSnapshot, String> {
+    crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
+        .read_snapshot()
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChildBinding {
+    child_thread_id: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ChildOpen {
+    Finished { revision: u64 },
+    Interactive,
+}
+
+fn resolve_child_open(
+    snapshot: &SurfaceSnapshot,
+    task_id: &str,
+    expected_revision: u64,
+) -> Result<(ChildBinding, ChildOpen), String> {
+    let binding = child_binding(snapshot, task_id, expected_revision)
+        .map_err(|error| format!("child focus became stale: {error}"))?;
+    if let Some(revision) = finished_revision(snapshot, task_id) {
+        return Ok((binding, ChildOpen::Finished { revision }));
+    }
+    let bound_id = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id.as_str() == task_id)
+        .and_then(|task| task.subagent_id.as_ref());
+    if snapshot.subagents.iter().any(|agent| {
+        agent.task_id.as_str() == task_id
+            && Some(&agent.subagent_id) == bound_id
+            && agent.status == SurfaceSubagentStatus::Running
+    }) {
+        Ok((binding, ChildOpen::Interactive))
+    } else {
+        Err("the selected child is no longer running".to_owned())
+    }
+}
+
+pub(crate) fn scheduled_run(
+    thread: &RuntimeThreadHandle,
+    task_id: &str,
+) -> Option<deepanvil_runtime::schedules::LiveRun> {
+    thread
+        .schedules()?
+        .view()
+        .live
+        .into_iter()
+        .find(|run| run.agent_task_id == task_id)
+}
+
+fn scheduled_child_binding(
+    parent: &RuntimeThreadHandle,
+    task_id: &str,
+) -> Result<(deepanvil_runtime::schedules::LiveRun, ChildBinding), String> {
+    let run = scheduled_run(parent, task_id)
+        .ok_or_else(|| "the selected child is no longer running".to_owned())?;
+    let child_thread_id = run
+        .thread_id
+        .clone()
+        .ok_or_else(|| "the selected child has no live conversation".to_owned())?;
+    Ok((run, ChildBinding { child_thread_id }))
+}
+
+pub(crate) fn validate_message_binding(
+    parent: &RuntimeThreadHandle,
+    task_id: &str,
+    bound_thread: &str,
+) -> Result<String, String> {
+    let stale = || "the conversation is unavailable".to_owned();
+    if deepanvil_runtime::tasks::TaskRecord::is_scheduled_run_id(task_id) {
+        let run = scheduled_run(parent, task_id)
+            .ok_or_else(|| crate::hosted_view::FINISHED_AGENT.to_owned())?;
+        if run.thread_id.as_deref() != Some(bound_thread) {
+            return Err(stale());
+        }
+        return Ok(crate::surface_projection::scheduled_run_label(&run));
+    }
+    let snapshot = read_parent_snapshot(parent).map_err(|_| stale())?;
+    let binding = child_binding(&snapshot, task_id, 0).map_err(|_| stale())?;
+    if binding.child_thread_id != bound_thread {
+        return Err(stale());
+    }
+    match resolve_child_open(&snapshot, task_id, 0) {
+        Ok((_, ChildOpen::Interactive)) => {
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == task_id)
+                .ok_or_else(stale)?;
+            Ok(crate::surface_projection::task_name(&snapshot, task)
+                .unwrap_or(task.description.as_str())
+                .to_owned())
+        }
+        Ok((_, ChildOpen::Finished { .. })) => Err(crate::hosted_view::FINISHED_AGENT.to_owned()),
+        Err(_) => Err(stale()),
+    }
+}
+
+fn child_binding(
+    snapshot: &SurfaceSnapshot,
+    task_id: &str,
+    expected_revision: u64,
+) -> Result<ChildBinding, String> {
+    let task_id = SurfaceTaskId::try_new(task_id.to_string())
+        .map_err(|_| "invalid child task identity".to_string())?;
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| "the selected child task is no longer present".to_string())?;
+    // A child that is writing moves its task's revision several times a
+    // second, so the revision seen at the click is behind by the time this
+    // runs. The task is the same task: its identity and the thread it is
+    // bound to are what must hold, and `focus_child` reads the binding twice
+    // to see that the thread did not change. Only a snapshot from before the
+    // click is stale.
+    if task.revision.get() < expected_revision {
+        return Err(format!(
+            "the selected child task is stale (expected revision {expected_revision})"
+        ));
+    }
+    let subagent_id = task
+        .subagent_id
+        .as_ref()
+        .ok_or_else(|| "the selected task is not a delegated child".to_string())?;
+    let subagent = snapshot
+        .subagents
+        .iter()
+        .find(|subagent| &subagent.subagent_id == subagent_id && subagent.task_id == task_id)
+        .ok_or_else(|| "the selected child has no surface binding".to_string())?;
+    let child_thread_id = subagent
+        .child_thread_id
+        .as_ref()
+        .ok_or_else(|| "the selected child has no live conversation".to_string())?;
+    Ok(ChildBinding {
+        child_thread_id: uuid::Uuid::from_bytes(*child_thread_id.as_bytes()).to_string(),
+    })
+}
+
+/// The focused child is runtime-owned; the controller only has a borrowed
+/// handle. Shutdown still settles the active child before the parent when the
+/// TUI itself exits, matching the side-conversation lifecycle contract.
+pub(crate) fn shutdown_attached_child_on_controller_exit(focus: HostedChildFocus) {
+    if let Some((child, _)) = focus.interactive {
+        let _ = child.shutdown_with_timeout(Duration::from_secs(5));
+    }
+    let _ = focus
+        .parent_thread
+        .shutdown_with_timeout(Duration::from_secs(5));
+}
+
+/// A view with a live child on screen, for tests of what a message does
+/// there. The child is a thread of a runtime host, as the bridge reads
+/// nothing but a thread's surface.
+#[cfg(test)]
+#[path = "hosted_child_live_test_support.rs"]
+pub(crate) mod live_child_for_test;
+
+#[cfg(test)]
+#[path = "hosted_child_tests.rs"]
+pub(crate) mod tests;
