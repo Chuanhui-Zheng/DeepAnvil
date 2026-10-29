@@ -794,3 +794,799 @@ pub(crate) fn hosted_tui_controller_loop(
                     .ok_or_else(|| "prompt queue requires an active session".to_string())
                     .and_then(|thread| {
                         crate::queued_input::settled_queue_action(
+                            &action,
+                            thread.prompt_queue(action.clone()),
+                        )
+                        .map_err(|error| error.to_string())
+                    });
+                match result {
+                    Ok(snapshot) => {
+                        let _ = event_tx.send(TuiEvent::PromptQueueControlUpdated {
+                            deleted_id,
+                            snapshot,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = event_tx.send(TuiEvent::OperationRejected(error));
+                    }
+                }
+            }
+            Ok(UserAction::AlarmControl(action)) => {
+                let result = thread
+                    .as_ref()
+                    .ok_or(deepanvil_runtime::AlarmError::RuntimeUnavailable)
+                    .and_then(|thread| thread.alarm_control(action));
+                if let Err(error) = result {
+                    let _ = event_tx.send(TuiEvent::AlarmControlRejected(error.to_string()));
+                }
+            }
+            Ok(UserAction::ScheduleCommand(command)) => {
+                let _ = event_tx.send(crate::action_dispatcher::apply_schedule_command(
+                    thread.as_ref(),
+                    command,
+                ));
+            }
+            Ok(UserAction::ReadSchedule(request)) => {
+                let _ = event_tx.send(crate::action_dispatcher::read_schedule(
+                    thread.as_ref(),
+                    request,
+                ));
+            }
+            Ok(UserAction::SubmitQueued {
+                id,
+                prompt,
+                bindings,
+                images,
+                ..
+            }) => {
+                handle_hosted_submitted_turn(
+                    SubmittedTurn::queued_user_with_mentions(id, prompt, bindings, images),
+                    &hosted_config_for_active(side_parent.as_ref(), thread.as_ref(), &config),
+                    &preloaded,
+                    &mut thread,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                    &host,
+                );
+            }
+            Ok(UserAction::SubmitWorkflowNotification(notification)) => {
+                handle_hosted_submitted_turn(
+                    SubmittedTurn::workflow_notification(notification),
+                    &hosted_config_for_active(side_parent.as_ref(), thread.as_ref(), &config),
+                    &preloaded,
+                    &mut thread,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                    &host,
+                );
+            }
+            Ok(UserAction::RunWorkflow { name, args }) => {
+                handle_hosted_workflow_action(
+                    HostedWorkflowAction::Run { name, args },
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(UserAction::Interrupt)
+            | Ok(UserAction::BackgroundCurrentTurn)
+            | Ok(UserAction::PasteImages { .. })
+            | Ok(UserAction::McpReconnect { .. })
+            | Ok(UserAction::McpLogin { .. })
+            | Ok(UserAction::McpLogout { .. })
+            | Ok(UserAction::McpAcceptToolDefinition { .. })
+            | Ok(UserAction::RunMcpPrompt { .. }) => {}
+            Ok(UserAction::SetupFinished) => {
+                if control.release_mcp_prestart() {
+                    if std::mem::take(&mut resume_after_setup) {
+                        resume_startup_conversation(
+                            &mut thread,
+                            &host,
+                            &config,
+                            &preloaded,
+                            &event_tx,
+                            &control,
+                        );
+                    }
+                    prestart_mcp_servers(thread.as_ref(), &config, &control, &event_tx);
+                }
+            }
+            Ok(UserAction::ResumeOperation { operation_id }) => {
+                handle_hosted_operation_action(
+                    HostedOperationAction::Resume { operation_id },
+                    thread.as_ref(),
+                    &control,
+                    &event_tx,
+                );
+            }
+            Ok(UserAction::CancelOperation { operation_id }) => {
+                handle_hosted_operation_action(
+                    HostedOperationAction::Cancel { operation_id },
+                    thread.as_ref(),
+                    &control,
+                    &event_tx,
+                );
+            }
+            Ok(UserAction::SetModel(model)) => {
+                let queued = crate::hosted_settings::QueuedSettings::decode(&model);
+                let model = queued
+                    .as_ref()
+                    .map_or(model.as_str(), |queued| queued.encoded.as_str());
+                let patches = decode_settings_intent(&model)
+                    .map(settings_intent_patches)
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        let model = deepanvil_core::model::canonical_model_name(&model).to_string();
+                        deepanvil_runtime::surface::NonEmptyText::try_new(model).map(|model| {
+                            vec![deepanvil_runtime::surface::RuntimeSettingsPatch::SetModel { model }]
+                        })
+                    });
+                let patches = match patches {
+                    Ok(patches) => patches,
+                    Err(error) => {
+                        let _ = event_tx.send(TuiEvent::OperationRejected(format!(
+                            "invalid model selection: {error}"
+                        )));
+                        continue;
+                    }
+                };
+                control.apply_ordered_settings(
+                    thread.as_ref(),
+                    &config,
+                    &event_tx,
+                    patches,
+                    queued.as_ref(),
+                );
+            }
+            Ok(UserAction::Remember { scope, note }) => {
+                handle_hosted_context_action(
+                    HostedContextAction::Remember { scope, note },
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(UserAction::Compact) => {
+                handle_hosted_context_action(
+                    HostedContextAction::Compact,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(UserAction::RequestAutomaticRecap { focus_cycle }) => {
+                if active_recap_request_id.is_some() {
+                    continue;
+                }
+                let request_id = deepanvil_runtime::recap::RecapRequestId(next_recap_request_id);
+                next_recap_request_id = next_recap_request_id.wrapping_add(1).max(1);
+                let (visible, event_tx, session_attachment) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
+                let Some(runtime_thread) = visible else {
+                    continue;
+                };
+                let actions =
+                    crate::surface_actions::TuiSurfaceActions::new(runtime_thread.typed_surface());
+                let Ok(snapshot) = actions.read_snapshot() else {
+                    continue;
+                };
+                let evidence = snapshot.recap_evidence();
+                if evidence.completed_user_operations < 3 || evidence.text.is_empty() {
+                    continue;
+                }
+                let source = deepanvil_runtime::recap::source_fence(&snapshot, &evidence);
+                if last_auto_recap.as_ref().is_some_and(
+                    |(attachment, marker, previous_focus_cycle)| {
+                        attachment == &session_attachment
+                            && marker == &source.marker
+                            && *previous_focus_cycle == focus_cycle
+                    },
+                ) {
+                    continue;
+                }
+                let success_key = format!("{session_attachment:?}:{:?}", source.marker);
+                if auto_recap_successes
+                    .lock()
+                    .is_ok_and(|successes| successes.contains(&success_key))
+                {
+                    continue;
+                }
+                let request = deepanvil_runtime::recap::RecapRequest {
+                    request_id,
+                    source: source.clone(),
+                    trigger: deepanvil_runtime::recap::RecapTrigger::Automatic,
+                    evidence,
+                };
+                let _ = event_tx.send(TuiEvent::RecapPending {
+                    request_id,
+                    attachment: session_attachment,
+                    source,
+                    trigger: deepanvil_runtime::recap::RecapTrigger::Automatic,
+                });
+                last_auto_recap = Some((
+                    session_attachment,
+                    request.source.marker.clone(),
+                    focus_cycle,
+                ));
+                active_recap_request_id = Some(request_id);
+                recap_owner = Some((runtime_thread.clone(), session_attachment));
+                spawn_recap_request(
+                    runtime_thread,
+                    request,
+                    session_attachment,
+                    event_tx.clone(),
+                    recap_completion_tx.clone(),
+                    Some(auto_recap_successes.clone()),
+                );
+            }
+            Ok(UserAction::RequestRecap) => {
+                if let Some(active_id) = active_recap_request_id.take()
+                    && let Some((runtime_thread, _)) = recap_owner.take()
+                {
+                    let _ = crate::surface_actions::TuiSurfaceActions::new(
+                        runtime_thread.typed_surface(),
+                    )
+                    .cancel_recap(active_id);
+                }
+                let request_id = deepanvil_runtime::recap::RecapRequestId(next_recap_request_id);
+                next_recap_request_id = next_recap_request_id.wrapping_add(1).max(1);
+                // No runtime thread yet means nothing has been said.
+                let (visible, event_tx, session_attachment) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
+                let Some(runtime_thread) = visible else {
+                    let _ = event_tx.send(TuiEvent::RecapSkipped {
+                        request_id,
+                        attachment: session_attachment,
+                        reason: deepanvil_runtime::recap::RecapSkipReason::EmptyEvidence,
+                    });
+                    continue;
+                };
+                let actions =
+                    crate::surface_actions::TuiSurfaceActions::new(runtime_thread.typed_surface());
+                let snapshot = match actions.read_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        let _ = event_tx.send(TuiEvent::RecapSkipped {
+                            request_id,
+                            attachment: session_attachment,
+                            reason: deepanvil_runtime::recap::RecapSkipReason::Ineligible,
+                        });
+                        eprintln!("deepanvil: unable to read recap source snapshot: {error}");
+                        continue;
+                    }
+                };
+                let evidence = snapshot.recap_evidence();
+                if evidence.text.is_empty() {
+                    let _ = event_tx.send(TuiEvent::RecapSkipped {
+                        request_id,
+                        attachment: session_attachment,
+                        reason: deepanvil_runtime::recap::RecapSkipReason::EmptyEvidence,
+                    });
+                    continue;
+                }
+                let source = deepanvil_runtime::recap::source_fence(&snapshot, &evidence);
+                let request = deepanvil_runtime::recap::RecapRequest {
+                    request_id,
+                    source: source.clone(),
+                    trigger: deepanvil_runtime::recap::RecapTrigger::Manual,
+                    evidence,
+                };
+                let _ = event_tx.send(TuiEvent::RecapPending {
+                    request_id,
+                    attachment: session_attachment,
+                    source,
+                    trigger: deepanvil_runtime::recap::RecapTrigger::Manual,
+                });
+                active_recap_request_id = Some(request_id);
+                recap_owner = Some((runtime_thread.clone(), session_attachment));
+                spawn_recap_request(
+                    runtime_thread,
+                    request,
+                    session_attachment,
+                    event_tx.clone(),
+                    recap_completion_tx.clone(),
+                    None,
+                );
+            }
+            // Withdrawn before this match, with everything else that
+            // supersedes a recap.
+            Ok(UserAction::CancelRecap) => {}
+            Ok(UserAction::Backtrack) => {
+                handle_hosted_context_action(
+                    HostedContextAction::Backtrack,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(UserAction::ListRewindCheckpoints) => {
+                handle_hosted_context_action(
+                    HostedContextAction::ListRewindCheckpoints,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(UserAction::RewindToCheckpoint {
+                target,
+                mode,
+                dry_run,
+            }) => {
+                handle_hosted_context_action(
+                    HostedContextAction::RewindCheckpoint {
+                        target,
+                        mode,
+                        dry_run,
+                    },
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                );
+            }
+            Ok(
+                action @ UserAction::StopTask {
+                    origin: deepanvil_runtime::surface::StopOrigin::AgentConversation,
+                    ..
+                },
+            ) => {
+                let _ = event_tx
+                    .send(action.command_refused("the conversation is unavailable".to_owned()));
+            }
+            Ok(UserAction::StopTask { task_id, .. }) => {
+                let main = control.main_runtime();
+                if deepanvil_runtime::tasks::TaskRecord::is_scheduled_run_id(&task_id) {
+                    let event = main.as_ref().map_or_else(
+                        || {
+                            TuiEvent::OperationRejected(
+                                "the conversation is unavailable".to_owned(),
+                            )
+                        },
+                        |thread| {
+                            crate::action_dispatcher::stop_scheduled_run(
+                                thread,
+                                &task_id,
+                                deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+                                None,
+                            )
+                        },
+                    );
+                    let _ = event_tx.send(event);
+                    continue;
+                }
+                handle_hosted_task_action(
+                    HostedTaskAction::Stop { task_id },
+                    main.as_ref(),
+                    &control,
+                    &event_tx,
+                );
+            }
+            Ok(UserAction::ResumeTask { task_id }) => handle_hosted_task_action(
+                HostedTaskAction::Resume { task_id },
+                thread.as_ref(),
+                &control,
+                &event_tx,
+            ),
+            Ok(UserAction::RetryTask { task_id }) => handle_hosted_task_action(
+                HostedTaskAction::Retry { task_id },
+                thread.as_ref(),
+                &control,
+                &event_tx,
+            ),
+            Ok(UserAction::FollowUpTask { task_id, prompt }) => handle_hosted_task_action(
+                HostedTaskAction::FollowUp { task_id, prompt },
+                thread.as_ref(),
+                &control,
+                &event_tx,
+            ),
+            Ok(UserAction::ForegroundTask { task_id }) => {
+                handle_hosted_task_action(
+                    HostedTaskAction::Foreground { task_id },
+                    thread.as_ref(),
+                    &control,
+                    &event_tx,
+                );
+            }
+            Ok(UserAction::OpenToolImages { call_id }) => {
+                let (thread, event_tx, _) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
+                std::thread::spawn(move || {
+                    let result =
+                        thread.as_ref().map_or_else(
+                            || {
+                                Err("cannot read tool result images before a session exists"
+                                    .to_string())
+                            },
+                            |runtime_thread| {
+                                runtime_thread
+                                    .tool_result_images(&call_id)
+                                    .map_err(|error| error.to_string())
+                            },
+                        );
+                    let _ = event_tx.send(TuiEvent::ToolImagesLoaded { call_id, result });
+                });
+            }
+            Ok(UserAction::ReadTerminal(request)) => {
+                let result = control
+                    .read_terminal(&request)
+                    .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+                let _ = event_tx.send(TuiEvent::TerminalRead { request, result });
+            }
+            Ok(UserAction::StopTerminalTask { task_id }) => {
+                let result = control
+                    .stop_terminal_task(&task_id)
+                    .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+                let _ = event_tx.send(TuiEvent::TerminalStopped { task_id, result });
+            }
+            Ok(UserAction::ReadTaskTranscript(request)) => {
+                let result = control.read_task_transcript(&request).unwrap_or_else(|| {
+                    TaskTranscriptResult::unavailable(
+                        "cannot read task transcript before a session exists",
+                    )
+                });
+                let _ = event_tx.send(TuiEvent::TaskTranscriptResult { request, result });
+            }
+            Ok(UserAction::ResolveBackgroundApproval {
+                id,
+                approved,
+                confirmed_mcp_definition_digest,
+                kept_rule,
+                by_the_mode,
+            }) => {
+                let owner = control.main_or_side_runtime();
+                let reply_to = view.focused_sender();
+                handle_hosted_task_action(
+                    HostedTaskAction::ResolveBackgroundApproval {
+                        id,
+                        approved,
+                        confirmed_mcp_definition_digest,
+                        kept_rule,
+                        by_the_mode,
+                    },
+                    owner.as_ref(),
+                    &control,
+                    reply_to.as_ref().unwrap_or(&event_tx),
+                );
+            }
+            Ok(UserAction::GoalShow) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Show,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::GoalSet(objective)) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Set(objective),
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::GoalEdit(objective)) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Edit(objective),
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::GoalClear) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Clear,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::GoalPause) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Pause,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::GoalResume) => {
+                handle_hosted_goal_action(
+                    HostedGoalAction::Resume,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &event_tx,
+                    &control,
+                    &pending_workflow_notifications,
+                );
+            }
+            Ok(UserAction::Cancel) | Err(_) => break,
+            Ok(UserAction::RespondToInteraction { .. }) => {}
+        }
+    }
+
+    control.record_exit_conversation(
+        side_parent
+            .as_ref()
+            .map(|side| &side.thread)
+            .or(thread.as_ref()),
+    );
+
+    if let Some(main) = side_parent
+        .as_ref()
+        .map(|side| &side.thread)
+        .or(thread.as_ref())
+        && main.schedules().is_some()
+    {
+        let _ = main.schedule_control(deepanvil_runtime::runtime_host::ScheduleControl::Leave);
+    }
+
+    // The agents this TUI started run on its threads and end with it: stop
+    // them so their tasks are recorded as stopped, not left as running.
+    // The controller's shutdown already interrupts main, including a turn
+    // its thread started from the queue while a child was on screen.
+    // An attached session never runs this loop. The wait lets a stopping agent report its end
+    // to the conversation before that conversation's thread ends.
+    let _ = host.stop_kept_subagents(Duration::from_secs(5));
+    control.unbind_view();
+    if let Some(focus) = view.close() {
+        shutdown_attached_child_on_controller_exit(focus);
+    } else if let Some(side) = side_parent {
+        shutdown_attached_side_on_controller_exit(side);
+    } else if let Some(runtime_thread) = thread {
+        let _ = runtime_thread.shutdown();
+    }
+    // Quitting before a thread took the MCP servers that started with the
+    // TUI stops them, those still connecting too; after, the thread stops
+    // them as it ends.
+    control.close_prestart_mcp();
+    control.release_runtime_thread();
+}
+
+pub(crate) fn restricted_command(
+    action: &UserAction,
+    side: bool,
+    child: bool,
+) -> Option<&'static str> {
+    if !side && !child {
+        return None;
+    }
+    let restricted = (side
+        && matches!(action, UserAction::StopTask { .. } | UserAction::GoalPause))
+        || (child && matches!(action, UserAction::ForegroundTask { .. }))
+        || matches!(
+            action,
+            UserAction::NewSession
+                | UserAction::NewSessionIn { .. }
+                | UserAction::ForkCurrentSession { .. }
+                | UserAction::RenameCurrentSession { .. }
+                | UserAction::ResumeSavedSession { .. }
+                | UserAction::ForkSavedSession { .. }
+                | UserAction::RenameSavedSession { .. }
+                | UserAction::ArchiveSavedSession { .. }
+                | UserAction::UnarchiveSavedSession { .. }
+                | UserAction::DeleteSavedSession { .. }
+                | UserAction::SetModel(_)
+                | UserAction::Remember { .. }
+                | UserAction::Compact
+                | UserAction::GoalShow
+                | UserAction::GoalSet(_)
+                | UserAction::GoalEdit(_)
+                | UserAction::GoalClear
+                | UserAction::GoalResume
+                | UserAction::RunWorkflow { .. }
+                | UserAction::ResumeTask { .. }
+                | UserAction::RetryTask { .. }
+                | UserAction::FollowUpTask { .. }
+                | UserAction::ListRewindCheckpoints
+                | UserAction::RewindToCheckpoint { .. }
+                | UserAction::Backtrack
+                | UserAction::AlarmControl(_)
+                | UserAction::ScheduleCommand(_)
+        );
+    restricted.then_some(if side {
+        "this command is unavailable in a side conversation; return to main first"
+    } else {
+        "this command is unavailable in an agent's conversation; return to main first"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crossbeam_channel as mpsc;
+    use deepanvil_core::config::HistoryMode;
+    use deepanvil_runtime::runtime_host::AlarmControl;
+
+    use super::{clear_completed_recap_request, hosted_tui_controller_loop};
+    use crate::agent_runtime::TuiAgentRuntime;
+    use crate::bridge;
+    use crate::operation_controller::TuiSurfaceTaskControl;
+    use crate::protocol::{SubmitToken, TaskTranscriptResult, TuiEvent, UserAction};
+
+    #[test]
+    fn schedule_alarm_control_is_restricted_to_main() {
+        for control in [
+            AlarmControl::Cancel { id: "a1".into() },
+            AlarmControl::Continue,
+        ] {
+            let action = UserAction::AlarmControl(control);
+            assert_eq!(super::restricted_command(&action, false, false), None);
+            assert_eq!(
+                super::restricted_command(&action, true, false),
+                Some("this command is unavailable in a side conversation; return to main first")
+            );
+            assert_eq!(
+                super::restricted_command(&action, false, true),
+                Some(
+                    "this command is unavailable in an agent's conversation; return to main first"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn recurring_controls_are_restricted_to_main() {
+        use crate::protocol::ScheduleCommand;
+
+        for command in [
+            ScheduleCommand::Pause { id: "s1".into() },
+            ScheduleCommand::Resume { id: "s1".into() },
+            ScheduleCommand::Delete { id: "s1".into() },
+            ScheduleCommand::RunNow { id: "s1".into() },
+        ] {
+            let action = UserAction::ScheduleCommand(command);
+            assert_eq!(super::restricted_command(&action, false, false), None);
+            for (side, child) in [(true, false), (false, true)] {
+                let alarm = UserAction::AlarmControl(AlarmControl::Continue);
+                let expected = super::restricted_command(&alarm, side, child).unwrap();
+                assert_eq!(
+                    super::restricted_command(&action, side, child),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    fn next_controller_event(event_rx: &mpsc::Receiver<TuiEvent>) -> TuiEvent {
+        loop {
+            let event = event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("hosted controller event")
+                .into_test_payload();
+            if !matches!(event, TuiEvent::SessionAttachmentActivated) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_command_in_an_agents_view_says_so_in_its_own_words() {
+        let side = Some("this command is unavailable in a side conversation; return to main first");
+        let child =
+            Some("this command is unavailable in an agent's conversation; return to main first");
+        for action in [
+            UserAction::NewSession,
+            UserAction::NewSessionIn {
+                cwd: std::env::temp_dir(),
+            },
+            UserAction::Compact,
+            UserAction::GoalResume,
+            UserAction::SetModel("mock".into()),
+            UserAction::ListRewindCheckpoints,
+        ] {
+            assert_eq!(super::restricted_command(&action, true, false), side);
+            assert_eq!(super::restricted_command(&action, false, true), child);
+        }
+        let stop = UserAction::stop_task("main-task".into());
+        assert_eq!(super::restricted_command(&stop, true, false), side);
+        assert_eq!(super::restricted_command(&stop, false, true), None);
+        assert_eq!(
+            super::restricted_command(&UserAction::GoalPause, true, false),
+            side
+        );
+        assert_eq!(
+            super::restricted_command(&UserAction::GoalPause, false, true),
+            None
+        );
+        assert_eq!(
+            super::restricted_command(
+                &UserAction::ForegroundTask {
+                    task_id: "parent".into()
+                },
+                false,
+                true
+            ),
+            child
+        );
+    }
+
+    #[test]
+    fn completed_recap_clears_only_matching_active_request() {
+        let request_id = deepanvil_runtime::recap::RecapRequestId(7);
+        let mut active = Some(request_id);
+        assert!(clear_completed_recap_request(&mut active, request_id));
+        assert_eq!(active, None);
+
+        let mut active = Some(request_id);
+        assert!(!clear_completed_recap_request(
+            &mut active,
+            deepanvil_runtime::recap::RecapRequestId(8)
+        ));
+        assert_eq!(active, Some(request_id));
+    }
+
+    fn wait_for_turn_end(event_rx: &mpsc::Receiver<TuiEvent>) {
+        loop {
+            if let TuiEvent::SessionCompleted { .. } = next_controller_event(event_rx) {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_in_main_starts_a_turn_while_a_side_conversation_is_parked() {
+        use crate::test_support::hosted_tui::{Tui, config};
+
+        let home = crate::test_support::isolate_deepanvil_home();
+        let mut tui = Tui::start(config(home.path(), Vec::new()));
+        let completed = |event: &TuiEvent| matches!(event, TuiEvent::SessionCompleted { .. });
+        let runtime_ready = |event: &TuiEvent| matches!(event, TuiEvent::MentionRuntimeReady(_));
+        tui.send("start main");
+        tui.until_event("main's first turn to complete", completed);
+        let main = tui.control().runtime_thread().unwrap();
+        let main_target = tui.state.submission_target(false);
+        let assert_refused = |tui: &mut Tui, target, text: &str| {
+            tui.state
+                .event_tx
+                .send(UserAction::Submit(text.to_string(), target))
+                .unwrap();
+            tui.until_event("stale submit outcome", |event| match event {
+                TuiEvent::SubmissionRejected {
+                    prompt, message, ..
+                } => {
+                    assert_eq!(prompt, text);
+                    assert_eq!(message, "the conversation is unavailable");
+                    true
+                }
