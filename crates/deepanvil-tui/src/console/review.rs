@@ -715,3 +715,720 @@ fn show_push_confirmation(
     root: Option<Arc<git::WorkspaceRoot>>,
     target: PushTarget,
 ) {
+    if state.confirm.is_some() {
+        return;
+    }
+    let destination = format!("{}/{}", target.remote, target.destination);
+    let review = &mut state.console.as_mut().unwrap().review;
+    if target.up_to_date {
+        review.notice = Some(Ok(format!(
+            "Nothing to push. {} is up to date with {destination}.",
+            target.branch
+        )));
+        return;
+    }
+    let body = match target.ahead {
+        Some(1) => format!("1 commit to {destination}"),
+        Some(count) => format!("{count} commits to {destination}"),
+        None if target.upstream.is_empty() => format!("Sets the upstream to {destination}"),
+        None => format!("Ahead count unknown for {destination}"),
+    };
+    let mut body = vec![body];
+    for url in &target.urls {
+        let ahead = target
+            .ahead
+            .filter(|_| Some(url) == target.fetch_url.as_ref());
+        let ahead = ahead.map_or_else(|| "unknown".into(), |count| count.to_string());
+        body.push(format!("{} · ahead: {ahead}", git::safe_push_text(url)));
+    }
+    state.confirm = Some(ConfirmRequest {
+        title: format!("Push {}", target.branch),
+        body,
+        confirm_label: "Push".into(),
+        action: ConfirmAction::GitPush(PushConfirmation {
+            target,
+            root,
+            instance: review.instance.0,
+            conversation: review.conversation,
+            workspace: state.workspace_path.clone(),
+        }),
+    });
+    state.confirm_visible = false;
+    state.confirm_body_scroll = 0;
+}
+
+pub(crate) fn push_confirmed(state: &mut AppState, confirmation: PushConfirmation) {
+    let Some(console) = &mut state.console else {
+        return;
+    };
+    let review = &mut console.review;
+    if review.instance.0 != confirmation.instance
+        || review.conversation != confirmation.conversation
+        || state.workspace_path != confirmation.workspace
+    {
+        return;
+    }
+    if let Some(notice) = review
+        .write_readiness(state.review_write.is_some())
+        .notice()
+    {
+        review.notice = Some(Err(notice.into()));
+        return;
+    }
+    start_write(
+        state,
+        ReviewWrite::Push {
+            root: confirmation.root,
+            target: confirmation.target,
+        },
+    );
+}
+
+fn start_write(state: &mut AppState, action: ReviewWrite) {
+    let Some(events) = state.console_event_tx.clone() else {
+        return;
+    };
+    let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workspace = state.workspace_path.clone();
+    let review = &state.console.as_ref().unwrap().review;
+    let deadlines = review.deadlines;
+    let status = match action {
+        ReviewWrite::Push { .. } => Some("Pushing… Esc to cancel"),
+        ReviewWrite::Commit { .. } => Some("Committing… Esc to cancel"),
+        _ => None,
+    };
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pending = PendingWrite {
+        token,
+        instance: review.instance.0,
+        conversation: review.conversation,
+        workspace: workspace.clone(),
+        cancel: status.map(|status| (Arc::clone(&cancelled), status)),
+        git_dir: action
+            .root()
+            .and_then(git::WorkspaceRoot::git_dir)
+            .map(Path::to_owned),
+    };
+    match std::thread::Builder::new()
+        .name("deepanvil-tui-review-write".into())
+        .spawn(move || {
+            let result =
+                git::write_controlled(Path::new(&workspace), action, deadlines, &cancelled);
+            let _ = events.send(TuiEvent::ReviewWriteFinished { token, result });
+        }) {
+        Ok(_) => state.review_write = Some(pending),
+        Err(error) => {
+            state
+                .console
+                .as_mut()
+                .unwrap()
+                .review
+                .finish_write(Err(format!("Could not start Git: {error}")));
+        }
+    }
+}
+
+pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<String, String>) {
+    let Some(pending) = state.review_write.take_if(|pending| pending.token == token) else {
+        return;
+    };
+    let Some(console) = &mut state.console else {
+        return;
+    };
+    let review = &mut console.review;
+    if review.instance.0 == pending.instance && review.conversation == pending.conversation {
+        review.finish_write(result);
+    }
+    let git_dir = match &review.state {
+        ReviewState::Ready(snapshot) => snapshot
+            .workspace_root
+            .as_deref()
+            .and_then(git::WorkspaceRoot::git_dir),
+        _ => None,
+    };
+    let same_repository = match (git_dir, pending.git_dir.as_deref()) {
+        (Some(current), Some(previous)) => current == previous,
+        _ => state.workspace_path == pending.workspace,
+    };
+    if same_repository {
+        review.refreshing_after_write = true;
+        // The single in-flight read started before this write finished.
+        review.pending = None;
+        refresh_diff(state);
+    } else {
+        start_work(state);
+    }
+}
+
+impl Review {
+    fn write_readiness(&self, working: bool) -> WriteReadiness {
+        if working || self.preparation.is_some() {
+            WriteReadiness::Working
+        } else if self.refreshing_after_write {
+            WriteReadiness::Refreshing
+        } else {
+            WriteReadiness::Ready
+        }
+    }
+
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    pub(super) fn has_commit_form(&self) -> bool {
+        self.commit.is_some()
+    }
+
+    pub(super) fn paste_commit_message(&mut self, text: &str) {
+        if self.preparation.is_none()
+            && let Some(form) = &mut self.commit
+        {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            form.message_mut().extend(
+                text.chars()
+                    .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')),
+            );
+        }
+    }
+
+    fn finish_write(&mut self, result: Result<String, String>) {
+        match (&mut self.commit, result) {
+            (Some(form), Err(error)) => form.set_error(error),
+            (_, result) => {
+                self.commit = None;
+                self.notice = Some(result);
+            }
+        }
+    }
+
+    fn has_staged(&self) -> bool {
+        matches!(&self.state, ReviewState::Ready(snapshot) if matches!(snapshot.commit_scope, Some(Ok(_))))
+    }
+
+    fn open_commit(&mut self) {
+        if let ReviewState::Ready(snapshot) = &self.state {
+            match snapshot.commit_scope.as_ref() {
+                Some(Ok(scope)) => {
+                    self.commit = Some(CommitForm::new(
+                        snapshot.workspace_root.clone(),
+                        scope.clone(),
+                    ));
+                }
+                Some(Err(error)) => self.notice = Some(Err(error.clone())),
+                None => {
+                    self.notice = Some(Err("Nothing is staged. s stages the selected file.".into()))
+                }
+            }
+        }
+    }
+
+    pub(super) fn title_status(&self, working: bool) -> Option<&str> {
+        if self.preparation.is_some() {
+            Some("Preparing…")
+        } else if working {
+            Some("Working…")
+        } else {
+            match &self.notice {
+                Some(Ok(message)) => Some(message),
+                _ if self.pending_comment.is_some() => Some("Comment already on its way to main."),
+                _ => None,
+            }
+        }
+    }
+
+    fn selected_file(&self) -> Option<&ReviewFile> {
+        match &self.state {
+            ReviewState::Ready(snapshot) => snapshot.files.get(self.selected),
+            _ => None,
+        }
+    }
+
+    fn editor_action(&self, workspace: &Path) -> Result<Option<EditorCommand>, String> {
+        let Some(file) = self
+            .diff
+            .as_ref()
+            .map(|diff| &diff.file)
+            .or_else(|| self.selected_file())
+        else {
+            return Ok(None);
+        };
+        if file.status == ReviewStatus::Deleted {
+            return Err("This file was deleted.".into());
+        }
+        if !file.can_write() {
+            return Err("This file cannot be opened from Review.".into());
+        }
+        EditorCommand::new(workspace, &file.path, self.editor_line()).map(Some)
+    }
+
+    fn editor_line(&self) -> Option<usize> {
+        self.diff.as_ref().and_then(|diff| {
+            let text = diff.result.as_ref()?.as_ref().ok()?;
+            let header = diff
+                .selected_hunk(self.page_height)?
+                .text(text)
+                .split_once('\n')?
+                .0;
+            let [_, (line, _)] = crate::diff_highlight::hunk_ranges(header)?;
+            Some(line.max(1))
+        })
+    }
+
+    fn stage_action(&self) -> Option<ReviewWrite> {
+        if let Some(diff) = &self.diff {
+            if !diff.can_write(self.page_height) {
+                return None;
+            }
+            let file = diff.file.clone();
+            let text = diff.result.as_ref()?.as_ref().ok()?;
+            let patch = text.action(diff.hunks.get(diff.selected_hunk)?.text(text))?;
+            Some(if file.staged {
+                ReviewWrite::UnstageHunk { file, patch }
+            } else {
+                ReviewWrite::StageHunk { file, patch }
+            })
+        } else {
+            let file = self
+                .selected_file()
+                .filter(|file| file.can_write())?
+                .clone();
+            Some(if file.staged {
+                ReviewWrite::Unstage { file }
+            } else {
+                ReviewWrite::Stage { file }
+            })
+        }
+    }
+}
+
+fn refresh_diff(state: &mut AppState) {
+    if let Some(diff) = state
+        .console
+        .as_mut()
+        .and_then(|console| console.review.diff.as_mut())
+    {
+        diff.result = None;
+        diff.lines = None;
+        diff.hunks.clear();
+        diff.hunk_rows.clear();
+        diff.requested = false;
+        diff.refreshing = true;
+    }
+    refresh(state);
+}
+
+struct PendingComment {
+    text: String,
+    origin_thread: Option<String>,
+    origin_task: Option<String>,
+    main_thread: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_worker(run: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WORKER.set(false);
+        }
+    }
+    TEST_WORKER.set(true);
+    let _reset = Reset;
+    run();
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_repository(workspace: &Path) -> bool {
+    static GIT_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*GIT_AVAILABLE
+        .get_or_init(|| git(workspace, &["--version"]).is_ok_and(|output| output.success))
+    {
+        return false;
+    }
+    assert!(git(workspace, &["init", "-q"]).unwrap().success);
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_snapshot(state: &mut AppState) {
+    let hunk = "-old parser\n+new parser\n";
+    let insertions = hunk.lines().filter(|line| line.starts_with('+')).count();
+    let deletions = hunk.lines().filter(|line| line.starts_with('-')).count();
+    let token = 1;
+    state.review_work = Some(token);
+    state.console.as_mut().unwrap().review.pending = Some(token);
+    state.update(TuiEvent::ReviewLoaded {
+        token,
+        result: Ok(Some(Box::new(ReviewSnapshot {
+            branch: Some(GitIdentity::Branch("review-demo".into())),
+            files: vec![ReviewFile {
+                path: "src/parser.rs".into(),
+                status: ReviewStatus::Modified,
+                staged: false,
+                insertions,
+                deletions,
+                binary: false,
+                unreadable: false,
+                valid_path: true,
+                workspace_root: None,
+                previous_path: None,
+            }],
+            commit_scope: None,
+            push: Err("Set an upstream to push this branch.".into()),
+            workspace_root: None,
+            more_files: 0,
+            partial_status: false,
+            partial_stats: false,
+            insertions,
+            deletions,
+        }))),
+    });
+    state.console.as_mut().unwrap().review.fixture_diff = Some(format!(
+        "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n{hunk}"
+    ));
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_push(state: &mut AppState) {
+    fixture_snapshot(state);
+    let ReviewState::Ready(snapshot) = &mut state.console.as_mut().unwrap().review.state else {
+        unreachable!()
+    };
+    let url = "https://example.com/deepanvil/review-demo.git".to_string();
+    snapshot.push = Ok(PushTarget {
+        tip: "a".repeat(40),
+        remote: "origin".into(),
+        branch: "review-demo".into(),
+        destination: "review-demo".into(),
+        ahead: Some(2),
+        fetch_url: Some(url.clone()),
+        up_to_date: false,
+        upstream: "origin/review-demo".into(),
+        urls: vec![url],
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_review_groups(state: &mut AppState) {
+    fixture_snapshot(state);
+    let review = &mut state.console.as_mut().unwrap().review;
+    let ReviewState::Ready(snapshot) = &mut review.state else {
+        unreachable!("fixture snapshot")
+    };
+    let staged = ReviewFile {
+        path: "README.md".into(),
+        staged: true,
+        ..snapshot.files[0].clone()
+    };
+    snapshot.files.insert(0, staged);
+    snapshot.commit_scope = Some(Ok(git::CommitScope::fixture()));
+    review.fixture_diff = Some(concat!(
+        "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n",
+        "@@ -1,2 +1,2 @@\n-old parser\n+new parser\n context\n",
+        "@@ -20,2 +20,2 @@\n context\n-old fallback\n+new fallback\n",
+    ).into());
+    snapshot.insertions = 3;
+    snapshot.deletions = 3;
+    snapshot.files[1].insertions = 2;
+    snapshot.files[1].deletions = 2;
+    review.last_stats = Some((3, 3, false));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_view_follows_the_conversation_folder() {
+        use crate::console::DetailsTab;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        if !init_test_repository(&path) {
+            return;
+        }
+        assert!(
+            git(
+                &path,
+                &["symbolic-ref", "HEAD", "refs/heads/conversation-folder"]
+            )
+            .unwrap()
+            .success
+        );
+        let mut state = crate::test_support::golden_state();
+        let project = state.project_path.clone();
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.console_event_tx = Some(tx);
+
+        state.update(TuiEvent::WorkspaceFolder { path: path.clone() });
+        assert_eq!(
+            Path::new(&state.workspace_path).canonicalize().unwrap(),
+            path
+        );
+        assert_eq!(state.project_path, project);
+        assert!(
+            state
+                .cwd
+                .ends_with(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(state.workspace_git, None);
+        let review = &state.console.as_ref().unwrap().review;
+        assert!(matches!(review.state, ReviewState::NotLoaded));
+        assert!(review.last_stats.is_none());
+        let status_event = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&status_event, TuiEvent::WorkspaceStatusRead { path: read, .. } if read == &path)
+        );
+        state.update(status_event);
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("conversation-folder".into()))
+        );
+        state.update(TuiEvent::WorkspaceStatusRead {
+            path: path.join("old"),
+            status: crate::workspace_status::WorkspaceStatus {
+                cwd: "old folder".into(),
+                git: None,
+            },
+        });
+        assert_ne!(state.cwd, "old folder");
+        assert!(state.workspace_git.is_some());
+
+        let subfolder = folder.path().join("other");
+        std::fs::create_dir(&subfolder).unwrap();
+        fixture_snapshot(&mut state);
+        state.update(TuiEvent::WorkspaceFolder {
+            path: subfolder.join(".."),
+        });
+        assert!(state.console.as_ref().unwrap().review.last_stats.is_some());
+        assert_eq!(state.workspace_path, path.display().to_string());
+
+        let console = state.console.as_mut().unwrap();
+        console.details_tab = DetailsTab::Review;
+        with_worker(|| {
+            state.update(TuiEvent::WorkspaceFolder { path: subfolder });
+        });
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::Loading
+        ));
+        for _ in 0..2 {
+            state.update(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        }
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn a_review_result_from_the_previous_folder_is_dropped() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::golden_state();
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Review;
+        let token = 42;
+        state.review_work = Some(token);
+        state.console.as_mut().unwrap().review.pending = Some(token);
+        state.update(TuiEvent::WorkspaceFolder {
+            path: folder.path().to_path_buf(),
+        });
+        state.update(TuiEvent::ReviewLoaded {
+            token,
+            result: Err("previous folder".into()),
+        });
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::NotLoaded
+        ));
+        assert!(state.console.as_ref().unwrap().review.last_stats.is_none());
+    }
+
+    #[test]
+    fn review_refresh_keeps_the_selected_untracked_replacement() {
+        use crossterm::event::KeyModifiers;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !init_test_repository(&workspace) {
+            return;
+        }
+        std::fs::write(workspace.join("notes.txt"), "original notes\n").unwrap();
+        assert!(git(&workspace, &["add", "notes.txt"]).unwrap().success);
+        assert!(
+            git(
+                &workspace,
+                &[
+                    "-c",
+                    "user.name=DeepAnvil Test",
+                    "-c",
+                    "user.email=deepanvil@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            git(&workspace, &["rm", "--cached", "notes.txt"])
+                .unwrap()
+                .success
+        );
+        std::fs::write(workspace.join("notes.txt"), "replacement notes\n").unwrap();
+
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            workspace.display().to_string(),
+        );
+        state.console = Some(Default::default());
+        let (events, results) = crossbeam_channel::unbounded();
+        state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(4);
+        with_worker(|| {
+            refresh(&mut state);
+            state.update(results.recv_timeout(timeout).unwrap());
+            let ReviewState::Ready(snapshot) = &state.console.as_ref().unwrap().review.state else {
+                panic!("expected the Review rows to be loaded");
+            };
+            let rows: Vec<_> = snapshot
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.status))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("notes.txt", ReviewStatus::Deleted),
+                    ("notes.txt", ReviewStatus::Untracked)
+                ]
+            );
+            handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            );
+            state.update(results.recv_timeout(timeout).unwrap());
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            let TuiEvent::ReviewDiffLoaded { result, .. } = results.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected the selected diff");
+            };
+            let diff = result.unwrap();
+            assert!(diff.contains("+replacement notes"), "{diff}");
+        });
+    }
+
+    #[test]
+    fn review_labels_a_file_that_disappears_after_listing_unreadable() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !init_test_repository(&workspace) {
+            return;
+        }
+        let file = workspace.join("todo.md");
+        std::fs::write(&file, "Write the review\n").unwrap();
+        let snapshot = read_snapshot(&workspace, |path, args| {
+            let output = git(path, args)?;
+            if args.first() == Some(&"status") {
+                std::fs::remove_file(&file)?;
+            }
+            Ok(output)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(snapshot.partial_stats);
+        let mut review = Review {
+            state: ReviewState::Ready(Box::new(snapshot)),
+            ..Review::default()
+        };
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
+        terminal
+            .draw(|frame| render_review(frame, frame.area(), &mut review, &theme, false))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("? todo.md · unreadable"), "{screen}");
+    }
+
+    #[test]
+    fn review_renders_all_retained_lines_and_the_byte_limit_notice() {
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut body = "--- a/file\n+++ b/file\n@@ -0,0 +1,151 @@\n".to_owned();
+        body.extend((1..=150).map(|index| format!("+line {index}\n")));
+        body.push_str(&format!(
+            "+{} wrapping tail\n… diff truncated",
+            "long ".repeat(20)
+        ));
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        let review = &mut state.console.as_mut().unwrap().review;
+        review.fixture_diff = Some(body);
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        let mut draw = |state: &mut AppState| {
+            terminal
+                .draw(|frame| {
+                    render_review(
+                        frame,
+                        frame.area(),
+                        &mut state.console.as_mut().unwrap().review,
+                        &theme,
+                        state.review_write.is_some(),
+                    )
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(40)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!draw(&mut state).contains("line 150"));
+        for _ in 0..7 {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::PageDown, crossterm::event::KeyModifiers::NONE),
+            );
+        }
+        let frame = draw(&mut state);
+        assert!(
+            frame.contains("line 150")
+                && frame.contains("wrapping")
+                && frame.lines().any(|line| line.trim() == "tail")
+                && frame.contains("… diff truncated"),
+            "{frame}"
+        );
+    }
+}
