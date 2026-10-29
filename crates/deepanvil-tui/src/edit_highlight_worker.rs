@@ -649,3 +649,653 @@ mod tests {
     fn run_job_rejects_final_component_symlink() {
         use std::os::unix::fs::symlink;
 
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.py");
+        let link = directory.path().join("item.py");
+        std::fs::write(&target, "value: int = 42\n").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert_failed(&job(1, "symlink", link, "src/item.py", MATCHING_DIFF));
+    }
+
+    #[test]
+    fn run_job_fails_for_non_utf8_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("binary.py");
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+
+        assert_failed(&job(1, "binary", path, "src/item.py", MATCHING_DIFF));
+    }
+
+    #[test]
+    fn metadata_length_above_cap_fails_before_file_read() {
+        let result = read_capped_utf8_from(PanicReader, true, MAX_HIGHLIGHT_BYTES as u64 + 1);
+
+        assert!(result.is_none());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("too-large.py");
+        let mut text = exact_byte_limit_text();
+        text.push('x');
+        std::fs::write(&path, text).unwrap();
+        assert_failed(&job(1, "too-large", path, "src/item.py", MATCHING_DIFF));
+    }
+
+    #[test]
+    fn bounded_reader_rejects_growth_after_cap_plus_one_bytes() {
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            remaining: MAX_HIGHLIGHT_BYTES + 128,
+            bytes_read: Arc::clone(&bytes_read),
+        };
+
+        let result = read_capped_utf8_from(reader, true, MAX_HIGHLIGHT_BYTES as u64);
+
+        assert!(result.is_none());
+        assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_HIGHLIGHT_BYTES + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_regular_handle_survives_path_replacement_with_fifo() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "value: int = 42\n").unwrap();
+
+        let text = read_capped_utf8_with(&path, |path| {
+            let file = std::fs::File::open(path)?;
+            std::fs::remove_file(path)?;
+            let status = Command::new("mkfifo").arg(path).status()?;
+            if !status.success() {
+                return Err(io::Error::other("mkfifo failed"));
+            }
+            Ok(file)
+        });
+
+        assert_eq!(text.as_deref(), Some("value: int = 42\n"));
+        assert!(std::fs::metadata(&path).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn run_job_fails_for_more_than_max_actual_lines_without_trailing_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("too-many-lines.py");
+        let mut text = String::from("value: int = 42\n");
+        text.push_str(&"x\n".repeat(MAX_HIGHLIGHT_LINES - 1));
+        text.push('x');
+        assert_eq!(text.lines().count(), MAX_HIGHLIGHT_LINES + 1);
+        assert!(text.len() < MAX_HIGHLIGHT_BYTES);
+        std::fs::write(&path, text).unwrap();
+
+        assert_failed(&job(
+            1,
+            "too-many-lines",
+            path,
+            "src/item.py",
+            MATCHING_DIFF,
+        ));
+    }
+
+    #[test]
+    fn run_job_fails_for_matching_line_above_line_byte_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-line.py");
+        let source = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        std::fs::write(&path, &source).unwrap();
+        let diff = format!("--- /dev/null\n+++ b/long-line.py\n@@ -0,0 +1 @@\n+{source}\n");
+
+        assert_failed(&job(1, "long-line", path, "long-line.py", &diff));
+    }
+
+    #[test]
+    fn run_job_fails_when_post_edit_text_drifted_from_diff() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "value: int = 43\n").unwrap();
+
+        assert_failed(&job(1, "drifted", path, "src/item.py", MATCHING_DIFF));
+    }
+
+    #[test]
+    fn run_job_fails_for_unknown_syntax_with_matching_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.unknown");
+        std::fs::write(&path, "value: int = 42\n").unwrap();
+
+        assert_failed(&job(1, "unknown", path, "src/item.unknown", MATCHING_DIFF));
+    }
+
+    #[test]
+    fn run_job_fails_for_multi_file_parsed_diff_with_matching_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "value: int = 42\n").unwrap();
+        let diff = "\
+--- a/first.py
++++ b/first.py
+@@ -1 +1 @@
+-value: int = 1
++value: int = 42
+--- a/second.py
++++ b/second.py
+@@ -1 +1 @@
+-value: int = 1
++value: int = 42
+";
+
+        let job = job(1, "multi-file", path, "src/item.py", diff);
+        assert!(job.parsed.has_multiple_files);
+        assert_failed(&job);
+    }
+
+    #[test]
+    fn run_job_accepts_exact_byte_line_count_and_line_length_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let exact_bytes_path = directory.path().join("exact-bytes.py");
+        std::fs::write(&exact_bytes_path, exact_byte_limit_text()).unwrap();
+        let exact_bytes = job(
+            1,
+            "exact-bytes",
+            exact_bytes_path,
+            "src/item.py",
+            MATCHING_DIFF,
+        );
+
+        let exact_lines_path = directory.path().join("exact-lines.py");
+        let mut exact_lines_text = String::from("value: int = 42\n");
+        exact_lines_text.push_str(&"x\n".repeat(MAX_HIGHLIGHT_LINES - 1));
+        assert_eq!(exact_lines_text.lines().count(), MAX_HIGHLIGHT_LINES);
+        std::fs::write(&exact_lines_path, exact_lines_text).unwrap();
+        let exact_lines = job(
+            2,
+            "exact-lines",
+            exact_lines_path,
+            "src/item.py",
+            MATCHING_DIFF,
+        );
+
+        let exact_line_path = directory.path().join("exact-line.py");
+        let exact_line_source = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES);
+        std::fs::write(&exact_line_path, &exact_line_source).unwrap();
+        let exact_line_diff =
+            format!("--- /dev/null\n+++ b/exact-line.py\n@@ -0,0 +1 @@\n+{exact_line_source}\n");
+        let exact_line = job(
+            3,
+            "exact-line",
+            exact_line_path,
+            "exact-line.py",
+            &exact_line_diff,
+        );
+
+        for boundary_job in [exact_bytes, exact_lines, exact_line] {
+            assert!(
+                matches!(run_job(&boundary_job), EditHighlightOutcome::Ready { .. }),
+                "exact boundary rejected for {}",
+                boundary_job.tool_id
+            );
+        }
+    }
+
+    #[test]
+    fn delete_only_diff_returns_ready_with_empty_styles_for_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "").unwrap();
+        let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1 +0,0 @@
+-value = 1
+";
+
+        let styles = ready_styles(run_job(&job(1, "delete-only", path, "item.py", diff)));
+
+        assert!(styles.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_rejects_fifo_without_blocking_the_only_worker() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("item.py");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let submitted = job(40, "fifo", fifo.clone(), "src/item.py", MATCHING_DIFF);
+        let (job_tx, result_rx, worker, _shutdown) = spawn_worker().expect("test worker");
+
+        job_tx.send(submitted).unwrap();
+        let result = match result_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                let mut fifo_guard = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .expect("open nonblocking FIFO cleanup guard");
+                fifo_guard.write_all(b"x").unwrap();
+                drop(fifo_guard);
+                let _ = result_rx.recv_timeout(Duration::from_secs(1));
+                drop(job_tx);
+                worker.join().expect("blocked worker cleanup");
+                panic!("FIFO blocked the edit highlight worker");
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("worker disconnected without a result"),
+        };
+
+        assert!(matches!(result.outcome, EditHighlightOutcome::Failed));
+        drop(job_tx);
+        worker.join().expect("worker shutdown");
+    }
+
+    #[test]
+    fn named_worker_thread_returns_one_owned_result_with_same_job_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "value: int = 42\n").unwrap();
+        let expected = job(41, "edit-a", path, "src/item.py", MATCHING_DIFF);
+        let (job_tx, result_rx, worker, _shutdown) = spawn_worker().expect("test worker");
+
+        assert_eq!(worker.thread().name(), Some("deepanvil-edit-highlight"));
+        job_tx.send(expected.clone()).unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker result");
+
+        assert_same_job(&result.job, &expected);
+        assert!(matches!(result.outcome, EditHighlightOutcome::Ready { .. }));
+        drop(job_tx);
+        worker.join().expect("worker shutdown");
+    }
+
+    #[test]
+    fn worker_exits_when_job_channel_disconnects() {
+        let (job_tx, result_rx, worker, _shutdown) = spawn_worker().expect("test worker");
+
+        drop(job_tx);
+        worker.join().expect("worker shutdown");
+
+        assert!(matches!(
+            result_rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn drop_closes_job_channel_and_joins_worker() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::clone(&exited);
+        let runtime = EditHighlightRuntime::new_with_worker(move |job_rx, _result_tx| {
+            while job_rx.recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(50));
+            worker_exited.store(true, Ordering::Release);
+        })
+        .unwrap();
+
+        drop(runtime);
+
+        assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn drop_closes_result_channel_before_joining_worker() {
+        let result_disconnected = Arc::new(AtomicBool::new(false));
+        let worker_observation = Arc::clone(&result_disconnected);
+        let mut runtime = EditHighlightRuntime::new_with_worker(move |job_rx, result_tx| {
+            let submitted = job_rx.recv().expect("submitted job");
+            std::thread::sleep(Duration::from_millis(50));
+            let send_failed = result_tx
+                .send(EditHighlightResult {
+                    job: submitted,
+                    outcome: EditHighlightOutcome::Failed,
+                })
+                .is_err();
+            worker_observation.store(send_failed, Ordering::Release);
+        })
+        .unwrap();
+        assert!(runtime.submit(job(1, "edit-1", PathBuf::from("/item.py"), "item.py", "")));
+
+        drop(runtime);
+
+        assert!(result_disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn drop_fences_queued_backlog_before_joining_worker() {
+        let (accepted_tx, accepted_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let queued_consumed = Arc::new(AtomicUsize::new(usize::MAX));
+        let worker_consumed = Arc::clone(&queued_consumed);
+        let mut runtime =
+            EditHighlightRuntime::new_with_shutdown_worker(move |job_rx, _result_tx, shutdown| {
+                let first = job_rx.recv().expect("first submitted job");
+                accepted_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                let queued_before = job_rx.len();
+                let coalesced = coalesce_jobs_until_shutdown(first, job_rx.try_iter(), || {
+                    shutdown.load(Ordering::Acquire)
+                });
+                worker_consumed.store(queued_before - job_rx.len(), Ordering::Release);
+                assert!(coalesced.is_none());
+            })
+            .unwrap();
+        assert!(runtime.submit(job(1, "edit-1", PathBuf::from("/item.py"), "item.py", "")));
+        accepted_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker accepted first job");
+        for job_id in 2..=1_002 {
+            assert!(runtime.submit(job(
+                job_id,
+                &format!("edit-{job_id}"),
+                PathBuf::from(format!("/{job_id}.py")),
+                &format!("{job_id}.py"),
+                ""
+            )));
+        }
+
+        let shutdown = Arc::clone(&runtime.shutdown);
+        let dropper = std::thread::spawn(move || drop(runtime));
+        while !shutdown.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        dropper.join().unwrap();
+
+        assert_eq!(queued_consumed.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn worker_exits_when_result_receiver_disconnects() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("item.py");
+        std::fs::write(&path, "value: int = 42\n").unwrap();
+        let submitted = job(51, "edit-a", path, "src/item.py", MATCHING_DIFF);
+        let (job_tx, result_rx, worker, _shutdown) = spawn_worker().expect("test worker");
+
+        drop(result_rx);
+        job_tx.send(submitted).unwrap();
+        worker.join().expect("worker shutdown");
+    }
+
+    #[test]
+    fn runtime_pending_replacement_and_finish_use_full_job_identity() {
+        let mut runtime = EditHighlightRuntime::new().expect("test runtime");
+        let first_a = job(1, "edit-a", PathBuf::from("/a1"), "a1.py", "");
+        let latest_a = job(2, "edit-a", PathBuf::from("/a2"), "a2.py", MATCHING_DIFF);
+        let b = job(3, "edit-b", PathBuf::from("/b"), "b.py", "");
+
+        assert!(runtime.submit(first_a));
+        assert!(runtime.submit(b.clone()));
+        assert!(runtime.submit(latest_a.clone()));
+
+        assert!(runtime.has_pending());
+        assert_eq!(runtime.pending_count(), 2);
+        assert_same_job(
+            &runtime.pending_job("edit-a").expect("latest pending A"),
+            &latest_a,
+        );
+        assert!(runtime.pending_matches(&latest_a));
+
+        let mut stale_jobs = Vec::new();
+        let mut stale = latest_a.clone();
+        stale.tool_id = "edit-c".to_owned();
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.job_id += 1;
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.message_index += 1;
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.message_revision += 1;
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.syntax_theme_revision =
+            syntax_style_revision(SyntaxTheme::OneHalfLight, stale.syntax_color_level);
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.syntax_theme = SyntaxTheme::OneHalfLight;
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.syntax_color_level = TerminalColorLevel::Ansi16;
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.absolute_path = PathBuf::from("/other");
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.display_path = "other.py".to_owned();
+        stale_jobs.push(stale);
+        let mut stale = latest_a.clone();
+        stale.parsed =
+            parse_unified_diff("--- a/a2.py\n+++ b/a2.py\n@@ -1 +1 @@\n-old\n+different\n");
+        stale_jobs.push(stale);
+
+        for stale in stale_jobs {
+            assert!(!runtime.pending_matches(&stale));
+            assert!(!runtime.finish_pending(&stale));
+        }
+
+        assert!(runtime.finish_pending(&latest_a));
+        assert!(!runtime.pending_matches(&latest_a));
+        assert_eq!(runtime.pending_count(), 1);
+        assert!(runtime.finish_pending(&b));
+        assert!(!runtime.has_pending());
+        runtime.clear_pending();
+        assert_eq!(runtime.pending_count(), 0);
+    }
+
+    #[test]
+    fn cancel_pending_for_message_removes_only_exact_message_revision() {
+        let mut runtime = EditHighlightRuntime::new().expect("test runtime");
+        let a = job(1, "edit-a", PathBuf::from("/a"), "a.py", "");
+        let mut b = job(2, "edit-b", PathBuf::from("/b"), "b.py", "");
+        b.message_index += 1;
+        b.message_revision += 1;
+        assert!(runtime.submit(a.clone()));
+        assert!(runtime.submit(b.clone()));
+
+        assert!(!runtime.cancel_pending_for_message(a.message_index, a.message_revision + 1));
+        assert!(runtime.pending_matches(&a));
+        assert!(runtime.pending_matches(&b));
+
+        assert!(runtime.cancel_pending_for_message(a.message_index, a.message_revision));
+        assert!(!runtime.pending_matches(&a));
+        assert!(runtime.pending_matches(&b));
+        assert_eq!(runtime.pending_count(), 1);
+    }
+
+    #[test]
+    fn allocate_job_id_wraps_from_max_to_one_without_returning_zero() {
+        let mut runtime = EditHighlightRuntime::new().expect("test runtime");
+        runtime.next_job_id = u64::MAX;
+
+        assert_eq!(runtime.allocate_job_id(), u64::MAX);
+        assert_eq!(runtime.allocate_job_id(), 1);
+        assert_eq!(runtime.allocate_job_id(), 2);
+    }
+
+    #[test]
+    fn failed_submit_clears_pending_and_does_not_insert_failed_job() {
+        let (job_tx, job_rx) = crossbeam_channel::unbounded();
+        drop(job_rx);
+        let (_result_tx, result_rx) = crossbeam_channel::unbounded();
+        let existing = job(1, "existing", PathBuf::from("/old"), "old.py", "");
+        let mut runtime = EditHighlightRuntime {
+            job_tx: Some(job_tx),
+            result_rx: Some(result_rx),
+            worker: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            pending: HashMap::from([(existing.tool_id.clone(), existing)]),
+            next_job_id: 2,
+            successful_submit_count: 0,
+        };
+
+        assert!(!runtime.submit(job(2, "failed", PathBuf::from("/new"), "new.py", "")));
+        assert!(!runtime.has_pending());
+        assert_eq!(runtime.pending_count(), 0);
+        assert!(runtime.pending_job("failed").is_none());
+    }
+
+    #[test]
+    fn successful_submit_count_tracks_sends_not_pending_replacements() {
+        let mut runtime = EditHighlightRuntime::new().expect("test runtime");
+
+        assert!(runtime.submit(job(1, "same-tool", PathBuf::from("/first"), "first.py", "")));
+        assert!(runtime.submit(job(
+            2,
+            "same-tool",
+            PathBuf::from("/second"),
+            "second.py",
+            ""
+        )));
+
+        assert_eq!(runtime.pending_count(), 1);
+        assert_eq!(runtime.successful_submit_count(), 2);
+    }
+
+    #[test]
+    fn disconnected_runtime_for_test_rejects_submit_without_counting_success() {
+        let mut runtime = EditHighlightRuntime::disconnected_for_test();
+
+        assert!(!runtime.submit(job(
+            1,
+            "disconnected",
+            PathBuf::from("/item"),
+            "item.py",
+            ""
+        )));
+        assert_eq!(runtime.pending_count(), 0);
+        assert_eq!(runtime.successful_submit_count(), 0);
+    }
+
+    #[test]
+    fn spawn_failure_returns_error_without_constructing_a_runtime() {
+        let error = match EditHighlightRuntime::new_with_spawner(|_| {
+            Err(io::Error::other("injected spawn failure"))
+        }) {
+            Ok(_) => panic!("spawn failure must not construct a runtime"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "injected spawn failure");
+    }
+
+    #[test]
+    fn accepted_job_then_worker_exit_reports_disconnect_and_clears_pending() {
+        let (accepted_tx, accepted_rx) = crossbeam_channel::bounded(1);
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
+        let mut runtime = EditHighlightRuntime::new_with_worker(move |job_rx, result_tx| {
+            let accepted = job_rx.recv().expect("accepted job");
+            accepted_tx.send(accepted).unwrap();
+            drop(result_tx);
+            exited_tx.send(()).unwrap();
+        })
+        .expect("test runtime");
+        let submitted = job(1, "stranded", PathBuf::from("/old"), "old.py", "");
+
+        assert!(runtime.submit(submitted.clone()));
+        let accepted = accepted_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker accepted job");
+        assert_same_job(&accepted, &submitted);
+        exited_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker exited");
+
+        let DrainResults {
+            results,
+            disconnected,
+        } = runtime.drain_results();
+
+        assert!(results.is_empty());
+        assert!(disconnected);
+        assert!(!runtime.has_pending());
+        assert_eq!(runtime.pending_count(), 0);
+    }
+
+    #[test]
+    fn drain_results_returns_owned_nonblocking_vec() {
+        let (job_tx, _job_rx) = crossbeam_channel::unbounded();
+        let (result_tx, result_rx) = crossbeam_channel::unbounded();
+        let mut runtime = EditHighlightRuntime {
+            job_tx: Some(job_tx),
+            result_rx: Some(result_rx),
+            worker: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            pending: HashMap::new(),
+            next_job_id: 1,
+            successful_submit_count: 0,
+        };
+
+        let empty = runtime.drain_results();
+        assert!(empty.results.is_empty());
+        assert!(!empty.disconnected);
+
+        for job_id in [1, 2] {
+            let result_job = job(
+                job_id,
+                &format!("edit-{job_id}"),
+                PathBuf::from(format!("/{job_id}")),
+                "item.py",
+                "",
+            );
+            result_tx
+                .send(EditHighlightResult {
+                    job: result_job,
+                    outcome: EditHighlightOutcome::Failed,
+                })
+                .unwrap();
+        }
+
+        let drained = runtime.drain_results();
+        runtime.clear_pending();
+
+        assert!(!drained.disconnected);
+        assert_eq!(
+            drained
+                .results
+                .iter()
+                .map(|result| result.job.job_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(runtime.drain_results().results.is_empty());
+    }
+
+    #[test]
+    fn ready_result_contract_owns_arc_style_map() {
+        let styles = Arc::new(RefinedDiffStyles::from([(
+            1,
+            vec![Span::raw("value: int = 42".to_owned())],
+        )]));
+        let result = EditHighlightResult {
+            job: job(
+                1,
+                "edit-a",
+                PathBuf::from("/item.py"),
+                "item.py",
+                MATCHING_DIFF,
+            ),
+            outcome: EditHighlightOutcome::Ready {
+                styles: Arc::clone(&styles),
+            },
+        };
+
+        let EditHighlightOutcome::Ready {
+            styles: result_styles,
+        } = result.outcome
+        else {
+            panic!("ready result");
+        };
+        assert!(Arc::ptr_eq(&styles, &result_styles));
+    }
+}
