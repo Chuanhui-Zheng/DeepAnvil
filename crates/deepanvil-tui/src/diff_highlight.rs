@@ -737,3 +737,742 @@ pub(crate) fn parse_unified_diff(diff: &str) -> ParsedDiff {
 
         if matches!(phase, ParserPhase::AwaitingHunk) {
             parsed.has_malformed_hunk = true;
+        }
+
+        if line == "\\ No newline at end of file" {
+            if let Some(builder) = current.as_mut()
+                && builder.previous_was_source
+            {
+                builder.previous_was_source = false;
+                builder
+                    .hunk
+                    .entries
+                    .push(DiffHunkEntry::Metadata(line.to_owned()));
+                continue;
+            }
+            parsed.has_malformed_hunk = true;
+        }
+
+        if line.starts_with("diff --git ") {
+            let can_start_section = matches!(phase, ParserPhase::Prelude)
+                || (matches!(phase, ParserPhase::InSection)
+                    && current.as_ref().is_some_and(HunkBuilder::is_complete));
+            if can_start_section {
+                phase = ParserPhase::BetweenSections {
+                    follows_section: section_count > 0,
+                };
+                if let Some(builder) = current.as_mut() {
+                    builder
+                        .hunk
+                        .entries
+                        .push(DiffHunkEntry::Metadata(line.to_owned()));
+                } else {
+                    parsed.prelude.push(line.to_owned());
+                }
+                continue;
+            }
+            if matches!(phase, ParserPhase::BetweenSections { .. }) {
+                parsed.has_malformed_hunk = true;
+                if let Some(builder) = current.as_mut() {
+                    builder
+                        .hunk
+                        .entries
+                        .push(DiffHunkEntry::Metadata(line.to_owned()));
+                } else {
+                    parsed.prelude.push(line.to_owned());
+                }
+                continue;
+            }
+        }
+
+        if matches!(phase, ParserPhase::BetweenSections { .. }) && is_git_extended_header(line) {
+            if let Some(builder) = current.as_mut() {
+                builder
+                    .hunk
+                    .entries
+                    .push(DiffHunkEntry::Metadata(line.to_owned()));
+            } else {
+                parsed.prelude.push(line.to_owned());
+            }
+            continue;
+        }
+
+        if let Some(header_value) = line.strip_prefix("--- ") {
+            let follows_section = match phase {
+                ParserPhase::BetweenSections { follows_section } => follows_section,
+                _ => !matches!(phase, ParserPhase::Prelude),
+            };
+            phase = ParserPhase::PendingNewHeader {
+                old_path: parse_header_path(header_value),
+                follows_section,
+            };
+            if let Some(builder) = current.as_mut() {
+                builder
+                    .hunk
+                    .entries
+                    .push(DiffHunkEntry::Metadata(line.to_owned()));
+            } else {
+                parsed.prelude.push(line.to_owned());
+            }
+            continue;
+        }
+
+        if matches!(phase, ParserPhase::BetweenSections { .. }) {
+            parsed.has_malformed_hunk = true;
+            if let Some(builder) = current.as_mut() {
+                builder
+                    .hunk
+                    .entries
+                    .push(DiffHunkEntry::Metadata(line.to_owned()));
+            } else {
+                parsed.prelude.push(line.to_owned());
+            }
+            continue;
+        }
+
+        if line.starts_with("+++ ") {
+            parsed.has_malformed_hunk = true;
+            if let Some(builder) = current.as_mut() {
+                builder
+                    .hunk
+                    .entries
+                    .push(DiffHunkEntry::Metadata(line.to_owned()));
+            } else {
+                parsed.prelude.push(line.to_owned());
+            }
+            continue;
+        }
+
+        let completed_hunk_has_extra_source =
+            current.as_ref().is_some_and(HunkBuilder::is_complete)
+                && matches!(line.as_bytes().first(), Some(b' ' | b'+' | b'-'));
+        if completed_hunk_has_extra_source {
+            parsed.has_malformed_hunk = true;
+        }
+
+        if hunk_is_active {
+            parsed.has_malformed_hunk = true;
+            current
+                .as_mut()
+                .expect("active hunk")
+                .hunk
+                .entries
+                .push(DiffHunkEntry::Metadata(line.to_owned()));
+            continue;
+        }
+
+        if let Some(builder) = current.as_mut() {
+            parsed.has_malformed_hunk = true;
+            builder
+                .hunk
+                .entries
+                .push(DiffHunkEntry::Metadata(line.to_owned()));
+        } else {
+            parsed.prelude.push(line.to_owned());
+        }
+    }
+
+    if matches!(
+        phase,
+        ParserPhase::BetweenSections { .. }
+            | ParserPhase::PendingNewHeader { .. }
+            | ParserPhase::AwaitingHunk
+    ) {
+        parsed.has_malformed_hunk = true;
+    }
+    if current
+        .as_ref()
+        .is_some_and(|builder| !builder.is_complete())
+    {
+        parsed.has_malformed_hunk = true;
+    }
+    finish_hunk(&mut current, &mut parsed.hunks);
+    if parsed.has_malformed_hunk {
+        parsed.raw_fallback = Some(diff.to_owned());
+    }
+    parsed
+}
+
+fn source_color(kind: DiffLineKind, theme: &Theme) -> ratatui::style::Color {
+    match kind {
+        DiffLineKind::Context => theme.muted,
+        DiffLineKind::Insert => theme.diff_add,
+        DiffLineKind::Delete => theme.diff_remove,
+    }
+}
+
+fn decimal_width(value: usize) -> usize {
+    value.max(1).ilog10() as usize + 1
+}
+
+fn parsed_gutter_width(parsed: &ParsedDiff) -> usize {
+    parsed
+        .hunks
+        .iter()
+        .flat_map(DiffHunk::source_lines)
+        .flat_map(|line| [line.old_line, line.new_line])
+        .flatten()
+        .map(decimal_width)
+        .max()
+        .unwrap_or(1)
+}
+
+fn source_gutter(line: &DiffSourceLine, width: usize) -> String {
+    let old = line
+        .old_line
+        .map_or_else(|| " ".repeat(width), |number| format!("{number:>width$}"));
+    let new = line
+        .new_line
+        .map_or_else(|| " ".repeat(width), |number| format!("{number:>width$}"));
+    let marker = match line.kind {
+        DiffLineKind::Context => ' ',
+        DiffLineKind::Insert => '+',
+        DiffLineKind::Delete => '-',
+    };
+    format!("{old} {new} {marker} ")
+}
+
+fn unstructured_line_color(line: &str, theme: &Theme) -> ratatui::style::Color {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        theme.diff_add
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        theme.diff_remove
+    } else if line.starts_with("@@") {
+        theme.border
+    } else {
+        theme.muted
+    }
+}
+
+fn refined_spans(
+    line: &DiffSourceLine,
+    refined: Option<&RefinedDiffStyles>,
+) -> Option<StyledSourceLine> {
+    if line.kind == DiffLineKind::Delete {
+        return None;
+    }
+    let spans = refined?.get(&line.new_line?)?;
+    let text = spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    (text == line.content).then(|| spans.clone())
+}
+
+fn row_background(kind: DiffLineKind, theme: &Theme) -> Option<Color> {
+    match (kind, theme.color_level) {
+        (_, TerminalColorLevel::Monochrome) | (DiffLineKind::Context, _) => None,
+        (DiffLineKind::Insert, _) => Some(theme.diff_add_bg),
+        (DiffLineKind::Delete, _) => Some(theme.diff_remove_bg),
+    }
+}
+
+fn with_background(mut style: Style, background: Option<Color>) -> Style {
+    if let Some(background) = background {
+        style.bg = Some(background);
+    }
+    style
+}
+
+fn emphasized_style(style: Style, kind: DiffLineKind, emphasized: bool, theme: &Theme) -> Style {
+    if !emphasized {
+        return with_background(style, row_background(kind, theme));
+    }
+    if theme.color_level == TerminalColorLevel::Monochrome {
+        return style.add_modifier(ratatui::style::Modifier::BOLD);
+    }
+    let background = match kind {
+        DiffLineKind::Insert => Some(theme.diff_add_emphasis_bg),
+        DiffLineKind::Delete => Some(theme.diff_remove_emphasis_bg),
+        DiffLineKind::Context => None,
+    };
+    with_background(style, background)
+}
+
+fn merge_inline_segments(
+    content: &str,
+    styled: StyledSourceLine,
+    inline: &[(bool, String)],
+    kind: DiffLineKind,
+    theme: &Theme,
+) -> Option<StyledSourceLine> {
+    let styled_text = styled
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    let inline_text = inline
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect::<String>();
+    if styled_text != content || inline_text != content {
+        return None;
+    }
+
+    let mut styled_ranges = Vec::with_capacity(styled.len());
+    let mut offset = 0usize;
+    for span in styled {
+        let start = offset;
+        offset = offset.checked_add(span.content.len())?;
+        styled_ranges.push((start, offset, span));
+    }
+    let mut inline_ranges = Vec::with_capacity(inline.len());
+    offset = 0;
+    for (emphasized, value) in inline {
+        let start = offset;
+        offset = offset.checked_add(value.len())?;
+        inline_ranges.push((start, offset, *emphasized));
+    }
+    if offset != content.len() {
+        return None;
+    }
+
+    let mut output = Vec::new();
+    let mut styled_index = 0usize;
+    let mut inline_index = 0usize;
+    while styled_index < styled_ranges.len() && inline_index < inline_ranges.len() {
+        let (styled_start, styled_end, styled_span) = &styled_ranges[styled_index];
+        let (inline_start, inline_end, emphasized) = inline_ranges[inline_index];
+        let start = (*styled_start).max(inline_start);
+        let end = (*styled_end).min(inline_end);
+        if start < end {
+            output.push(Span::styled(
+                content.get(start..end)?.to_owned(),
+                emphasized_style(styled_span.style, kind, emphasized, theme),
+            ));
+        }
+        if *styled_end <= inline_end {
+            styled_index += 1;
+        }
+        if inline_end <= *styled_end {
+            inline_index += 1;
+        }
+    }
+    let reconstructed = output
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    (reconstructed == content).then_some(output)
+}
+
+fn rendered_source_line(
+    line: &DiffSourceLine,
+    syntax_spans: Option<StyledSourceLine>,
+    refined: Option<&RefinedDiffStyles>,
+    theme: &Theme,
+    gutter_width: usize,
+    inline: Option<&[(bool, String)]>,
+) -> Line<'static> {
+    let fallback_color = source_color(line.kind, theme);
+    let background = row_background(line.kind, theme);
+    let mut spans = vec![Span::styled(
+        source_gutter(line, gutter_width),
+        with_background(Style::default().fg(fallback_color), background),
+    )];
+    let content_spans = refined_spans(line, refined)
+        .or(syntax_spans)
+        .unwrap_or_else(|| {
+            vec![Span::styled(
+                line.content.clone(),
+                Style::default().fg(fallback_color),
+            )]
+        });
+    let content_spans = inline
+        .and_then(|inline| {
+            merge_inline_segments(
+                &line.content,
+                content_spans.clone(),
+                inline,
+                line.kind,
+                theme,
+            )
+        })
+        .unwrap_or_else(|| {
+            content_spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, with_background(span.style, background)))
+                .collect()
+        });
+    spans.extend(content_spans);
+    Line::from(spans)
+}
+
+#[derive(Clone, Copy)]
+enum DiffSide {
+    Old,
+    New,
+}
+
+fn rendered_metadata_line(line: &str, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("    {line}"),
+        Style::default().fg(theme.muted),
+    ))
+}
+
+fn hunk_scope(header: &str) -> &str {
+    header
+        .strip_prefix("@@")
+        .and_then(|rest| rest.split_once("@@"))
+        .map_or("", |(_, suffix)| suffix.trim())
+}
+
+fn rendered_hunk_separator(hunk: &DiffHunk, gutter_width: usize, theme: &Theme) -> Line<'static> {
+    let gutter = format!("{:>width$} {:>width$}   ", "⋮", "⋮", width = gutter_width);
+    Line::from(vec![
+        Span::styled(gutter, Style::default().fg(theme.border)),
+        Span::styled(
+            hunk_scope(&hunk.header).to_owned(),
+            Style::default().fg(theme.muted),
+        ),
+    ])
+}
+
+fn render_hunk_fallback(
+    hunk: &DiffHunk,
+    entry_budget: usize,
+    theme: &Theme,
+    gutter_width: usize,
+    inline_deadline: Option<Instant>,
+) -> Vec<Line<'static>> {
+    let inline_segments = inline_deadline.map_or_else(InlineSegmentMap::new, |deadline| {
+        visible_inline_segments(&hunk.entries, entry_budget, deadline)
+    });
+    hunk.entries
+        .iter()
+        .take(entry_budget)
+        .enumerate()
+        .map(|(entry_index, entry)| match entry {
+            DiffHunkEntry::Source(line) => rendered_source_line(
+                line,
+                None,
+                None,
+                theme,
+                gutter_width,
+                inline_segments.get(&entry_index).map(Vec::as_slice),
+            ),
+            DiffHunkEntry::Metadata(line) => rendered_metadata_line(line, theme),
+        })
+        .collect()
+}
+
+fn render_hunk_with(
+    hunk: &DiffHunk,
+    entry_budget: usize,
+    theme: &Theme,
+    refined: Option<&RefinedDiffStyles>,
+    gutter_width: usize,
+    inline_deadline: Instant,
+    mut highlight: impl FnMut(DiffSide, &str) -> Option<StyledSourceLine>,
+) -> Vec<Line<'static>> {
+    let visible_entries = hunk.entries.iter().take(entry_budget).collect::<Vec<_>>();
+    let inline_segments = visible_inline_segments(&hunk.entries, entry_budget, inline_deadline);
+    let mut highlighted = Vec::with_capacity(visible_entries.len());
+    for entry in &visible_entries {
+        let DiffHunkEntry::Source(line) = entry else {
+            continue;
+        };
+        let spans = match line.kind {
+            DiffLineKind::Context => {
+                if highlight(DiffSide::Old, &line.content).is_none() {
+                    return render_hunk_fallback(
+                        hunk,
+                        entry_budget,
+                        theme,
+                        gutter_width,
+                        Some(inline_deadline),
+                    );
+                }
+                highlight(DiffSide::New, &line.content)
+            }
+            DiffLineKind::Insert => highlight(DiffSide::New, &line.content),
+            DiffLineKind::Delete => highlight(DiffSide::Old, &line.content),
+        };
+        let Some(spans) = spans else {
+            return render_hunk_fallback(
+                hunk,
+                entry_budget,
+                theme,
+                gutter_width,
+                Some(inline_deadline),
+            );
+        };
+        highlighted.push(spans);
+    }
+
+    let mut highlighted = highlighted.into_iter();
+    visible_entries
+        .into_iter()
+        .enumerate()
+        .map(|(entry_index, entry)| match entry {
+            DiffHunkEntry::Source(line) => rendered_source_line(
+                line,
+                Some(highlighted.next().expect("one style per source line")),
+                refined,
+                theme,
+                gutter_width,
+                inline_segments.get(&entry_index).map(Vec::as_slice),
+            ),
+            DiffHunkEntry::Metadata(line) => rendered_metadata_line(line, theme),
+        })
+        .collect()
+}
+
+fn parsed_line_count(parsed: &ParsedDiff) -> usize {
+    parsed.prelude.len()
+        + parsed
+            .hunks
+            .iter()
+            .map(|hunk| 1usize.saturating_add(hunk.entries.len()))
+            .sum::<usize>()
+}
+
+fn render_raw_diff<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+    theme: &Theme,
+    limit: usize,
+) -> Vec<Line<'static>> {
+    let mut rendered = lines
+        .by_ref()
+        .take(limit)
+        .map(|line| {
+            Line::from(Span::styled(
+                format!("    {line}"),
+                Style::default().fg(unstructured_line_color(line, theme)),
+            ))
+        })
+        .collect::<Vec<_>>();
+    if lines.next().is_some() {
+        rendered.push(Line::from(Span::styled(
+            TRUNCATION_MARKER,
+            Style::default().fg(theme.muted),
+        )));
+    }
+    rendered
+}
+
+fn syntax_is_eligible(parsed: &ParsedDiff) -> bool {
+    !parsed.has_multiple_files
+        && parsed.is_structurally_valid()
+        && parsed.aggregate_source_bytes <= MAX_HIGHLIGHT_BYTES
+        && parsed.aggregate_source_lines <= MAX_HIGHLIGHT_LINES
+        && parsed
+            .hunks
+            .iter()
+            .flat_map(DiffHunk::source_lines)
+            .all(|line| content_within_limits(&line.content))
+}
+
+fn render_parsed_diff_with(
+    parsed: &ParsedDiff,
+    theme: &Theme,
+    limit: usize,
+    mut render_hunk: impl FnMut(&DiffHunk, usize, usize) -> Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
+    let total_lines = parsed_line_count(parsed);
+    let gutter_width = parsed_gutter_width(parsed);
+    let mut remaining = limit;
+    let mut rendered = Vec::with_capacity(total_lines.min(limit) + 1);
+
+    for line in &parsed.prelude {
+        if remaining == 0 {
+            break;
+        }
+        rendered.push(Line::from(Span::styled(
+            format!("    {line}"),
+            Style::default().fg(unstructured_line_color(line, theme)),
+        )));
+        remaining -= 1;
+    }
+
+    if remaining > 0 {
+        'hunks: for hunk in &parsed.hunks {
+            if remaining == 0 {
+                break;
+            }
+            rendered.push(rendered_hunk_separator(hunk, gutter_width, theme));
+            remaining -= 1;
+            if remaining == 0 {
+                break 'hunks;
+            }
+
+            let entry_budget = remaining.min(hunk.entries.len());
+            let hunk_lines = render_hunk(hunk, entry_budget, gutter_width);
+            assert_eq!(
+                hunk_lines.len(),
+                entry_budget,
+                "bounded hunk renderer must preserve every admitted entry"
+            );
+            rendered.extend(hunk_lines);
+            remaining -= entry_budget;
+            if remaining == 0 {
+                break 'hunks;
+            }
+        }
+    }
+
+    if total_lines > limit {
+        rendered.push(Line::from(Span::styled(
+            TRUNCATION_MARKER,
+            Style::default().fg(theme.muted),
+        )));
+    }
+    rendered
+}
+
+pub(crate) fn render_parsed_diff(
+    parsed: &ParsedDiff,
+    theme: &Theme,
+    refined: Option<&RefinedDiffStyles>,
+) -> Vec<Line<'static>> {
+    render_parsed_diff_at(parsed, theme, refined, None, MAX_RENDERED_DIFF_LINES)
+}
+
+fn render_parsed_diff_at(
+    parsed: &ParsedDiff,
+    theme: &Theme,
+    refined: Option<&RefinedDiffStyles>,
+    fixed_inline_deadline: Option<Instant>,
+    limit: usize,
+) -> Vec<Line<'static>> {
+    if parsed.has_malformed_hunk {
+        debug_assert!(
+            parsed.raw_fallback.is_some(),
+            "malformed parsed diffs must retain their raw fallback"
+        );
+        return parsed.raw_fallback.as_deref().map_or_else(
+            || {
+                render_parsed_diff_with(parsed, theme, limit, |hunk, entry_budget, gutter_width| {
+                    render_hunk_fallback(hunk, entry_budget, theme, gutter_width, None)
+                })
+            },
+            |raw_diff| render_raw_diff(raw_diff.lines(), theme, limit),
+        );
+    }
+
+    let syntax_eligible = syntax_is_eligible(parsed);
+    let syntax_path = syntax_eligible
+        .then_some(parsed.destination_path.as_deref())
+        .flatten();
+    let refined = syntax_eligible.then_some(refined).flatten();
+    let mut inline_deadline = fixed_inline_deadline;
+
+    render_parsed_diff_with(parsed, theme, limit, |hunk, entry_budget, gutter_width| {
+        if inline_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return render_hunk_fallback(hunk, entry_budget, theme, gutter_width, None);
+        }
+        syntax_path
+            .and_then(|path| {
+                let mut old =
+                    highlighter_for_path(Path::new(path), theme.syntax_theme, theme.color_level)?;
+                let mut new =
+                    highlighter_for_path(Path::new(path), theme.syntax_theme, theme.color_level)?;
+                let deadline =
+                    *inline_deadline.get_or_insert_with(|| Instant::now() + INLINE_DIFF_DEADLINE);
+                Some(render_hunk_with(
+                    hunk,
+                    entry_budget,
+                    theme,
+                    refined,
+                    gutter_width,
+                    deadline,
+                    |side, content| match side {
+                        DiffSide::Old => old.highlight_line(content),
+                        DiffSide::New => new.highlight_line(content),
+                    },
+                ))
+            })
+            .unwrap_or_else(|| {
+                let deadline =
+                    *inline_deadline.get_or_insert_with(|| Instant::now() + INLINE_DIFF_DEADLINE);
+                render_hunk_fallback(hunk, entry_budget, theme, gutter_width, Some(deadline))
+            })
+    })
+}
+
+#[cfg(test)]
+fn render_parsed_diff_with_inline_deadline(
+    parsed: &ParsedDiff,
+    theme: &Theme,
+    refined: Option<&RefinedDiffStyles>,
+    deadline: Instant,
+) -> Vec<Line<'static>> {
+    render_parsed_diff_at(
+        parsed,
+        theme,
+        refined,
+        Some(deadline),
+        MAX_RENDERED_DIFF_LINES,
+    )
+}
+
+pub(crate) fn render_unified_diff(
+    diff: &str,
+    theme: &Theme,
+    refined: Option<&RefinedDiffStyles>,
+) -> Vec<Line<'static>> {
+    render_parsed_diff(&parse_unified_diff(diff), theme, refined)
+}
+
+pub(crate) fn render_review_diff(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let (diff, truncated) = diff
+        .strip_suffix("\n… diff truncated")
+        .map_or((diff, false), |text| (text, true));
+    let mut parsed = parse_unified_diff(diff);
+    let mut lines = if let Some(raw_diff) = parsed.raw_fallback.as_deref() {
+        let mut in_prelude = true;
+        let visible = raw_diff.lines().filter(|line| {
+            in_prelude &= !line.starts_with("@@");
+            !in_prelude || review_prelude_line_is_visible(line)
+        });
+        render_raw_diff(visible, theme, usize::MAX)
+    } else {
+        parsed
+            .prelude
+            .retain(|line| review_prelude_line_is_visible(line));
+        render_parsed_diff_at(&parsed, theme, None, None, usize::MAX)
+    };
+    if truncated {
+        lines.push(Line::styled("… diff truncated", theme.muted_style()));
+    }
+    lines
+}
+
+pub(crate) fn review_prelude_line_is_visible(line: &str) -> bool {
+    !["diff --git ", "index ", "--- ", "+++ "]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use deepanvil_core::config::ThemeName;
+    use deepanvil_core::tool_types::FileChangePreview;
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+
+    use super::{
+        DiffHunk, DiffHunkEntry, DiffLineKind, DiffSourceLine, INLINE_DIFF_DEADLINE,
+        RefinedDiffStyles, ReplacementCluster, cluster_inline_segments, compute_file_scoped_styles,
+        compute_parsed_diff_file_scoped_styles, parse_unified_diff, render_parsed_diff,
+        render_parsed_diff_with_inline_deadline, render_unified_diff, replacement_clusters,
+        visible_inline_segments,
+    };
+    use crate::syntax_highlight::{
+        MAX_HIGHLIGHT_BYTES, MAX_HIGHLIGHT_LINE_BYTES, MAX_HIGHLIGHT_LINES, StyledSourceLine,
+        highlighter_for_path,
+    };
+    use crate::terminal_capabilities::{TerminalBackground, TerminalColorLevel, TerminalProfile};
+    use crate::theme::Theme;
+
+    const RUST_DIFF: &str = "\
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,2 +1,2 @@
+-fn old() { let value = \"old\"; }
++fn new() { let value = \"new\"; }
+ context();
+";
