@@ -1476,3 +1476,741 @@ mod tests {
 +fn new() { let value = \"new\"; }
  context();
 ";
+
+    #[test]
+    fn review_diff_shows_file_modes_binary_notices_and_header_like_source_lines() {
+        let theme = Theme::named(ThemeName::Dark);
+        let lines = super::render_review_diff(
+            "diff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..0123456\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+++ b/source\n",
+            &theme,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].to_string().trim(), "new file mode 100644");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.muted));
+        assert!(lines[2].to_string().contains("++ b/source"));
+
+        let lines = super::render_review_diff(
+            "diff --git a/a.bin b/a.bin\ndeleted file mode 100755\nindex 0123456..0000000\nBinary files a/a.bin and /dev/null differ\n",
+            &theme,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].to_string().trim(), "deleted file mode 100755");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.muted));
+        assert_eq!(
+            lines[1].to_string().trim(),
+            "Binary files a/a.bin and /dev/null differ"
+        );
+    }
+
+    const INLINE_DIFF: &str = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@
+-let colour = \"red apple\";
++let color = \"green apple\";
+";
+
+    fn dark_theme() -> Theme {
+        Theme::named(ThemeName::Dark)
+    }
+
+    fn color_fits(level: TerminalColorLevel, color: Option<Color>) -> bool {
+        match level {
+            TerminalColorLevel::TrueColor => true,
+            TerminalColorLevel::Ansi256 => !matches!(color, Some(Color::Rgb(..))),
+            TerminalColorLevel::Ansi16 => {
+                !matches!(color, Some(Color::Rgb(..) | Color::Indexed(_)))
+            }
+            TerminalColorLevel::Monochrome => color.is_none() || color == Some(Color::Reset),
+        }
+    }
+
+    #[test]
+    fn parsed_diff_styles_obey_terminal_color_level() {
+        let parsed = parse_unified_diff(RUST_DIFF);
+
+        for level in [
+            TerminalColorLevel::TrueColor,
+            TerminalColorLevel::Ansi256,
+            TerminalColorLevel::Ansi16,
+            TerminalColorLevel::Monochrome,
+        ] {
+            let theme = Theme::resolve(
+                ThemeName::Dark,
+                TerminalProfile {
+                    background: TerminalBackground::Dark,
+                    color_level: level,
+                },
+            );
+            let rendered = render_parsed_diff(&parsed, &theme, None);
+
+            assert!(rendered.iter().flat_map(|line| &line.spans).all(|span| {
+                color_fits(level, span.style.fg) && color_fits(level, span.style.bg)
+            }));
+        }
+    }
+
+    #[test]
+    fn changed_rows_apply_exact_dark_backgrounds_to_gutter_and_content() {
+        let theme = dark_theme();
+        let lines = render_unified_diff(RUST_DIFF, &theme, None);
+        let deletion = find_rendered_line(&lines, "-fn old");
+        let insertion = find_rendered_line(&lines, "+fn new");
+
+        assert_eq!(deletion.spans[0].style.bg, Some(theme.diff_remove_bg));
+        assert_eq!(insertion.spans[0].style.bg, Some(theme.diff_add_bg));
+        assert!(deletion.spans.iter().skip(1).all(|span| matches!(
+            span.style.bg,
+            Some(background)
+                if background == theme.diff_remove_bg
+                    || background == theme.diff_remove_emphasis_bg
+        )));
+        assert!(insertion.spans.iter().skip(1).all(|span| matches!(
+            span.style.bg,
+            Some(background)
+                if background == theme.diff_add_bg
+                    || background == theme.diff_add_emphasis_bg
+        )));
+    }
+
+    #[test]
+    fn diff_backgrounds_preserve_syntax_and_refined_foregrounds() {
+        let theme = dark_theme();
+        let overlay = Color::Rgb(1, 2, 3);
+        let refined = RefinedDiffStyles::from([(
+            1,
+            vec![Span::styled(
+                "fn new() { let value = \"new\"; }",
+                Style::default().fg(overlay).add_modifier(Modifier::ITALIC),
+            )],
+        )]);
+        let lines = render_unified_diff(RUST_DIFF, &theme, Some(&refined));
+        let insertion = find_rendered_line(&lines, "+fn new");
+        let refined_span = insertion
+            .spans
+            .iter()
+            .find(|span| span.style.fg == Some(overlay))
+            .expect("refined foreground");
+
+        assert_eq!(refined_span.style.bg, Some(theme.diff_add_bg));
+        assert!(refined_span.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn monochrome_changed_rows_use_markers_without_backgrounds() {
+        let theme = Theme::resolve(
+            ThemeName::Dark,
+            TerminalProfile {
+                background: TerminalBackground::Dark,
+                color_level: TerminalColorLevel::Monochrome,
+            },
+        );
+        let lines = render_unified_diff(RUST_DIFF, &theme, None);
+        let deletion = find_rendered_line(&lines, "-fn old");
+        let insertion = find_rendered_line(&lines, "+fn new");
+
+        assert!(rendered_text(deletion).contains("- "));
+        assert!(rendered_text(insertion).contains("+ "));
+        assert!(deletion.spans.iter().all(|span| span.style.bg.is_none()));
+        assert!(insertion.spans.iter().all(|span| span.style.bg.is_none()));
+    }
+
+    fn rendered_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn span_text<'a>(line: &'a Line<'_>, index: usize) -> &'a str {
+        line.spans[index].content.as_ref()
+    }
+
+    fn find_rendered_line<'a>(lines: &'a [Line<'static>], needle: &str) -> &'a Line<'static> {
+        let (marker, source_needle) = needle
+            .strip_prefix('+')
+            .map(|source| (Some('+'), source))
+            .or_else(|| needle.strip_prefix('-').map(|source| (Some('-'), source)))
+            .unwrap_or((None, needle));
+        let marker_matches = |line: &Line<'static>| {
+            marker.is_none_or(|marker| {
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.ends_with(&format!("{marker} ")))
+            })
+        };
+        if marker.is_some()
+            && let Some(line) = lines.iter().find(|line| {
+                marker_matches(line)
+                    && line.spans[1..]
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                        == source_needle
+            })
+        {
+            return line;
+        }
+        lines
+            .iter()
+            .find(|line| rendered_text(line).contains(source_needle) && marker_matches(line))
+            .unwrap_or_else(|| panic!("rendered line containing {needle:?}"))
+    }
+
+    fn highlight_sequence(path: &str, source: &[&str], theme: &Theme) -> Vec<StyledSourceLine> {
+        let mut highlighter = highlighter_for_path(
+            Path::new(path),
+            theme.syntax_theme,
+            TerminalColorLevel::TrueColor,
+        )
+        .expect("known syntax");
+        source
+            .iter()
+            .map(|line| highlighter.highlight_line(line).expect("highlighted line"))
+            .collect()
+    }
+
+    fn without_backgrounds(spans: &[Span<'_>]) -> StyledSourceLine {
+        let mut output: StyledSourceLine = Vec::new();
+        for span in spans {
+            let mut style = span.style;
+            style.bg = None;
+            if let Some(previous) = output.last_mut()
+                && previous.style == style
+            {
+                previous.content.to_mut().push_str(span.content.as_ref());
+                continue;
+            }
+            output.push(Span::styled(span.content.to_string(), style));
+        }
+        output
+    }
+
+    fn assert_same_styled_text(left: &[Span<'_>], right: &[Span<'_>]) {
+        assert_eq!(without_backgrounds(left), without_backgrounds(right));
+    }
+
+    fn assert_different_styled_text(left: &[Span<'_>], right: &[Span<'_>]) {
+        assert_ne!(without_backgrounds(left), without_backgrounds(right));
+    }
+
+    fn assert_plain_source(
+        line: &Line<'_>,
+        prefix: &str,
+        content: &str,
+        color: ratatui::style::Color,
+    ) {
+        assert!(line.spans.len() >= 2);
+        let marker = prefix.trim();
+        if marker.is_empty() {
+            assert!(
+                line.spans[0].content.ends_with("  "),
+                "context gutter: {:?}",
+                line.spans[0].content
+            );
+        } else {
+            assert!(
+                line.spans[0].content.ends_with(&format!("{marker} ")),
+                "changed gutter: {:?}",
+                line.spans[0].content
+            );
+        }
+        assert_eq!(line.spans[0].style.fg, Some(color));
+        assert_eq!(
+            line.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            content
+        );
+        assert!(
+            line.spans[1..]
+                .iter()
+                .all(|span| span.style.fg == Some(color))
+        );
+    }
+
+    fn assert_malformed_raw_fallback(diff: &str) {
+        let theme = dark_theme();
+        let overlay_color = Color::Rgb(1, 2, 3);
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                "refined overlay must not render",
+                Style::default().fg(overlay_color),
+            )],
+        );
+
+        let parsed = parse_unified_diff(diff);
+
+        assert!(
+            parsed.has_malformed_hunk,
+            "fixture must be malformed:\n{diff}"
+        );
+        assert!(!parsed.is_structurally_valid());
+        assert_eq!(parsed.raw_fallback.as_deref(), Some(diff));
+        assert!(
+            compute_parsed_diff_file_scoped_styles(
+                Path::new("value.rs"),
+                "let value = 2;\n",
+                &parsed,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+        let rendered = render_parsed_diff(&parsed, &theme, Some(&refined));
+        assert_eq!(rendered.len(), diff.lines().count());
+        for (raw_line, rendered_line) in diff.lines().zip(&rendered) {
+            assert_eq!(rendered_text(rendered_line), format!("    {raw_line}"));
+            assert_eq!(
+                rendered_line.spans.len(),
+                1,
+                "raw fallback must not segment syntax tokens: {raw_line:?}"
+            );
+            let expected_color = if raw_line.starts_with('+') && !raw_line.starts_with("+++") {
+                theme.diff_add
+            } else if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+                theme.diff_remove
+            } else if raw_line.starts_with("@@") {
+                theme.border
+            } else {
+                theme.muted
+            };
+            assert_eq!(rendered_line.spans[0].style.fg, Some(expected_color));
+            assert_ne!(rendered_line.spans[0].style.fg, Some(overlay_color));
+        }
+    }
+
+    fn padded_rust_line(len: usize) -> String {
+        let start = "let value = \"syntax\";";
+        format!("{start}{}", " ".repeat(len - start.len()))
+    }
+
+    #[test]
+    fn parser_tracks_destination_and_old_new_line_numbers() {
+        let parsed = parse_unified_diff(RUST_DIFF);
+
+        assert_eq!(parsed.destination_path.as_deref(), Some("src/main.rs"));
+        assert!(
+            parsed.raw_fallback.is_none(),
+            "valid parsed diffs must not duplicate the original diff text"
+        );
+        assert_eq!(parsed.hunks.len(), 1);
+        let source = parsed.hunks[0].source_lines().collect::<Vec<_>>();
+        assert_eq!(
+            source
+                .iter()
+                .map(|line| (
+                    line.kind,
+                    line.old_line,
+                    line.new_line,
+                    line.content.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    DiffLineKind::Delete,
+                    Some(1),
+                    None,
+                    "fn old() { let value = \"old\"; }",
+                ),
+                (
+                    DiffLineKind::Insert,
+                    None,
+                    Some(1),
+                    "fn new() { let value = \"new\"; }",
+                ),
+                (DiffLineKind::Context, Some(2), Some(2), "context();",),
+            ]
+        );
+        assert_eq!(
+            parsed.aggregate_source_bytes,
+            source
+                .iter()
+                .map(|line| line.content.len().saturating_add(1))
+                .sum::<usize>()
+        );
+        assert_eq!(parsed.aggregate_source_lines, 3);
+    }
+
+    #[test]
+    fn generated_context_that_looks_like_hunk_header_stays_source() {
+        let preview = deepanvil_tools::file_admission::build_file_change_preview(
+            "value.rs",
+            Some("before\n@@ -1 +1 @@\nold\n"),
+            Some("before\n@@ -1 +1 @@\nnew\n"),
+        );
+        let FileChangePreview::UnifiedDiff { text: diff, .. } = preview else {
+            panic!("small text diff should produce unified diff");
+        };
+        assert!(
+            diff.lines().any(|line| line == " @@ -1 +1 @@"),
+            "fixture must contain the hunk-like context line:\n{diff}"
+        );
+
+        let parsed = parse_unified_diff(&diff);
+
+        assert_eq!(parsed.hunks.len(), 1, "generated diff:\n{diff}");
+        assert_eq!(
+            parsed.hunks[0]
+                .source_lines()
+                .map(|line| (
+                    line.kind,
+                    line.old_line,
+                    line.new_line,
+                    line.content.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (DiffLineKind::Context, Some(1), Some(1), "before"),
+                (DiffLineKind::Context, Some(2), Some(2), "@@ -1 +1 @@"),
+                (DiffLineKind::Delete, Some(3), None, "old"),
+                (DiffLineKind::Insert, None, Some(3), "new"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replacement_clusters_include_only_adjacent_delete_then_insert_blocks() {
+        let entries = vec![
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Delete,
+                old_line: Some(1),
+                new_line: None,
+                content: "old one".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Delete,
+                old_line: Some(2),
+                new_line: None,
+                content: "old two".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(1),
+                content: "new one".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(2),
+                content: "new two".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(3),
+                new_line: Some(3),
+                content: "context".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Delete,
+                old_line: Some(4),
+                new_line: None,
+                content: "old three".to_string(),
+            }),
+            DiffHunkEntry::Metadata("\\ No newline at end of file".to_string()),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(4),
+                content: "new three".to_string(),
+            }),
+        ];
+
+        assert_eq!(
+            replacement_clusters(&entries),
+            vec![ReplacementCluster {
+                delete_start: 0,
+                delete_end: 2,
+                insert_start: 2,
+                insert_end: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn adjacent_replacement_emphasizes_only_changed_inline_tokens() {
+        let theme = dark_theme();
+        let lines = render_unified_diff(INLINE_DIFF, &theme, None);
+        let deletion = find_rendered_line(&lines, "-let colour");
+        let insertion = find_rendered_line(&lines, "+let color");
+
+        assert!(deletion.spans.iter().any(|span| {
+            span.content.contains("colour") && span.style.bg == Some(theme.diff_remove_emphasis_bg)
+        }));
+        assert!(insertion.spans.iter().any(|span| {
+            span.content.contains("color") && span.style.bg == Some(theme.diff_add_emphasis_bg)
+        }));
+        assert!(deletion.spans.iter().any(|span| {
+            span.content.contains("apple") && span.style.bg == Some(theme.diff_remove_bg)
+        }));
+        assert!(insertion.spans.iter().any(|span| {
+            span.content.contains("apple") && span.style.bg == Some(theme.diff_add_bg)
+        }));
+        assert_eq!(
+            deletion.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "let colour = \"red apple\";"
+        );
+        assert_eq!(
+            insertion.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "let color = \"green apple\";"
+        );
+    }
+
+    #[test]
+    fn multiline_replacement_maps_inline_segments_to_their_original_rows() {
+        let diff = "\
+--- a/value.txt
++++ b/value.txt
+@@ -10,2 +20,2 @@
+-first red apple
+-second blue berry
++first green apple
++second gold berry
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+        let first_old = find_rendered_line(&lines, "-first red apple");
+        let second_old = find_rendered_line(&lines, "-second blue berry");
+        let first_new = find_rendered_line(&lines, "+first green apple");
+        let second_new = find_rendered_line(&lines, "+second gold berry");
+
+        for (line, changed, background) in [
+            (first_old, "red", theme.diff_remove_emphasis_bg),
+            (second_old, "blue", theme.diff_remove_emphasis_bg),
+            (first_new, "green", theme.diff_add_emphasis_bg),
+            (second_new, "gold", theme.diff_add_emphasis_bg),
+        ] {
+            assert!(line.spans.iter().any(|span| {
+                span.content.contains(changed) && span.style.bg == Some(background)
+            }));
+        }
+        assert_eq!(span_text(first_old, 0), "10    - ");
+        assert_eq!(span_text(second_old, 0), "11    - ");
+        assert_eq!(span_text(first_new, 0), "   20 + ");
+        assert_eq!(span_text(second_new, 0), "   21 + ");
+    }
+
+    #[test]
+    fn unknown_extension_still_receives_inline_emphasis_over_fallback_foreground() {
+        let diff = "\
+--- a/value.unknown
++++ b/value.unknown
+@@ -1 +1 @@
+-let colour = \"red apple\";
++let color = \"green apple\";
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+        let deletion = find_rendered_line(&lines, "-let colour");
+        let insertion = find_rendered_line(&lines, "+let color");
+
+        assert!(deletion.spans.iter().any(|span| {
+            span.content.contains("colour")
+                && span.style.fg == Some(theme.diff_remove)
+                && span.style.bg == Some(theme.diff_remove_emphasis_bg)
+        }));
+        assert!(insertion.spans.iter().any(|span| {
+            span.content.contains("color")
+                && span.style.fg == Some(theme.diff_add)
+                && span.style.bg == Some(theme.diff_add_emphasis_bg)
+        }));
+    }
+
+    #[test]
+    fn nonadjacent_replacement_entries_do_not_receive_inline_emphasis() {
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,2 +1,2 @@
+-let colour = \"red apple\";
+ context
++let color = \"green apple\";
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+        let deletion = find_rendered_line(&lines, "-let colour");
+        let insertion = find_rendered_line(&lines, "+let color");
+
+        assert!(
+            deletion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_remove_emphasis_bg) })
+        );
+        assert!(
+            insertion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_add_emphasis_bg) })
+        );
+    }
+
+    #[test]
+    fn low_similarity_replacement_keeps_only_whole_row_backgrounds() {
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@
+-alpha beta gamma
++one two three
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+        let deletion = find_rendered_line(&lines, "-alpha");
+        let insertion = find_rendered_line(&lines, "+one");
+
+        assert!(
+            deletion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_remove_emphasis_bg) })
+        );
+        assert!(
+            insertion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_add_emphasis_bg) })
+        );
+    }
+
+    #[test]
+    fn inline_emphasis_preserves_unicode_and_combining_text_exactly() {
+        let diff = "\
+--- a/value.txt
++++ b/value.txt
+@@ -1 +1 @@
+-cafe\u{301} 👍🏽 red
++cafe\u{301} 👍🏽 green
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+        let deletion = find_rendered_line(&lines, "-cafe");
+        let insertion = find_rendered_line(&lines, "+cafe");
+
+        assert_eq!(
+            deletion.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "cafe\u{301} 👍🏽 red"
+        );
+        assert_eq!(
+            insertion.spans[1..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "cafe\u{301} 👍🏽 green"
+        );
+        assert!(insertion.spans.iter().any(|span| {
+            span.content.contains("green") && span.style.bg == Some(theme.diff_add_emphasis_bg)
+        }));
+    }
+
+    #[test]
+    fn inline_emphasis_preserves_refined_foreground_and_modifiers() {
+        let theme = dark_theme();
+        let overlay = Color::Rgb(1, 2, 3);
+        let refined = RefinedDiffStyles::from([(
+            1,
+            vec![Span::styled(
+                "let color = \"green apple\";",
+                Style::default().fg(overlay).add_modifier(Modifier::ITALIC),
+            )],
+        )]);
+        let lines = render_unified_diff(INLINE_DIFF, &theme, Some(&refined));
+        let insertion = find_rendered_line(&lines, "+let color");
+        let emphasized = insertion
+            .spans
+            .iter()
+            .find(|span| span.style.bg == Some(theme.diff_add_emphasis_bg))
+            .expect("emphasized refined span");
+
+        assert_eq!(emphasized.style.fg, Some(overlay));
+        assert!(emphasized.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn monochrome_inline_emphasis_uses_bold_without_backgrounds() {
+        let theme = Theme::resolve(
+            ThemeName::Dark,
+            TerminalProfile {
+                background: TerminalBackground::Dark,
+                color_level: TerminalColorLevel::Monochrome,
+            },
+        );
+        let lines = render_unified_diff(INLINE_DIFF, &theme, None);
+        let deletion = find_rendered_line(&lines, "-let colour");
+        let insertion = find_rendered_line(&lines, "+let color");
+
+        assert!(deletion.spans.iter().all(|span| span.style.bg.is_none()));
+        assert!(insertion.spans.iter().all(|span| span.style.bg.is_none()));
+        assert!(deletion.spans.iter().any(|span| {
+            span.content.contains("colour") && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(insertion.spans.iter().any(|span| {
+            span.content.contains("color") && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+    }
+
+    #[test]
+    fn truncated_replacement_cluster_is_not_partially_emphasized() {
+        let inserted = (1..77)
+            .map(|index| format!("+new unrelated {index}\n"))
+            .collect::<String>();
+        let diff = format!(
+            "--- a/value.txt\n+++ b/value.txt\n@@ -1 +1,77 @@\n-old value\n+new value\n{inserted}"
+        );
+        let theme = dark_theme();
+        let lines = render_unified_diff(&diff, &theme, None);
+        let visible_insertion = find_rendered_line(&lines, "+new value");
+
+        assert_eq!(lines.len(), 81);
+        assert!(
+            visible_insertion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_add_emphasis_bg) })
+        );
+    }
+
+    #[test]
+    fn visible_inline_segments_rejects_a_cluster_cut_by_entry_budget() {
+        let entries = vec![
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Delete,
+                old_line: Some(1),
+                new_line: None,
+                content: "let colour = \"red apple\";".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(1),
+                content: "let color = \"green apple\";".to_string(),
+            }),
+            DiffHunkEntry::Source(DiffSourceLine {
+                kind: DiffLineKind::Insert,
+                old_line: None,
+                new_line: Some(2),
+                content: "another inserted line".to_string(),
+            }),
+        ];
+
+        assert!(
+            visible_inline_segments(&entries, 2, Instant::now() + INLINE_DIFF_DEADLINE,).is_empty(),
+            "a partially visible replacement cluster must not be refined"
+        );
+    }
+
+    #[test]
+    fn expired_inline_deadline_rejects_cluster_results() {
