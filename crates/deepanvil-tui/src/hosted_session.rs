@@ -2577,3 +2577,862 @@ mod tests {
                 content: None,
                 reasoning_content: None,
                 tool_calls: vec![call("success"), call("failure")],
+                pinned: false,
+            },
+            result("failure", "failed", "Already exists"),
+            result("success", "completed", "Remembered release.\nLater conversations see this line: Check CI\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let render = |row| crate::ui::build_lines_for_message(row, &theme, 100, 0, false, None);
+        let failed = render(&rows[0]);
+        assert_eq!(failed[0].to_string().trim(), "✗ memory_write · failed");
+        assert!(failed[1].to_string().contains("Already exists"));
+        let succeeded = render(&rows[1]);
+        assert_eq!(
+            succeeded[0].to_string().trim(),
+            "✓ Remembered release · Check CI"
+        );
+        assert_eq!(succeeded.len(), 1);
+    }
+
+    #[test]
+    fn alarm_and_schedule_rows_describe_arguments_in_saved_transcript_replay() {
+        use deepanvil_core::conversation::RawToolCall;
+
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
+            let call = Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "call-1".into(),
+                    function_name: tool.into(),
+                    arguments: arguments.into(),
+                }],
+                pinned: false,
+            };
+            let result = Message::Tool {
+                tool_call_id: "call-1".into(),
+                content: "ok".into(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            };
+            let rows = HistoryReplay::default().convert_all(vec![call, result]);
+            let arguments_value: serde_json::Value = serde_json::from_str(arguments).unwrap();
+            let expected = expected.or_else(|| arguments_value["path"].as_str());
+            assert!(
+                matches!(rows.as_slice(), [ChatMessage::ToolCall { name, target, .. }]
+                if name == tool && target.as_deref() == expected),
+                "{arguments} {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_replay_converts_a_read_file_pair_as_before() {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_2".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"a.rs","script":"x"}"#.into(),
+            }],
+            pinned: false,
+        };
+        let result = Message::Tool {
+            tool_call_id: "call_2".into(),
+            content: "text".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let rows = HistoryReplay::default().convert_all(vec![assistant, result]);
+        let ChatMessage::ToolCall {
+            name,
+            target,
+            output,
+            ..
+        } = &rows[0]
+        else {
+            panic!("tool call")
+        };
+        assert_eq!(name, "read_file");
+        assert_eq!(target.as_deref(), Some("a.rs"));
+        assert_eq!(output.as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn history_replay_restores_tool_names_and_targets_from_assistant_calls() {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_1".into(),
+                function_name: "bash".into(),
+                arguments: r#"{"command":"cargo test"}"#.into(),
+            }],
+            pinned: false,
+        };
+        let tool = Message::Tool {
+            tool_call_id: "call_1".into(),
+            content: "ok".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let messages = HistoryReplay::default().convert_all(vec![assistant, tool]);
+        let ChatMessage::ToolCall { name, target, .. } = &messages[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(name, "bash");
+        assert_eq!(target.as_deref(), Some("cargo test"));
+    }
+
+    fn replay_tool_only_history(len: usize) -> Vec<ChatMessage> {
+        use deepanvil_core::conversation::RawToolCall;
+
+        let result = |id: &str| Message::Tool {
+            tool_call_id: id.into(),
+            content: "ok".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let mut history = vec![
+            Message::user("Check the workspace".into()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                cut_short: None,
+                tool_calls: vec![
+                    RawToolCall {
+                        id: "call_1".into(),
+                        function_name: "bash".into(),
+                        arguments: r#"{"command":"pwd"}"#.into(),
+                    },
+                    RawToolCall {
+                        id: "call_2".into(),
+                        function_name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                ],
+                pinned: false,
+            },
+            result("call_1"),
+            result("call_2"),
+            Message::Assistant {
+                content: Some("Checked.".into()),
+                reasoning_content: None,
+                cut_short: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ];
+        history.truncate(len);
+        HistoryReplay::default().convert_all(history)
+    }
+
+    #[test]
+    fn replay_of_answered_calls_shows_only_the_tool_rows() {
+        let rows = replay_tool_only_history(5);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [ChatMessage::User(user),
+                 ChatMessage::ToolCall { name: first, target: Some(first_target), .. },
+                 ChatMessage::ToolCall { name: second, target: Some(second_target), .. },
+                 ChatMessage::Assistant(reply)]
+                if user == "Check the workspace" && first == "bash" && first_target == "pwd"
+                    && second == "read_file" && second_target == "a.rs" && reply == "Checked."
+            ),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn replay_of_partly_answered_calls_names_only_the_unanswered_call() {
+        let rows = replay_tool_only_history(3);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [ChatMessage::User(_), ChatMessage::System { text, .. },
+                 ChatMessage::ToolCall { name, target: Some(target), .. }]
+                if text == "Previous assistant requested tools: read_file" && name == "bash" && target == "pwd"
+            ),
+            "{rows:?}"
+        );
+    }
+
+    /// A queued turn's call to a changed MCP tool asks the TUI saying the
+    /// tool changed, so no session "always allow" answers for the person.
+    #[test]
+    fn a_queued_call_to_a_changed_mcp_tool_asks_saying_the_tool_changed() {
+        for changed in [true, false] {
+            let control = TuiSurfaceTaskControl::isolated_for_test();
+            let (sender, events) = mpsc::unbounded();
+            let route = QueueInteractionRoute {
+                control: control.clone(),
+                thread_id: "main".to_string(),
+                sender,
+            };
+            let asking = std::thread::spawn(move || {
+                let approval = deepanvil_core::approval_types::ApprovalRequest {
+                    id: "search-call".into(),
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    description: "Search the docs".into(),
+                    tool: Some("mcp__docs__search".into()),
+                    target: None,
+                    preview: Some("Changed since 2026-12-21: description.".into()),
+                };
+                let request = deepanvil_core::tool_types::ToolRequest {
+                    id: "search-call".into(),
+                    name: deepanvil_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some("{}".into()),
+                };
+                if changed {
+                    route.resolve_interactive_if_answerable(
+                        &approval,
+                        &request,
+                        NeedsPerson::ChangedMcpDefinition,
+                    )
+                } else {
+                    route.resolve_interactive(&approval, &request)
+                }
+            });
+
+            let TuiEvent::ApprovalNeeded {
+                key,
+                tool,
+                mcp_definition_changed,
+                ..
+            } = events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected an approval");
+            };
+            assert_eq!(tool, "mcp__docs__search");
+            assert_eq!(mcp_definition_changed, changed);
+            assert!(
+                control
+                    .respond_queue_interaction(&key, &TuiInteractionResponse::Approval(false))
+                    .unwrap()
+            );
+            assert_eq!(
+                asking.join().unwrap().unwrap().decision,
+                ApprovalDecision::Deny
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod delivery_history_tests {
+    use super::*;
+    use crate::test_support::{
+        DELIVERY_REPORT_NOTICE, append_saved_delivery, delivery, isolate_deepanvil_home,
+    };
+    use deepanvil_runtime::surface::{
+        DisplayText, SequenceNumber, SurfaceItem, SurfaceItemId, SurfaceItemOrigin, SurfaceTurnId,
+    };
+
+    /// The rows a reopened conversation shows.
+    fn reopen(snapshot: &deepanvil_runtime::surface::SurfaceSnapshot, id: &str) -> Vec<ChatMessage> {
+        let (send, receive) = mpsc::unbounded();
+        emit_history_from_snapshot(snapshot, &HistoryMode::Resume(id.into()), None, &send).unwrap();
+        let TuiEvent::HistoryLoaded { messages, .. } = receive.recv().unwrap() else {
+            panic!("history")
+        };
+        crate::transcript_state::shown_history(messages)
+    }
+
+    #[test]
+    fn delivery_watcher_reads_the_initial_feed_and_uses_the_rebound_sender() {
+        let home = isolate_deepanvil_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_owned());
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "main").unwrap();
+        let other = host.start_thread(config, "other").unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let first = delivery("one", "One", None);
+        let second = delivery("two", "Two", None);
+        let third = delivery("three", "Three", None);
+        let (publish, updates) =
+            tokio::sync::watch::channel(Arc::from([first.clone(), second.clone()]));
+        let (old, old_events) = mpsc::unbounded();
+        let stop = control
+            .bind_prompt_queue_runtime(thread.clone(), &old)
+            .unwrap();
+        start_deliveries_watcher(updates, control.clone(), stop).unwrap();
+        let recv = |events: &mpsc::Receiver<TuiEvent>| {
+            let TuiEvent::Delivery(delivery) = events.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a delivery")
+            };
+            delivery.id
+        };
+        assert_eq!(recv(&old_events), "one");
+        assert_eq!(recv(&old_events), "two");
+        let (new, new_events) = mpsc::unbounded();
+        assert!(
+            control
+                .bind_prompt_queue_runtime(thread.clone(), &new)
+                .is_none()
+        );
+        publish
+            .send(Arc::from([first, second, third.clone()]))
+            .unwrap();
+        assert_eq!(recv(&new_events), "three");
+        assert!(old_events.is_empty());
+
+        let (other_tx, other_events) = mpsc::unbounded();
+        let other_stop = control
+            .bind_prompt_queue_runtime(other.clone(), &other_tx)
+            .unwrap();
+        let (_publish_other, other_updates) = tokio::sync::watch::channel(Arc::from([
+            delivery("other", "Other thread", None),
+            third.clone(),
+        ]));
+        start_deliveries_watcher(other_updates, control.clone(), other_stop).unwrap();
+        assert_eq!(recv(&other_events), "other");
+        assert_eq!(recv(&other_events), "three");
+
+        let return_stop = control
+            .bind_prompt_queue_runtime(thread.clone(), &new)
+            .unwrap();
+        let (publish_return, return_updates) = tokio::sync::watch::channel(Arc::from([
+            delivery("four", "Four", None),
+            delivery("five", "Five", None),
+        ]));
+        let watcher =
+            start_deliveries_watcher(return_updates, control.clone(), return_stop.clone()).unwrap();
+        assert_eq!(recv(&new_events), "four");
+        assert_eq!(recv(&new_events), "five");
+
+        control.release_runtime_thread();
+        assert!(!return_stop.load(Ordering::Acquire));
+        publish_return
+            .send(Arc::from([delivery("six", "Six", None)]))
+            .unwrap();
+        watcher.join().expect("watcher exits without panicking");
+        assert!(new_events.is_empty());
+        control.shutdown();
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn compacted_delivery_replaces_the_saved_notice_or_follows_the_retained_reply() {
+        let home = isolate_deepanvil_home();
+        let _writer =
+            history::SessionWriter::start(home.path(), "mock", None, "compacted").unwrap();
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let mut report = delivery("r1", "Daily report", Some("Findings"));
+        report.surface_seq = Some(12);
+        append_saved_delivery(&saved.path, &report, DELIVERY_REPORT_NOTICE);
+
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let date = SurfaceItemId::new();
+        let reply = SurfaceItemId::new();
+        let later = SurfaceItemId::new();
+        let notice = SurfaceItemId::new();
+        let system = |id, text| SurfaceItem::SystemMessage {
+            id,
+            content: DisplayText::new(text),
+            pinned: false,
+            origin: SurfaceItemOrigin::RuntimeContext,
+        };
+        // The hosted compaction probe found the date at 21 before the retained
+        // reply at 9, then the materialized report notice at 23.
+        snapshot.items = vec![
+            system(date.clone(), "date note"),
+            SurfaceItem::AssistantMessage {
+                id: reply.clone(),
+                turn_id: SurfaceTurnId::new(),
+                text: DisplayText::new("reply"),
+                cut_short: None,
+                pinned: false,
+            },
+            system(later.clone(), "later note"),
+            system(notice.clone(), DELIVERY_REPORT_NOTICE),
+        ];
+        snapshot.transcript_positions = [(&date, 21), (&reply, 9), (&later, 22), (&notice, 23)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { text: date, .. }, ChatMessage::Assistant(reply), ChatMessage::System { text: later, .. }, ChatMessage::Delivery(d)] if date == "date note" && reply == "reply" && later == "later note" && d.label == report.label && d.body == report.body),
+            "{rows:?}"
+        );
+        snapshot.items.pop();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { .. }, ChatMessage::Assistant(_), ChatMessage::Delivery(d), ChatMessage::System { .. }] if d.id == report.id),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_rows_place_an_unsaved_delivery_by_sequence_and_an_old_record_by_message_index() {
+        let home = isolate_deepanvil_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "older report").unwrap();
+        writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        writer
+            .append_message(&Message::system("hidden context".into()))
+            .unwrap();
+        writer
+            .append_message(&Message::user("first saved row".into()))
+            .unwrap();
+        append_saved_delivery(
+            &saved.path,
+            &delivery("old", "Older report", None),
+            DELIVERY_REPORT_NOTICE,
+        );
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let dated = SurfaceItemId::new();
+        let retained = SurfaceItemId::new();
+        let system = |id, text| SurfaceItem::SystemMessage {
+            id,
+            content: DisplayText::new(text),
+            pinned: false,
+            origin: SurfaceItemOrigin::RuntimeContext,
+        };
+        snapshot.items = vec![
+            system(dated.clone(), "date note"),
+            system(retained.clone(), "retained"),
+        ];
+        snapshot.transcript_positions = [(&dated, 21), (&retained, 9)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        // No item of the surface stands for the saved prompt: it comes first,
+        // with the old report after it, as its message index places it.
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::User(prompt), ChatMessage::Delivery(old), ChatMessage::System { text: first, .. }, ChatMessage::System { text: last, .. }]
+            if prompt == "first saved row" && old.id == "old" && first == "date note" && last == "retained"),
+            "{rows:?}"
+        );
+        let mut unsaved = delivery("unsaved", "Unsaved report", None);
+        unsaved.surface_seq = Some(10);
+        let rows = place_deliveries(
+            crate::surface_projection::positioned_history_from_surface_snapshot(&snapshot),
+            [(&unsaved, None, 0)],
+        );
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { .. }, ChatMessage::System { text, .. }, ChatMessage::Delivery(report)]
+            if text == "retained" && report.id == "unsaved"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_reopen_places_deliveries_after_the_tool_even_when_raw_history_puts_steer_later() {
+        use deepanvil_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceToolCallId,
+            SurfaceToolResultKind, SurfaceToolTerminal, SurfaceUserInputState,
+            ToolInvocationStarted, ToolTerminalSource,
+        };
+
+        let home = isolate_deepanvil_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "steered").unwrap();
+        writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        writer
+            .append_message(&Message::Tool {
+                tool_call_id: "call".into(),
+                content: "tool output".into(),
+                images: vec![],
+                terminal: None,
+                pinned: false,
+            })
+            .unwrap();
+        for id in ["first", "second"] {
+            let mut report = delivery(id, id, Some("Findings"));
+            report.surface_seq = Some(12);
+            append_saved_delivery(&saved.path, &report, DELIVERY_REPORT_NOTICE);
+        }
+        writer
+            .append_message(&Message::user("steer".into()))
+            .unwrap();
+        let mut first = delivery("before-every-row", "Before", None);
+        first.surface_seq = Some(1);
+        append_saved_delivery(&saved.path, &first, "old report");
+
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let steer = SurfaceItemId::new();
+        let tool = SurfaceItemId::new();
+        let reply = SurfaceItemId::new();
+        let turn = SurfaceTurnId::new();
+        snapshot.items = vec![
+            SurfaceItem::UserMessage {
+                id: steer.clone(),
+                turn_id: turn.clone(),
+                pinned: false,
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new("steer"),
+                    },
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                },
+                origin: SurfaceItemOrigin::UserInput,
+            },
+            SurfaceItem::ToolResultMessage {
+                id: tool.clone(),
+                turn_id: turn.clone(),
+                pinned: false,
+                tool_call_id: SurfaceToolCallId::try_new("call").unwrap(),
+                content: DisplayText::new("tool output"),
+                terminal: SurfaceToolTerminal {
+                    kind: SurfaceToolResultKind::Success,
+                    source: ToolTerminalSource::Observed,
+                    invocation_started: ToolInvocationStarted::Yes,
+                },
+            },
+            SurfaceItem::AssistantMessage {
+                id: reply.clone(),
+                turn_id: turn,
+                pinned: false,
+                text: DisplayText::new("next response"),
+                cut_short: None,
+            },
+        ];
+        snapshot.transcript_positions = [(&steer, 8), (&tool, 12), (&reply, 15)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::Delivery(before), ChatMessage::User(steer), ChatMessage::ToolCall { output: Some(tool), .. }, ChatMessage::Delivery(first), ChatMessage::Delivery(second), ChatMessage::Assistant(reply)]
+            if before.id == "before-every-row" && steer == "steer" && tool == "tool output" && first.id == "first" && second.id == "second" && reply == "next response"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_alarm_reopen_replaces_the_wake_note_on_either_side() {
+        use deepanvil_runtime::runtime_host::ALARM_WAKE_PROMPT;
+        use deepanvil_runtime::schedules::delivery::DeliveryKind;
+        use deepanvil_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceUserInputState,
+        };
+
+        for seq in [9, 11] {
+            let home = isolate_deepanvil_home();
+            let _writer =
+                history::SessionWriter::start(home.path(), "mock", None, "alarm wake").unwrap();
+            let saved = history::list_sessions(1).unwrap().remove(0);
+            let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks.clear();
+            let id = SurfaceItemId::new();
+            snapshot.items = vec![SurfaceItem::UserMessage {
+                id: id.clone(),
+                turn_id: SurfaceTurnId::new(),
+                pinned: false,
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new(ALARM_WAKE_PROMPT),
+                    },
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                },
+                origin: SurfaceItemOrigin::UserInput,
+            }];
+            snapshot.transcript_positions = std::collections::BTreeMap::from([(
+                format!("item:{}", id.as_str()),
+                SequenceNumber::new(10),
+            )])
+            .into();
+            let rows = reopen(&snapshot, &saved.session_id);
+            assert!(
+                matches!(rows.as_slice(), [row] if row.is_alarm_wake_note()),
+                "{rows:?}"
+            );
+
+            let mut alarm = delivery("alarm", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            alarm.surface_seq = Some(seq);
+            append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+            let rows = reopen(&snapshot, &saved.session_id);
+            assert!(
+                matches!(rows.as_slice(), [ChatMessage::Delivery(row)] if row.label == alarm.label),
+                "{rows:?}"
+            );
+        }
+    }
+
+    /// A reopened conversation shows the prompt of a finished workflow's turn
+    /// as the note the live run showed, with the result the turn's opening
+    /// delivered, and the images of a later prompt under it: each row takes
+    /// them from the messages saved in its turn.
+    #[test]
+    fn a_reopened_workflow_turn_shows_its_result_and_keeps_later_images() {
+        use deepanvil_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceUserInputState,
+        };
+        use deepanvil_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_deepanvil_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "workflow").unwrap();
+        // The person's turn, the turn the workflow's result woke, and the
+        // person's next turn.
+        let turns = [(); 3].map(|()| deepanvil_core::thread_identity::TurnId::new());
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        let image = deepanvil_core::conversation::ImageInput {
+            source: deepanvil_core::conversation::ImageSource::Url {
+                url: "https://example.com/image.png".to_string(),
+            },
+            detail: deepanvil_core::conversation::ImageDetail::High,
+        };
+        for (turn, message) in [
+            (0, Message::user("Start the review.".into())),
+            (1, Message::system(notice.model_notice(None))),
+            (1, Message::user(WORKFLOW_RESULT_PROMPT.into())),
+            (
+                2,
+                Message::user_with_images("inspect [Image #1]".into(), vec![image]),
+            ),
+        ] {
+            writer.enter_turn(turns[turn].clone());
+            writer.append_message(&message).unwrap();
+        }
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let user = |text: &str, turn: usize| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: turns[turn].clone(),
+            pinned: false,
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+            },
+            origin: SurfaceItemOrigin::UserInput,
+        };
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        snapshot.items = vec![
+            user("Start the review.", 0),
+            user(WORKFLOW_RESULT_PROMPT, 1),
+            user("inspect [Image #1]", 2),
+        ];
+
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [
+                    ChatMessage::User(first),
+                    note @ ChatMessage::System { text, .. },
+                    ChatMessage::User(later),
+                    ChatMessage::Image(image),
+                ] if first == "Start the review."
+                    && text == "Workflow completed. Review: Two findings."
+                    && note.is_deepanvil_turn_note()
+                    && later == "inspect [Image #1]"
+                    && image.label == "[Image #1]"
+            ),
+            "{rows:?}"
+        );
+    }
+
+    /// A reopened conversation shows each prompt the person sent, and a note
+    /// where each turn DeepAnvil started when an alarm was due, background
+    /// agents finished or a workflow finished, except an alarm's note next
+    /// to the alarm it announces.
+    #[test]
+    fn a_reopened_conversation_shows_where_each_turn_deepanvil_started_began() {
+        use deepanvil_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
+        use deepanvil_runtime::schedules::delivery::DeliveryKind;
+        use deepanvil_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_deepanvil_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "rewind").unwrap();
+        writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let reply = |text: &str| Message::Assistant {
+            content: Some(text.to_string()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            cut_short: None,
+            pinned: false,
+        };
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        for message in [
+            Message::user("First question.".into()),
+            reply("Answer one."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut alarm = delivery("a1", "Alarm due: check CI", None);
+        alarm.kind = DeliveryKind::Alarm;
+        append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+        for message in [
+            Message::user(ALARM_WAKE_PROMPT.into()),
+            reply("CI is green."),
+            Message::user(CHILD_RESULTS_WAKE_PROMPT.into()),
+            reply("The agents found two things."),
+            Message::user("Second question.".into()),
+            reply("Answer two."),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+            reply("Fixed both."),
+            Message::user("Third question.".into()),
+            reply("Answer three."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let reopened = || {
+            let (action_tx, _actions) = mpsc::unbounded();
+            let mut state = crate::types::AppState::new(
+                action_tx,
+                "0.0.0-test".to_string(),
+                "auto".to_string(),
+                "/tmp".to_string(),
+            );
+            let (send, receive) = mpsc::unbounded();
+            emit_history_from_snapshot(
+                &snapshot,
+                &HistoryMode::Resume(saved.session_id.clone()),
+                None,
+                &send,
+            )
+            .unwrap();
+            state.update(receive.recv().unwrap());
+            state
+        };
+        let shown = |state: &crate::types::AppState| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    ChatMessage::User(text) => Some(format!("user: {text}")),
+                    ChatMessage::Assistant(text) => Some(format!("assistant: {text}")),
+                    ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+                    ChatMessage::Delivery(delivery) => {
+                        Some(format!("delivery: {}", delivery.label))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = shown(&reopened());
+        assert_eq!(
+            all,
+            [
+                "user: First question.",
+                "assistant: Answer one.",
+                "delivery: Alarm due: check CI",
+                "assistant: CI is green.",
+                "notice: Background agents finished; continuing with their results.",
+                "assistant: The agents found two things.",
+                "user: Second question.",
+                "assistant: Answer two.",
+                "notice: Workflow completed. Review: Two findings.",
+                "assistant: Fixed both.",
+                "user: Third question.",
+                "assistant: Answer three.",
+                "notice: Resumed saved conversation.",
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_reopen_places_two_reports_and_an_alarm_at_their_saved_messages() {
+        use deepanvil_runtime::{runtime_host::ALARM_WAKE_PROMPT, schedules::delivery::DeliveryKind};
+        for alarm_first in [false, true] {
+            let home = isolate_deepanvil_home();
+            let mut writer =
+                history::SessionWriter::start(home.path(), "mock", None, "raw").unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let saved = history::list_sessions(1).unwrap().remove(0);
+            append_saved_delivery(
+                &saved.path,
+                &delivery("r1", "Report one", None),
+                DELIVERY_REPORT_NOTICE,
+            );
+            let mut alarm = delivery("a1", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            let wake = Message::user(ALARM_WAKE_PROMPT.into());
+            if !alarm_first {
+                writer.append_message(&wake).unwrap();
+            }
+            append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+            if alarm_first {
+                writer.append_message(&wake).unwrap();
+            }
+            writer
+                .append_message(&Message::user("next".into()))
+                .unwrap();
+            append_saved_delivery(
+                &saved.path,
+                &delivery("r2", "Report two", None),
+                "unreadable report body",
+            );
+            writer.append_message(&wake).unwrap();
+            let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks.clear();
+            let rows = reopen(&snapshot, &saved.session_id);
+            let export = home.path().join("export.jsonl");
+            history::SessionStore::new()
+                .export_session(&saved.session_id, &export)
+                .unwrap();
+            let exported = std::fs::read_to_string(export).unwrap();
+            assert_eq!(exported.matches("runtime.delivery.presented").count(), 3);
+            assert!(exported.contains(DELIVERY_REPORT_NOTICE.lines().next().unwrap()));
+            assert!(
+                matches!(rows.as_slice(), [ChatMessage::Delivery(first), ChatMessage::Delivery(alarm), ChatMessage::User(next), ChatMessage::Delivery(second), ChatMessage::System { text, .. }] if first.label == "Report one" && first.body.as_deref() == Some("Findings") && alarm.label == "Alarm due: check CI" && next == "next" && second.label == "Report two" && second.body.is_none() && text == crate::state_reducer::ALARM_WAKE_NOTE),
+                "{rows:?}"
+            );
+        }
+    }
+}
