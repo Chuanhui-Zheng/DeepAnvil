@@ -768,3 +768,773 @@ pub(super) fn read_diff(
     let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
     let text = bounded_diff(&output.stdout, output.output_omitted);
     let source = entry.ok().zip(base.ok()).and_then(|(entry, base)| {
+        if matches!(base, HunkBase::Head(None))
+            && read_commit_ref(workspace, "HEAD^{tree}", &mut run) != Ok(None)
+        {
+            return None;
+        }
+        tracked_source(&text, entry, base)
+    });
+    Ok(ReviewDiff { text, source })
+}
+
+fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
+    let mut diff = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_DIFF_BYTES)]).into_owned();
+    if omitted || bytes.len() > MAX_DIFF_BYTES || diff.len() > MAX_DIFF_BYTES {
+        let mut end = diff.len().min(MAX_DIFF_BYTES);
+        while !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+        diff.push_str(TRUNCATED);
+    } else if std::str::from_utf8(bytes).is_err() {
+        diff.push_str(LOSSY);
+    }
+    diff
+}
+
+pub(super) fn current_push_target(workspace: &Path) -> Result<PushTarget, String> {
+    read_push_target(workspace, git)
+}
+
+pub(super) fn read_push_target(
+    workspace: &Path,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<PushTarget, String> {
+    let branch = discover_git_identity(workspace, &mut run);
+    push_target(workspace, branch.as_ref(), &mut run)
+}
+
+fn push_target(
+    workspace: &Path,
+    branch: Option<&crate::workspace_status::GitIdentity>,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<PushTarget, String> {
+    let Some(crate::workspace_status::GitIdentity::Branch(branch)) = branch else {
+        return Err("Check out a branch to push.".into());
+    };
+    let reference = format!("refs/heads/{branch}");
+    let query = "find the upstream branch";
+    let output = require_success(
+        checked(
+            run(
+                workspace,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                    &reference,
+                ],
+            ),
+            query,
+        )?,
+        query,
+    )?;
+    if output.stdout.is_empty() {
+        return Err("Commit before pushing this branch.".into());
+    }
+    let (tip, upstream) = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .and_then(|text| text.split_once('\0'))
+        .filter(|(tip, _)| !output.stdout_omitted && is_object_id(tip))
+        .ok_or("Git could not find the upstream branch.")?;
+    let (remote, destination, tracking) = if upstream == "\0\0" {
+        let query = "list git remotes";
+        let output = require_success(checked(run(workspace, &["remote"]), query)?, query)?;
+        let remotes =
+            std::str::from_utf8(&output.stdout).map_err(|_| "Git could not list git remotes.")?;
+        let remotes = remotes.lines().collect::<Vec<_>>();
+        let remote = match remotes.as_slice() {
+            [only] => *only,
+            many if many.contains(&"origin") => "origin",
+            _ => return Err("Set an upstream to push this branch.".into()),
+        };
+        (remote.to_owned(), branch.clone(), None)
+    } else {
+        let mut fields = upstream.split('\0');
+        let (Some(remote), Some(destination), Some(tracking), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("Set an upstream to push this branch.".into());
+        };
+        let destination = destination
+            .strip_prefix("refs/heads/")
+            .filter(|_| !remote.is_empty() && !tracking.is_empty())
+            .ok_or("Set an upstream to push this branch.")?;
+        (remote.to_owned(), destination.to_owned(), Some(tracking))
+    };
+    let query = "read the push URLs";
+    let output = require_success(
+        checked(
+            run(
+                workspace,
+                &["remote", "get-url", "--push", "--all", "--", &remote],
+            ),
+            query,
+        )?,
+        query,
+    )?;
+    let urls: Vec<_> = std::str::from_utf8(&output.stdout)
+        .ok()
+        .filter(|text| !text.trim().is_empty() && !output.stdout_omitted)
+        .ok_or("Git could not read the push URLs.")?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // Remote-tracking refs describe the fetch endpoint. Other push URLs
+    // do not have a corresponding local ref that can establish their state.
+    let fetch_url = run(workspace, &["remote", "get-url", "--", &remote])
+        .ok()
+        .filter(|output| output.success && !output.stdout_omitted)
+        .and_then(|output| {
+            std::str::from_utf8(&output.stdout)
+                .ok()?
+                .strip_suffix('\n')
+                .map(str::to_owned)
+        })
+        .filter(|url| urls.contains(url));
+    let tracking_tip = tracking
+        .filter(|_| fetch_url.is_some())
+        .and_then(|tracking| read_commit_ref(workspace, tracking, run).ok().flatten());
+    let equal = tracking_tip.as_deref() == Some(tip);
+    let ahead = if equal {
+        Some(0)
+    } else {
+        tracking_tip.and_then(|tracking| {
+            let range = format!("{tracking}..{tip}");
+            let output = run(workspace, &["rev-list", "--count", &range, "--"]).ok()?;
+            if !output.success || output.stdout_omitted {
+                return None;
+            }
+            std::str::from_utf8(output.stdout.trim_ascii())
+                .ok()?
+                .parse()
+                .ok()
+        })
+    };
+    let up_to_date = equal && urls.iter().all(|url| Some(url) == fetch_url.as_ref());
+    Ok(PushTarget {
+        tip: tip.into(),
+        remote,
+        branch: branch.clone(),
+        destination,
+        ahead,
+        fetch_url,
+        up_to_date,
+        urls,
+        upstream: if upstream == "\0\0" {
+            String::new()
+        } else {
+            upstream.into()
+        },
+    })
+}
+
+pub(super) fn safe_push_text(text: &str) -> String {
+    let mut clean = String::new();
+    let mut remaining = text;
+    while let Some((prefix, after_scheme)) = remaining.split_once("://") {
+        clean.push_str(prefix);
+        clean.push_str("://");
+        let end = after_scheme
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#'))
+            .unwrap_or(after_scheme.len());
+        let (authority, rest) = after_scheme.split_at(end);
+        clean.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        remaining = rest;
+    }
+    clean.push_str(remaining);
+    deepanvil_core::history_redaction::redact_sensitive_text(&clean)
+}
+
+fn push_target_matches(workspace: &Path, target: &PushTarget) -> bool {
+    current_push_target(workspace).is_ok_and(|current| {
+        current.branch == target.branch
+            && current.tip == target.tip
+            && current.upstream == target.upstream
+            && current.remote == target.remote
+            && current.urls == target.urls
+    })
+}
+
+fn push(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    target: &PushTarget,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    verify_write_root(workspace, root)?;
+    if !push_target_matches(workspace, target) {
+        return Err("The push target changed. Press p again.".into());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Push cancelled.".into());
+    }
+    let output = run_git_write_controlled(
+        workspace,
+        GitWrite::Push {
+            tip: &target.tip,
+            remote: &target.remote,
+            destination: &target.destination,
+        },
+        WRITE_LABEL,
+        timeout,
+        || cancelled.load(Ordering::Relaxed),
+    )
+    .map_err(|error| format!("Could not push: {error}"))?;
+    if output.cancelled {
+        return Err(cancelled_push_notice(&output.stdout));
+    }
+    if output.timed_out {
+        return Err("Git timed out while trying to push.".into());
+    }
+    if !output.success {
+        return Err(push_failure(&output));
+    }
+    let mut notice = format!(
+        "Pushed {} to {}/{}",
+        target.branch, target.remote, target.destination
+    );
+    if target.upstream.is_empty() {
+        let upstream = format!("{}/{}", target.remote, target.destination);
+        if !push_target_matches(workspace, target)
+            || !run_git_write(
+                workspace,
+                GitWrite::SetUpstream {
+                    upstream: &upstream,
+                    branch: &target.branch,
+                },
+                WRITE_LABEL,
+                GIT_TIMEOUT,
+            )
+            .is_ok_and(|output| output.success)
+        {
+            notice.push_str(". Upstream was not set.");
+        }
+    }
+    Ok(notice)
+}
+
+fn cancelled_push_notice(stdout: &[u8]) -> String {
+    // Each destination starts with a heading and reports its ref status below it.
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut destination = None;
+    let mut updated = Vec::new();
+    for line in stdout
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+    {
+        if let Some(url) = line.strip_prefix("To ") {
+            destination = Some(url.trim_end_matches('\r'));
+        } else if let Some((status, fields)) = line.split_once('\t')
+            && matches!(status, " " | "*" | "+")
+            && fields.contains('\t')
+            && let Some(url) = destination.take()
+        {
+            let label = push_destination_label(url);
+            if !updated.contains(&label) {
+                updated.push(label);
+            }
+        }
+    }
+    if updated.is_empty() {
+        "Push cancelled.".into()
+    } else {
+        format!(
+            "Push cancelled. {} may already have the new commit.",
+            updated.join(", ")
+        )
+    }
+}
+
+fn push_destination_label(destination: &str) -> String {
+    if destination.contains("://") {
+        let clean = safe_push_text(destination);
+        let Ok(url) = url::Url::parse(&clean) else {
+            return "the remote".into();
+        };
+        if let Some(host) = url.host_str() {
+            return host.into();
+        }
+        return local_destination_label(url.path());
+    }
+    // Git also accepts SSH destinations written as [user@]host:path.
+    if let Some((address, _)) = destination.split_once("]:")
+        && let Some((user, host)) = address.split_once('[')
+        && (user.is_empty() || user.ends_with('@'))
+        && !user.contains(['/', '\\'])
+    {
+        return format!("[{}]", crate::command_surface::single_line(host));
+    }
+    if let Some((host, path)) = destination.split_once(':')
+        && !host.contains(['/', '\\'])
+        && !(host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic())
+        && !path.starts_with(':')
+    {
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        return crate::command_surface::single_line(host);
+    }
+    local_destination_label(destination)
+}
+
+fn local_destination_label(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || "the remote".into(),
+            |name| crate::command_surface::single_line(&safe_push_text(name)),
+        )
+}
+
+fn push_failure(output: &GitCommandResult) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reasons = || {
+        stdout.lines().filter_map(|line| {
+            let rejection = line.strip_prefix("!\t")?;
+            rejection.split_once('\t').map(|(_, reason)| reason)
+        })
+    };
+    if reasons().any(|reason| {
+        matches!(
+            reason,
+            "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
+        )
+    }) {
+        return "The remote has commits you don't have. Pull or rebase in a terminal, then push again.".into();
+    }
+    if reasons().any(|reason| reason.starts_with("[remote rejected]") && reason.contains("hook")) {
+        return "A hook on the remote rejected the push.".into();
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = stderr.to_ascii_lowercase();
+    if [
+        "terminal prompts disabled",
+        "could not read username",
+        "could not read password",
+        "unable to get password from user",
+        "unable to get username from user",
+        "authentication failed",
+        "permission denied (publickey",
+        "http 401",
+        "returned error: 401",
+    ]
+    .iter()
+    .any(|text| diagnostic.contains(text))
+    {
+        return "Push needs credentials. Run git push in a terminal once, then try again.".into();
+    }
+    if [
+        "failed to connect",
+        "couldn't connect",
+        "could not resolve host",
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "no route to host",
+        "connection reset",
+    ]
+    .iter()
+    .any(|text| diagnostic.contains(text))
+    {
+        return "Could not reach the remote. Check your network connection and try again.".into();
+    }
+    stderr
+        .lines()
+        .next()
+        .map(|line| crate::command_surface::single_line(&safe_push_text(line)))
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| "Git could not push.".into())
+}
+
+const WRITE_LABEL: &str = "tui:review-write";
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+pub(super) struct Deadlines {
+    pub(super) commit: Duration,
+    pub(super) push: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            commit: Duration::from_secs(60),
+            push: Duration::from_secs(120),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, String> {
+    write_controlled(
+        workspace,
+        action,
+        Deadlines::default(),
+        &AtomicBool::new(false),
+    )
+}
+
+pub(super) fn write_controlled(
+    workspace: &Path,
+    action: ReviewWrite,
+    deadlines: Deadlines,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    let (file, stage, hunk) = match action {
+        ReviewWrite::Stage { file } => (file, true, None),
+        ReviewWrite::Unstage { file } => (file, false, None),
+        ReviewWrite::StageHunk { file, patch } => (file, true, Some(patch)),
+        ReviewWrite::UnstageHunk { file, patch } => (file, false, Some(patch)),
+        ReviewWrite::Push { root, target } => {
+            return push(
+                workspace,
+                root.as_deref(),
+                &target,
+                deadlines.push,
+                cancelled,
+            );
+        }
+        ReviewWrite::Commit {
+            root,
+            target,
+            message,
+        } => {
+            return commit(
+                workspace,
+                root.as_deref(),
+                &target,
+                &message,
+                deadlines.commit,
+                cancelled,
+            );
+        }
+    };
+    if !file.can_write() {
+        return Err("This file cannot be changed from Review.".into());
+    }
+    let root = file.workspace_root.as_deref();
+    verify_write_root(workspace, root)?;
+    let verb = if stage { "Staged" } else { "Unstaged" };
+    let path = crate::command_surface::single_line(&file.path);
+    let operation = if stage {
+        "stage the change"
+    } else {
+        "unstage the change"
+    };
+    if let Some(hunk) = hunk {
+        write_hunk(workspace, &file, stage, hunk, operation)?;
+        return Ok(format!("{verb} a hunk in {path}"));
+    }
+    let mut paths = vec![file.path.as_str()];
+    if file.status == ReviewStatus::Renamed {
+        paths.extend(file.previous_path.as_deref());
+    }
+    let action = if stage && file.status == ReviewStatus::Deleted {
+        match fs::symlink_metadata(workspace.join(&file.path)) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            _ => return Err(FILE_CHANGED.into()),
+        }
+        GitWrite::RemoveIndex(&paths)
+    } else if stage {
+        GitWrite::Stage(&paths)
+    } else {
+        let head = checked(
+            git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+            "find the base revision",
+        )?;
+        if head.exit_code == Some(1) {
+            GitWrite::RemoveIndex(&paths)
+        } else {
+            require_success(head, "find the base revision")?;
+            GitWrite::RestoreStaged(&paths)
+        }
+    };
+    write_result(
+        run_git_write(workspace, action, WRITE_LABEL, WRITE_TIMEOUT),
+        operation,
+    )?;
+    Ok(format!("{verb} {path}"))
+}
+
+const FILE_CHANGED: &str = "This file changed since Review read it. Refresh Review.";
+
+struct IndexLock {
+    path: PathBuf,
+    file: Option<File>,
+    published: bool,
+}
+
+impl IndexLock {
+    fn acquire(git_dir: &Path) -> Result<Self, String> {
+        let path = git_dir.join("index.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::AlreadyExists => {
+                    "Git is busy (index.lock exists). Try again.".into()
+                }
+                _ => format!("Could not lock the Git index: {error}"),
+            })?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            published: false,
+        })
+    }
+
+    fn publish(mut self, copy: &Path, index: &Path) -> io::Result<()> {
+        let mut lock = self.file.take().expect("index lock is open");
+        io::copy(&mut File::open(copy)?, &mut lock)?;
+        lock.sync_all()?;
+        drop(lock);
+        // On Windows std::fs::rename uses the replace-over-existing primitive.
+        fs::rename(&self.path, index)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn require_regular_index(workspace: &Path, git_dir: &Path) -> Result<(), String> {
+    let operation = "check for a split index";
+    let configured = checked(
+        git(
+            workspace,
+            &["config", "--type=bool", "--get", "core.splitIndex"],
+        ),
+        operation,
+    )?;
+    let enabled = if configured.exit_code == Some(1) {
+        false
+    } else {
+        require_success(configured, operation)?.stdout.trim_ascii() == b"true"
+    };
+    let shared = || -> io::Result<bool> {
+        for entry in fs::read_dir(git_dir)? {
+            if entry?
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"sharedindex.")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if enabled || shared().map_err(|error| format!("Could not {operation}: {error}"))? {
+        return Err("Hunk staging needs a regular index. Stage the whole file instead.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type TestHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_HUNK_INDEX_CHECK: TestHook =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn read_hunk_blob(workspace: &Path, id: &str) -> Result<Vec<u8>, String> {
+    const TOO_LARGE: &str =
+        "This file is too large to stage by hunk. Stage the whole file instead.";
+    let operation = "read the index blob size";
+    let size = require_success(
+        checked(
+            git(workspace, &["--no-replace-objects", "cat-file", "-s", id]),
+            operation,
+        )?,
+        operation,
+    )?;
+    let size: usize = std::str::from_utf8(size.stdout.trim_ascii())
+        .ok()
+        .and_then(|size| size.parse().ok())
+        .ok_or("Git could not read the index blob size.")?;
+    if size > MAX_HUNK_BLOB_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    let operation = "read the index blob";
+    let output = require_success(
+        checked(
+            run_git(
+                workspace,
+                &["--no-replace-objects", "cat-file", "blob", id],
+                "tui:review",
+                GIT_TIMEOUT,
+                MAX_HUNK_BLOB_BYTES,
+            ),
+            operation,
+        )?,
+        operation,
+    )?;
+    if output.stdout_omitted {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(output.stdout)
+}
+
+fn write_hunk(
+    workspace: &Path,
+    file: &ReviewFile,
+    stage: bool,
+    action: HunkAction,
+    operation: &str,
+) -> Result<(), String> {
+    let path = index_path(file);
+    let full_path = format!("{}{path}", repository_prefix(workspace, &mut git)?);
+    let (expected, mode, contents, filter, base) = match action.source {
+        HunkSource::Tracked {
+            entry,
+            missing_mode,
+            base,
+        } => {
+            let blob = match &entry {
+                Some(entry) => read_hunk_blob(workspace, &entry.id)?,
+                None => Vec::new(),
+            };
+            let contents = super::hunks::apply(&blob, &action.hunk, !stage).ok_or(FILE_CHANGED)?;
+            let mode = entry
+                .as_ref()
+                .map(|entry| entry.mode.clone())
+                .unwrap_or(missing_mode);
+            (entry, mode, Arc::from(contents), None, base)
+        }
+        HunkSource::Untracked { mode, bytes } => (
+            None,
+            mode.into(),
+            bytes,
+            (mode != "120000").then_some(path),
+            HunkBase::Index,
+        ),
+    };
+    let remove = contents.is_empty()
+        && matches!(
+            (stage, file.status),
+            (true, ReviewStatus::Deleted) | (false, ReviewStatus::Added)
+        );
+    let entry = if remove {
+        None
+    } else {
+        let output = require_success(
+            checked(
+                run_git_write(
+                    workspace,
+                    GitWrite::StoreBlob {
+                        path: filter,
+                        bytes: &contents,
+                    },
+                    WRITE_LABEL,
+                    WRITE_TIMEOUT,
+                ),
+                "store the index blob",
+            )?,
+            "store the index blob",
+        )?;
+        let id = std::str::from_utf8(output.stdout.trim_ascii())
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or("Git could not store the index blob.")?;
+        Some(id.to_owned())
+    };
+    let root = file.workspace_root.as_deref();
+    verify_write_root(workspace, root)?;
+    let git_dir = root
+        .and_then(WorkspaceRoot::git_dir)
+        .expect("verified Git directory");
+    let lock = IndexLock::acquire(git_dir)?;
+    require_regular_index(workspace, git_dir)?;
+    let index = git_dir.join("index");
+    // Keep both the working copy and any temporary Git lock inside this directory.
+    let temporary = tempfile::Builder::new()
+        .prefix("deepanvil-review-index-")
+        .tempdir_in(git_dir)
+        .map_err(|error| format!("Could not create an index copy: {error}"))?;
+    let copy = temporary.path().join("index");
+    match fs::copy(&index, &copy) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not copy the Git index: {error}")),
+    }
+    let mut read = |workspace: &Path, args: &[&str]| {
+        run_git_with_index(
+            workspace,
+            args,
+            "tui:review",
+            GIT_TIMEOUT,
+            GIT_LIMIT,
+            Some(&copy),
+        )
+    };
+    if index_entry(workspace, path, &mut read)? != expected {
+        return Err(FILE_CHANGED.into());
+    }
+    #[cfg(test)]
+    AFTER_HUNK_INDEX_CHECK.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
+    let paths = [path];
+    let action = match &entry {
+        Some(id) => GitWrite::SetIndex {
+            mode: &mode,
+            id,
+            path: &full_path,
+            add: expected.is_none(),
+        },
+        None => GitWrite::RemoveIndex(&paths),
+    };
+    write_result(
+        run_git_write_with_index(workspace, action, WRITE_LABEL, WRITE_TIMEOUT, Some(&copy)),
+        operation,
+    )?;
+    if let HunkBase::Head(tree) = base
+        && read_commit_ref(workspace, "HEAD^{tree}", &mut git).map_err(|_| FILE_CHANGED)? != tree
+    {
+        return Err(FILE_CHANGED.into());
+    }
+    lock.publish(&copy, &index)
+        .map_err(|error| format!("Could not publish the Git index: {error}"))
+}
+
+fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
+    verify_root(workspace, root, &mut git)
+}
+
+fn verify_root(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<(), String> {
+    let root = root
+        .filter(|root| root.verify(workspace).is_ok())
+        .ok_or("The workspace directory changed or is unavailable. Refresh Review to continue.")?;
+    let current = resolve_git_dir(workspace, run).and_then(|path| GitDirectory::open(path).ok());
+    if root
+        .git_dir
+        .as_ref()
+        .zip(current)
