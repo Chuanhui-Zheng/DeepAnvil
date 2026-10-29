@@ -2214,3 +2214,741 @@ mod tests {
 
     #[test]
     fn expired_inline_deadline_rejects_cluster_results() {
+        let parsed = parse_unified_diff(INLINE_DIFF);
+        let cluster = replacement_clusters(&parsed.hunks[0].entries)[0];
+
+        assert!(
+            cluster_inline_segments(
+                &parsed.hunks[0].entries,
+                cluster,
+                Instant::now() - Duration::from_millis(1),
+            )
+            .is_none(),
+            "cooperative timeout results must not be rendered after expiry"
+        );
+    }
+
+    #[test]
+    fn one_expired_inline_deadline_suppresses_emphasis_across_all_hunks() {
+        let diff = "\
+--- a/value.txt
++++ b/value.txt
+@@ -1 +1 @@
+-first red apple
++first green apple
+@@ -10 +10 @@
+-second blue berry
++second gold berry
+";
+        let theme = dark_theme();
+        let parsed = parse_unified_diff(diff);
+        let lines = render_parsed_diff_with_inline_deadline(
+            &parsed,
+            &theme,
+            None,
+            Instant::now() - Duration::from_millis(1),
+        );
+
+        assert!(lines.iter().flat_map(|line| &line.spans).all(|span| {
+            span.style.bg != Some(theme.diff_add_emphasis_bg)
+                && span.style.bg != Some(theme.diff_remove_emphasis_bg)
+        }));
+    }
+
+    #[test]
+    fn over_limit_replacement_line_skips_inline_emphasis() {
+        let old = format!("prefix {} old", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES));
+        let new = format!("prefix {} new", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES));
+        let diff = format!("--- a/value.txt\n+++ b/value.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n");
+        let theme = dark_theme();
+        let lines = render_unified_diff(&diff, &theme, None);
+        let deletion = find_rendered_line(&lines, "-prefix");
+        let insertion = find_rendered_line(&lines, "+prefix");
+
+        assert!(
+            deletion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_remove_emphasis_bg) })
+        );
+        assert!(
+            insertion
+                .spans
+                .iter()
+                .all(|span| { span.style.bg != Some(theme.diff_add_emphasis_bg) })
+        );
+    }
+
+    #[test]
+    fn structured_diff_uses_one_right_aligned_dual_line_number_gutter() {
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -9,2 +99,2 @@ fn value()
+ old
+-before
++after
+";
+        let theme = dark_theme();
+        let lines = render_unified_diff(diff, &theme, None);
+
+        let context = find_rendered_line(&lines, "old");
+        let deletion = find_rendered_line(&lines, "before");
+        let insertion = find_rendered_line(&lines, "after");
+
+        assert_eq!(span_text(context, 0), "  9  99   ");
+        assert_eq!(span_text(deletion, 0), " 10     - ");
+        assert_eq!(span_text(insertion, 0), "    100 + ");
+        assert_eq!(context.spans[0].style.fg, Some(theme.muted));
+        assert_eq!(deletion.spans[0].style.fg, Some(theme.diff_remove));
+        assert_eq!(insertion.spans[0].style.fg, Some(theme.diff_add));
+    }
+
+    #[test]
+    fn multiple_hunks_share_the_largest_gutter_width() {
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -9 +9 @@ first
+-old nine
++new nine
+@@ -123 +123 @@ second
+-old one twenty three
++new one twenty three
+";
+        let lines = render_unified_diff(diff, &dark_theme(), None);
+
+        assert_eq!(
+            span_text(find_rendered_line(&lines, "old nine"), 0),
+            "  9     - "
+        );
+        assert_eq!(
+            span_text(find_rendered_line(&lines, "new nine"), 0),
+            "      9 + "
+        );
+        assert_eq!(
+            span_text(find_rendered_line(&lines, "old one twenty three"), 0),
+            "123     - "
+        );
+        assert_eq!(
+            span_text(find_rendered_line(&lines, "new one twenty three"), 0),
+            "    123 + "
+        );
+    }
+
+    #[test]
+    fn hunk_separator_hides_coordinates_and_keeps_scope_context() {
+        let diff = "\
+--- a/value.rs
++++ b/value.rs
+@@ -12 +34 @@ impl Value
+-old
++new
+";
+        let lines = render_unified_diff(diff, &dark_theme(), None);
+        let separator = &lines[2];
+        let text = rendered_text(separator);
+
+        assert_eq!(text, " ⋮  ⋮   impl Value");
+        assert!(!text.contains("@@"));
+        assert!(!text.contains("-12"));
+        assert!(!text.contains("+34"));
+    }
+
+    #[test]
+    fn hunk_separator_without_scope_contains_only_the_dual_ellipsis_gutter() {
+        let diff = "--- a/v\n+++ b/v\n@@ -1 +1 @@\n-old\n+new\n";
+        let lines = render_unified_diff(diff, &dark_theme(), None);
+
+        assert_eq!(rendered_text(&lines[2]), "⋮ ⋮   ");
+    }
+
+    #[test]
+    fn malformed_hunk_candidate_forces_first_paint_raw_fallback() {
+        assert_malformed_raw_fallback(
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ malformed coordinates @@
+@@ -1 +1 @@ valid function context
+-let old = 1;
++let value = 2;
+",
+        );
+    }
+
+    #[test]
+    fn content_between_header_pair_and_first_hunk_forces_raw_fallback() {
+        for content in ["arbitrary metadata", ""] {
+            let diff = format!(
+                "--- a/value.rs\n+++ b/value.rs\n{content}\n@@ -1 +1 @@\n-let old = 1;\n+let value = 2;\n"
+            );
+
+            assert_malformed_raw_fallback(&diff);
+        }
+    }
+
+    #[test]
+    fn prelude_before_header_pair_remains_valid() {
+        let diff = "\
+diff --git a/value.rs b/value.rs
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@
+-let old = 1;
++let value = 2;
+";
+
+        let parsed = parse_unified_diff(diff);
+
+        assert!(parsed.is_structurally_valid());
+        assert!(!parsed.has_multiple_files);
+        assert_eq!(
+            parsed.prelude,
+            vec![
+                "diff --git a/value.rs b/value.rs",
+                "--- a/value.rs",
+                "+++ b/value.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn headerless_hunk_followed_by_headered_section_disables_refinement() {
+        let theme = dark_theme();
+        let overlay_color = Color::Rgb(1, 2, 3);
+        let diff = "\
+@@ -1 +1 @@
+-let old = 1;
++let value = 2;
+--- a/other.rs
++++ b/other.rs
+@@ -1 +1 @@
+-let other = 1;
++let other = 2;
+";
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                "refined overlay must not render",
+                Style::default().fg(overlay_color),
+            )],
+        );
+
+        let parsed = parse_unified_diff(diff);
+        let rendered = render_parsed_diff(&parsed, &theme, Some(&refined));
+
+        assert!(parsed.is_structurally_valid());
+        assert!(parsed.has_multiple_files);
+        assert_eq!(parsed.hunks.len(), 2);
+        assert!(
+            compute_parsed_diff_file_scoped_styles(
+                Path::new("other.rs"),
+                "let other = 2;\n",
+                &parsed,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            vec![
+                "⋮ ⋮   ",
+                "1   - let old = 1;",
+                "  1 + let value = 2;",
+                "    --- a/other.rs",
+                "    +++ b/other.rs",
+                "⋮ ⋮   ",
+                "1   - let other = 1;",
+                "  1 + let other = 2;",
+            ]
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+let value = 2;"),
+            "    +",
+            "let value = 2;",
+            theme.diff_add,
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+let other = 2;"),
+            "    +",
+            "let other = 2;",
+            theme.diff_add,
+        );
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(overlay_color))
+        );
+    }
+
+    #[test]
+    fn multiple_headerless_hunks_remain_one_implicit_section() {
+        let diff = "\
+@@ -1 +1 @@ first
+-old = 1
++new = 1
+@@ -3 +3 @@ second
+-old = 3
++new = 3
+";
+
+        let parsed = parse_unified_diff(diff);
+
+        assert!(parsed.is_structurally_valid());
+        assert!(!parsed.has_multiple_files);
+        assert_eq!(parsed.hunks.len(), 2);
+    }
+
+    #[test]
+    fn positive_count_at_zero_start_forces_first_paint_raw_fallback() {
+        for diff in [
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -0 +1 @@
+-let old = 1;
++let value = 2;
+",
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +0 @@
+-let old = 1;
++let value = 2;
+",
+        ] {
+            assert_malformed_raw_fallback(diff);
+        }
+    }
+
+    #[test]
+    fn malformed_hunk_ranges_force_first_paint_raw_fallback() {
+        // Each case is a distinct way a hunk's coordinates can be malformed;
+        // all must fall back to raw first-paint rendering. Table-driven so a new
+        // malformed shape is one row, not another near-identical test function.
+        // The helper prints the offending diff on failure, so cases stay
+        // identifiable without a separate label.
+        let overflow_endpoint = format!(
+            "--- a/value.rs\n+++ b/value.rs\n@@ -{},2 +1,2 @@\n-old = 1\n-old = 2\n+value = 2\n+new = 2\n",
+            usize::MAX
+        );
+        let overflow_zero_anchor = format!(
+            "--- a/value.rs\n+++ b/value.rs\n@@ -{},0 +1 @@\n+let value = 2\n",
+            usize::MAX
+        );
+        let cases: &[&str] = &[
+            // zero-width hunk
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,0 +1,0 @@
+@@ -1 +1 @@
+-let old = 1;
++let value = 2;
+",
+            // overflowing hunk endpoint
+            overflow_endpoint.as_str(),
+            // overflowing zero-count anchor
+            overflow_zero_anchor.as_str(),
+            // duplicate hunk ranges
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@
+-old = 1
++value = 2
+@@ -1 +1 @@
+-old = 1
++value = 2
+",
+            // backward hunk ordering
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -3 +3 @@
+-old = 3
++new = 3
+@@ -1 +1 @@
+-old = 1
++value = 2
+",
+            // old-side range overlap
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,2 +1 @@
+-old = 1
+-old = 2
++new = 1
+@@ -2 +2 @@
+-old = 2
++value = 2
+",
+            // new-side range overlap
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1,2 @@
+-old = 1
++new = 1
++value = 2
+@@ -2 +2 @@
+-old = 2
++value = 2
+",
+            // zero-count old anchor reused by a later positive range
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,0 +1 @@
++let first = 1;
+@@ -1 +3 @@
+-let old = 1;
++let value = 2;
+",
+            // zero-count new anchor reused by a later positive range
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1,0 @@
+-let old = 1;
+@@ -3 +1 @@
+-let other = 3;
++let value = 2;
+",
+        ];
+
+        for diff in cases {
+            assert_malformed_raw_fallback(diff);
+        }
+    }
+
+    #[test]
+    fn zero_count_anchor_allows_later_range_at_next_coordinate() {
+        for diff in [
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,0 +1 @@
++let first = 1;
+@@ -2 +3 @@
+-let old = 2;
++let value = 3;
+",
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1,0 @@
+-let old = 1;
+@@ -3 +2 @@
+-let other = 3;
++let value = 2;
+",
+        ] {
+            let parsed = parse_unified_diff(diff);
+
+            assert!(parsed.is_structurally_valid(), "{diff}");
+            assert!(!parsed.has_multiple_files, "{diff}");
+        }
+    }
+
+    #[test]
+    fn dev_null_range_mismatch_forces_first_paint_raw_fallback() {
+        for diff in [
+            "\
+--- /dev/null
++++ b/value.rs
+@@ -1,0 +1 @@
++let value = 2;
+",
+            "\
+--- a/value.rs
++++ /dev/null
+@@ -1 +1,0 @@
+-let old = 1;
+",
+            "\
+--- /dev/null
++++ /dev/null
+@@ -0,0 +1 @@
++let value = 2;
+",
+        ] {
+            assert_malformed_raw_fallback(diff);
+        }
+    }
+
+    #[test]
+    fn structural_hunk_controls_remain_valid() {
+        for diff in [
+            "\
+--- /dev/null
++++ b/added.rs
+@@ -0,0 +1 @@
++fn added() {}
+",
+            "\
+--- a/deleted.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-fn deleted() {}
+",
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1,0 +2 @@ insertion point
++let value = 2;
+",
+            "\
+--- a/value.rs
++++ b/value.rs
+@@ -1 +1 @@ first function
+-old = 1
++new = 1
+@@ -3 +3 @@ second function
+-old = 3
++new = 3
+",
+        ] {
+            let parsed = parse_unified_diff(diff);
+            assert!(
+                !parsed.has_malformed_hunk,
+                "valid control rejected:\n{diff}"
+            );
+            assert!(parsed.is_structurally_valid());
+            assert!(parsed.raw_fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn multi_file_sections_reset_hunk_range_ordering() {
+        let diff = "\
+--- a/first.rs
++++ b/first.rs
+@@ -10 +10 @@
+-old = 10
++new = 10
+--- a/second.rs
++++ b/second.rs
+@@ -1 +1 @@ second function
+-old = 1
++new = 1
+";
+
+        let parsed = parse_unified_diff(diff);
+
+        assert!(parsed.has_multiple_files);
+        assert!(!parsed.has_malformed_hunk);
+        assert!(parsed.is_structurally_valid());
+        assert!(parsed.raw_fallback.is_none());
+    }
+
+    #[test]
+    fn standard_git_multi_file_separator_is_structurally_valid_and_plain() {
+        let theme = dark_theme();
+        let overlay_color = Color::Rgb(1, 2, 3);
+        let diff = "\
+diff --git a/a.rs b/a.rs
+index 111..222 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+index 333..444 100644
+--- a/b.py
++++ b/b.py
+@@ -1 +1 @@
+-old_b
++new_b
+";
+        let mut refined = RefinedDiffStyles::new();
+        refined.insert(
+            1,
+            vec![Span::styled(
+                "refined overlay must not render",
+                Style::default().fg(overlay_color),
+            )],
+        );
+
+        let parsed = parse_unified_diff(diff);
+        let rendered = render_parsed_diff(&parsed, &theme, Some(&refined));
+
+        assert!(parsed.has_multiple_files);
+        assert!(parsed.is_structurally_valid());
+        assert!(parsed.raw_fallback.is_none());
+        assert!(
+            compute_parsed_diff_file_scoped_styles(
+                Path::new("b.py"),
+                "new_b\n",
+                &parsed,
+                theme.syntax_theme,
+                TerminalColorLevel::TrueColor,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            rendered.iter().map(rendered_text).collect::<Vec<_>>(),
+            vec![
+                "    diff --git a/a.rs b/a.rs",
+                "    index 111..222 100644",
+                "    --- a/a.rs",
+                "    +++ b/a.rs",
+                "⋮ ⋮   ",
+                "1   - old_a",
+                "  1 + new_a",
+                "    diff --git a/b.py b/b.py",
+                "    index 333..444 100644",
+                "    --- a/b.py",
+                "    +++ b/b.py",
+                "⋮ ⋮   ",
+                "1   - old_b",
+                "  1 + new_b",
+            ]
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+new_a"),
+            "    +",
+            "new_a",
+            theme.diff_add,
+        );
+        assert_plain_source(
+            find_rendered_line(&rendered, "+new_b"),
+            "    +",
+            "new_b",
+            theme.diff_add,
+        );
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(overlay_color))
+        );
+    }
+
+    #[test]
+    fn known_git_extended_headers_between_sections_are_allowed() {
+        let metadata = [
+            "index 111..222 100644",
+            "new file mode 100644",
+            "deleted file mode 100644",
+            "old mode 100644",
+            "new mode 100755",
+            "similarity index 90%",
+            "dissimilarity index 10%",
+            "rename from old.py",
+            "rename to new.py",
+            "copy from source.py",
+            "copy to destination.py",
+        ]
+        .join("\n");
+        let diff = format!(
+            "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old_a\n+new_a\n\
+             diff --git a/b.py b/b.py\n{metadata}\n--- a/b.py\n+++ b/b.py\n\
+             @@ -1 +1 @@\n-old_b\n+new_b\n"
+        );
+
+        let parsed = parse_unified_diff(&diff);
+
+        assert!(parsed.has_multiple_files);
+        assert!(parsed.is_structurally_valid());
+        assert!(parsed.raw_fallback.is_none());
+    }
+
+    #[test]
+    fn headerless_hunk_then_git_section_is_valid_but_ambiguous() {
+        let diff = "\
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+index 333..444 100644
+--- a/b.py
++++ b/b.py
+@@ -1 +1 @@
+-old_b
++new_b
+";
+
+        let parsed = parse_unified_diff(diff);
+
+        assert!(parsed.has_multiple_files);
+        assert!(parsed.is_structurally_valid());
+        assert!(parsed.raw_fallback.is_none());
+        assert_eq!(parsed.hunks.len(), 2);
+    }
+
+    #[test]
+    fn declared_initial_git_section_rejects_unknown_metadata_or_missing_pair() {
+        for diff in [
+            "\
+diff --git a/a.rs b/a.rs
+unknown metadata
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+",
+            "\
+diff --git a/a.rs b/a.rs
+index 111..222 100644
+",
+        ] {
+            assert_malformed_raw_fallback(diff);
+        }
+    }
+
+    #[test]
+    fn unknown_git_separator_metadata_forces_raw_fallback() {
+        assert_malformed_raw_fallback(
+            "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+unknown metadata
+--- a/b.py
++++ b/b.py
+@@ -1 +1 @@
+-old_b
++new_b
+",
+        );
+    }
+
+    #[test]
+    fn git_separator_without_header_pair_forces_raw_fallback() {
+        for diff in [
+            "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+index 333..444 100644
+",
+            "\
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+diff --git a/b.py b/b.py
+index 333..444 100644
+diff --git a/c.py b/c.py
+--- a/c.py
++++ b/c.py
+@@ -1 +1 @@
+-old_c
++new_c
+",
+            "\
