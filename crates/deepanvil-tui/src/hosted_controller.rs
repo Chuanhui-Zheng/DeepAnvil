@@ -1590,3 +1590,798 @@ mod tests {
                     assert_eq!(message, "the conversation is unavailable");
                     true
                 }
+                event if completed(event) => panic!("a stale submission started a turn"),
+                _ => false,
+            });
+        };
+
+        tui.command("/side");
+        tui.until("side to open", |state| state.side_conversation_active());
+        tui.until_event("side runtime to bind", runtime_ready);
+        let side = tui.control().runtime_thread().unwrap();
+        assert_ne!(side.thread_id(), main.thread_id());
+        let side_target = tui.state.submission_target(false);
+        assert_refused(&mut tui, main_target.clone(), "stale main message");
+        tui.send("a turn on the side");
+        tui.until_event("side turn to complete", completed);
+        tui.state
+            .event_tx
+            .send(UserAction::ToggleSideConversation)
+            .unwrap();
+        tui.until("main on screen with side parked", |state| {
+            state.side_conversation_available() && !state.side_conversation_active()
+        });
+        tui.until_event("main runtime to bind again", runtime_ready);
+        assert_eq!(tui.state.submission_target(false), main_target);
+        assert_refused(&mut tui, side_target, "stale side message");
+
+        let prompt = "a new turn on main";
+        tui.send(prompt);
+        tui.until_event("main submit outcome", |event| match event {
+            TuiEvent::SubmissionRejected { message, .. }
+            | TuiEvent::RefusedElsewhere { message, .. } => {
+                panic!("main input was refused: {message}")
+            }
+            event => completed(event),
+        });
+        let saved = deepanvil_runtime::thread_store::load_session(main.session_id().unwrap()).unwrap();
+        assert!(saved.messages.iter().any(|message| matches!(message,
+            deepanvil_core::conversation::Message::User { content, .. } if content == prompt
+        )));
+        assert!(matches!(
+            side.state().unwrap(),
+            deepanvil_runtime::runtime_host::RuntimeThreadState::Idle
+        ));
+        assert!(tui.state.side_conversation_available());
+    }
+
+    #[test]
+    fn a_recap_is_requested_only_for_a_conversation_that_has_something_to_recap() {
+        // Recaps read the typed surface, which only a recorded session has.
+        let (_home, action_tx, event_rx, mut runtime) =
+            spawn_controller_with_history(HistoryMode::Record);
+
+        action_tx
+            .send(UserAction::RequestRecap)
+            .expect("recap action");
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::RecapSkipped {
+                reason: deepanvil_runtime::recap::RecapSkipReason::EmptyEvidence,
+                ..
+            }
+        ));
+
+        action_tx
+            .send(UserAction::Submit(
+                "tidy the relay drain".to_string(),
+                Default::default(),
+            ))
+            .expect("submit action");
+        wait_for_turn_end(&event_rx);
+
+        // One finished turn is not enough for an automatic recap: the next
+        // event is the answer to the action after it.
+        action_tx
+            .send(UserAction::RequestAutomaticRecap { focus_cycle: 1 })
+            .expect("automatic recap action");
+        action_tx
+            .send(UserAction::stop_task("missing".to_string()))
+            .expect("stop action");
+        let next = loop {
+            match next_controller_event(&event_rx) {
+                TuiEvent::SurfaceProjectionSynced(_) => {}
+                event => break event,
+            }
+        };
+        assert!(
+            !matches!(next, TuiEvent::RecapPending { .. }),
+            "unexpected automatic recap: {next:?}"
+        );
+
+        action_tx
+            .send(UserAction::RequestRecap)
+            .expect("recap action");
+        let (request_id, source) = loop {
+            match next_controller_event(&event_rx) {
+                TuiEvent::RecapPending {
+                    request_id,
+                    source,
+                    trigger: deepanvil_runtime::recap::RecapTrigger::Manual,
+                    ..
+                } => break (request_id, source),
+                TuiEvent::RecapSkipped { reason, .. } => panic!("recap skipped: {reason:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(source.marker.completed_user_operations, 1);
+        loop {
+            match next_controller_event(&event_rx) {
+                TuiEvent::RecapReady {
+                    request_id: ready_id,
+                    source: ready_source,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(ready_id, request_id);
+                    assert_eq!(ready_source, source);
+                    assert!(!text.trim().is_empty());
+                    break;
+                }
+                TuiEvent::RecapFailed { message, .. } => panic!("recap failed: {message}"),
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+    }
+
+    fn spawn_controller() -> (
+        crate::test_support::DeepAnvilHomeGuard,
+        mpsc::Sender<UserAction>,
+        mpsc::Receiver<TuiEvent>,
+        TuiAgentRuntime,
+    ) {
+        spawn_controller_with_history(HistoryMode::Disabled)
+    }
+
+    fn spawn_controller_with_history(
+        history_mode: HistoryMode,
+    ) -> (
+        crate::test_support::DeepAnvilHomeGuard,
+        mpsc::Sender<UserAction>,
+        mpsc::Receiver<TuiEvent>,
+        TuiAgentRuntime,
+    ) {
+        spawn_controller_configured(|config| config.history_mode = history_mode)
+    }
+
+    fn spawn_controller_configured(
+        configure: impl FnOnce(&mut deepanvil_core::config::RunConfig),
+    ) -> (
+        crate::test_support::DeepAnvilHomeGuard,
+        mpsc::Sender<UserAction>,
+        mpsc::Receiver<TuiEvent>,
+        TuiAgentRuntime,
+    ) {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut config = crate::test_support::test_run_config();
+        configure(&mut config);
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (action_tx, action_rx) = mpsc::bounded(8);
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let controller_config = Arc::clone(&config);
+        let controller_preloaded = Arc::clone(&preloaded);
+        let controller_events = event_tx.clone();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx,
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    controller_config,
+                    controller_preloaded,
+                    controller_events,
+                    commands,
+                    controller,
+                    pending,
+                    host,
+                );
+            },
+        )
+        .expect("hosted controller runtime");
+        (_home, action_tx, event_rx, runtime)
+    }
+
+    #[test]
+    fn the_controller_binds_the_view_and_lets_it_go_as_it_ends() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let config = Arc::new(Mutex::new(crate::test_support::test_run_config()));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (action_tx, action_rx) = mpsc::bounded(8);
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let observed = controller.clone();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let mut runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx.clone(),
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    config, preloaded, event_tx, commands, controller, pending, host,
+                );
+            },
+        )
+        .expect("hosted controller runtime");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while observed.view().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the controller binds the view as it starts"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+        assert!(observed.view().is_none(), "the view is let go at the end");
+    }
+
+    /// The first running agent with a thread of its own, whose own turn has
+    /// started, that an event shows.
+    fn kept_running_agent(event: TuiEvent) -> Option<String> {
+        let tasks = match event.into_test_payload() {
+            TuiEvent::SurfaceProjectionSynced(projection) => projection.workflow_tasks,
+            TuiEvent::WorkflowTasksUpdated(tasks) | TuiEvent::BackgroundTasksUpdated(tasks) => {
+                tasks
+            }
+            TuiEvent::TaskStatusUpdated(task) => vec![task],
+            _ => return None,
+        };
+        tasks
+            .into_iter()
+            .find(|task| {
+                task.task_type == deepanvil_core::task_types::TaskType::Subagent
+                    && task.status.is_active()
+                    && task.subagent_child_thread_id.is_some()
+                    && task.subagent_turn.is_some()
+            })
+            .map(|task| task.id)
+    }
+
+    /// The last status of each task that the saved conversations under
+    /// `home` record, as a resume reads them back.
+    fn saved_task_statuses(home: &std::path::Path) -> std::collections::HashMap<String, String> {
+        fn visit(
+            value: &serde_json::Value,
+            statuses: &mut std::collections::HashMap<String, String>,
+        ) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    if let Some(task) = fields.get("Task") {
+                        let (task_id, status) =
+                            match (task.get("Upserted"), task.get("StatusChanged")) {
+                                (Some(upserted), _) => {
+                                    (&upserted["task"]["task_id"], &upserted["task"]["status"])
+                                }
+                                (None, Some(changed)) => (&changed["task_id"], &changed["status"]),
+                                (None, None) => {
+                                    (&serde_json::Value::Null, &serde_json::Value::Null)
+                                }
+                            };
+                        if let (Some(task_id), Some(status)) = (task_id.as_str(), status.as_str()) {
+                            statuses.insert(task_id.to_string(), status.to_string());
+                        }
+                    }
+                    fields.values().for_each(|value| visit(value, statuses));
+                }
+                serde_json::Value::Array(values) => {
+                    values.iter().for_each(|value| visit(value, statuses));
+                }
+                _ => {}
+            }
+        }
+        let mut statuses = std::collections::HashMap::new();
+        let mut dirs = vec![home.join("sessions")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in text.lines() {
+                    let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    if record["type"] == "runtime.surface_commit.prepared" {
+                        visit(&record, &mut statuses);
+                    }
+                }
+            }
+        }
+        statuses
+    }
+
+    /// The agents the TUI keeps on its threads end with it: after a quit
+    /// their tasks are recorded as stopped, not left running, failed or
+    /// queued, and the main conversation's turn has ended with them. The
+    /// quit waits for an agent that takes a few seconds to end, so its end
+    /// is in the saved conversation and a resume does not show it running.
+    #[test]
+    fn quitting_stops_the_agents_the_tui_keeps() {
+        let (_home, action_tx, event_rx, mut runtime) = spawn_controller_configured(|config| {
+            config.history_mode = HistoryMode::Record;
+            config.subagents.limits.max_running = 1;
+        });
+        // The mock starts two async agents whose own turns stream until they
+        // are cancelled and then take 3 s to end: one runs, the other waits
+        // for capacity. The main conversation's turn waits for their results.
+        action_tx
+            .send(UserAction::Submit(
+                "subagent batch async mock_stream_slow_cancel_ms 3000".to_string(),
+                Default::default(),
+            ))
+            .expect("submit action");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let running = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = event_rx
+                .recv_timeout(remaining)
+                .expect("an agent is shown running with a thread of its own")
+                .into_test_payload();
+            // In suggest the person approves the call that starts the agent.
+            if let TuiEvent::ApprovalNeeded { key, .. } = event {
+                action_tx
+                    .send(UserAction::RespondToInteraction {
+                        key,
+                        response: crate::protocol::TuiInteractionResponse::Approval(true),
+                    })
+                    .expect("approve the agent's start");
+                continue;
+            }
+            if let Some(task_id) = kept_running_agent(event) {
+                break task_id;
+            }
+        };
+        let registry = runtime
+            .controller()
+            .runtime_thread()
+            .expect("the main conversation's thread")
+            .task_registry();
+        let agents = |registry: &deepanvil_runtime::tasks::TaskRegistry| {
+            registry
+                .list()
+                .into_iter()
+                .filter(|task| task.task_type == deepanvil_core::task_types::TaskType::Subagent)
+                .collect::<Vec<_>>()
+        };
+        let queued = agents(&registry)
+            .into_iter()
+            .find(|task| task.id != running)
+            .expect("the second agent");
+        assert_eq!(
+            queued.status,
+            deepanvil_core::task_types::TaskStatus::Queued,
+            "{queued:?}"
+        );
+
+        // The cancel alone, without the interrupt a quit from main's view
+        // sends first: the agents still end, and end stopped.
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+
+        let agents = agents(&registry);
+        assert_eq!(agents.len(), 2, "{agents:?}");
+        for agent in &agents {
+            assert_eq!(
+                agent.status,
+                deepanvil_core::task_types::TaskStatus::Stopped,
+                "{agent:?}"
+            );
+            assert!(agent.completed_at_ms.is_some());
+            assert_eq!(agent.error, None);
+        }
+        let main_turns: Vec<_> = registry
+            .list()
+            .into_iter()
+            .filter(|task| task.task_type == deepanvil_core::task_types::TaskType::MainSession)
+            .collect();
+        assert!(!main_turns.is_empty(), "the main conversation's turn");
+        assert!(
+            main_turns.iter().all(|turn| !turn.status.is_active()),
+            "the main conversation's turn has ended: {main_turns:?}"
+        );
+        // The running agent's end reached the main conversation before its
+        // thread ended, so a resume does not show the agent running.
+        let saved = saved_task_statuses(_home.path());
+        let shown = saved.get(&running).map(String::as_str);
+        assert!(
+            shown.is_some_and(|status| !matches!(status, "Queued" | "Running" | "Stopping")),
+            "the saved conversation shows the agent {running} as {shown:?}"
+        );
+    }
+
+    #[test]
+    fn hosted_controller_dispatches_rejections_in_fifo_order_and_exits_cleanly() {
+        let (_home, action_tx, event_rx, mut runtime) = spawn_controller();
+
+        action_tx
+            .send(UserAction::ReadTaskTranscript(
+                crate::protocol::TaskTranscriptRequest {
+                    task_id: "task-transcript".to_string(),
+                    expected_revision: 1,
+                },
+            ))
+            .expect("transcript action");
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::TaskTranscriptResult {
+                result: TaskTranscriptResult::Unavailable(error),
+                ..
+            } if error.message == "cannot read task transcript before a session exists"
+        ));
+
+        action_tx
+            .send(UserAction::FocusChildThread {
+                task_id: "task-child".to_string(),
+                expected_revision: 1,
+            })
+            .expect("focus child action");
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::OperationRejected(message)
+                if message == "focus a main conversation before selecting a child"
+        ));
+
+        action_tx
+            .send(UserAction::stop_task("task-stop".to_string()))
+            .expect("stop action");
+        action_tx
+            .send(UserAction::ForegroundTask {
+                task_id: "task-foreground".to_string(),
+            })
+            .expect("foreground action");
+
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::Error(message) if message == "cannot stop task before a session exists"
+        ));
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::Error(message)
+                if message == "cannot foreground task before a session exists"
+        ));
+
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+    }
+
+    #[test]
+    fn a_startup_resume_that_fails_still_ends_with_its_history_when_no_prompt_was_given() {
+        // The renderer holds what the user sends until the history of the
+        // conversation resumed at launch comes: it must come, empty, when the
+        // conversation cannot be opened, prompt or not.
+        let (_home, action_tx, event_rx, mut runtime) = spawn_controller_with_history(
+            HistoryMode::Resume("00000000-0000-4000-8000-000000000000".to_string()),
+        );
+
+        let (messages, label) = loop {
+            if let TuiEvent::HistoryLoaded {
+                messages, label, ..
+            } = next_controller_event(&event_rx)
+            {
+                break (messages, label);
+            }
+        };
+        assert!(messages.is_empty());
+        assert_eq!(label, "Unable to restore saved conversation.");
+        // The failure itself still shows after it, not under it.
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::Error(message)
+                if message.starts_with("failed to restore typed conversation snapshot")
+        ));
+
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+    }
+
+    /// Everything the controller said until it ended, in order.
+    fn events_until_the_controller_ends(
+        action_tx: &mpsc::Sender<UserAction>,
+        event_rx: &mpsc::Receiver<TuiEvent>,
+        runtime: &mut TuiAgentRuntime,
+    ) -> Vec<TuiEvent> {
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.recv_timeout(Duration::from_millis(500)) {
+            events.push(event.into_test_payload());
+        }
+        events
+    }
+
+    /// The events of a turn the controller ran for `action`, up to its end.
+    fn events_of_the_turn(
+        action_tx: &mpsc::Sender<UserAction>,
+        event_rx: &mpsc::Receiver<TuiEvent>,
+        action: UserAction,
+    ) -> Vec<TuiEvent> {
+        action_tx.send(action).expect("submit action");
+        let mut turn = Vec::new();
+        loop {
+            let event = next_controller_event(event_rx);
+            let done = matches!(event, TuiEvent::SessionCompleted { .. });
+            turn.push(event);
+            if done {
+                return turn;
+            }
+        }
+    }
+
+    fn submit_with_a_token(prompt: &str, token: Option<SubmitToken>) -> UserAction {
+        UserAction::SubmitWithMentions {
+            target: Default::default(),
+            prompt: prompt.to_string(),
+            bindings: deepanvil_runtime::mentions::MentionBindings::new(prompt),
+            images: Vec::new(),
+            token,
+        }
+    }
+
+    fn the_activations(events: &[TuiEvent]) -> Vec<Option<SubmitToken>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::OperationActive { token } => Some(*token),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_submit_that_starts_a_turn_makes_its_operation_active_before_the_turns_events() {
+        let (_home, action_tx, event_rx, mut runtime) =
+            spawn_controller_with_history(HistoryMode::Record);
+
+        let turn = events_of_the_turn(
+            &action_tx,
+            &event_rx,
+            UserAction::Submit("tidy the relay drain".to_string(), Default::default()),
+        );
+        let after = events_until_the_controller_ends(&action_tx, &event_rx, &mut runtime);
+
+        // The renderer queues a follow-up straight to the runtime from the
+        // moment it hears of this, and none of the turn's events came before.
+        let active = turn
+            .iter()
+            .position(|event| matches!(event, TuiEvent::OperationActive { .. }))
+            .expect("the operation was announced");
+        let first_of_the_turn = turn
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    TuiEvent::TurnStarted { .. }
+                        | TuiEvent::MessageDelta(_)
+                        | TuiEvent::SessionCompleted { .. }
+                )
+            })
+            .expect("the turn's events");
+        assert!(active < first_of_the_turn, "{turn:?}");
+        // A turn that started is not one that did not.
+        assert!(
+            !turn
+                .iter()
+                .chain(after.iter())
+                .any(|event| matches!(event, TuiEvent::TurnNotStarted { .. })),
+            "{turn:?} then {after:?}"
+        );
+    }
+
+    #[test]
+    fn the_token_of_a_submit_comes_back_on_the_activation_of_its_own_operation_only() {
+        let (_home, action_tx, event_rx, mut runtime) =
+            spawn_controller_with_history(HistoryMode::Record);
+        let token = SubmitToken::new(7);
+
+        // A turn that was ahead of it in the controller's line, then the
+        // submit that has a token, then one that was behind it.
+        let mut events =
+            events_of_the_turn(&action_tx, &event_rx, submit_with_a_token("one", None));
+        events.extend(events_of_the_turn(
+            &action_tx,
+            &event_rx,
+            submit_with_a_token("two", Some(token)),
+        ));
+        events.extend(events_of_the_turn(
+            &action_tx,
+            &event_rx,
+            UserAction::Submit("three".to_string(), Default::default()),
+        ));
+        events.extend(events_until_the_controller_ends(
+            &action_tx,
+            &event_rx,
+            &mut runtime,
+        ));
+
+        // Each turn made an operation active, and only the second says whose
+        // it is.
+        assert_eq!(
+            the_activations(&events),
+            [None, Some(token), None],
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::TurnNotStarted { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_submit_that_is_refused_says_that_no_turn_started_with_its_token() {
+        let (_home, action_tx, event_rx, mut runtime) =
+            spawn_controller_with_history(HistoryMode::Record);
+        let root = std::env::current_dir().expect("working directory");
+        let prompt = "review @gone.txt";
+        let gone = |token| {
+            let bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+                prompt,
+                vec![deepanvil_runtime::mentions::MentionBinding {
+                    start: 7,
+                    end: prompt.len(),
+                    visible: "@gone.txt".to_string(),
+                    target: deepanvil_runtime::mentions::MentionTarget::File {
+                        root: root.clone(),
+                        path: "no-such-file-for-the-held-message-tests.txt".to_string(),
+                        kind: deepanvil_runtime::mentions::MentionFileKind::File,
+                    },
+                }],
+            );
+            UserAction::SubmitWithMentions {
+                target: Default::default(),
+                prompt: prompt.to_string(),
+                bindings,
+                images: Vec::new(),
+                token,
+            }
+        };
+        let token = SubmitToken::new(11);
+
+        // One that has no token, as a `$skill` typed before the history is,
+        // and one that has.
+        action_tx.send(gone(None)).expect("submit action");
+        action_tx.send(gone(Some(token))).expect("submit action");
+        // What the controller says of them, up to its saying that no turn
+        // started for the second: a cancel sent at once could get ahead of
+        // the messages.
+        let mut events = Vec::new();
+        loop {
+            let event = next_controller_event(&event_rx);
+            let done = matches!(
+                &event,
+                TuiEvent::TurnNotStarted { token: Some(got) } if *got == token
+            );
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        events.extend(events_until_the_controller_ends(
+            &action_tx,
+            &event_rx,
+            &mut runtime,
+        ));
+
+        // Each says, after its rejection, that no turn started, and with its
+        // own token.
+        let outcome: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::SubmissionRejected { .. } => Some("rejected".to_string()),
+                TuiEvent::TurnNotStarted { token: None } => Some("no turn, no token".to_string()),
+                TuiEvent::TurnNotStarted { token: Some(got) } if *got == token => {
+                    Some("no turn, its token".to_string())
+                }
+                TuiEvent::TurnNotStarted { token } => Some(format!("no turn, {token:?}")),
+                TuiEvent::OperationActive { .. } => Some("ACTIVE".to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcome,
+            [
+                "rejected",
+                "no turn, no token",
+                "rejected",
+                "no turn, its token"
+            ],
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_model_action_is_rejected_without_stopping_controller() {
+        let (_home, action_tx, event_rx, mut runtime) = spawn_controller();
+
+        action_tx
+            .send(UserAction::SetModel("  \t".to_string()))
+            .expect("malformed model action");
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::OperationRejected(message) if message == "invalid model selection: Empty"
+        ));
+
+        action_tx
+            .send(UserAction::stop_task("after-malformed-model".to_string()))
+            .expect("follow-up stop action");
+        assert!(matches!(
+            next_controller_event(&event_rx),
+            TuiEvent::Error(message) if message == "cannot stop task before a session exists"
+        ));
+
+        action_tx.send(UserAction::Cancel).expect("cancel action");
+        runtime.shutdown().expect("hosted controller shutdown");
+    }
+
+    #[test]
+    fn slash_new_keeps_the_current_folder() {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let worktree = home.path().join("project/.deepanvil/worktrees/wt-keep");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let mut tui = crate::test_support::hosted_tui::Tui::start(
+            crate::test_support::hosted_tui::config(home.path(), Vec::new()),
+        );
+        tui.state
+            .event_tx
+            .send(UserAction::NewSessionIn { cwd: worktree })
+            .unwrap();
+        let saw_folder = std::cell::Cell::new(false);
+        let saw_started = std::cell::Cell::new(false);
+        tui.until_event("NewSessionIn to start in worktree", |event| {
+            match event {
+                TuiEvent::WorkspaceFolder { path } if *path == canonical_worktree => {
+                    saw_folder.set(true);
+                }
+                TuiEvent::NewSessionStarted => saw_started.set(true),
+                TuiEvent::OperationRejected(msg) => panic!("unexpected rejection: {msg}"),
+                _ => {}
+            }
+            saw_folder.get() && saw_started.get()
+        });
+        let first_thread = tui.control().runtime_thread().expect("first thread");
+        let first_id = first_thread.thread_id().to_string();
+        assert_eq!(
+            crate::surface_actions::TuiSurfaceActions::new(first_thread.typed_surface())
+                .read_snapshot()
+                .unwrap()
+                .settings
+                .effective
+                .cwd
+                .as_path(),
+            canonical_worktree.as_path()
+        );
+
+        tui.command("/new");
+        let new_folder = std::cell::Cell::new(false);
+        let new_started = std::cell::Cell::new(false);
+        tui.until_event("/new to start in the same worktree", |event| {
+            match event {
+                TuiEvent::WorkspaceFolder { path } if *path == canonical_worktree => {
+                    new_folder.set(true);
+                }
+                TuiEvent::NewSessionStarted => new_started.set(true),
+                TuiEvent::OperationRejected(msg) => panic!("unexpected /new rejection: {msg}"),
+                _ => {}
+            }
+            new_folder.get() && new_started.get()
+        });
+        let second_thread = tui.control().runtime_thread().expect("second thread");
+        assert_ne!(second_thread.thread_id(), first_id);
+        assert_eq!(
+            crate::surface_actions::TuiSurfaceActions::new(second_thread.typed_surface())
+                .read_snapshot()
+                .unwrap()
+                .settings
+                .effective
+                .cwd
+                .as_path(),
+            canonical_worktree.as_path()
+        );
+    }
+}
