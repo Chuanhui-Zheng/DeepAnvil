@@ -883,3 +883,888 @@ fn a_gap_on_a_running_follow_cancels_its_request_and_ends_the_row() {
     let deadline = Instant::now() + timeout;
     let request = loop {
         let snapshot = super::read_parent_snapshot(&thread).unwrap();
+        if let Some(request) = snapshot
+            .interactions
+            .iter()
+            .find(|request| request.fence.operation_id == operation)
+        {
+            break request.interaction_id.clone();
+        }
+        assert!(Instant::now() < deadline, "no committed approval");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap()
+        .path;
+    let baseline = follow.baseline.cursor.clone();
+    overflow_delayed_reader(&thread, 32);
+    let owner = thread.clone();
+    let control = TuiSurfaceTaskControl::isolated_for_test();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let reader = std::thread::spawn(move || {
+        crate::surface_client::follow_queue_operation(follow, &owner, &control, &sender)
+    });
+    let mut state = fresh_state();
+    let mut saw_running = false;
+    let mut terminals = Vec::new();
+    let limit = Instant::now() + timeout;
+    loop {
+        let event = match events.recv_deadline(limit) {
+            Ok(event) => event,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                panic!("gapped reader did not end")
+            }
+        };
+        if let TuiEvent::SessionCompleted { status } = &event {
+            terminals.push(status.clone());
+        }
+        state.update(event);
+        saw_running |= state.status == crate::types::AppStatus::Running;
+    }
+    reader.join().unwrap().unwrap();
+    let frame = crate::test_support::frame_string(&mut state, 120, 40);
+    assert!(saw_running);
+    assert_eq!(state.status, crate::types::AppStatus::Idle, "{frame}");
+    assert_eq!(
+        frame
+            .matches("typed TUI subscription gap requires SlowSubscriber")
+            .count(),
+        1,
+        "{frame}"
+    );
+    assert_eq!(terminals, ["cancelled"]);
+    let mut requests = Vec::new();
+    let mut cancelled = None;
+    let mut terminal = None;
+    let ledger = surface::JsonlSurfaceCommitLedger::new(path, baseline);
+    for batch in ledger.recover_batches().unwrap().committed {
+        for envelope in batch.events.as_slice() {
+            match &envelope.event {
+                SurfaceEvent::Interaction(InteractionPatch::Requested { interaction })
+                    if interaction.fence.operation_id == operation =>
+                {
+                    requests.push(interaction.interaction_id.clone())
+                }
+                SurfaceEvent::Interaction(InteractionPatch::Cancelled {
+                    interaction_id,
+                    reason:
+                        surface::InteractionCancelReason::OperationCancelled {
+                            reason: surface::CancelReason::User,
+                        },
+                    ..
+                }) if *interaction_id == request => {
+                    cancelled = Some(batch.cursor_after.next_seq)
+                }
+                SurfaceEvent::Interaction(InteractionPatch::RouteChanged {
+                    interaction_id,
+                    ..
+                }) if *interaction_id == request => {
+                    panic!("a gapped follow cannot transfer its request")
+                }
+                SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                    if record.operation_id == operation =>
+                {
+                    assert!(matches!(
+                        record.terminal,
+                        surface::OperationTerminal::Cancelled {
+                            reason: surface::CancelReason::User
+                        }
+                    ));
+                    terminal = Some(batch.cursor_after.next_seq);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(requests, [request]);
+    assert!(
+        cancelled.expect("committed User cancellation") < terminal.expect("committed terminal")
+    );
+    assert_eq!(std::fs::read_to_string(witness).unwrap(), "before");
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn fix4_shutdown_releases_a_gapped_reader_before_its_worker_finishes() {
+    use deepanvil_runtime::{
+        prompt_queue::{PromptQueueAction, PromptQueueInput},
+        runtime_host::RuntimeHost,
+    };
+    let timeout = std::time::Duration::from_secs(10);
+    let home = crate::test_support::isolate_deepanvil_home();
+    let marker = home.path().join("held-after-interrupt");
+    let host = RuntimeHost::start_with_subscriber_limit_for_test(32).unwrap();
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(home.path().to_owned());
+    config.history_mode = deepanvil_core::config::HistoryMode::Record;
+    let thread = host.start_thread(config, "shutdown gap waiter").unwrap();
+    let (send, follows) = std::sync::mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        std::sync::Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        send,
+    );
+    thread
+        .prompt_queue(PromptQueueAction::Add {
+            input: PromptQueueInput::text(format!(
+                "mock_stream_usage_after_cancel_marker {}",
+                marker.display()
+            )),
+        })
+        .unwrap();
+    let follow = follows.recv_timeout(timeout).unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    while !super::read_parent_snapshot(&thread)
+        .unwrap()
+        .assistant_streams
+        .iter()
+        .any(|stream| {
+            stream
+                .text
+                .as_str()
+                .contains("Mock usage-after-cancel stream started.")
+        })
+    {
+        assert!(std::time::Instant::now() < deadline, "worker not streaming");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    overflow_delayed_reader(&thread, 32);
+    let control = TuiSurfaceTaskControl::isolated_for_test();
+    let observer = control.clone();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let (finished, done) = crossbeam_channel::bounded(1);
+    let worker = std::thread::spawn(move || {
+        finished
+            .send(crate::surface_client::follow_queue_operation(
+                follow, &thread, &observer, &sender,
+            ))
+            .unwrap()
+    });
+    while !matches!(events.recv_timeout(timeout).unwrap(), TuiEvent::Error(_)) {}
+    control.shutdown();
+    let before_release = done.recv_timeout(std::time::Duration::from_secs(1));
+    std::fs::write(marker, "").unwrap();
+    worker.join().unwrap();
+    host.shutdown().unwrap();
+    before_release
+        .expect("gap waiter ignored shutdown")
+        .unwrap();
+}
+
+#[test]
+fn fix4_refused_gap_interrupt_reports_one_error_and_ends_the_row() {
+    refused_gap_interrupt(false);
+}
+
+#[test]
+fn fix5_refused_gap_delivers_one_owned_diagnostic_and_failed_close() {
+    refused_gap_interrupt(true);
+}
+
+fn refused_gap_interrupt(routed: bool) {
+    use deepanvil_runtime::{
+        history::SessionStore,
+        prompt_queue::{PromptQueueAction, PromptQueueInput},
+        runtime_host::RuntimeHost,
+    };
+    let timeout = std::time::Duration::from_secs(10);
+    let home = crate::test_support::isolate_deepanvil_home();
+    let marker = home.path().join("release-refused-turn");
+    let host = RuntimeHost::start_with_subscriber_limit_for_test(32).unwrap();
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(home.path().to_owned());
+    config.history_mode = deepanvil_core::config::HistoryMode::Record;
+    let thread = host.start_thread(config, "refused gap interrupt").unwrap();
+    let (send, follows) = std::sync::mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        std::sync::Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        send,
+    );
+    thread
+        .prompt_queue(PromptQueueAction::Add {
+            input: PromptQueueInput::text(format!(
+                "mock_stream_release_marker {}",
+                marker.display()
+            )),
+        })
+        .unwrap();
+    let follow = follows.recv_timeout(timeout).unwrap();
+    let operation = follow.operation.clone();
+    let path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap()
+        .path;
+    let baseline = follow.baseline.cursor.clone();
+    overflow_delayed_reader(&thread, 32);
+    let deadline = std::time::Instant::now() + timeout;
+    while !super::read_parent_snapshot(&thread)
+        .unwrap()
+        .assistant_streams
+        .iter()
+        .any(|stream| {
+            stream.fence.operation_id == operation
+                && stream.text.as_str() == "Mock release-marker stream started."
+        })
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock stream start never committed"
+        );
+        std::thread::yield_now();
+    }
+    let held = path.with_extension("held");
+    std::fs::rename(&path, &held).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let control = TuiSurfaceTaskControl::isolated_for_test();
+    let (display, events) = crossbeam_channel::unbounded();
+    let main = SessionAttachmentId::new(1);
+    if routed {
+        control.bind_view(HostedView::new(
+            host.handle(),
+            display.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::attachment_routing::AttachmentRouting::new(main),
+            )),
+            display.clone(),
+            main,
+        ));
+    }
+    let result =
+        crate::surface_client::follow_queue_operation(follow, &thread, &control, &display);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(held, &path).unwrap();
+    std::fs::write(marker, "").unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(terminal) = super::read_parent_snapshot(&thread)
+            .unwrap()
+            .operation_history
+            .into_iter()
+            .find(|entry| entry.operation_id == operation)
+            .and_then(|entry| entry.terminal)
+        {
+            assert!(
+                matches!(
+                    terminal.terminal,
+                    deepanvil_runtime::surface::OperationTerminal::Succeeded { .. }
+                ),
+                "refused interrupt must not stop worker: {:?}",
+                terminal.terminal
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never completed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    host.shutdown().unwrap();
+    result.expect("the reader must not report a second error to its dispatcher");
+    let shown: Vec<_> = events.try_iter().collect();
+    if routed {
+        let mut gate = MainDisplay::new();
+        let limit = baseline.next_seq.get() + 32;
+        let overflow_head =
+            deepanvil_runtime::surface::JsonlSurfaceCommitLedger::new(path, baseline)
+                .recover_batches()
+                .unwrap()
+                .committed
+                .into_iter()
+                .find(|batch| batch.cursor_after.next_seq.get() > limit)
+                .unwrap()
+                .cursor_after
+                .clone();
+        let mut diagnostic_cursor = None;
+        let mut ended = false;
+        for event in shown {
+            let mut must_pass = false;
+            if let TuiEvent::SurfaceDelivery(delivery) = &event {
+                match &delivery.1 {
+                    TuiEvent::Diagnostic(diagnostic) => {
+                        must_pass = true;
+                        assert!(
+                            diagnostic
+                                .detail()
+                                .contains("typed TUI subscription gap requires SlowSubscriber")
+                        );
+                        assert_eq!(delivery.2.as_ref(), Some(&operation));
+                        assert_eq!(delivery.0, overflow_head);
+                        assert!(diagnostic_cursor.replace(delivery.0.clone()).is_none());
+                    }
+                    TuiEvent::SessionCompleted { status } => {
+                        must_pass = true;
+                        assert_eq!(delivery.2.as_ref(), Some(&operation));
+                        assert_eq!(Some(&delivery.0), diagnostic_cursor.as_ref());
+                        assert_eq!(status, "failed");
+                        assert!(!ended);
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            let accepted = gate.send(event);
+            assert!(!must_pass || accepted);
+        }
+        assert!(ended);
+        assert_eq!(gate.state.status, crate::types::AppStatus::Idle);
+        assert_eq!(
+            gate.state
+                .transcript
+                .messages
+                .iter()
+                .filter(|row| matches!(
+                    row,
+                    crate::transcript_state::ChatMessage::Diagnostic(_)
+                ))
+                .count(),
+            1
+        );
+        return;
+    }
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|event| matches!(event, TuiEvent::Error(_)))
+            .count(),
+        1
+    );
+    assert!(
+        matches!(shown.last(),Some(TuiEvent::SessionCompleted{status}) if status=="failed")
+    );
+    let mut state = fresh_state();
+    for event in shown {
+        state.update(event);
+    }
+    assert_eq!(state.status, crate::types::AppStatus::Idle);
+    assert_eq!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| matches!(
+                message,
+                crate::transcript_state::ChatMessage::Diagnostic(_)
+            ))
+            .count(),
+        1
+    );
+}
+
+fn overflow_delayed_reader(
+    thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    capacity: u64,
+) {
+    use deepanvil_runtime::surface::{DisplayText, SessionMetadataPatch};
+    let mut revision = super::read_parent_snapshot(thread)
+        .unwrap()
+        .thread
+        .metadata_revision;
+    for index in 0..=capacity {
+        revision = crate::surface_client::update_session_metadata(
+            &thread.typed_surface(),
+            revision,
+            SessionMetadataPatch::SetTitle {
+                title: DisplayText::new(format!("gap {index}")),
+            },
+        )
+        .unwrap()
+        .metadata_revision;
+    }
+}
+
+#[test]
+fn fix5_foregrounded_p_finalizes_once_after_backgrounding_p_then_q() {
+    let fixture = ViewOnChild::start();
+    let mut shown = MainDisplay::new();
+    let (first, release_p) = background_turn(&fixture, &mut shown, "p");
+    let (_, release_q) = background_turn(&fixture, &mut shown, "q");
+    assert_eq!(shown.state.status, crate::types::AppStatus::Idle);
+    let owner = fixture.parent.typed_surface();
+    let control = fixture.control.clone();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let task = first.task_id.unwrap();
+    let worker = std::thread::spawn(move || {
+        crate::surface_client::foreground_task(&owner, task.as_str(), &control, &sender)
+    });
+    assert!(
+        fixture
+            .control
+            .wait_for_surface_active(std::time::Duration::from_secs(10))
+    );
+    std::fs::write(release_p, "").unwrap();
+    worker.join().unwrap().unwrap();
+    let mut finalized = 0;
+    for event in events.try_iter() {
+        let payload = event.clone().into_test_payload();
+        assert!(!matches!(
+            payload,
+            TuiEvent::TurnStarted { .. } | TuiEvent::RuntimeTurnStarted { .. }
+        ));
+        let terminal = matches!(&event,TuiEvent::SurfaceDelivery(item) if item.2.as_ref()==Some(&first.operation_id) && matches!(&item.1,TuiEvent::SessionCompleted {status} if status=="success"));
+        let previous = shown.state.last_completed_at;
+        let accepted = shown.send(event);
+        if terminal && accepted {
+            assert_ne!(shown.state.last_completed_at, previous);
+            assert!(shown.state.transcript.assistant_stream_tail.is_none());
+            finalized += 1;
+        }
+    }
+    std::fs::write(release_q, "").unwrap();
+    fixture.shutdown();
+    assert_eq!(finalized, 1, "P must pass both lifecycle gates");
+    assert_eq!(shown.state.status, crate::types::AppStatus::Idle);
+}
+
+struct MainDisplay {
+    route: std::sync::Arc<std::sync::Mutex<crate::attachment_routing::AttachmentRouting>>,
+    state: crate::types::AppState,
+}
+
+impl MainDisplay {
+    fn new() -> Self {
+        let main = SessionAttachmentId::new(1);
+        let mut state = fresh_state();
+        state.active_session_attachment = Some(main);
+        Self {
+            route: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::attachment_routing::AttachmentRouting::new(main),
+            )),
+            state,
+        }
+    }
+
+    fn send(&mut self, event: TuiEvent) -> bool {
+        let (sender, events) = crossbeam_channel::unbounded();
+        self.route
+            .lock()
+            .unwrap()
+            .route(&sender, SessionAttachmentId::new(1), event);
+        self.apply(events)
+    }
+
+    fn apply(&mut self, events: crossbeam_channel::Receiver<TuiEvent>) -> bool {
+        let mut accepted = false;
+        for event in events.try_iter() {
+            if let Some(event) =
+                crate::attachment_routing::accept_attached_tui_event(&mut self.state, event)
+                    .unwrap()
+            {
+                self.state.update(event);
+                accepted = true;
+            }
+        }
+        accepted
+    }
+
+    fn reproject(&mut self, fixture: &ViewOnChild, snapshot: &super::SurfaceSnapshot) {
+        let (sender, events) = crossbeam_channel::unbounded();
+        let main = SessionAttachmentId::new(1);
+        crate::attachment_routing::AttachmentRouting::switch_attachment_deferred(
+            &self.route,
+            &sender,
+            main,
+            Some(main),
+        );
+        super::project_returned_main(
+            &fixture.parent,
+            snapshot,
+            main,
+            &sender,
+            &fixture.control,
+            &self.route,
+        )
+        .unwrap();
+        crate::attachment_routing::AttachmentRouting::release_deferred_parent_events(
+            &self.route,
+            &sender,
+        );
+        self.apply(events);
+    }
+}
+
+fn background_turn(
+    fixture: &ViewOnChild,
+    shown: &mut MainDisplay,
+    label: &str,
+) -> (
+    deepanvil_runtime::surface::SurfaceBackgroundOperation,
+    std::path::PathBuf,
+) {
+    background_turn_after(fixture, shown, label, false)
+}
+
+fn background_turn_after(
+    fixture: &ViewOnChild,
+    shown: &mut MainDisplay,
+    label: &str,
+    reproject: bool,
+) -> (
+    deepanvil_runtime::surface::SurfaceBackgroundOperation,
+    std::path::PathBuf,
+) {
+    let release = fixture._home.path().join(label);
+    let prompt = format!("mock_stream_release_marker {}", release.display());
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(fixture._home.path().to_owned());
+    let owner = fixture.parent.typed_surface();
+    let control = fixture.control.clone();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let worker = std::thread::spawn(move || {
+        crate::surface_client::run(
+            &owner,
+            deepanvil_runtime::runtime_host::HostedTurnRequest::new(prompt),
+            config,
+            &control,
+            &sender,
+        )
+    });
+    let mut started_owner = None;
+    let id = loop {
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        if let TuiEvent::SurfaceDelivery(delivery) = &event
+            && matches!(delivery.1, TuiEvent::TurnStarted { .. })
+        {
+            started_owner = delivery.2.clone();
+        }
+        let streamed = matches!(event.clone().into_test_payload(), TuiEvent::MessageDelta(_));
+        shown.send(event);
+        if streamed && let Some(owner) = started_owner.take() {
+            break owner;
+        }
+    };
+    let baseline = reproject.then(|| {
+        use deepanvil_runtime::surface::{NonEmptyVec, RuntimeSettingsPatch};
+        let effort = super::read_parent_snapshot(&fixture.parent)
+            .unwrap()
+            .settings
+            .effective
+            .reasoning_effort;
+        crate::surface_client::update_settings(
+            &fixture.parent.typed_surface(),
+            NonEmptyVec::try_new(vec![RuntimeSettingsPatch::SetReasoning { effort }]).unwrap(),
+        )
+        .unwrap();
+        let snapshot = super::read_parent_snapshot(&fixture.parent).unwrap();
+        shown.reproject(fixture, &snapshot);
+        assert!(shown.state.lifecycle_cursor.as_ref().unwrap().live);
+        snapshot.cursor.next_seq
+    });
+    let (actions, received) = crossbeam_channel::unbounded();
+    crate::running_actions::handle_running_shortcut(
+        crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+        &mut shown.state,
+        &actions,
+    );
+    assert!(matches!(
+        received.recv().unwrap(),
+        crate::protocol::UserAction::BackgroundCurrentTurn
+    ));
+    assert!(fixture.control.request_background_current());
+    assert!(
+        matches!(worker.join().unwrap().unwrap(),crate::hosted_runtime::TuiHostedOperationOutcome::Turn{status} if status=="backgrounded")
+    );
+    let mut released = None;
+    for event in events.try_iter() {
+        if let TuiEvent::SurfaceDelivery(delivery) = &event
+            && matches!(delivery.1, TuiEvent::OperationReleased)
+        {
+            released = Some(delivery.0.next_seq);
+        }
+        shown.send(event);
+    }
+    if let Some(head) = baseline {
+        assert!(released.unwrap() < head);
+    }
+    let background = super::read_parent_snapshot(&fixture.parent)
+        .unwrap()
+        .background_operations
+        .into_iter()
+        .find(|op| op.operation_id == id)
+        .unwrap();
+    (background, release)
+}
+
+#[test]
+fn fix5_typed_transferred_settles_the_foreground_request() {
+    use deepanvil_runtime::surface::*;
+    let fixture = ViewOnChild::start();
+    let (background, marker) =
+        background_turn(&fixture, &mut MainDisplay::new(), "transfer-fence");
+    let interaction_id =
+        SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let key = format!("{interaction_id:?}");
+    let patch = InteractionPatch::Transferred {
+        interaction_id,
+        expected_revision: InteractionRevision::try_new(1).unwrap(),
+        next_revision: InteractionRevision::try_new(2).unwrap(),
+        background_fence: background.fence.clone(),
+        route: SurfaceInteractionRoute::Unassigned {
+            epoch: ResponseRouteEpoch::try_new(2).unwrap(),
+        },
+    };
+    let settlement = crate::surface_client::forwarded_transfer_for_test(
+        &background,
+        patch,
+        &fixture.control,
+    );
+    std::fs::write(marker, "").unwrap();
+    fixture.shutdown();
+    crate::attachment_routing::tests::assert_settlement_releases(&key, settlement);
+}
+
+#[test]
+fn fix5_cancelled_compact_after_background_p_takes_typing() {
+    compact_after_background(true, false);
+}
+
+#[test]
+fn fix6_cancelled_compact_after_reprojected_handoff_takes_typing() {
+    compact_after_background(true, true);
+}
+
+#[test]
+fn fix6_successful_compact_after_reprojected_handoff_ends_idle() {
+    compact_after_background(false, true);
+}
+
+fn compact_after_background(cancelled: bool, reproject: bool) {
+    use deepanvil_runtime::runtime_host::{RuntimeHost, ThreadOperationExecutor};
+    struct HoldCompact;
+    impl ThreadOperationExecutor for HoldCompact {
+        fn run_turn(
+            &self,
+            thread: &mut deepanvil_runtime::thread::RuntimeThread,
+            request: &deepanvil_runtime::runtime_host::HostedTurnRequest,
+            generation: &deepanvil_runtime::runtime_host::GenerationContext,
+            events: &mut deepanvil_core::event_schema::EventFactory,
+            writer: &mut (dyn std::io::Write + Send),
+            cancel: &deepanvil_core::cancel::CancelToken,
+        ) -> std::io::Result<deepanvil_runtime::runtime_host::ThreadOperationOutcome> {
+            if request.operation_kind()
+                == &deepanvil_runtime::runtime_host::HostedOperationKind::ManualCompaction
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !cancel.is_cancelled() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            RuntimeHost::default_executor_for_test()
+                .run_turn(thread, request, generation, events, writer, cancel)
+        }
+    }
+    let fixture = if cancelled {
+        ViewOnChild::with_host(
+            || RuntimeHost::start_with_executor(std::sync::Arc::new(HoldCompact)).unwrap(),
+            |_| {},
+        )
+    } else {
+        ViewOnChild::start()
+    };
+    let mut shown = MainDisplay::new();
+    let (first, release) = background_turn_after(&fixture, &mut shown, "finish-p", reproject);
+    std::fs::write(release, "").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !crate::surface_client::snapshot_operation_is_terminal(
+        &super::read_parent_snapshot(&fixture.parent).unwrap(),
+        &first.operation_id,
+    ) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let thread = fixture.parent.typed_surface();
+    let control = fixture.control.clone();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let worker = std::thread::spawn(move || {
+        crate::surface_client::manual_compact(&thread, &control, &sender)
+    });
+    loop {
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        shown.send(event);
+        if shown.state.status == crate::types::AppStatus::Compacting {
+            break;
+        }
+    }
+    if cancelled {
+        assert!(fixture.control.interrupt_current().unwrap());
+    }
+    worker.join().unwrap().unwrap();
+    let mut accepted = false;
+    let mut compacted = false;
+    for event in events.try_iter() {
+        let terminal = matches!(&event,TuiEvent::SurfaceDelivery(item) if item.2.is_some() && matches!(&item.1,TuiEvent::SessionCompleted{status} if status== if cancelled {"cancelled"} else {"success"}));
+        let completion = matches!(&event,TuiEvent::SurfaceDelivery(item) if item.2.is_some() && matches!(item.1,TuiEvent::Compacted{..}));
+        let delivered = shown.send(event);
+        compacted |= completion && delivered;
+        accepted |= terminal && delivered;
+    }
+    fixture.shutdown();
+    assert!(accepted, "the /compact terminal must pass both gates");
+    if !cancelled {
+        assert!(compacted, "owned Compacted was not accepted");
+    }
+    crate::status_key_actions::tests::assert_idle_takes_typing(&mut shown.state);
+}
+
+#[test]
+fn fix6_return_after_follow_projection_error_accepts_a_startless_terminal() {
+    use deepanvil_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
+    let fixture = ViewOnChild::start();
+    let marker = fixture._home.path().join("orphan");
+    let (sender, follows) = std::sync::mpsc::channel();
+    fixture.parent.set_prompt_queue_surface_observer(
+        std::sync::Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    fixture
+        .parent
+        .prompt_queue(PromptQueueAction::Add {
+            input: PromptQueueInput::text(format!(
+                "mock_stream_release_marker {}",
+                marker.display()
+            )),
+        })
+        .unwrap();
+    let mut follow = follows
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    std::sync::Arc::make_mut(&mut follow.baseline.snapshot)
+        .cursor
+        .next_seq = deepanvil_runtime::surface::SequenceNumber::new(1000);
+    let (output, _events) = crossbeam_channel::unbounded();
+    let err = crate::surface_client::follow_queue_operation(
+        follow,
+        &fixture.parent,
+        &fixture.control,
+        &output,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CursorGap"), "{err}");
+    let snapshot = fixture.wait_for(|snapshot| {
+        (!snapshot.assistant_streams.is_empty() && snapshot.foreground_operation.is_some())
+            .then_some(snapshot)
+    });
+    let mut shown = MainDisplay::new();
+    shown.reproject(&fixture, &snapshot);
+    std::fs::write(marker, "").unwrap();
+    fixture.shutdown();
+    let mut cursor = snapshot.cursor;
+    cursor.next_seq = deepanvil_runtime::surface::SequenceNumber::new(cursor.next_seq.get() + 1);
+    let other = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+        *uuid::Uuid::now_v7().as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !shown.state.lifecycle_cursor.as_ref().unwrap().live,
+        "reprojection revived the absent reader"
+    );
+    assert!(
+        shown.send(
+            TuiEvent::SessionCompleted {
+                status: "success".into()
+            }
+            .at_operation_cursor(true, &cursor, &other)
+        )
+    );
+}
+
+#[test]
+fn fix6_closing_side_restores_mains_approval_turn_and_reply_once() {
+    use crate::hosted_side::{HostedSideAction, handle_hosted_side_action};
+    let fixture = ViewOnChild::start();
+    let mut shown = MainDisplay::new();
+    let main = SessionAttachmentId::new(1);
+    let (root, displayed) = crossbeam_channel::unbounded();
+    let mut attachment = main;
+    let mut thread = Some(fixture.parent.clone());
+    let mut sender = root.clone();
+    let mut side = None;
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(fixture._home.path().to_owned());
+    let config = std::sync::Arc::new(std::sync::Mutex::new(config));
+    let routing = shown.route.clone();
+    let mut action = |action| {
+        handle_hosted_side_action(
+            action,
+            &mut thread,
+            &mut side,
+            &fixture.host.handle(),
+            &config,
+            &Default::default(),
+            &root,
+            &mut sender,
+            &mut attachment,
+            &routing,
+            &fixture.control,
+            &Default::default(),
+        )
+    };
+    action(HostedSideAction::Start { prompt: None });
+    shown.apply(displayed.clone());
+    let witness = fixture._home.path().join("witness.txt");
+    std::fs::write(&witness, "before").unwrap();
+    let marker = fixture._home.path().join("side-approval");
+    let events = fixture.enqueue(format!("mock_stream_tool_release_marker {}",serde_json::json!({"marker":marker,"toolPrompt":"edit witness.txt :: before => after","retainText":true})));
+    std::fs::write(marker, "").unwrap();
+    let request = loop {
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        routing.lock().unwrap().route(&root, main, event.clone());
+        if matches!(&event,TuiEvent::SurfaceDelivery(item) if matches!(item.1,TuiEvent::ApprovalNeeded{..}))
+        {
+            break event;
+        }
+    };
+    shown.apply(displayed.clone());
+    let snapshot = super::read_parent_snapshot(&fixture.parent).unwrap();
+    let turn = snapshot
+        .foreground_operation
+        .unwrap()
+        .generations
+        .last()
+        .unwrap()
+        .logical_turn_id
+        .to_string();
+    action(HostedSideAction::Close);
+    routing.lock().unwrap().route(&root, main, request);
+    let mut approvals = 0;
+    for event in displayed.try_iter() {
+        if let Some(event) =
+            crate::attachment_routing::accept_attached_tui_event(&mut shown.state, event)
+                .unwrap()
+        {
+            approvals += usize::from(matches!(event, TuiEvent::ApprovalNeeded { .. }));
+            shown.state.update(event);
+        }
+    }
+    assert_eq!(approvals, 1);
+    assert_eq!(shown.state.status, crate::types::AppStatus::WaitingApproval);
+    assert_eq!(shown.state.runtime_turn_id.as_deref(), Some(turn.as_str()));
+    let key = shown
+        .state
+        .approval_dialog
+        .as_ref()
+        .unwrap()
+        .interaction
+        .clone()
+        .unwrap();
+    let prefix = "Mock slow tool stream started.";
+    assert_eq!(
+        format!("{:?}", shown.state.transcript.messages)
+            .matches(prefix)
+            .count(),
+        1
+    );
+    assert!(
+        fixture
+            .control
+            .respond_surface_interaction(
+                &key,
+                &crate::protocol::TuiInteractionResponse::Approval(false)
