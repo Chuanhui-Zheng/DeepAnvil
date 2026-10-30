@@ -1507,3 +1507,757 @@ mod tests {
             &mut state,
             &mut config,
             &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(state.viewport.selection.is_none(), "the selection clears");
+        assert!(
+            action_rx.try_recv().is_err(),
+            "Idle's empty-composer backtrack must not also fire"
+        );
+    }
+
+    #[test]
+    fn esc_precedence_denies_a_pending_approval() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.update(crate::protocol::TuiEvent::ApprovalNeeded {
+            key: TuiInteractionKey::new(
+                OperationIdAllocator::new().allocate(),
+                "req-1",
+                TuiInteractionKind::Approval,
+            ),
+            tool: "bash".to_string(),
+            target: None,
+            preview: None,
+            mcp_definition_changed: false,
+        });
+        assert_eq!(state.status, AppStatus::WaitingApproval, "test setup");
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(
+            matches!(
+                action_rx.try_recv(),
+                Ok(UserAction::RespondToInteraction {
+                    response: TuiInteractionResponse::Approval(false),
+                    ..
+                })
+            ),
+            "Esc denies the pending approval"
+        );
+        assert!(state.approval_dialog.is_none());
+    }
+
+    #[test]
+    fn esc_precedence_interrupts_a_running_turn() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::Running;
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(matches!(action_rx.try_recv(), Ok(UserAction::Interrupt)));
+    }
+
+    #[test]
+    fn esc_precedence_clears_a_non_empty_composer_through_the_full_router() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::Idle;
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea =
+            crate::composer_textarea::make_textarea_with_text("half-written prompt", &vim, &theme);
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(textarea.is_empty(), "the draft clears");
+        assert!(action_rx.try_recv().is_err(), "and does not backtrack");
+    }
+
+    #[test]
+    fn esc_precedence_backtracks_when_idle_and_the_composer_is_empty() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::Idle;
+        state.push_message(crate::transcript_state::ChatMessage::User(
+            "take this back".to_string(),
+        ));
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(matches!(action_rx.try_recv(), Ok(UserAction::Backtrack)));
+    }
+
+    /// An idle conversation whose MCP server `github` offers the prompt
+    /// `review_pr <pr> [branch]`, where `/mcp__github__review_pr 123` has
+    /// just run. Returns it, with the token its run was sent with.
+    fn running_an_mcp_prompt(
+        action_tx: &mpsc::Sender<UserAction>,
+        action_rx: &mpsc::Receiver<UserAction>,
+    ) -> (AppState, u64) {
+        use crate::surface_projection::{
+            McpCatalogView, McpPromptView, McpServerStatusView, McpServerView,
+        };
+
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::Idle;
+        state.active_session_attachment = Some(crate::protocol::SessionAttachmentId::new(1));
+        state.push_message(ChatMessage::User("earlier message".to_string()));
+        state.mcp_catalog = McpCatalogView {
+            attachment_configs: None,
+            servers: vec![McpServerView {
+                name: "github".to_string(),
+                status: McpServerStatusView::Connected,
+                prompts_error: None,
+            }],
+            tools: Vec::new(),
+            prompts: vec![McpPromptView {
+                server: "github".to_string(),
+                name: "review_pr".to_string(),
+                description: Some("Review a pull request".to_string()),
+                arguments: vec![("pr".to_string(), true), ("branch".to_string(), false)],
+            }],
+        };
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        crate::slash_command_actions::handle_slash_command(
+            "/mcp__github__review_pr 123",
+            &mut config,
+            &shared,
+            &mut state,
+            action_tx,
+        );
+        let Ok(UserAction::RunMcpPrompt { token, .. }) = action_rx.try_recv() else {
+            panic!("the prompt did not run");
+        };
+        (state, token)
+    }
+
+    /// What the server made of `/mcp__github__review_pr 123`, run as `token`
+    /// in the conversation of `running_an_mcp_prompt`.
+    fn the_prompt_expanded(token: u64) -> crate::protocol::TuiEvent {
+        crate::protocol::TuiEvent::McpPromptExpanded {
+            server: "github".to_string(),
+            prompt: "review_pr".to_string(),
+            attachment: Some(crate::protocol::SessionAttachmentId::new(1)),
+            token,
+            message: Ok(("Review pull request 123.".to_string(), Vec::new())),
+        }
+    }
+
+    #[test]
+    fn esc_cancels_a_running_prompt_expansion() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let (mut state, token) = running_an_mcp_prompt(&action_tx, &action_rx);
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert_eq!(
+            last_notice(&state),
+            Some("MCP prompt /mcp__github__review_pr cancelled")
+        );
+        assert!(action_rx.try_recv().is_err(), "Esc also backtracked");
+
+        // What the server made of it, when it comes, goes nowhere.
+        let shown = state.transcript.messages.len();
+        state.update(the_prompt_expanded(token));
+        assert!(
+            action_rx.try_recv().is_err(),
+            "the cancelled expansion was sent"
+        );
+        assert_eq!(state.transcript.messages.len(), shown);
+        assert_eq!(state.status, AppStatus::Idle);
+
+        // With no prompt left to cancel, Esc backtracks again.
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(matches!(action_rx.try_recv(), Ok(UserAction::Backtrack)));
+    }
+
+    #[test]
+    fn esc_cancels_a_running_prompt_before_it_clears_the_draft() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let (mut state, token) = running_an_mcp_prompt(&action_tx, &action_rx);
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea =
+            crate::composer_textarea::make_textarea_with_text("next question", &vim, &theme);
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert_eq!(
+            last_notice(&state),
+            Some("MCP prompt /mcp__github__review_pr cancelled")
+        );
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&textarea),
+            "next question"
+        );
+        state.update(the_prompt_expanded(token));
+        assert!(
+            action_rx.try_recv().is_err(),
+            "the cancelled expansion was sent"
+        );
+
+        // The next Esc is the draft's.
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(textarea.is_empty());
+    }
+
+    #[test]
+    fn esc_interrupts_a_turn_and_closes_a_panel_before_it_cancels_a_prompt() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        // While a turn runs, Esc interrupts it, and the prompt runs on.
+        let (mut state, token) = running_an_mcp_prompt(&action_tx, &action_rx);
+        state.enter_running();
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(matches!(action_rx.try_recv(), Ok(UserAction::Interrupt)));
+        assert_ne!(
+            last_notice(&state),
+            Some("MCP prompt /mcp__github__review_pr cancelled")
+        );
+        state.set_status(AppStatus::Idle);
+        state.update(the_prompt_expanded(token));
+        assert!(
+            matches!(
+                action_rx.try_recv(),
+                Ok(UserAction::SubmitWithMentions { prompt, .. }) if prompt == "Review pull request 123."
+            ),
+            "the expansion was not sent"
+        );
+
+        // An open panel closes first, and the prompt runs on.
+        while action_rx.try_recv().is_ok() {}
+        let (mut state, _token) = running_an_mcp_prompt(&action_tx, &action_rx);
+        crate::surfaces::mcp::open(&mut state, None, vec![]);
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(state.command_surface.is_none(), "the panel stayed open");
+        assert!(action_rx.try_recv().is_err());
+        assert_ne!(
+            last_notice(&state),
+            Some("MCP prompt /mcp__github__review_pr cancelled")
+        );
+        // The next Esc is the prompt's.
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert_eq!(
+            last_notice(&state),
+            Some("MCP prompt /mcp__github__review_pr cancelled")
+        );
+    }
+
+    fn assert_slash_menu_escape(status: AppStatus) {
+        use crate::vim::VimMode;
+
+        for (enabled, mode) in [
+            (false, VimMode::Insert),
+            (true, VimMode::Insert),
+            (true, VimMode::Normal),
+        ] {
+            for focused_child in [false, true] {
+                let mut fixture = ChildKeys::new();
+                if !focused_child {
+                    fixture
+                        .state
+                        .update(crate::protocol::TuiEvent::ChildFocusChanged { task_id: None });
+                }
+                if status == AppStatus::Running {
+                    fixture.state.enter_running();
+                }
+                assert_eq!(fixture.state.status, status);
+                fixture.vim = VimState::new(enabled);
+                fixture.vim.mode = mode;
+                fixture.textarea.insert_str("/mo");
+                crate::slash_menu_actions::update_slash_menu(
+                    &fixture.textarea,
+                    &mut fixture.state,
+                    &test_run_config(),
+                );
+                assert!(fixture.state.slash_menu.is_some());
+
+                fixture.esc();
+
+                assert!(
+                    fixture.actions.is_empty(),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}: Esc sent an action with the menu open"
+                );
+                assert_eq!(
+                    (
+                        fixture.state.slash_menu.is_some(),
+                        fixture.vim.mode,
+                        fixture.textarea.lines()
+                    ),
+                    (false, mode, &[String::from("/mo")][..]),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}",
+                );
+                assert_eq!(fixture.state.status, status);
+                if focused_child {
+                    fixture.still_on_child();
+                    fixture.expect_return();
+                } else if status == AppStatus::Running && !enabled {
+                    fixture.esc();
+                    assert!(matches!(
+                        fixture.actions.try_recv(),
+                        Ok(UserAction::Interrupt)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_slash_menu_esc_closes_without_changing_vim_or_draft() {
+        assert_slash_menu_escape(AppStatus::Idle);
+    }
+
+    #[test]
+    fn running_slash_menu_esc_matches_idle_without_interrupting_or_leaving() {
+        assert_slash_menu_escape(AppStatus::Running);
+    }
+}
+
+fn dismiss_conversation_layer(state: &mut AppState) -> bool {
+    let panel_can_close = matches!(
+        state.status,
+        AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
+    );
+    if state.viewport.selection.is_some() {
+        state.invalidate_selection();
+    } else if panel_can_close
+        && state.panel_mode == PanelMode::Agents
+        && state.task_transcript().is_some()
+    {
+        state.clear_task_transcript();
+    } else if state.tasks_dock_visible() {
+        state.collapse_tasks_dock();
+    } else if panel_can_close && state.panel_mode == PanelMode::Agents {
+        state.show_conversation();
+    } else {
+        return false;
+    }
+    true
+}
+
+fn status_layer_owns_escape(state: &AppState) -> bool {
+    let mention_open = !state.mention.candidates.is_empty() || state.mention.phase.is_some();
+    matches!(
+        state.blocking_layer(),
+        Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
+    ) || match state.status {
+        AppStatus::Idle | AppStatus::WaitingUserInput => state.slash_menu.is_some() || mention_open,
+        AppStatus::Running => {
+            state.panel_mode == PanelMode::Conversation
+                && (state.slash_menu.is_some() || mention_open)
+        }
+        _ => false,
+    }
+}
+
+/// # Esc precedence
+///
+/// Esc is resolved by a two-stage pipeline: this function (preflight) runs
+/// first, and only when it returns [`KeyEventFlow::Unhandled`] does
+/// `status_key_actions::handle_status_key` (status) get a turn. Whichever
+/// branch matches first — in either stage — wins, consumes the keypress, and
+/// is the *only* effect that runs; nothing lower ever also fires for the
+/// same keypress. **A new Esc meaning is a new row in the stack below, not
+/// a new branch dropped in wherever seems convenient.**
+///
+/// The five cases for bare Esc are:
+///
+/// 1. Something is open over the conversation: dismiss only its top layer.
+/// 2. The turn is Running or Compacting: interrupt it.
+/// 3. Idle with a draft: clear the draft.
+/// 4. Idle with an empty composer: backtrack.
+/// 5. Idle with an MCP prompt still expanding: cancel the latest expansion
+///    before clearing the draft or backtracking.
+///
+/// The same layers apply in an agent's view. A clean Esc there returns to
+/// main instead of interrupting either turn or acting on the composer. It
+/// cancels a pending Vim command but keeps the draft and the Vim mode.
+///
+/// Preflight, in order:
+///
+/// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
+/// 2. Defer Full Access, plan approval, questionnaires, confirmations and
+///    command surfaces to status-key routing.
+/// 3. Dismiss the running slash menu before changing console focus or the
+///    conversation view. Otherwise close transcript search, then clear the
+///    mouse selection.
+/// 4. Close the task transcript within Agents, leaving the panel open.
+/// 5. Collapse the dock when it is visible.
+/// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
+///    WaitingUserInput.
+/// 7. Return from a focused child unless the status layer owns Escape.
+/// 8. In the console, with focus on Threads or Details, clear that column's search, else move focus to the center.
+///
+/// Status, when preflight yields the key:
+///
+/// 9. Advance or exit the current setup step.
+/// 10. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
+///    or hide the idle recovery prompt, in that order.
+/// 11. Step back in the questionnaire or cancel it.
+/// 12. Dismiss a confirmation, including a file restore, or leave the command
+///     surface in order of form, search, narrow preview, and surface.
+/// 13. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
+///     the mention popup handles Escape before the editor.
+/// 14. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
+///     clear a draft, or backtrack.
+/// 15. Interrupt a running or compacting turn.
+pub(crate) fn handle_key_event_preflight<F>(
+    key: KeyEvent,
+    state: &mut AppState,
+    _config: &RunConfig,
+    action_tx: &mpsc::Sender<UserAction>,
+    vim_state: &mut VimState,
+    composer_has_text: bool,
+    clear_terminal: F,
+) -> io::Result<KeyEventFlow>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    if let Some(console) = &mut state.console {
+        console.review.clear_notice();
+    }
+
+    if handle_image_viewer_key(key, state) {
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    let layer = state.blocking_layer();
+    if layer == Some(BlockingLayer::FullAccess) {
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Unhandled);
+    }
+
+    let modal = matches!(
+        layer,
+        Some(
+            BlockingLayer::PlanApproval
+                | BlockingLayer::Questionnaire
+                | BlockingLayer::Confirm
+                | BlockingLayer::CommandSurface
+        )
+    );
+    if key.code == KeyCode::Esc && !modal {
+        if layer.is_none()
+            && state.status == AppStatus::Running
+            && state.panel_mode == PanelMode::Conversation
+            && state.slash_menu.take().is_some()
+        {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
+        if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
+            || dismiss_conversation_layer(state)
+        {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
+        if layer.is_none()
+            && (crate::console::actions::escape_column(state)
+                || crate::console::preview::close_saved_agent(state))
+        {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
+        if key.modifiers.is_empty()
+            && state.conversation_target().task_id().is_some()
+            && !status_layer_owns_escape(state)
+        {
+            vim_state.cancel_pending_command();
+            let _ = action_tx.send(UserAction::ReturnToParentThread);
+            return Ok(KeyEventFlow::Continue);
+        }
+        return Ok(KeyEventFlow::Unhandled);
+    }
+
+    if let Some(ShortcutAction::Global(GlobalShortcut::Cancel)) =
+        resolve_shortcut(ShortcutContext::Global, key)
+    {
+        vim_state.cancel_pending_command();
+        return match handle_global_shortcut(
+            GlobalShortcut::Cancel,
+            state,
+            action_tx,
+            clear_terminal,
+        )? {
+            GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
+            GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
+        };
+    }
+
+    if let Some(layer) =
+        layer.filter(|layer| !matches!(layer, BlockingLayer::Setup | BlockingLayer::Recovery))
+    {
+        vim_state.cancel_pending_command();
+        if layer == BlockingLayer::Approval && key.code == KeyCode::BackTab {
+            if state.approval_mode != deepanvil_core::approval_types::ApprovalMode::FullAuto {
+                crate::full_access_confirmation_actions::request_settings_change(
+                    state,
+                    action_tx,
+                    None,
+                    None,
+                    Some(deepanvil_core::approval_types::ApprovalMode::FullAuto),
+                );
+            }
+            return Ok(KeyEventFlow::Continue);
+        }
+        if layer != BlockingLayer::Approval {
+            return Ok(KeyEventFlow::Unhandled);
+        }
+    }
+
+    if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::ToggleConsole))
+    {
+        vim_state.cancel_pending_command();
+        return match handle_global_shortcut(
+            GlobalShortcut::ToggleConsole,
+            state,
+            action_tx,
+            clear_terminal,
+        )? {
+            GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
+            GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
+        };
+    }
+
+    if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::SearchConversations))
+        && state.slash_menu.is_none()
+        && state.mention.phase.is_none()
+        && state.mention.candidates.is_empty()
+        && state.console_layout() != crate::console::ConsoleLayout::Off
+    {
+        crate::console::actions::begin_threads_search(state);
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    if layer.is_none()
+        && crate::console::actions::side_has_focus(state)
+        && key.code != KeyCode::BackTab
+    {
+        if key.code != KeyCode::Char('?')
+            && resolve_shortcut(ShortcutContext::Global, key)
+                == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
+        {
+            vim_state.cancel_pending_command();
+            crate::surfaces::help::open(state);
+            return Ok(KeyEventFlow::Continue);
+        }
+        return Ok(KeyEventFlow::Unhandled);
+    }
+
+    if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    if handle_image_paste_shortcut(key, state, action_tx) {
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    if let Some(ShortcutAction::Global(shortcut)) = resolve_shortcut(ShortcutContext::Global, key) {
+        if shortcut == GlobalShortcut::SearchConversations
+            && (state.slash_menu.is_some()
+                || state.mention.phase.is_some()
+                || !state.mention.candidates.is_empty())
+        {
+            return Ok(KeyEventFlow::Unhandled);
+        }
+        if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
+            return Ok(KeyEventFlow::Unhandled);
+        }
+        vim_state.cancel_pending_command();
+        return match handle_global_shortcut(shortcut, state, action_tx, clear_terminal)? {
+            GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
+            GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
+        };
+    }
+
+    if state.conversation_includes_dock()
+        && !composer_has_text
+        && matches!(
+            state.status,
+            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
+        )
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        && !state.workflow_tasks().is_empty()
+    {
+        vim_state.cancel_pending_command();
+        if key.code == KeyCode::Up {
+            state.select_previous_agent_dock_task();
+        } else {
+            state.select_next_agent_dock_task();
+        }
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    // Enter on an empty composer acts on the dock: it opens the agent picked
+    // with Shift+Up/Down, or else the approval a background task waits on. A
+    // typed message is always sent, whatever the dock last had selected.
+    if state.conversation_includes_dock()
+        && state.panel_mode == PanelMode::Conversation
+        && key.code == KeyCode::Enter
+        && key.modifiers.is_empty()
+        && !composer_has_text
+    {
+        vim_state.cancel_pending_command();
+        if let Some(task_id) = state.selected_agent_dock_task().map(|task| task.id.clone()) {
+            if !crate::agent_workspace_actions::open_agent_task(state, action_tx, &task_id) {
+                return Ok(KeyEventFlow::Unhandled);
+            }
+            return Ok(KeyEventFlow::Continue);
+        }
+        if state.status == AppStatus::Idle && state.open_pending_background_approval_dialog() {
+            return Ok(KeyEventFlow::Continue);
+        }
+        return Ok(KeyEventFlow::Unhandled);
+    }
+
+    if key.code == KeyCode::BackTab && can_cycle_approval_mode(state) {
+        vim_state.cancel_pending_command();
+        cycle_approval_mode(state, action_tx);
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    Ok(KeyEventFlow::Unhandled)
+}
