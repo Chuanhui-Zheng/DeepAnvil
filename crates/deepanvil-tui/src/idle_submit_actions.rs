@@ -750,3 +750,755 @@ mod tests {
         let mut config = test_run_config();
         let shared = Arc::new(Mutex::new(config.clone()));
         let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("", &vim, &theme);
+        let history_before = state.input_history.clone();
+        attach_test_image(&mut state, &mut textarea);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWithMentions { prompt, images, .. })
+                if prompt == "[Image #1]" && images.len() == 1
+        ));
+        assert!(textarea_text(&textarea).is_empty());
+        assert!(state.composer_images.is_empty());
+        assert_eq!(state.input_history, history_before);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Image(image)) if image.label == "[Image #1]"
+        ));
+    }
+
+    #[test]
+    fn non_vision_model_submits_images_for_runtime_analysis() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            deepanvil_core::model::VISION_MODEL.to_string(),
+            "/tmp".to_string(),
+        );
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("inspect", &vim, &theme);
+        attach_test_image(&mut state, &mut textarea);
+        state.model_name = deepanvil_core::model::PRO_MODEL.to_string();
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWithMentions { prompt, images, .. })
+                if prompt == "inspect [Image #1]" && images.len() == 1
+        ));
+        assert!(textarea_text(&textarea).is_empty());
+        assert!(state.composer_images.is_empty());
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Image(image)) if image.label == "[Image #1]"
+        ));
+    }
+
+    #[test]
+    fn malformed_workflow_command_is_not_sent_to_the_model() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("/workflow audit", &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(action_rx.try_recv().is_err());
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Diagnostic(diagnostic))
+                if diagnostic.code() == "input.invalid"
+                    && diagnostic.detail().contains("/workflow:<name>")
+        ));
+    }
+
+    #[test]
+    fn unknown_slash_command_is_not_sent_to_the_model() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("/does-not-exist", &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(action_rx.try_recv().is_err());
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Diagnostic(diagnostic))
+                if diagnostic.code() == "input.invalid"
+                    && diagnostic.detail().contains("unknown slash command")
+        ));
+    }
+
+    #[test]
+    fn waiting_user_input_treats_known_slash_command_as_literal_answer() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let key = interaction_key(TuiInteractionKind::UserInput, "input-slash");
+        state.update(TuiEvent::UserInputRequested {
+            key: key.clone(),
+            questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                "Which path?",
+                Vec::new(),
+            ),
+        });
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("/new", &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::RespondToInteraction {
+                key: actual_key,
+                response: TuiInteractionResponse::UserInput(answer),
+            }) if actual_key == key && answer == "/new"
+        ));
+        assert_eq!(state.status, AppStatus::Running);
+        assert!(state.interaction.pending_input.is_none());
+        assert_eq!(textarea_text(&textarea), "");
+    }
+
+    #[test]
+    fn invalid_mcp_form_json_preserves_pending_input_and_composer() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let key = interaction_key(TuiInteractionKind::McpElicitation, "mcp-form");
+        state.update(TuiEvent::McpElicitationRequested {
+            key: key.clone(),
+            server_name: "fixture".to_string(),
+            mode: TuiMcpElicitationMode::Form,
+            message: "Provide fields".to_string(),
+            url: None,
+            requested_schema_json: Some(r#"{"type":"object"}"#.to_string()),
+        });
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("not-json", &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(action_rx.try_recv().is_err());
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+        assert!(matches!(
+            state.interaction.pending_input.as_ref(),
+            Some(PendingTuiInput::McpElicitation(actual_key)) if actual_key == &key
+        ));
+        assert_eq!(textarea_text(&textarea), "not-json");
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Error(message))
+                if message.starts_with("invalid typed MCP elicitation content:")
+        ));
+    }
+
+    #[test]
+    fn empty_mcp_url_accepts_with_empty_json_object() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let key = interaction_key(TuiInteractionKind::McpElicitation, "mcp-url");
+        state.update(TuiEvent::McpElicitationRequested {
+            key: key.clone(),
+            server_name: "fixture".to_string(),
+            mode: TuiMcpElicitationMode::Url,
+            message: "Authorize device".to_string(),
+            url: Some("https://example.test/device".to_string()),
+            requested_schema_json: None,
+        });
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("", &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::RespondToInteraction {
+                key: actual_key,
+                response: TuiInteractionResponse::McpElicitation {
+                    accepted: true,
+                    content_json: Some(content),
+                },
+            }) if actual_key == key && content == "{}"
+        ));
+        assert_eq!(state.status, AppStatus::Running);
+        assert!(state.interaction.pending_input.is_none());
+        assert_eq!(textarea_text(&textarea), "");
+    }
+
+    #[test]
+    fn empty_user_and_mcp_form_inputs_remain_pending() {
+        let user_key = interaction_key(TuiInteractionKind::UserInput, "empty-user");
+        let form_key = interaction_key(TuiInteractionKind::McpElicitation, "empty-form");
+        let cases = [
+            (
+                TuiEvent::UserInputRequested {
+                    key: user_key.clone(),
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "Continue?",
+                        Vec::new(),
+                    ),
+                },
+                user_key,
+                None,
+            ),
+            (
+                TuiEvent::McpElicitationRequested {
+                    key: form_key.clone(),
+                    server_name: "fixture".to_string(),
+                    mode: TuiMcpElicitationMode::Form,
+                    message: "Provide fields".to_string(),
+                    url: None,
+                    requested_schema_json: None,
+                },
+                form_key,
+                Some(TuiMcpElicitationMode::Form),
+            ),
+        ];
+
+        for (event, key, expected_mode) in cases {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = AppState::new(
+                action_tx.clone(),
+                "test".to_string(),
+                "mock".to_string(),
+                "/tmp".to_string(),
+            );
+            state.update(event);
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let theme = Theme::named(ThemeName::Dark);
+            let mut vim = VimState::new(false);
+            let mut textarea = make_textarea_with_text("", &vim, &theme);
+
+            assert!(!handle_idle_submit(
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut state,
+                &mut config,
+                &shared,
+                &action_tx,
+                None,
+            ));
+
+            assert!(action_rx.try_recv().is_err());
+            assert_eq!(state.status, AppStatus::WaitingUserInput);
+            assert_eq!(
+                state
+                    .interaction
+                    .pending_input
+                    .as_ref()
+                    .map(PendingTuiInput::key),
+                Some(&key)
+            );
+            assert_eq!(
+                state.interaction.pending_mcp_elicitation_mode,
+                expected_mode
+            );
+            assert_eq!(textarea_text(&textarea), "");
+        }
+    }
+
+    #[test]
+    fn oversized_expanded_chat_preserves_composer_and_does_not_dispatch() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let placeholder = format!("[Pasted Content {} chars]", MAX_USER_INPUT_TEXT_CHARS + 1);
+        state.pending_pastes.push((
+            placeholder.clone(),
+            "x".repeat(MAX_USER_INPUT_TEXT_CHARS + 1),
+        ));
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(&placeholder, &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(action_rx.try_recv().is_err());
+        assert_eq!(textarea_text(&textarea), placeholder);
+        assert_eq!(state.pending_pastes.len(), 1);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::Error(message))
+                if message.contains("Message exceeds the maximum length")
+        ));
+    }
+
+    /// The history of the conversation resumed at launch arrives: the
+    /// reducer takes it in, and the renderer's runtime owner ends the hold
+    /// for it.
+    fn history_loads(state: &mut AppState) {
+        state.update(crate::protocol::TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: Vec::new(),
+            plan: None,
+            label: "Resumed saved conversation.".to_string(),
+        });
+        state.startup_history_pending = false;
+    }
+
+    #[test]
+    fn a_message_held_for_the_history_keeps_its_images() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            deepanvil_core::model::VISION_MODEL.to_string(),
+            "/tmp".to_string(),
+        );
+        state.startup_history_pending = true;
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("inspect", &vim, &theme);
+        attach_test_image(&mut state, &mut textarea);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
+        assert!(state.composer_images.is_empty(), "the composer is cleared");
+        assert_eq!(
+            state
+                .held_submissions_preview()
+                .map(|preview| preview.first),
+            Some("inspect [Image #1]".to_string()),
+            "it is listed above the composer"
+        );
+
+        // No prompt came with the conversation: the message starts the turn,
+        // as it would have between turns.
+        history_loads(&mut state);
+        start_held_turn(&mut state, &action_tx);
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWithMentions { prompt, images, .. })
+                if prompt == "inspect [Image #1]" && images.len() == 1
+        ));
+        assert!(matches!(
+            state.transcript.messages.as_slice(),
+            [
+                ChatMessage::System { .. },
+                ChatMessage::User(text),
+                ChatMessage::Image(image),
+            ] if text == "inspect [Image #1]" && image.label == "[Image #1]"
+        ));
+        assert!(state.held_submissions.is_empty());
+        assert!(state.awaited_turn.is_some(), "its turn is not active yet");
+    }
+
+    /// A skill run with its `/skill-id` alias is held like a message typed
+    /// then: sent at once, it went out before the command-line prompt and
+    /// the history coming after washed it off the screen.
+    #[test]
+    fn a_skill_run_typed_before_the_history_loads_is_held() {
+        let skill = format!("held-skill-{}", uuid::Uuid::new_v4().simple());
+        let skill_dir = deepanvil_core::home::deepanvil_home()
+            .expect("the test DeepAnvil home")
+            .join("skills")
+            .join(&skill);
+        std::fs::create_dir_all(&skill_dir).expect("the skill's directory");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: held\ndescription: held before the history\n---\nDo it.\n",
+        )
+        .expect("the skill");
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.startup_history_pending = true;
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(&format!("/{skill}"), &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+
+        assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
+        assert_eq!(
+            state
+                .held_submissions_preview()
+                .map(|preview| preview.first),
+            Some(format!("${skill}")),
+            "it is listed above the composer"
+        );
+
+        history_loads(&mut state);
+        start_held_turn(&mut state, &action_tx);
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWithMentions { prompt, .. }) if prompt == format!("${skill}")
+        ));
+        let _ = std::fs::remove_dir_all(skill_dir);
+    }
+
+    #[test]
+    fn a_held_message_queued_behind_a_turn_sends_what_was_pasted_into_it() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.startup_history_pending = true;
+        let placeholder = "[Pasted Content 1001 chars]";
+        let payload = "secret payload\n".repeat(100);
+        state.pending_pastes = vec![(placeholder.to_string(), payload.clone())];
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(&format!("review {placeholder}"), &vim, &theme);
+
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(state.pending_pastes.is_empty(), "the composer is cleared");
+
+        // The turn the message waited for is active: it queues behind it, with
+        // the paste in it, as it would have when typed then.
+        history_loads(&mut state);
+        let token = state.new_submit_token();
+        state.awaited_turn = Some(token);
+        release_held_submissions(&mut state, &action_tx, Some(token));
+
+        let Ok(UserAction::QueuePrompt { prompt, .. }) = action_rx.try_recv() else {
+            panic!("expected a queued prompt");
+        };
+        assert!(prompt.contains(payload.trim()));
+        assert!(!prompt.contains(placeholder));
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_message_held_while_a_turn_waits_is_queued_with_the_text_the_queue_would_send() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            deepanvil_core::model::VISION_MODEL.to_string(),
+            "/tmp".to_string(),
+        );
+        let token = state.new_submit_token();
+        state.awaited_turn = Some(token);
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("inspect", &vim, &theme);
+        attach_test_image(&mut state, &mut textarea);
+
+        // Held as a plain message (the conversation is idle as far as the
+        // composer goes), queued as a follow-up: an image label is not part
+        // of what the runtime queue is given, as for any follow-up with one.
+        assert!(handle_idle_submit(
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            None,
+        ));
+        assert!(action_rx.try_recv().is_err());
+        release_held_submissions(&mut state, &action_tx, Some(token));
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { prompt, images, .. })
+                if prompt == "inspect" && images.len() == 1
+        ));
+    }
+
+    #[test]
+    fn a_held_message_the_action_queue_cannot_take_is_named_not_lost_without_a_word() {
+        let (action_tx, action_rx) = mpsc::bounded(1);
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let token = state.new_submit_token();
+        state.awaited_turn = Some(token);
+        state.held_submissions.push(HeldSubmission::Plain {
+            target: Default::default(),
+            visible_text: "review the diff".to_string(),
+            prompt: "review the diff".to_string(),
+            bindings: MentionBindings::default(),
+            images: Vec::new(),
+            pending_pastes: Vec::new(),
+        });
+        action_tx
+            .try_send(UserAction::Interrupt)
+            .expect("fill the action queue");
+
+        release_held_submissions(&mut state, &action_tx, Some(token));
+
+        assert!(matches!(action_rx.try_recv(), Ok(UserAction::Interrupt)));
+        assert!(action_rx.try_recv().is_err(), "nothing else was sent");
+        assert_eq!(
+            state.queued_input_error(),
+            Some("could not queue \"review the diff\"")
+        );
+        assert!(!state.holds_submissions());
+    }
+
+    /// A message sent between turns starts a turn that is not active at
+    /// once. What the user sends before it is waits for it, then joins the
+    /// runtime's queue behind it in order: sent at once, a follow-up took the
+    /// controller's line behind that whole turn, and one sent a moment later,
+    /// once the turn was active, the queue ahead of it.
+    #[test]
+    fn what_is_sent_before_a_new_turn_is_active_waits_and_then_queues_in_order() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let send = |state: &mut AppState, text: &str| {
+            submit_user_message(
+                state,
+                &action_tx,
+                ComposerSubmission {
+                    visible_text: text.to_string(),
+                    prompt: text.to_string(),
+                    bindings: MentionBindings::new(text),
+                    images: Vec::new(),
+                },
+                Vec::new(),
+                state.submission_target(false),
+            );
+        };
+
+        send(&mut state, "first");
+        let token = match action_rx.try_recv() {
+            Ok(UserAction::SubmitWithMentions { prompt, token, .. }) if prompt == "first" => token,
+            other => panic!("expected the first submit, got {other:?}"),
+        };
+        assert!(token.is_some(), "the turn it starts is named");
+        let follow_up = QueuedUserMessage::from_composer(
+            "second".to_string(),
+            Vec::new(),
+            MentionBindings::default(),
+        )
+        .expect("a follow-up");
+        assert!(crate::queued_input_actions::dispatch_follow_up(
+            &mut state,
+            &action_tx,
+            follow_up,
+            crate::queued_input_actions::FollowUp::Queue,
+            Default::default(),
+        ));
+        assert!(
+            action_rx
+                .try_iter()
+                .all(|action| !matches!(action, UserAction::QueuePrompt { .. })),
+            "the follow-up waits for the turn"
+        );
+
+        release_held_submissions(&mut state, &action_tx, token);
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { prompt, .. }) if prompt == "second"
+        ));
+        assert!(!state.holds_submissions());
+    }
+
+    /// A hold whose turn never answers, its submit refused and the word that
+    /// it did not start lost, must not keep what the user sends from ever
+    /// going out: once the TUI has sat idle with nothing running for a while,
+    /// the hold ends as if the turn had not started.
+    #[test]
+    fn a_turn_hold_left_idle_ends_on_its_own() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let token = state.new_submit_token();
+        state.awaited_turn = Some(token);
+        state.held_submissions.push(HeldSubmission::Plain {
+            target: Default::default(),
+            visible_text: "still waiting".to_string(),
+            prompt: "still waiting".to_string(),
+            bindings: MentionBindings::default(),
+            images: Vec::new(),
+            pending_pastes: Vec::new(),
+        });
+        assert_eq!(state.status, AppStatus::Idle);
+        let now = std::time::Instant::now();
+
+        release_stale_turn_hold(now, &mut state, &action_tx);
+        release_stale_turn_hold(now + STALE_TURN_HOLD / 2, &mut state, &action_tx);
+        assert!(action_rx.try_recv().is_err(), "not yet");
+        release_stale_turn_hold(now + STALE_TURN_HOLD * 2, &mut state, &action_tx);
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWithMentions { prompt, .. }) if prompt == "still waiting"
+        ));
+    }
+}
