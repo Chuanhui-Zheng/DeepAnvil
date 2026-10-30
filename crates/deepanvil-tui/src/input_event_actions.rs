@@ -772,3 +772,777 @@ pub(crate) fn handle_mouse_event(
                                 MouseFlow::OpenAgent(task.id.clone())
                             }
                             _ => MouseFlow::Handled,
+                        }
+                    }
+                };
+            }
+
+            // The floating "jump to bottom" pill eats the click before any
+            // selection handling: re-arm follow instead of starting a drag.
+            if state.panel_mode == PanelMode::Conversation
+                && let Some(pill) = state.viewport.jump_to_bottom_area
+                && pill.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+            {
+                state.scroll_to_bottom();
+                state.viewport.last_left_click = None;
+                return MouseFlow::Handled;
+            }
+
+            // Click-count state machine with one cell of jitter tolerance
+            // (trackpads rarely double-click on exactly the same cell).
+            // Single → cell drag, double → word, triple → line; a fourth
+            // quick click cycles back to a plain single click.
+            let count = match state.viewport.last_left_click {
+                Some((at, column, row, previous))
+                    if now.duration_since(at) <= MULTI_CLICK_WINDOW
+                        && column.abs_diff(mouse.column) <= 1
+                        && row.abs_diff(mouse.row) <= 1 =>
+                {
+                    previous % 3 + 1
+                }
+                _ => 1,
+            };
+            state.viewport.last_left_click = Some((now, mouse.column, mouse.row, count));
+
+            // A single click on a collapsed tool-output or reasoning row
+            // expands (or re-collapses) just that message instead of
+            // starting a text selection. Only a plain single click does
+            // this: double/triple clicks are the word/line selection
+            // gestures below and must keep working even when they land on a
+            // collapsible row, so `count == 1` is checked before the hit
+            // areas ever come into it. Each `CollapsibleHitArea.rect` is
+            // already clipped to the transcript area by `render_live_messages`,
+            // so a click outside it (or outside `PanelMode::Conversation`
+            // entirely) can never resolve to a message here.
+            //
+            if count == 1
+                && layer.is_none()
+                && state.panel_mode == PanelMode::Conversation
+                && let Some(area) = state
+                    .collapsible_hit_areas
+                    .iter()
+                    .find(|area| {
+                        area.rect
+                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .copied()
+            {
+                state.toggle_expandable_at(area.message_index);
+                state.viewport.selection = None;
+                return MouseFlow::Handled;
+            }
+
+            state.viewport.selection = if state.panel_mode == PanelMode::Conversation {
+                let pos = state.transcript_pos_at(mouse.column, mouse.row);
+                match (count, pos) {
+                    (2, Some(pos)) => state
+                        .selection_word_bounds(pos)
+                        .map(|(start, end)| {
+                            TranscriptSelection::unit(SelectionGranularity::Word, start, end)
+                        })
+                        .or(Some(TranscriptSelection::begin(pos))),
+                    (3, Some(pos)) => state
+                        .selection_line_bounds(pos)
+                        .map(|(start, end)| {
+                            TranscriptSelection::unit(SelectionGranularity::Line, start, end)
+                        })
+                        .or(Some(TranscriptSelection::begin(pos))),
+                    (_, Some(pos)) => Some(TranscriptSelection::begin(pos)),
+                    (_, None) => None,
+                }
+            } else {
+                None
+            };
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.viewport.composer_mouse_selecting {
+                if let Some(area) = state.viewport.input_area {
+                    // Clamp into the composer so the drag keeps tracking.
+                    let column = mouse
+                        .column
+                        .clamp(area.x, area.x + area.width.saturating_sub(1).max(1));
+                    let row = mouse
+                        .row
+                        .clamp(area.y, area.y + area.height.saturating_sub(1).max(1));
+                    if let Some((row, col)) =
+                        crate::ui::composer_click_target(textarea, area, column, row)
+                    {
+                        textarea.move_cursor(ratatui_textarea::CursorMove::Jump(row, col));
+                    }
+                }
+                return MouseFlow::Handled;
+            }
+            if state.panel_mode == PanelMode::Conversation
+                && let Some(mut selection) = state
+                    .viewport
+                    .selection
+                    .filter(|selection| selection.dragging)
+            {
+                // Dragging onto (or past) the first/last transcript row
+                // scrolls, so the selection can grow beyond the visible
+                // screen. The top edge must trigger on the row itself: the
+                // transcript usually starts at y=0, so "above the area"
+                // does not exist there.
+                if let Some(area) = state.viewport.transcript_area {
+                    if mouse.row <= area.y {
+                        state.scroll_up(1usize);
+                        state.viewport.drag_edge_scroll = Some((-1, mouse.column));
+                    } else if mouse.row >= area.y.saturating_add(area.height).saturating_sub(1) {
+                        state.scroll_down(1usize);
+                        state.viewport.drag_edge_scroll = Some((1, mouse.column));
+                    } else {
+                        state.viewport.drag_edge_scroll = None;
+                    }
+                }
+                if let Some(pos) = state.transcript_pos_at_clamped(mouse.column, mouse.row) {
+                    match selection.granularity {
+                        SelectionGranularity::Cell => selection.head = pos,
+                        SelectionGranularity::Word => {
+                            let unit = state.selection_word_bounds(pos);
+                            selection.extend_to_unit(pos, unit);
+                        }
+                        SelectionGranularity::Line => {
+                            let unit = state.selection_line_bounds(pos);
+                            selection.extend_to_unit(pos, unit);
+                        }
+                    }
+                    state.viewport.selection = Some(selection);
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.viewport.drag_edge_scroll = None;
+            if state.viewport.composer_mouse_selecting {
+                state.viewport.composer_mouse_selecting = false;
+                // A click without a drag leaves no active selection behind.
+                if textarea
+                    .selection_range()
+                    .is_none_or(|(start, end)| start == end)
+                {
+                    textarea.cancel_selection();
+                }
+                return MouseFlow::Handled;
+            }
+            if let Some(selection) = state.viewport.selection.filter(|sel| sel.dragging) {
+                let mut settled = selection;
+                settled.dragging = false;
+                // A plain single click selects nothing; word/line units are
+                // legitimate selections even when anchor == head.
+                let plain_click =
+                    settled.granularity == SelectionGranularity::Cell && settled.is_empty();
+                if plain_click {
+                    state.viewport.selection = None;
+                } else {
+                    state.viewport.selection = Some(settled);
+                    let text = state.extract_selection_text(&settled);
+                    if !text.is_empty() {
+                        state.stage_clipboard_copy(text, now);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    MouseFlow::Handled
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+    use ratatui::text::Line;
+    use ratatui_textarea::TextArea;
+
+    use super::{
+        BatchedInputEvent, MouseFlow, coalesce_input_events, handle_resize_event,
+        handle_scroll_lines, should_queue_input_event,
+    };
+    use crate::protocol::{SessionAttachmentId, UserAction};
+    use crate::theme::Theme;
+    use crate::transcript_state::ChatMessage;
+    use crate::transcript_view::TranscriptRenderContext;
+    use crate::types::{
+        AppState, AppStatus, ApprovalDialog, ApprovalOption, PlanApprovalDialog, RecapState,
+    };
+
+    /// Test shim: most cases don't care about the composer, so route the real
+    /// handler through a throwaway textarea.
+    fn handle_mouse_event(ev: &Event, state: &mut AppState, now: Instant) -> MouseFlow {
+        let mut textarea = TextArea::default();
+        super::handle_mouse_event(ev, state, &mut textarea, now)
+    }
+
+    fn mouse(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 4,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// An AppState with one transcript message ("hello world") rendered into
+    /// a 20x5 transcript area at the screen origin, scrolled to the top.
+    fn state_with_transcript() -> AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded::<UserAction>();
+        let mut state = AppState::new(
+            tx,
+            "0.0.0".to_string(),
+            "model".to_string(),
+            "cwd".to_string(),
+        );
+        state.push_message(ChatMessage::System {
+            text: "seed".to_string(),
+            expanded: false,
+        });
+        state.reconcile_message_tracking();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        state.transcript.render_cache.prepare(
+            &state.transcript.messages,
+            &state.transcript.message_revisions,
+            TranscriptRenderContext::new(&theme, 20, 0, false),
+            |_, _, _, _, _, _| vec![Line::from("hello world")],
+        );
+        state.viewport.transcript_area = Some(Rect::new(0, 0, 20, 5));
+        state.viewport.viewport_base_row = 0;
+        state
+    }
+
+    /// A fresh `AppState` with no messages yet, for tests that need a real
+    /// `crate::ui::render` pass (via `render_once`) rather than a hand-primed
+    /// render cache like `state_with_transcript`.
+    fn test_state() -> AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded::<UserAction>();
+        AppState::new(
+            tx,
+            "0.0.0".to_string(),
+            "model".to_string(),
+            "cwd".to_string(),
+        )
+    }
+
+    /// Matches `ui.rs`'s test `tool_call` helper field-for-field.
+    fn tool_call(
+        name: &str,
+        target: Option<&str>,
+        status: &str,
+        output: Option<&str>,
+        expanded: bool,
+    ) -> ChatMessage {
+        ChatMessage::ToolCall {
+            id: "call-1".into(),
+            name: name.into(),
+            target: target.map(str::to_string),
+            status: status.into(),
+            output: output.map(str::to_string),
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded,
+        }
+    }
+
+    /// Renders one real frame at `width`x`height`, exactly as the render
+    /// loop would: populates `state.viewport.transcript_area`,
+    /// `state.collapsible_hit_areas`, and everything else a click handler
+    /// reads. Mirrors `image_preview.rs`'s
+    /// `message_thumbnail_registers_a_clickable_hit_area` test.
+    fn render_once(state: &mut AppState, width: u16, height: u16) {
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let textarea = TextArea::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test backend");
+        terminal
+            .draw(|frame| crate::ui::render(frame, state, &textarea, &theme))
+            .expect("draw");
+    }
+
+    /// Presses and releases the left mouse button at `(column, row)` in one
+    /// click, returning whether the press was consumed by
+    /// `handle_mouse_event`.
+    fn click_at(state: &mut AppState, column: u16, row: u16) -> bool {
+        let now = Instant::now();
+        let handled = handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), column, row),
+            state,
+            now,
+        ) == MouseFlow::Handled;
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), column, row),
+            state,
+            now,
+        );
+        handled
+    }
+
+    #[test]
+    fn clicking_a_collapsed_tool_row_expands_only_that_message() {
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "bash",
+            Some("a"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ));
+        state.push_message(tool_call(
+            "bash",
+            Some("b"),
+            "completed",
+            Some("m1\nm2\nm3\nm4"),
+            false,
+        ));
+        render_once(&mut state, 100, 30);
+        let area = state.collapsible_hit_areas[0];
+
+        let handled = click_at(&mut state, area.rect.x + 2, area.rect.y);
+
+        assert!(handled);
+        assert!(matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall { expanded: true, .. }
+        ));
+        assert!(matches!(
+            &state.transcript.messages[1],
+            ChatMessage::ToolCall {
+                expanded: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_an_open_help_panel_instead_of_the_transcript() {
+        let mut state = test_state();
+        for n in 0..60 {
+            state.push_message(ChatMessage::System {
+                text: format!("note {n}"),
+                expanded: false,
+            });
+        }
+        state.viewport.frame_area = Some(Rect::new(0, 0, 90, 20));
+        render_once(&mut state, 90, 20);
+        let transcript_offset = state.viewport.scroll_offset;
+        crate::surfaces::help::open(&mut state);
+
+        handle_scroll_lines(&mut state, 3, Instant::now());
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+        handle_scroll_lines(&mut state, -6, Instant::now());
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+        assert_eq!(state.viewport.scroll_offset, transcript_offset);
+    }
+
+    #[test]
+    fn a_click_with_help_open_does_not_toggle_a_transcript_row() {
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "bash",
+            Some("a"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ));
+        render_once(&mut state, 100, 30);
+        let area = state.collapsible_hit_areas[0];
+        crate::surfaces::help::open(&mut state);
+
+        click_at(&mut state, area.rect.x + 2, area.rect.y);
+
+        assert!(
+            matches!(
+                &state.transcript.messages[0],
+                ChatMessage::ToolCall {
+                    expanded: false,
+                    ..
+                }
+            ),
+            "the Help surface owns the click"
+        );
+        assert!(state.command_surface.is_some());
+    }
+
+    #[test]
+    fn a_press_inside_expanded_output_starts_a_selection_instead_of_collapsing_it() {
+        // Only a collapsible message's header and `└ ` tail rows toggle it.
+        // The rows in between are content: a press there begins the ordinary
+        // text selection, so output can be dragged over and copied.
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "bash",
+            Some("cargo test"),
+            "completed",
+            Some("error one\nerror two\nerror three\nerror four"),
+            true,
+        ));
+        render_once(&mut state, 100, 30);
+        let transcript = state.viewport.transcript_area.expect("transcript");
+        let header = state.collapsible_hit_areas[0].rect.y;
+
+        handle_mouse_event(
+            &mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                transcript.x + 8,
+                header + 2,
+            ),
+            &mut state,
+            Instant::now(),
+        );
+
+        assert!(
+            matches!(
+                &state.transcript.messages[0],
+                ChatMessage::ToolCall { expanded: true, .. }
+            ),
+            "a press on an output row must not collapse the output"
+        );
+        assert!(
+            state
+                .viewport
+                .selection
+                .is_some_and(|selection| selection.dragging),
+            "the press begins a drag selection"
+        );
+    }
+
+    #[test]
+    fn only_the_header_and_tail_rows_of_a_collapsed_tool_toggle_it() {
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "bash",
+            Some("a"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ));
+        render_once(&mut state, 100, 30);
+        let rows = state
+            .collapsible_hit_areas
+            .iter()
+            .map(|area| (area.rect.y, area.rect.height))
+            .collect::<Vec<_>>();
+        let header = rows[0].0;
+        assert_eq!(
+            rows,
+            [(header, 1), (header + 3, 1)],
+            "the header and the `└ +2 lines` tail; the two preview rows stay selectable"
+        );
+
+        let tail = state.collapsible_hit_areas[1];
+        assert!(click_at(&mut state, tail.rect.x + 2, tail.rect.y));
+        assert!(matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall { expanded: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_click_that_hits_no_collapsible_row_still_starts_a_text_selection() {
+        let mut state = test_state();
+        state.push_message(ChatMessage::Assistant("plain paragraph".into()));
+        render_once(&mut state, 100, 30);
+        let transcript = state.viewport.transcript_area.expect("transcript");
+
+        // Check the press alone, like `drag_selects_and_release_stages_a_clipboard_copy`
+        // does: a plain click's release (no drag) legitimately clears an empty
+        // cell selection back to `None` (`plain_click_clears_selection_without_copying`),
+        // so asserting post-release here would conflate that with a regression.
+        handle_mouse_event(
+            &mouse_at(
+                MouseEventKind::Down(MouseButton::Left),
+                transcript.x + 1,
+                transcript.y,
+            ),
+            &mut state,
+            Instant::now(),
+        );
+
+        assert!(
+            state.viewport.selection.is_some(),
+            "a click that misses every collapsible hit area must fall through \
+             to the ordinary text-selection gesture"
+        );
+    }
+
+    #[test]
+    fn a_click_below_the_transcript_area_does_not_toggle_a_collapsible_row() {
+        // Carried from Task 4's review: `message_index_at_row` alone has no
+        // upper bound on `row`, so this pins that the click handler itself
+        // never resolves a row outside the drawn transcript to a message —
+        // whether that guarantee comes from confining to the transcript
+        // rect explicitly or (as implemented) from every `CollapsibleHitArea`
+        // already being clipped to it by `render_live_messages`.
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "bash",
+            Some("a"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ));
+        render_once(&mut state, 100, 30);
+        let transcript = state.viewport.transcript_area.expect("transcript");
+        let below = transcript.y + transcript.height;
+
+        click_at(&mut state, transcript.x + 2, below);
+
+        assert!(matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall {
+                expanded: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn double_clicking_a_collapsible_row_toggles_once_then_selects_a_word() {
+        // The one way to silently break word/line selection would be to
+        // intercept every click that lands on a collapsible row, not just
+        // single clicks. Pin that a double click on such a row still behaves
+        // like `double_click_selects_the_word_and_copies_immediately`: only
+        // the first (single) press toggles, the second press selects.
+        let mut state = test_state();
+        state.push_message(tool_call(
+            "read_file",
+            Some("src/main.rs"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ));
+        render_once(&mut state, 100, 30);
+        let area = state.collapsible_hit_areas[0];
+
+        assert!(click_at(&mut state, area.rect.x + 2, area.rect.y));
+        assert!(matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall { expanded: true, .. }
+        ));
+        assert_eq!(
+            state.viewport.selection, None,
+            "toggling a row must not also start a selection"
+        );
+
+        click_at(&mut state, area.rect.x + 2, area.rect.y);
+
+        assert!(
+            matches!(
+                &state.transcript.messages[0],
+                ChatMessage::ToolCall { expanded: true, .. }
+            ),
+            "the second press of a double click must not toggle the row shut again"
+        );
+        assert!(
+            state.viewport.selection.is_some(),
+            "the second press of a double click must select a word, same as any other row"
+        );
+    }
+
+    #[test]
+    fn drag_selects_and_release_stages_a_clipboard_copy() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 6, 0),
+            &mut state,
+            now,
+        );
+        assert!(state.viewport.selection.is_some_and(|sel| sel.dragging));
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 10, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 10, 0),
+            &mut state,
+            now,
+        );
+
+        assert!(state.viewport.selection.is_some_and(|sel| !sel.dragging));
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("world")
+        );
+    }
+
+    #[test]
+    fn plain_click_clears_selection_without_copying() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+
+        assert_eq!(state.viewport.selection, None);
+        assert_eq!(state.viewport.pending_clipboard_copy, None);
+    }
+
+    #[test]
+    fn press_outside_the_transcript_dismisses_the_selection() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 6, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 10, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 10, 0),
+            &mut state,
+            now,
+        );
+        assert!(state.viewport.selection.is_some());
+
+        // Next press lands below the transcript area (row 30).
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 6, 30),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.selection, None);
+    }
+
+    #[test]
+    fn drag_beyond_the_area_clamps_to_the_nearest_cell() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 50, 50),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 50, 50),
+            &mut state,
+            now,
+        );
+
+        // Clamped to the area's bottom-right cell; extraction still stops at
+        // the actual content, so the whole line is copied.
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn wheel_events_still_scroll_and_do_not_touch_selection() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(&mouse(MouseEventKind::ScrollUp), &mut state, now);
+        assert_eq!(state.viewport.selection, None);
+        assert_eq!(state.viewport.pending_clipboard_copy, None);
+    }
+
+    #[test]
+    fn double_click_selects_the_word_and_copies_immediately() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        for _ in 0..2 {
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+                &mut state,
+                now,
+            );
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+                &mut state,
+                now,
+            );
+        }
+
+        assert!(state.viewport.selection.is_some_and(|sel| !sel.dragging));
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("world")
+        );
+    }
+
+    #[test]
+    fn slow_second_click_does_not_word_select() {
+        let mut state = state_with_transcript();
+        let first = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+            &mut state,
+            first,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+            &mut state,
+            first,
+        );
+        let later = first + std::time::Duration::from_millis(800);
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+            &mut state,
+            later,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+            &mut state,
+            later,
+        );
+
+        assert_eq!(state.viewport.selection, None);
+        assert_eq!(state.viewport.pending_clipboard_copy, None);
+    }
+
+    #[test]
+    fn dragging_from_the_threads_search_does_not_scroll_the_transcript() {
+        let mut state = test_state();
+        for index in 0..60 {
+            state.push_message(ChatMessage::User(format!("Message {index}")));
+        }
+        state.console = Some(Default::default());
+        render_once(&mut state, 160, 40);
+        let transcript = state.viewport.transcript_area.unwrap();
+        let threads = state.console.as_ref().unwrap().threads_area.unwrap();
+        let scroll_offset = state.viewport.scroll_offset;
+        assert!(scroll_offset > 0);
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: threads.x + 1,
+            row: threads.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut config = crate::test_support::test_run_config();
