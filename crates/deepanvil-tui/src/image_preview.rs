@@ -650,3 +650,654 @@ fn raster_lines_from_rgba(
         }
         for x in 0..target_width {
             let top = flatten(*resized.get_pixel(x, y));
+            let bottom = if y + 1 < target_height {
+                flatten(*resized.get_pixel(x, y + 1))
+            } else {
+                top
+            };
+            spans.push(Span::styled(
+                "▀",
+                Style::default()
+                    .fg(Color::Rgb(top.0, top.1, top.2))
+                    .bg(Color::Rgb(bottom.0, bottom.1, bottom.2)),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+pub(crate) fn thumbnail_preview_rows(image: &TuiImage, available_width: usize) -> u16 {
+    let width = available_width.min(u16::MAX as usize) as u16;
+    preview_rows_for_bounds(image, width, THUMBNAIL_MAX_ROWS)
+}
+
+fn preview_rows_for_bounds(image: &TuiImage, width: u16, max_rows: u16) -> u16 {
+    let max_cols = width.saturating_sub(4).min(THUMBNAIL_MAX_COLS);
+    if max_cols == 0
+        || image.width == 0
+        || image.height == 0
+        || image.encoded.is_none()
+        || u64::from(image.width).saturating_mul(u64::from(image.height))
+            > crate::clipboard_image::MAX_COMPOSER_IMAGE_PIXELS
+    {
+        return 0;
+    }
+    let (_, pixel_height) = fitted_raster_dimensions(image.width, image.height, max_cols, max_rows);
+    pixel_height.div_ceil(2) as u16
+}
+
+fn fitted_raster_dimensions(width: u32, height: u32, max_cols: u16, max_rows: u16) -> (u32, u32) {
+    let max_pixel_height = u32::from(max_rows).saturating_mul(2);
+    let scale = (f64::from(max_cols) / f64::from(width))
+        .min(f64::from(max_pixel_height) / f64::from(height));
+    (
+        ((f64::from(width) * scale).round() as u32).clamp(1, u32::from(max_cols)),
+        ((f64::from(height) * scale).round() as u32).clamp(1, max_pixel_height),
+    )
+}
+
+fn decode_view(
+    image: &TuiImage,
+    zoom_percent: u16,
+    pan_x: i16,
+    pan_y: i16,
+) -> Option<DynamicImage> {
+    let bytes = image.encoded.as_deref()?;
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    if decoded.width() == 0 || decoded.height() == 0 {
+        return None;
+    }
+    let zoom = u32::from(zoom_percent.max(100));
+    let crop_width = decoded.width().saturating_mul(100).div_ceil(zoom).max(1);
+    let crop_height = decoded.height().saturating_mul(100).div_ceil(zoom).max(1);
+    let max_x = decoded.width().saturating_sub(crop_width);
+    let max_y = decoded.height().saturating_sub(crop_height);
+    let x = pan_offset(max_x, pan_x);
+    let y = pan_offset(max_y, pan_y);
+    Some(DynamicImage::ImageRgba8(
+        image::imageops::crop_imm(&decoded, x, y, crop_width, crop_height).to_image(),
+    ))
+}
+
+fn pan_offset(max_offset: u32, pan: i16) -> u32 {
+    let normalized = i32::from(pan.clamp(-100, 100)) + 100;
+    (u64::from(max_offset) * normalized as u64 / 200) as u32
+}
+
+fn flatten(pixel: Rgba<u8>) -> (u8, u8, u8) {
+    let alpha = u16::from(pixel[3]);
+    let background = 24u16;
+    let blend =
+        |channel: u8| ((u16::from(channel) * alpha + background * (255 - alpha)) / 255) as u8;
+    (blend(pixel[0]), blend(pixel[1]), blend(pixel[2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder as _;
+
+    fn image() -> TuiImage {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &[255, 0, 0, 255, 0, 255, 0, 255],
+                2,
+                1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        TuiImage {
+            label: "[Image #1]".to_string(),
+            media_type: "image/png".to_string(),
+            encoded: Some(Arc::from(bytes)),
+            width: 2,
+            height: 1,
+            source_name: Some("sample.png".to_string()),
+        }
+    }
+
+    fn identity(values: &[(&str, &str)]) -> TerminalIdentity {
+        qwertty::caps::identity_from_env(None, |key| {
+            values
+                .iter()
+                .find_map(|(candidate, value)| (*candidate == key).then(|| (*value).to_string()))
+        })
+    }
+
+    #[test]
+    fn native_image_profile_only_enables_supported_terminals() {
+        assert_eq!(
+            ImageRenderProfile::from_identity(&identity(&[("TERM_PROGRAM", "ghostty")]), (12, 24),),
+            ImageRenderProfile {
+                protocol: NativeImageProtocol::Kitty,
+                cell_size: (12, 24),
+            }
+        );
+        assert_eq!(
+            ImageRenderProfile::from_identity(
+                &identity(&[("TERM_PROGRAM", "iTerm.app")]),
+                (12, 24),
+            ),
+            ImageRenderProfile {
+                protocol: NativeImageProtocol::Iterm2,
+                cell_size: (12, 24),
+            }
+        );
+        assert_eq!(
+            ImageRenderProfile::from_identity(
+                &identity(&[("TERM_PROGRAM", "Apple_Terminal")]),
+                (12, 24),
+            )
+            .protocol,
+            NativeImageProtocol::None
+        );
+    }
+
+    #[test]
+    fn native_preview_reserves_exactly_one_visual_row_per_image_row() {
+        let image = image();
+        let rows = thumbnail_preview_rows(&image, 80);
+        let lines = native_preview_lines(
+            &image,
+            80,
+            THUMBNAIL_MAX_ROWS,
+            &Theme::named(deepanvil_core::config::ThemeName::Dark),
+        );
+
+        assert_eq!(lines.len(), usize::from(rows) + 2);
+        assert!(
+            lines[1..=usize::from(rows)]
+                .iter()
+                .all(|line| line.width() == 0)
+        );
+    }
+
+    #[test]
+    fn kitty_renderer_emits_native_graphics_sequence() {
+        let mut renderer = ImageRenderState::new(ImageRenderProfile {
+            protocol: NativeImageProtocol::Kitty,
+            cell_size: (10, 20),
+        });
+        assert!(renderer.supports_native_images());
+        let backend = ratatui::backend::TestBackend::new(40, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(vec![Line::from("▀".repeat(20)); 10]),
+                    Rect::new(2, 2, 20, 10),
+                );
+                assert!(renderer.paint_native(
+                    frame,
+                    &image(),
+                    Rect::new(2, 2, 20, 10),
+                    ImageRenderSurface::Viewer,
+                    100,
+                    0,
+                    0,
+                ));
+            })
+            .unwrap();
+
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.symbol().contains("\u{10eeee}"))
+        );
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().contains('▀'))
+        );
+    }
+
+    /// A terminal below true color has its cell colors reduced on the way out
+    /// (`CapabilityBackend`). A Kitty placeholder cell is an image reference,
+    /// not text, so it must reach the terminal exactly as the image widget
+    /// wrote it, or the terminal cannot tell which image to show. In
+    /// Monochrome, which NO_COLOR selects and under which crossterm writes no
+    /// colors, the image id travels in the symbol instead of the cell color.
+    #[test]
+    fn kitty_placeholders_reach_a_reduced_color_terminal_unchanged() {
+        use crate::capability_backend::CapabilityBackend;
+        use crate::terminal_capabilities::TerminalColorLevel;
+
+        for level in [
+            TerminalColorLevel::Ansi256,
+            TerminalColorLevel::Ansi16,
+            TerminalColorLevel::Monochrome,
+        ] {
+            let mut renderer = ImageRenderState::new(ImageRenderProfile {
+                protocol: NativeImageProtocol::Kitty,
+                cell_size: (10, 20),
+            });
+            let backend = CapabilityBackend::new(ratatui::backend::TestBackend::new(40, 20), level);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+            let rendered = terminal
+                .draw(|frame| {
+                    assert!(renderer.paint_native(
+                        frame,
+                        &image(),
+                        Rect::new(2, 2, 20, 10),
+                        ImageRenderSurface::Viewer,
+                        100,
+                        0,
+                        0,
+                    ));
+                })
+                .unwrap()
+                .buffer
+                .clone();
+
+            let drawn = terminal.backend().inner().buffer();
+            let mut placeholders = 0;
+            for (index, cell) in rendered.content().iter().enumerate() {
+                if cell.symbol().contains('\u{10eeee}') {
+                    placeholders += 1;
+                    let mut expected = cell.clone();
+                    if level == TerminalColorLevel::Monochrome {
+                        let Color::Rgb(red, green, blue) = cell.fg else {
+                            panic!("{level:?} cell {index} has image id {:?}", cell.fg);
+                        };
+                        expected.set_symbol(&format!(
+                            "\x1b[38;2;{red};{green};{blue}m{}\x1b[39m",
+                            cell.symbol()
+                        ));
+                        expected.fg = Color::Reset;
+                    }
+                    assert_eq!(drawn.content()[index], expected, "{level:?} cell {index}");
+                }
+            }
+            assert!(placeholders > 0, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn thumbnail_contains_metadata_and_colored_pixels() {
+        let lines = thumbnail_lines(
+            &image(),
+            80,
+            &Theme::named(deepanvil_core::config::ThemeName::Dark),
+        );
+        assert!(lines[0].to_string().contains("[Image #1]"));
+        assert!(lines[0].to_string().contains("2x1"));
+        assert!(lines.iter().any(|line| line.to_string().contains('▀')));
+    }
+
+    #[test]
+    fn viewer_zoom_and_pan_are_bounded() {
+        let mut viewer = ImageViewerState::open(image()).unwrap();
+        for _ in 0..100 {
+            viewer.zoom_in();
+            viewer.pan(VIEWER_PAN_STEP, -VIEWER_PAN_STEP);
+        }
+        assert_eq!(viewer.zoom_percent, VIEWER_MAX_ZOOM);
+        assert_eq!((viewer.pan_x, viewer.pan_y), (100, -100));
+        viewer.reset_view();
+        assert_eq!(
+            (viewer.zoom_percent, viewer.pan_x, viewer.pan_y),
+            (100, 0, 0)
+        );
+    }
+
+    #[test]
+    fn clicking_a_tool_rows_image_marker_asks_for_its_images() {
+        for (marker, preceding_lines, expanded) in [
+            ("[1 image attached]", 1, false),
+            ("[4 images attached]", 1, false),
+            ("[1 image attached]", 50, false),
+            ("[4 images attached]", 50, true),
+        ] {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut state =
+                crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+            state.push_message(crate::transcript_state::ChatMessage::ToolCall {
+                id: "call-1".into(),
+                name: "computer".into(),
+                target: None,
+                status: "completed".into(),
+                output: Some(format!(
+                    "{}{marker}",
+                    "Observed element.\n".repeat(preceding_lines)
+                )),
+                diff: None,
+                kind: None,
+                memory_heading: None,
+                expanded,
+            });
+            let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::ui::render(
+                        frame,
+                        &mut state,
+                        &ratatui_textarea::TextArea::default(),
+                        &theme,
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = (0..30)
+                .find(|&y| {
+                    (0..80)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(marker)
+                })
+                .expect("the tool output must display its image marker");
+            let event = crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 8,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
+            crate::input_event_actions::handle_mouse_event(
+                &event,
+                &mut state,
+                &mut ratatui_textarea::TextArea::default(),
+                std::time::Instant::now(),
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(crate::protocol::UserAction::OpenToolImages { call_id }) if call_id == "call-1")
+            );
+            assert!(state.image_viewer.is_none());
+        }
+    }
+
+    #[test]
+    fn loaded_tool_images_open_the_viewer() {
+        use base64::Engine as _;
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state =
+            crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        state.pending_tool_image_call_id = Some("call-1".into());
+        state.update(crate::protocol::TuiEvent::ToolImagesLoaded {
+            call_id: "call-1".into(),
+            result: Ok(vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                },
+                detail: Default::default(),
+            }]),
+        });
+        let viewer = state.image_viewer.as_ref().expect("the screenshot opens");
+        assert_eq!(viewer.image.label, "[Screenshot]");
+        assert_eq!((viewer.image.width, viewer.image.height), (1, 1));
+        assert_eq!(viewer.image.encoded.as_deref(), Some(bytes.as_slice()));
+    }
+
+    fn click_preview(state: &mut crate::types::AppState, target: ImageHitTarget) {
+        state.image_hit_areas = vec![ImageHitArea {
+            rect: Rect::new(1, 1, 4, 1),
+            preview_rect: None,
+            target,
+        }];
+        let event = crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        crate::input_event_actions::handle_mouse_event(
+            &event,
+            state,
+            &mut ratatui_textarea::TextArea::default(),
+            std::time::Instant::now(),
+        );
+    }
+
+    fn loaded_screenshot(call_id: &str, width: u32) -> crate::protocol::TuiEvent {
+        use base64::Engine as _;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![255; width as usize * 4],
+                width,
+                1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        crate::protocol::TuiEvent::ToolImagesLoaded {
+            call_id: call_id.into(),
+            result: Ok(vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                },
+                detail: Default::default(),
+            }]),
+        }
+    }
+
+    fn click_two_tool_markers(
+        state: &mut crate::types::AppState,
+        rx: &crossbeam_channel::Receiver<crate::protocol::UserAction>,
+    ) {
+        for call_id in ["older", "newer"] {
+            click_preview(
+                state,
+                ImageHitTarget::ToolResult {
+                    call_id: call_id.into(),
+                },
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(crate::protocol::UserAction::OpenToolImages { call_id: actual }) if actual == call_id)
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_tool_image_load_cannot_replace_the_newer_selection() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state =
+            crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+        click_two_tool_markers(&mut state, &rx);
+        state.update(loaded_screenshot("newer", 2));
+        assert_eq!(state.image_viewer.as_ref().unwrap().image.width, 2);
+        state.update(loaded_screenshot("older", 1));
+        assert_eq!(
+            state.image_viewer.as_ref().unwrap().image.width,
+            2,
+            "the older load must not replace the latest screenshot"
+        );
+        let messages = state.transcript.messages.len();
+        state.update(crate::protocol::TuiEvent::ToolImagesLoaded {
+            call_id: "older".into(),
+            result: Err("stale read error".into()),
+        });
+        assert_eq!(
+            state.transcript.messages.len(),
+            messages,
+            "stale errors must be ignored too"
+        );
+    }
+
+    #[test]
+    fn a_late_tool_image_load_is_ignored_while_the_newer_selection_is_pending() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state =
+            crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+        click_two_tool_markers(&mut state, &rx);
+        state.update(loaded_screenshot("older", 1));
+        assert!(
+            state.image_viewer.is_none(),
+            "the old load must not open while the newer screenshot is pending"
+        );
+        state.update(loaded_screenshot("newer", 2));
+        assert_eq!(state.image_viewer.as_ref().unwrap().image.width, 2);
+    }
+
+    #[test]
+    fn a_late_tool_image_load_cannot_replace_a_newer_inline_image() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state =
+            crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+        click_preview(
+            &mut state,
+            ImageHitTarget::ToolResult {
+                call_id: "older".into(),
+            },
+        );
+        click_preview(&mut state, ImageHitTarget::Image(image()));
+        assert_eq!(state.image_viewer.as_ref().unwrap().image.width, 2);
+        state.update(loaded_screenshot("older", 1));
+        assert_eq!(
+            state.image_viewer.as_ref().unwrap().image.width,
+            2,
+            "an inline selection supersedes the pending screenshot"
+        );
+    }
+
+    #[test]
+    fn loaded_tool_images_report_missing_and_read_errors() {
+        for (result, expected) in [
+            (Ok(Vec::new()), "That screenshot is no longer available."),
+            (
+                Err("history read failed".to_string()),
+                "history read failed",
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state =
+                crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+            state.pending_tool_image_call_id = Some("call-1".into());
+            state.update(crate::protocol::TuiEvent::ToolImagesLoaded {
+                call_id: "call-1".into(),
+                result,
+            });
+            assert!(state.image_viewer.is_none());
+            assert!(
+                matches!(state.transcript.messages.last(), Some(crate::transcript_state::ChatMessage::Error(text)) if text == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_tool_images_report_invalid_encoding_headers_and_pixels() {
+        use base64::Engine as _;
+        let png = image().encoded.unwrap();
+        for data in [
+            "invalid base64!".to_string(),
+            base64::engine::general_purpose::STANDARD.encode(b"not an image"),
+            base64::engine::general_purpose::STANDARD.encode(&png[..33]),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state =
+                crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+            state.pending_tool_image_call_id = Some("call-1".into());
+            state.update(crate::protocol::TuiEvent::ToolImagesLoaded {
+                call_id: "call-1".into(),
+                result: Ok(vec![deepanvil_core::conversation::ImageInput {
+                    source: deepanvil_core::conversation::ImageSource::Base64 {
+                        media_type: "image/png".into(),
+                        data,
+                    },
+                    detail: Default::default(),
+                }]),
+            });
+            assert!(state.image_viewer.is_none());
+            assert!(matches!(
+                state.transcript.messages.last(),
+                Some(crate::transcript_state::ChatMessage::Error(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn loaded_tool_images_use_the_first_image_and_read_jpeg_dimensions() {
+        use base64::Engine as _;
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .write_image(
+                &[255, 0, 0, 0, 255, 0],
+                2,
+                1,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state =
+            crate::types::AppState::new(tx, "test".into(), "auto".into(), "/tmp".into());
+        state.pending_tool_image_call_id = Some("call-1".into());
+        state.update(crate::protocol::TuiEvent::ToolImagesLoaded {
+            call_id: "call-1".into(),
+            result: Ok(vec![
+                deepanvil_core::conversation::ImageInput {
+                    source: deepanvil_core::conversation::ImageSource::Base64 {
+                        media_type: "image/jpeg".into(),
+                        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    },
+                    detail: Default::default(),
+                },
+                deepanvil_core::conversation::ImageInput {
+                    source: deepanvil_core::conversation::ImageSource::Url {
+                        url: "https://example.invalid/image".into(),
+                    },
+                    detail: Default::default(),
+                },
+            ]),
+        });
+        let viewer = state.image_viewer.as_ref().unwrap();
+        assert_eq!((viewer.image.width, viewer.image.height), (2, 1));
+        assert_eq!(viewer.image.encoded.as_deref(), Some(bytes.as_slice()));
+    }
+
+    #[test]
+    fn message_thumbnail_registers_a_clickable_hit_area() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = crate::types::AppState::new(
+            tx,
+            "test".to_string(),
+            "auto".to_string(),
+            "/tmp".to_string(),
+        );
+        state.push_message(crate::transcript_state::ChatMessage::User(
+            "inspect [Image #1]".to_string(),
+        ));
+        state.push_message(crate::transcript_state::ChatMessage::Image(image()));
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let textarea = ratatui_textarea::TextArea::default();
+        let backend = ratatui::backend::TestBackend::new(80, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+
+        assert_eq!(state.image_hit_areas.len(), 1);
+        let hit = state.image_hit_areas[0].rect;
+        let event = crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: hit.x,
+            row: hit.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(
+            crate::input_event_actions::handle_mouse_event(
+                &event,
+                &mut state,
+                &mut ratatui_textarea::TextArea::default(),
+                std::time::Instant::now(),
+            ),
+            crate::input_event_actions::MouseFlow::Handled
+        );
+        assert!(state.image_viewer.is_some());
+    }
+}
