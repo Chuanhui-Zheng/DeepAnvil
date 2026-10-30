@@ -766,3 +766,770 @@ mod tests {
         assert!(
             frame_rows(&mut state)
                 .iter()
+                .any(|row| row.contains("cancelling login…")),
+            "{}",
+            frame_rows(&mut state).join("\n")
+        );
+
+        // The login ends at that, and its server is freed; the conversation
+        // has said all there is to say of it.
+        worker.join().expect("the login worker");
+        let rest = events.try_iter().collect::<Vec<_>>();
+        assert!(notices_among(rest.iter().cloned()).is_empty(), "{rest:?}");
+        for event in rest {
+            state.update(event);
+        }
+        assert!(state.mcp_actions_in_flight.is_empty());
+        assert_eq!(
+            last_notice(&state),
+            Some("login to MCP server linear cancelled")
+        );
+
+        // `l` logs in again.
+        press_in_mcp_panel(&mut state, KeyCode::Char('l'));
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(UserAction::McpLogin { server, cancel }) if server.name == "linear"
+                && !cancel.is_cancelled()
+        ));
+    }
+
+    /// Once the browser has come back with the code, the login finishes:
+    /// `/mcp` no longer offers to cancel it, and `l` then says that it is
+    /// finishing, never that a login which goes on was cancelled.
+    #[test]
+    fn a_login_past_the_browser_is_no_longer_offered_to_cancel() {
+        use deepanvil_mcp::oauth::test_server::{
+            FIXTURE_WAIT, OAuthTestBehavior, OAuthTestServer, TokenGate, test_browser,
+        };
+
+        let gate = TokenGate::default();
+        let oauth = OAuthTestServer::start(OAuthTestBehavior {
+            hold_token_requests: Some(gate.clone()),
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().unwrap();
+        let credentials = home.path().join(MCP_CREDENTIALS_FILE);
+        let (mut state, login, sent) = login_pressed_on(oauth.config("linear"));
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        let worker = std::thread::spawn({
+            let credentials = credentials.clone();
+            move || {
+                let (browser, _page) = test_browser();
+                run_mcp_server_worker(login, &|| None, None, &event_tx, |server, cancel| {
+                    deepanvil_mcp::oauth::login(
+                        server,
+                        McpLoginOptions {
+                            cancel: cancel.clone(),
+                            callback_timeout: FIXTURE_WAIT,
+                            ..McpLoginOptions::new(credentials, browser)
+                        },
+                    )
+                });
+            }
+        });
+        // The browser has come back with the code, and the login is
+        // exchanging it for tokens, which the server holds.
+        assert!(oauth.wait_for_request("/token"), "{:?}", oauth.trail());
+        for event in events.try_iter() {
+            state.update(event);
+        }
+
+        let rows = frame_rows(&mut state);
+        assert!(
+            rows.iter().any(|row| row.contains("finishing login…")),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("Ctrl+L to cancel)")),
+            "{}",
+            rows.join("\n")
+        );
+        press_in_mcp_panel(&mut state, KeyCode::Char('l'));
+        assert!(sent.try_recv().is_err(), "`l` sent an action");
+        assert_eq!(
+            last_notice(&state),
+            Some("login to MCP server linear is finishing and can no longer be cancelled")
+        );
+
+        gate.release();
+        worker.join().expect("the login worker");
+        for event in events.try_iter() {
+            state.update(event);
+        }
+        let notices = state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                crate::transcript_state::ChatMessage::System { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            notices.contains(&"logged in to MCP server linear"),
+            "{notices:?}"
+        );
+        // The login went on, and nothing says it was cancelled.
+        assert!(
+            !notices.contains(&"login to MCP server linear cancelled"),
+            "{notices:?}"
+        );
+        assert!(state.mcp_actions_in_flight.is_empty());
+        assert!(
+            load_mcp_credential(&credentials, "linear", &oauth.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_browser_login_stops_once_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        // Nothing listens there: a login that started would fail to reach it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let server = deepanvil_core::mcp_types::McpServerConfig {
+            name: "linear".to_string(),
+            transport: deepanvil_core::mcp_types::McpTransportKind::Http,
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            ..Default::default()
+        };
+        let (event_tx, events) = crossbeam_channel::unbounded();
+
+        assert_eq!(
+            log_in_with_browser(
+                &server,
+                &{
+                    let cancel = McpLoginCancel::default();
+                    cancel.cancel();
+                    cancel
+                },
+                Some(&home.path().join(MCP_CREDENTIALS_FILE)),
+                &event_tx,
+            ),
+            Err("login to MCP server 'linear' cancelled".to_string())
+        );
+        assert!(events.try_recv().is_err(), "the browser opened");
+    }
+
+    #[test]
+    fn a_login_that_panics_still_frees_its_server() {
+        let (mut state, action, _sent) = login_pressed_before_the_first_message();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+
+        let worker = std::thread::spawn(move || {
+            run_mcp_server_worker(
+                action,
+                &|| None,
+                None,
+                &event_tx,
+                |_, _| -> Result<(), String> { panic!("the browser login panicked") },
+            )
+        });
+
+        assert!(worker.join().is_err(), "the login did not panic");
+        for event in event_rx.try_iter() {
+            state.update(event);
+        }
+        assert!(state.mcp_actions_in_flight.is_empty());
+    }
+
+    #[test]
+    fn the_login_hands_its_url_to_the_panel_before_the_browser_opens() {
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let url = "https://auth.example/authorize?client_id=deepanvil&state=1";
+
+        let open = browser_opener("linear".to_string(), event_tx, |_| Ok(()));
+        open(url).expect("open the url");
+
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    TuiEvent::McpLoginUrl { server, url: shown },
+                    TuiEvent::Notice(notice),
+                ] if server == "linear"
+                    && shown == url
+                    && *notice == format!("If your browser does not open, visit: {url}")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_results_read_as_the_server_status_they_leave() {
+        let cases = [
+            (
+                McpServerStatusView::Connected,
+                Some(3),
+                "MCP server docs: connected · 3 tools",
+            ),
+            (
+                McpServerStatusView::Connected,
+                Some(1),
+                "MCP server docs: connected · 1 tool",
+            ),
+            // When the catalog could not be read to count them.
+            (
+                McpServerStatusView::Connected,
+                None,
+                "MCP server docs: connected",
+            ),
+            (
+                McpServerStatusView::from_surface(&SurfaceMcpServerStatus::Failed {
+                    message: DisplayText::new("no MCP server named 'docs'"),
+                }),
+                None,
+                "MCP server docs: failed: no MCP server named 'docs'",
+            ),
+            (
+                McpServerStatusView::NeedsLogin,
+                None,
+                "MCP server docs: needs login",
+            ),
+            (
+                McpServerStatusView::Disabled,
+                None,
+                "MCP server docs: disabled",
+            ),
+            (
+                McpServerStatusView::Starting,
+                None,
+                "MCP server docs: starting",
+            ),
+        ];
+        for (status, tools, expected) in cases {
+            assert_eq!(status_notice("docs", &status, tools), expected);
+        }
+        assert_eq!(
+            reconnect_failed("docs", "the conversation is unavailable"),
+            "failed to reconnect MCP server docs: the conversation is unavailable"
+        );
+    }
+
+    #[test]
+    fn accepting_a_changed_tool_clears_its_mark() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = deepanvil_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let marked = |registry: &deepanvil_mcp::McpRegistry| {
+            McpCatalogView::from_registry(registry).tools[0]
+                .definition_change
+                .is_some()
+        };
+        assert!(marked(&registry));
+        let shown = McpCatalogView::from_registry(&registry).tools[0]
+            .definition_digest
+            .clone()
+            .expect("the change names its definition");
+
+        let acceptance = accept_tool_definition(
+            Some(McpServers::Prestarted(registry.clone())),
+            "mcp__docs__search",
+            &shown,
+        );
+
+        assert_eq!(
+            acceptance.notice,
+            "accepted the new definition of MCP tool mcp__docs__search"
+        );
+        assert!(acceptance.accepted);
+        assert!(!marked(&registry));
+        assert_eq!(
+            accept_tool_definition(
+                Some(McpServers::Prestarted(registry.clone())),
+                "mcp__docs__missing",
+                &shown,
+            )
+            .notice,
+            "failed to accept the new definition of MCP tool mcp__docs__missing: \
+             unknown MCP tool: mcp__docs__missing"
+        );
+        assert_eq!(
+            accept_tool_definition(None, "mcp__docs__search", &shown).notice,
+            "failed to accept the new definition of MCP tool mcp__docs__search: \
+             the conversation is unavailable"
+        );
+    }
+
+    /// The server changed the tool again after `/mcp` showed its change:
+    /// accepting does not trust the newer definition in its place.
+    #[test]
+    fn accepting_a_definition_that_changed_again_says_so_and_leaves_it_marked() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = deepanvil_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let shown = McpCatalogView::from_registry(&registry).tools[0]
+            .definition_digest
+            .clone()
+            .expect("the change names its definition");
+        registry.relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+
+        let acceptance = accept_tool_definition(
+            Some(McpServers::Prestarted(registry.clone())),
+            "mcp__docs__search",
+            &shown,
+        );
+
+        assert_eq!(
+            acceptance.notice,
+            "the definition of MCP tool mcp__docs__search changed again; \
+             review the new change before accepting it"
+        );
+        assert!(!acceptance.accepted);
+        let tool = &McpCatalogView::from_registry(&registry).tools[0];
+        assert!(tool.definition_change.is_some(), "the tool stays marked");
+        assert_ne!(tool.definition_digest.as_deref(), Some(shown.as_str()));
+    }
+
+    /// The server went back to the definition the person trusts after
+    /// `/mcp` showed the change: nothing is marked, so nothing is left to
+    /// review.
+    #[test]
+    fn accepting_a_definition_that_went_back_to_the_trusted_one_says_it_is_trusted() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = deepanvil_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let shown = McpCatalogView::from_registry(&registry).tools[0]
+            .definition_digest
+            .clone()
+            .expect("the change names its definition");
+        registry.relist_tool_for_test("mcp__docs__search", "An earlier description.");
+
+        let acceptance = accept_tool_definition(
+            Some(McpServers::Prestarted(registry.clone())),
+            "mcp__docs__search",
+            &shown,
+        );
+
+        assert_eq!(
+            acceptance.notice,
+            "MCP tool mcp__docs__search is back to the definition you already trust; \
+             there is nothing to accept"
+        );
+        assert!(!acceptance.accepted);
+        let tool = &McpCatalogView::from_registry(&registry).tools[0];
+        assert!(tool.definition_change.is_none(), "nothing is marked");
+    }
+
+    #[test]
+    fn a_reconnect_says_how_it_went_for_a_server_the_catalog_does_not_list() {
+        let unlisted = McpCatalogView::default();
+
+        assert_eq!(
+            reconnect_notice("docs", &unlisted, Ok(())),
+            "MCP server docs: connected"
+        );
+        assert_eq!(
+            reconnect_notice("docs", &unlisted, Err("no MCP server named 'docs'".into())),
+            "MCP server docs: failed: no MCP server named 'docs'"
+        );
+    }
+
+    #[test]
+    fn an_action_ends_with_its_server_freed_even_when_it_fails() {
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+
+        spawn_mcp_server_action(
+            UserAction::McpReconnect {
+                server: "My-Server".to_string(),
+            },
+            || None,
+            None,
+            event_tx,
+        )
+        .expect("start the MCP action worker");
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::Notice(notice))
+                if notice == "failed to reconnect MCP server My-Server: the conversation is unavailable"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::McpActionFinished { server }) if server == "my_server"
+        ));
+    }
+
+    /// A stdio MCP server that lists the tools in `<dir>/tools.json`, read
+    /// again at each `tools/list`.
+    #[cfg(unix)]
+    fn listing_mcp_server(
+        name: &str,
+        dir: &Path,
+        tools: &str,
+    ) -> deepanvil_core::mcp_types::McpServerConfig {
+        std::fs::write(dir.join("tools.json"), tools).unwrap();
+        let script = dir.join("server.sh");
+        std::fs::write(
+            &script,
+            r#"state_dir="$1"
+printf '%s\n' "$$" >> "$state_dir/pids"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"listing","version":"1"}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":%s}}\n' "$(cat "$state_dir/tools.json")"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        deepanvil_core::mcp_types::McpServerConfig {
+            name: name.to_string(),
+            command: Some("/bin/sh".to_string()),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                dir.to_string_lossy().into_owned(),
+            ],
+            startup_timeout_ms: Some(15_000),
+            tool_timeout_ms: Some(15_000),
+            ..Default::default()
+        }
+    }
+
+    /// The process ids the listing fixture in `dir` started with, in order.
+    #[cfg(unix)]
+    fn fixture_pids(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Waits up to five seconds for process `pid` to be gone.
+    #[cfg(unix)]
+    fn wait_until_reaped(pid: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !alive {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP fixture process {pid} is still running"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_brings_the_server_s_new_tools_to_the_panel() {
+        use crate::surface_projection::SurfaceProjectionState;
+        use crate::types::AppState;
+
+        let home = crate::test_support::isolate_deepanvil_home();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        config.mcp_servers = vec![listing_mcp_server(
+            "docs",
+            fixture.path(),
+            r#"[{"name":"before","inputSchema":{"type":"object"}}]"#,
+        )];
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config, "mcp panel reconnect")
+            .expect("runtime thread");
+        let (state_tx, _state_rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            state_tx,
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        // What the controller's idle poll does with each new cursor.
+        let project = |state: &mut AppState| {
+            let snapshot = crate::surface_client::read_snapshot(&thread.typed_surface())
+                .expect("thread snapshot");
+            state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                SurfaceProjectionState::from_surface_snapshot(&snapshot),
+            )));
+            state
+                .mcp_catalog
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while project(&mut state) != ["before"] {
+            assert!(std::time::Instant::now() < deadline, "no catalog");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        std::fs::write(
+            fixture.path().join("tools.json"),
+            r#"[{"name":"after","inputSchema":{"type":"object"}},{"name":"again","inputSchema":{"type":"object"}}]"#,
+        )
+        .unwrap();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let servers = McpServers::Thread(Box::new(thread.clone()));
+        spawn_mcp_server_action(
+            UserAction::McpReconnect {
+                server: "docs".to_string(),
+            },
+            move || Some(servers.clone()),
+            None,
+            event_tx,
+        )
+        .expect("start the MCP action worker");
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(20)),
+            Ok(TuiEvent::Notice(notice)) if notice == "MCP server docs: connected · 2 tools"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::McpActionFinished { server }) if server == "docs"
+        ));
+        assert_eq!(project(&mut state), ["after", "again"]);
+        // The reconnect replaced the first server, which is gone; shutting
+        // the thread down takes the second.
+        let pids = fixture_pids(fixture.path());
+        assert_eq!(pids.len(), 2, "{pids:?}");
+        wait_until_reaped(&pids[0]);
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        drop(thread);
+        wait_until_reaped(&pids[1]);
+    }
+
+    #[test]
+    fn reconnecting_a_server_the_thread_lacks_says_so() {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        // A thread that records its history has the typed surface the TUI
+        // talks to.
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config, "mcp reconnect")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let servers = McpServers::Thread(Box::new(thread.clone()));
+
+        spawn_mcp_server_action(
+            UserAction::McpReconnect {
+                server: "nope".to_string(),
+            },
+            move || Some(servers.clone()),
+            None,
+            event_tx,
+        )
+        .expect("start the MCP action worker");
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(TuiEvent::Notice(notice))
+                if notice == "MCP server nope: failed: no MCP server named 'nope'"
+        ));
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TuiEvent::McpActionFinished { server }) if server == "nope"
+        ));
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prestart_reconnect_overtaken_says_how_the_server_ended_up() {
+        use crate::test_support::hosted_tui::{
+            launches, mcp_server, wait_for_launches, wait_until_gone,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        // It answers `initialize` a second after it starts.
+        let registry =
+            deepanvil_mcp::initialize_registry(&[mcp_server("docs", fixture.path(), 1)], None);
+        assert!(registry.wait_for_startup(&|| false));
+
+        // The server this reconnect starts never answers, so it is still
+        // connecting when the newer one comes, however late that is. With
+        // an answering server, a newer reconnect a second late would find
+        // it connected, not overtake it.
+        std::fs::write(fixture.path().join("silent-once"), "").expect("silence one launch");
+        let overtaken = std::thread::spawn({
+            let registry = registry.clone();
+            move || reconnect_prestarted(&registry, "docs")
+        });
+        // Once its server has started, a newer reconnect overtakes it, which
+        // stops that server: it fails with what it hit there.
+        wait_for_launches(fixture.path(), 2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !fixture.path().join("silent-once.taken").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second launch never went silent"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(registry.reconnect_server("docs").is_ok());
+
+        assert_eq!(
+            overtaken.join().expect("the overtaken reconnect"),
+            "MCP server docs: connected · 1 tool"
+        );
+        let pids = launches(fixture.path());
+        drop(registry);
+        wait_until_gone(&pids, Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_before_the_first_message_reconnects_the_prestarted_server() {
+        use crate::test_support::hosted_tui::{launches, mcp_server, wait_until_gone};
+
+        let fixture = tempfile::tempdir().unwrap();
+        // It wants a login, which it stands for by refusing to start.
+        std::fs::write(fixture.path().join("refuse"), "").unwrap();
+        let server = mcp_server("docs", fixture.path(), 0);
+        let registry = deepanvil_mcp::initialize_registry(std::slice::from_ref(&server), None);
+        assert!(registry.wait_for_startup(&|| false));
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let servers = McpServers::Prestarted(registry.clone());
+
+        run_mcp_server_worker(
+            UserAction::McpLogin {
+                server,
+                cancel: McpLoginCancel::default(),
+            },
+            &|| Some(servers.clone()),
+            None,
+            &event_tx,
+            |_, _| std::fs::remove_file(fixture.path().join("refuse")).map_err(|e| e.to_string()),
+        );
+
+        assert_eq!(
+            notices_among(event_rx.try_iter()),
+            [
+                "waiting for browser login for docs…",
+                "logged in to MCP server docs",
+                "MCP server docs: connected · 1 tool",
+            ]
+        );
+        let pids = launches(fixture.path());
+        assert_eq!(pids.len(), 2, "{pids:?}");
+        drop((servers, registry));
+        wait_until_gone(&pids, Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_that_finishes_after_the_first_message_updates_the_thread() {
+        use crate::test_support::hosted_tui::{
+            Tui, WAIT, config, launches, mcp_server, status_of, wait_until_gone,
+        };
+
+        let home = crate::test_support::isolate_deepanvil_home();
+        let fixture = tempfile::tempdir().unwrap();
+        // It wants a login, which it stands for by refusing to start.
+        std::fs::write(fixture.path().join("refuse"), "").unwrap();
+        let server = mcp_server("docs", fixture.path(), 0);
+        let mut tui = Tui::start(config(home.path(), vec![server.clone()]));
+        tui.until("the server to fail to start", |state| {
+            matches!(
+                status_of(state, "docs"),
+                Some(McpServerStatusView::Failed(_))
+            )
+        });
+
+        // `l` before the first message: the login waits for the browser…
+        let (browser_tx, browser_rx) = std::sync::mpsc::channel::<()>();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let control = tui.control();
+        let refuse = fixture.path().join("refuse");
+        let login = std::thread::spawn(move || {
+            run_mcp_server_worker(
+                UserAction::McpLogin {
+                    server,
+                    cancel: McpLoginCancel::default(),
+                },
+                &|| control.mcp_servers(),
+                None,
+                &event_tx,
+                |_, _| {
+                    browser_rx
+                        .recv_timeout(WAIT)
+                        .map_err(|_| "the browser never came back".to_string())?;
+                    std::fs::remove_file(refuse).map_err(|error| error.to_string())
+                },
+            );
+        });
+        // …which comes back once the first message has started the thread.
+        tui.send("hello");
+        tui.until_event("the first turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        browser_tx.send(()).expect("the login waits");
+        login.join().expect("the login worker");
+
+        assert_eq!(
+            notices_among(event_rx.try_iter()),
+            [
+                "waiting for browser login for docs…",
+                "logged in to MCP server docs",
+                "MCP server docs: connected · 1 tool",
+            ]
+        );
+        // The thread's servers are the ones the login reconnected.
+        tui.thread_catalog(|catalog| {
+            catalog.servers.iter().any(|listed| {
+                listed.name == "docs" && listed.status == McpServerStatusView::Connected
+            }) && catalog.server_tools("docs").count() == 1
+        });
+        let pids = launches(fixture.path());
+        assert_eq!(pids.len(), 2, "{pids:?}");
+        tui.quit();
+        wait_until_gone(&pids, Duration::from_secs(5));
+    }
+}
