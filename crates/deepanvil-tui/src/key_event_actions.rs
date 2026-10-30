@@ -753,3 +753,757 @@ mod tests {
             false,
             || Ok(()),
         )
+        .unwrap();
+
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn esc_collapses_the_dock_before_anything_else_handles_it() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        // The dock can be expanded while the full Agents panel is also open
+        // (activity_lines renders it under both PanelMode::Conversation and
+        // PanelMode::Agents). Esc must collapse the dock first and leave the
+        // panel open, proving the dock's priority over the panel-close arm.
+        state.show_agents();
+        state.tasks_dock_expanded = true;
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        let flow = handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert!(!state.tasks_dock_expanded, "the dock collapses first");
+        assert_eq!(
+            state.panel_mode,
+            PanelMode::Agents,
+            "the panel stays open for a second Esc"
+        );
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn esc_closes_workflows_before_the_dock() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.toggle_tasks_dock();
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &action_tx,
+        );
+        assert!(state.command_surface.is_none());
+        assert!(state.tasks_dock_expanded);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn esc_collapses_a_visible_dock_under_plain_conversation() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.toggle_tasks_dock();
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        let flow = handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert!(!state.tasks_dock_expanded);
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn escape_returns_from_agent_transcript_before_closing_workspace() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.show_agents();
+        let request = crate::protocol::TaskTranscriptRequest {
+            task_id: "child".to_string(),
+            expected_revision: 4,
+        };
+        state.begin_task_transcript_request(request.clone());
+        state.update(crate::protocol::TuiEvent::TaskTranscriptResult {
+            request: request.clone(),
+            result: crate::protocol::TaskTranscriptResult::unavailable("checkpoint is not ready"),
+        });
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        let first = handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(matches!(first, KeyEventFlow::Continue));
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(state.task_transcript().is_none());
+
+        state.update(crate::protocol::TuiEvent::TaskTranscriptResult {
+            request,
+            result: crate::protocol::TaskTranscriptResult::unavailable("late checkpoint"),
+        });
+        assert!(
+            state.task_transcript().is_none(),
+            "closing the transcript must revoke ownership of late replies"
+        );
+
+        let second = handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(second, KeyEventFlow::Continue));
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    fn background_task(
+        id: &str,
+        task_type: deepanvil_core::task_types::TaskType,
+        status: deepanvil_core::task_types::TaskStatus,
+    ) -> deepanvil_core::task_types::BackgroundTaskSummary {
+        deepanvil_core::task_types::BackgroundTaskSummary {
+            id: id.to_string(),
+            parent_task_id: None,
+            task_type,
+            status,
+            is_backgrounded: true,
+            lifetime: deepanvil_core::task_types::TaskLifetime::Task,
+            description: id.to_string(),
+            created_at_ms: 1,
+            sequence: 0,
+            started_at_ms: Some(1),
+            completed_at_ms: None,
+            command: None,
+            agent_type: None,
+            server: None,
+            tool: None,
+            pending_tool_call: (status == deepanvil_core::task_types::TaskStatus::ApprovalRequired)
+                .then(|| deepanvil_core::task_types::PendingToolCallSummary {
+                    id: format!("{id}-call"),
+                    name: "edit".to_string(),
+                    action: deepanvil_core::approval_types::ActionKind::Write,
+                    target: Some("README.md".to_string()),
+                    arguments: "{\"path\":\"README.md\"}".to_string(),
+                    mcp_definition_changed: false,
+                    mcp_definition_change: None,
+                    mcp_definition_digest: None,
+                }),
+            name: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: Some(2),
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: Some(3),
+        }
+    }
+
+    fn press(
+        key: KeyEvent,
+        state: &mut AppState,
+        action_tx: &mpsc::Sender<UserAction>,
+        composer_has_text: bool,
+    ) -> KeyEventFlow {
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+        handle_key_event_preflight(
+            key,
+            state,
+            &config,
+            action_tx,
+            &mut vim,
+            composer_has_text,
+            || Ok(()),
+        )
+        .unwrap()
+    }
+
+    fn conversation_with_running_agent(width: u16, console_open: bool) -> AppState {
+        use deepanvil_core::task_types::{TaskStatus, TaskType};
+
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, 30));
+        state.console = console_open.then(crate::console::ConsoleState::default);
+        state.replace_workflow_tasks_for_test(vec![background_task(
+            "child",
+            TaskType::Subagent,
+            TaskStatus::Running,
+        )]);
+        state
+    }
+
+    #[test]
+    fn console_dock_shift_down_falls_through_in_both_layouts() {
+        let (action_tx, _) = mpsc::unbounded();
+        let outcomes = [120, 160].map(|width| {
+            let mut state = conversation_with_running_agent(width, true);
+            let flow = press(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+                &mut state,
+                &action_tx,
+                false,
+            );
+            (
+                matches!(flow, KeyEventFlow::Unhandled),
+                state.agent_dock_selected_task_id,
+            )
+        });
+        assert_eq!(outcomes, [(true, None), (true, None)]);
+    }
+
+    #[test]
+    fn console_dock_enter_falls_through_in_both_layouts() {
+        let outcomes = [120, 160].map(|width| {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = conversation_with_running_agent(width, true);
+            // An agent was selected before the console opened.
+            state.agent_dock_selected_task_id = Some("child".to_string());
+            let flow = press(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut state,
+                &action_tx,
+                false,
+            );
+            (
+                matches!(flow, KeyEventFlow::Unhandled),
+                action_rx.try_recv().ok(),
+            )
+        });
+        assert!(
+            outcomes
+                .iter()
+                .all(|(unhandled, action)| *unhandled && action.is_none()),
+            "empty Enter must fall through and open no task: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn dock_shortcuts_select_and_open_an_agent_with_the_console_closed() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = conversation_with_running_agent(160, false);
+        let flow = press(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            &mut state,
+            &action_tx,
+            false,
+        );
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert_eq!(state.agent_dock_selected_task_id.as_deref(), Some("child"));
+
+        let flow = press(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &action_tx,
+            false,
+        );
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::ReadTaskTranscript(request)) if request.task_id == "child"
+        ));
+    }
+
+    #[test]
+    fn enter_opens_a_backgrounded_sessions_pending_approval() {
+        use deepanvil_core::task_types::{TaskStatus, TaskType};
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        // Another task comes first, so the approval is not simply the
+        // workflow panel's current selection.
+        state.replace_workflow_tasks_for_test(vec![
+            background_task("shell", TaskType::Shell, TaskStatus::Running),
+            background_task(
+                "deploy",
+                TaskType::MainSession,
+                TaskStatus::ApprovalRequired,
+            ),
+        ]);
+
+        let flow = press(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &action_tx,
+            false,
+        );
+
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert_eq!(state.status, AppStatus::WaitingApproval);
+        let dialog = state.approval_dialog.as_ref().expect("approval dialog");
+        assert_eq!(dialog.background_task_id.as_deref(), Some("deploy"));
+        assert_eq!(dialog.tool, "edit");
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn enter_with_a_typed_message_sends_it_instead_of_opening_the_dock() {
+        use deepanvil_core::task_types::{TaskStatus, TaskType};
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        let mut child = background_task("child", TaskType::Subagent, TaskStatus::Running);
+        child.publication_revision = Some(7);
+        state.replace_workflow_tasks_for_test(vec![
+            child,
+            background_task(
+                "deploy",
+                TaskType::MainSession,
+                TaskStatus::ApprovalRequired,
+            ),
+        ]);
+        // A click on the agent left it selected in the dock.
+        state.agent_dock_selected_task_id = Some("child".to_string());
+
+        let flow = press(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &action_tx,
+            true,
+        );
+
+        assert!(matches!(flow, KeyEventFlow::Unhandled));
+        assert!(state.approval_dialog.is_none());
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+    }
+
+    #[test]
+    fn dock_navigation_opens_typed_child_transcript_and_escape_returns_to_agent_list() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.replace_workflow_tasks_for_test(vec![deepanvil_core::task_types::BackgroundTaskSummary {
+            id: "child".to_string(),
+            parent_task_id: None,
+            task_type: deepanvil_core::task_types::TaskType::Subagent,
+            status: deepanvil_core::task_types::TaskStatus::Running,
+            is_backgrounded: true,
+            lifetime: deepanvil_core::task_types::TaskLifetime::Task,
+            description: "inspect".to_string(),
+            created_at_ms: 1,
+            sequence: 0,
+            started_at_ms: Some(1),
+            completed_at_ms: None,
+            command: None,
+            agent_type: Some("general".to_string()),
+            server: None,
+            tool: None,
+            pending_tool_call: None,
+            name: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: Some("read: src/lib.rs".to_string()),
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: Some(1),
+            last_activity_at_ms: Some(2),
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: Some(7),
+        }]);
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::ReadTaskTranscript(crate::protocol::TaskTranscriptRequest {
+                task_id,
+                expected_revision: 7,
+            })) if task_id == "child"
+        ));
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert_eq!(
+            state
+                .task_transcript()
+                .map(|view| view.request.task_id.as_str()),
+            Some("child")
+        );
+
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(state.task_transcript().is_none());
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dock_enter_focuses_a_bound_live_child_without_opening_a_checkpoint() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.replace_workflow_tasks_for_test(vec![deepanvil_core::task_types::BackgroundTaskSummary {
+            id: "child".to_string(),
+            parent_task_id: None,
+            task_type: deepanvil_core::task_types::TaskType::Subagent,
+            status: deepanvil_core::task_types::TaskStatus::Running,
+            is_backgrounded: true,
+            lifetime: deepanvil_core::task_types::TaskLifetime::Task,
+            description: "inspect".to_string(),
+            created_at_ms: 1,
+            sequence: 0,
+            started_at_ms: Some(1),
+            completed_at_ms: None,
+            command: None,
+            agent_type: Some("general".to_string()),
+            server: None,
+            tool: None,
+            pending_tool_call: None,
+            name: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: Some("read: src/lib.rs".to_string()),
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: Some("child-thread".to_string()),
+            subagent_batch_id: Some("batch".to_string()),
+            subagent_batch_size: Some(1),
+            subagent_turn: Some(1),
+            last_activity_at_ms: Some(2),
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: Some(9),
+        }]);
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::FocusChildThread {
+                task_id,
+                expected_revision: 9,
+            }) if task_id == "child"
+        ));
+        assert!(state.task_transcript().is_none());
+    }
+
+    #[test]
+    fn escape_from_live_child_emits_return_and_clears_focus_after_ack() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.update(crate::protocol::TuiEvent::ChildFocusChanged {
+            task_id: Some("child".to_string()),
+        });
+        let config = test_run_config();
+        let mut vim = crate::vim::VimState::new(false);
+
+        handle_key_event_preflight(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &config,
+            &action_tx,
+            &mut vim,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+
+        state.update(crate::protocol::TuiEvent::ChildFocusChanged { task_id: None });
+        assert_eq!(
+            state.conversation_target(),
+            &deepanvil_core::conversation::ConversationTarget::Main
+        );
+    }
+
+    /// Carried finding: a tool/permission approval reaching a *focused*
+    /// child (the child's own turn asked for one while the user is watching
+    /// it — reachable via `HostedChildFocus`'s `child_interaction_capabilities`,
+    /// which registers `ToolApproval`/`PermissionRequest` interactions on the
+    /// active child attachment; see `hosted_child.rs`) used to be shadowed:
+    /// the focused-child branch above claimed Esc before `handle_status_key`
+    /// ever saw `AppStatus::WaitingApproval`, so denying was impossible
+    /// without first losing the child focus. The approval is what is on
+    /// screen asking for a decision, so it must win.
+    #[test]
+    fn esc_prefers_a_pending_approval_over_returning_to_a_focused_parent() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.update(crate::protocol::TuiEvent::ChildFocusChanged {
+            task_id: Some("child".to_string()),
+        });
+        state.update(crate::protocol::TuiEvent::ApprovalNeeded {
+            key: TuiInteractionKey::new(
+                OperationIdAllocator::new().allocate(),
+                "req-1",
+                TuiInteractionKind::Approval,
+            ),
+            tool: "bash".to_string(),
+            target: None,
+            preview: None,
+            mcp_definition_changed: false,
+        });
+        assert!(
+            state.conversation_target().task_id().is_some(),
+            "test setup: still focused on the child"
+        );
+        assert_eq!(
+            state.status,
+            AppStatus::WaitingApproval,
+            "test setup: an approval is pending"
+        );
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(
+            matches!(
+                action_rx.try_recv(),
+                Ok(UserAction::RespondToInteraction {
+                    response: TuiInteractionResponse::Approval(false),
+                    ..
+                })
+            ),
+            "the on-screen approval wins and Esc denies it"
+        );
+        assert!(
+            action_rx.try_recv().is_err(),
+            "ReturnToParentThread must not also fire"
+        );
+        assert_eq!(
+            state.conversation_target().task_id(),
+            Some("child"),
+            "denying the approval does not itself navigate away"
+        );
+    }
+
+    // The remaining table rows not already pinned elsewhere in this module
+    // (the tasks dock, a task-transcript checkpoint, and the Workflows/
+    // Agents panel close all have dedicated coverage above). Each case here
+    // sets up its row's trigger plus the next lower-priority trigger and
+    // asserts only the higher one fired.
+
+    #[test]
+    fn esc_precedence_help_overlay_closes_before_it_can_clear_a_selection() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        crate::surfaces::help::open(&mut state);
+        state.viewport.selection =
+            Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert!(state.command_surface.is_none(), "the Help surface closes");
+        assert!(
+            state.viewport.selection.is_some(),
+            "the selection underneath is untouched by this Esc"
+        );
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn help_closes_before_transcript_search_and_search_closes_afterward() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        crate::surfaces::help::open(&mut state);
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(state.command_surface.is_none());
+        assert!(state.transcript.search.open);
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(!state.transcript.search.open);
+    }
+
+    #[test]
+    fn esc_precedence_selection_clears_before_it_can_backtrack() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::Idle;
+        state.viewport.selection =
+            Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
+        let mut config = test_run_config();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
