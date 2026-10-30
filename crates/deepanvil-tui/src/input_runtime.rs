@@ -1360,3 +1360,684 @@ mod tests {
                     let task = tokio::spawn(drive_terminal(
                         driver,
                         InputRuntimeOptions {
+                            theme: ThemeName::Dark,
+                            focus_events,
+                        },
+                        TerminalColorLevel::TrueColor,
+                        startup_tx,
+                        event_tx,
+                        control_tx,
+                        None,
+                        stop_rx,
+                        None,
+                    ));
+                    let _ = wait_for_startup(&startup_rx).await;
+                    stop_tx.send(true).expect("stop receiver alive");
+                    task.await.expect("driver task").expect("clean stop");
+
+                    assert_eq!(*calls.lock().expect("calls lock"), expected);
+                }
+            });
+    }
+
+    #[test]
+    fn full_mailbox_never_blocks_stop_or_leave() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let events = [
+                    Event::Key(KeyEvent::new(Key::Char('a'))),
+                    Event::Key(KeyEvent::new(Key::Char('b'))),
+                ];
+                let driver = FakeDriver::new(Arc::clone(&calls), None, events);
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, _control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                ));
+                let _ = wait_for_startup(&startup_rx).await;
+                for _ in 0..100 {
+                    if event_rx.len() == 1
+                        && calls
+                            .lock()
+                            .expect("calls lock")
+                            .iter()
+                            .filter(|call| **call == "read")
+                            .count()
+                            >= 2
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                stop_tx.send(true).expect("stop receiver alive");
+                tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("stop must not deadlock")
+                    .expect("driver task")
+                    .expect("clean stop");
+
+                assert_eq!(calls.lock().expect("calls lock").last(), Some(&"leave"));
+            });
+    }
+
+    #[test]
+    fn full_control_mailbox_never_blocks_stop_or_leave() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver =
+                    FakeDriver::with_activities(Arc::clone(&calls), [TerminalActivity::Suspend]);
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, _event_rx) = mpsc::bounded(1);
+                let (control_tx, control_rx) = mpsc::bounded(1);
+                control_tx
+                    .send(InputControl::Resumed)
+                    .expect("control receiver alive");
+                let (stop_tx, stop_rx) = watch::channel(false);
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                ));
+                let _ = wait_for_startup(&startup_rx).await;
+                for _ in 0..100 {
+                    if calls.lock().expect("calls lock").contains(&"read") {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                stop_tx.send(true).expect("stop receiver alive");
+                tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("stop must interrupt a full control mailbox")
+                    .expect("driver task")
+                    .expect("clean stop");
+
+                drop(control_rx);
+                assert_eq!(calls.lock().expect("calls lock").last(), Some(&"leave"));
+            });
+    }
+
+    #[test]
+    fn startup_failure_is_reported_and_still_leaves() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::new(Arc::clone(&calls), None, []).failing("mouse");
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, _event_rx) = mpsc::bounded(1);
+                let (control_tx, _control_rx) = mpsc::bounded(1);
+                let (_stop_tx, stop_rx) = watch::channel(false);
+
+                let error = drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                )
+                .await
+                .expect_err("mode failure should fail startup");
+                assert_eq!(error.to_string(), "mouse failed");
+                assert!(matches!(
+                    startup_rx.recv().expect("startup error"),
+                    StartupMessage::Failed { .. }
+                ));
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    ["alternate", "mouse", "leave"]
+                );
+            });
+    }
+
+    #[test]
+    fn terminal_signals_suspend_resume_and_terminate_through_qwertty() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::with_activities(
+                    Arc::clone(&calls),
+                    [
+                        TerminalActivity::Suspend,
+                        TerminalActivity::Continue,
+                        TerminalActivity::Terminate,
+                    ],
+                );
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                ));
+                assert!(matches!(
+                    wait_for_startup(&startup_rx).await,
+                    StartupMessage::Ready(_)
+                ));
+                let InputControl::Suspend { acknowledge } = wait_for_control(&control_rx).await
+                else {
+                    panic!("expected suspend control");
+                };
+                acknowledge.send(()).expect("acknowledge suspend");
+                assert!(matches!(
+                    wait_for_control(&control_rx).await,
+                    InputControl::Resumed
+                ));
+                for _ in 0..100 {
+                    if matches!(event_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(matches!(
+                    event_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Disconnected)
+                ));
+                stop_tx.send(true).expect("stop receiver alive");
+                task.await.expect("driver task").expect("clean signal exit");
+
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    [
+                        "alternate",
+                        "mouse",
+                        "paste",
+                        "keyboard",
+                        "read",
+                        "suspend",
+                        "read",
+                        "resume",
+                        "read",
+                        "leave"
+                    ]
+                );
+            });
+    }
+
+    /// A suspend with no job-control shell to stop under, as for a session
+    /// leader, is refused: the TUI comes straight back instead of ending.
+    #[test]
+    fn a_refused_suspend_resumes_the_tui_at_once() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::with_activities(
+                    Arc::clone(&calls),
+                    [TerminalActivity::Suspend, TerminalActivity::Terminate],
+                )
+                .refusing_suspend();
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                ));
+                assert!(matches!(
+                    wait_for_startup(&startup_rx).await,
+                    StartupMessage::Ready(_)
+                ));
+                let InputControl::Suspend { acknowledge } = wait_for_control(&control_rx).await
+                else {
+                    panic!("expected suspend control");
+                };
+                acknowledge.send(()).expect("acknowledge suspend");
+                assert!(matches!(
+                    wait_for_control(&control_rx).await,
+                    InputControl::Resumed
+                ));
+                for _ in 0..100 {
+                    if matches!(event_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                stop_tx.send(true).expect("stop receiver alive");
+                task.await.expect("driver task").expect("clean signal exit");
+
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    [
+                        "alternate",
+                        "mouse",
+                        "paste",
+                        "keyboard",
+                        "read",
+                        "suspend",
+                        "resume",
+                        "read",
+                        "leave"
+                    ]
+                );
+            });
+    }
+
+    /// With the TUI's own handler in charge of SIGINT and SIGTERM, qwertty's
+    /// report of them ends nothing here: the handler quits through the
+    /// renderer, which input that ended would race.
+    #[test]
+    fn taken_over_sigint_and_sigterm_leave_input_open() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver =
+                    FakeDriver::with_activities(Arc::clone(&calls), [TerminalActivity::Terminate]);
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let (takeover, hangups) = takeover();
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    Some(takeover),
+                ));
+                let _ = wait_for_startup(&startup_rx).await;
+                // Reading again after the signal: it was passed over.
+                for _ in 0..100 {
+                    if calls
+                        .lock()
+                        .expect("calls lock")
+                        .iter()
+                        .filter(|call| **call == "read")
+                        .count()
+                        >= 2
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(matches!(
+                    event_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                assert!(matches!(
+                    control_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                stop_tx.send(true).expect("stop receiver alive");
+                task.await.expect("driver task").expect("clean stop");
+
+                assert!(hangups.try_recv().is_err());
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    [
+                        "alternate",
+                        "mouse",
+                        "paste",
+                        "keyboard",
+                        "read",
+                        "read",
+                        "leave"
+                    ]
+                );
+            });
+    }
+
+    /// A terminal that hung up is reported, the way SIGHUP is, and input
+    /// stays open until the renderer, quitting on that report, stops it:
+    /// whichever comes first, the hangup or its signal, the TUI quits the
+    /// same way. Nothing is left to put back in that terminal, so leaving
+    /// it is no failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_hung_up_is_reported_with_input_left_open() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::new(Arc::clone(&calls), None, []).hanging_up();
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let (takeover, hangups) = takeover();
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    Some(takeover),
+                ));
+                let _ = wait_for_startup(&startup_rx).await;
+                for _ in 0..100 {
+                    if hangups.try_recv().is_ok() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                    assert!(!task.is_finished(), "input ended without stopping");
+                }
+                assert!(calls.lock().expect("calls lock").contains(&"read"));
+                assert!(matches!(
+                    event_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                assert!(matches!(
+                    control_rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                assert!(!task.is_finished(), "input ended without stopping");
+                stop_tx.send(true).expect("stop receiver alive");
+                task.await
+                    .expect("driver task")
+                    .expect("a terminal that hung up is no failure");
+
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    ["alternate", "mouse", "paste", "keyboard", "read", "leave"]
+                );
+            });
+    }
+
+    /// Should the report not get through (the renderer's mailbox stayed
+    /// full, or the renderer is gone), input ends as it does without the
+    /// takeover, which ends the TUI: left open, it would keep a TUI with no
+    /// terminal running with nothing to end it.
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_that_cannot_be_reported_ends_input_as_before() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::new(Arc::clone(&calls), None, []).hanging_up();
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                let (event_tx, event_rx) = mpsc::bounded(1);
+                let (control_tx, _control_rx) = mpsc::bounded(1);
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let undelivered = super::TerminationTakeover {
+                    report_hangup: Box::new(|| false),
+                };
+
+                let task = tokio::spawn(drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    Some(undelivered),
+                ));
+                let _ = wait_for_startup(&startup_rx).await;
+                for _ in 0..100 {
+                    if matches!(event_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    matches!(event_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+                    "input stayed open after a hangup it could not report"
+                );
+                stop_tx.send(true).expect("stop receiver alive");
+                let error = task
+                    .await
+                    .expect("driver task")
+                    .expect_err("input that ended says why");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_is_an_end_of_input_or_an_eio_however_wrapped() {
+        #[derive(Debug)]
+        struct Wrapped(io::Error);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "write terminal: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let eio = || io::Error::from_raw_os_error(libc::EIO);
+
+        assert!(super::terminal_hung_up(&io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "terminal input closed before another event was available",
+        )));
+        assert!(super::terminal_hung_up(&eio()));
+        assert!(super::terminal_hung_up(&io::Error::other(Wrapped(eio()))));
+        assert!(!super::terminal_hung_up(&io::Error::other("leave failed")));
+        assert!(!super::terminal_hung_up(&io::Error::other(Wrapped(
+            io::Error::from_raw_os_error(libc::EBADF)
+        ))));
+    }
+
+    #[test]
+    fn closed_startup_receiver_still_leaves() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let driver = FakeDriver::new(Arc::clone(&calls), None, []);
+                let (startup_tx, startup_rx) = mpsc::bounded(1);
+                drop(startup_rx);
+                let (event_tx, _event_rx) = mpsc::bounded(1);
+                let (control_tx, _control_rx) = mpsc::bounded(1);
+                let (_stop_tx, stop_rx) = watch::channel(false);
+
+                let error = drive_terminal(
+                    driver,
+                    ThemeName::Dark,
+                    TerminalColorLevel::TrueColor,
+                    startup_tx,
+                    event_tx,
+                    control_tx,
+                    None,
+                    stop_rx,
+                    None,
+                )
+                .await
+                .expect_err("closed startup receiver should stop the driver");
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(
+                    *calls.lock().expect("calls lock"),
+                    ["alternate", "mouse", "paste", "keyboard", "leave"]
+                );
+            });
+    }
+
+    #[test]
+    fn input_runtime_finish_and_drop_signal_and_join_once() {
+        let _owner_guard = OWNER_TEST_LOCK.lock().expect("owner test lock");
+        for explicit_finish in [true, false] {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let joined = Arc::new(Mutex::new(0));
+            let thread_joined = Arc::clone(&joined);
+            let join = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime");
+                runtime.block_on(async {
+                    stop_rx.changed().await.expect("stop sender alive");
+                    assert!(*stop_rx.borrow());
+                });
+                *thread_joined.lock().expect("join count lock") += 1;
+                Ok(())
+            });
+            let (_event_tx, event_rx) = mpsc::bounded(1);
+            let (_control_tx, control_rx) = mpsc::bounded(1);
+            let mut runtime = super::InputRuntime::from_parts_for_test(
+                super::TerminalProfile {
+                    background: TerminalBackground::Unknown,
+                    color_level: TerminalColorLevel::TrueColor,
+                },
+                event_rx,
+                control_rx,
+                stop_tx,
+                join,
+            );
+
+            if explicit_finish {
+                runtime.finish().expect("finish should join");
+                runtime.finish().expect("second finish is idempotent");
+            } else {
+                drop(runtime);
+            }
+            assert_eq!(*joined.lock().expect("join count lock"), 1);
+        }
+    }
+
+    #[test]
+    fn input_runtime_thread_panic_releases_global_ownership() {
+        let _owner_guard = OWNER_TEST_LOCK.lock().expect("owner test lock");
+        TERMINAL_OWNER_ACTIVE.store(true, Ordering::Release);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (_event_tx, event_rx) = mpsc::bounded(1);
+        let (_control_tx, control_rx) = mpsc::bounded(1);
+        let join = std::thread::spawn(|| -> io::Result<()> {
+            panic!("simulated input thread panic");
+        });
+        let mut runtime = super::InputRuntime::from_parts_for_test(
+            super::TerminalProfile {
+                background: TerminalBackground::Unknown,
+                color_level: TerminalColorLevel::TrueColor,
+            },
+            event_rx,
+            control_rx,
+            stop_tx,
+            join,
+        );
+
+        let error = runtime.finish().expect_err("thread panic must be reported");
+        assert_eq!(error.to_string(), "terminal input thread panicked");
+        assert!(!TERMINAL_OWNER_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn finished_runtime_drop_does_not_release_a_replacement_owner() {
+        let _owner_guard = OWNER_TEST_LOCK.lock().expect("owner test lock");
+        TERMINAL_OWNER_ACTIVE.store(true, Ordering::Release);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (_event_tx, event_rx) = mpsc::bounded(1);
+        let (_control_tx, control_rx) = mpsc::bounded(1);
+        let join = std::thread::spawn(|| Ok(()));
+        let mut old_runtime = super::InputRuntime::from_parts_for_test(
+            super::TerminalProfile {
+                background: TerminalBackground::Unknown,
+                color_level: TerminalColorLevel::TrueColor,
+            },
+            event_rx,
+            control_rx,
+            stop_tx,
+            join,
+        );
+
+        old_runtime.finish().expect("old runtime should finish");
+        assert!(!TERMINAL_OWNER_ACTIVE.load(Ordering::Acquire));
+        assert!(
+            TERMINAL_OWNER_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "replacement owner should acquire the terminal"
+        );
+
+        drop(old_runtime);
+        assert!(
+            TERMINAL_OWNER_ACTIVE.load(Ordering::Acquire),
+            "dropping the finished old runtime must not clear the replacement owner"
+        );
+        TERMINAL_OWNER_ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn panic_restore_is_scoped_to_terminal_owner_threads() {
+        let owner = std::thread::current().id();
+        let input = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .expect("input thread id");
+        let worker = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .expect("worker thread id");
+
+        assert!(should_restore_for_panic(owner, input, owner));
+        assert!(should_restore_for_panic(owner, input, input));
+        assert!(!should_restore_for_panic(owner, input, worker));
+
+        let _: [ThreadId; 3] = [owner, input, worker];
+    }
+}
