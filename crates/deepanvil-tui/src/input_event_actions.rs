@@ -1546,3 +1546,777 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         let mut config = crate::test_support::test_run_config();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(config.clone()));
+        assert!(crate::console::actions::handle_column_click(
+            &mut state,
+            press,
+            &mut config,
+            &shared,
+            &crossbeam_channel::unbounded().0,
+        ));
+        assert!(state.viewport.selection.is_none());
+
+        handle_mouse_event(
+            &mouse_at(
+                MouseEventKind::Drag(MouseButton::Left),
+                press.column,
+                transcript.y,
+            ),
+            &mut state,
+            Instant::now(),
+        );
+        assert_eq!(state.viewport.scroll_offset, scroll_offset);
+        assert!(state.viewport.drag_edge_scroll.is_none());
+    }
+
+    #[test]
+    fn dragging_past_the_edges_scrolls_the_transcript() {
+        let mut state = state_with_transcript();
+        // Pretend the transcript overflows the area so scrolling is possible.
+        state.viewport.total_lines = 50;
+        state.viewport.visible_height = 5;
+        state.viewport.scroll_offset = 10;
+        state.viewport.auto_scroll = false;
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 2),
+            &mut state,
+            now,
+        );
+        // Dragging below the bottom edge scrolls down...
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 3, 40),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.scroll_offset, 11);
+        // ...and dragging onto the TOP ROW scrolls up. The transcript area
+        // starts at y=0, so there is no "above the area" — the first row
+        // itself must trigger.
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.scroll_offset, 10);
+    }
+
+    #[test]
+    fn parked_pointer_at_the_edge_keeps_scrolling_via_animation_ticks() {
+        let mut state = state_with_transcript();
+        state.viewport.total_lines = 50;
+        state.viewport.visible_height = 5;
+        state.viewport.scroll_offset = 10;
+        state.viewport.auto_scroll = false;
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 2),
+            &mut state,
+            now,
+        );
+        // Reaching the top row arms edge auto-scroll (and scrolls once).
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.drag_edge_scroll, Some((-1, 3)));
+        assert_eq!(state.viewport.scroll_offset, 9);
+        let head_before = state.viewport.selection.unwrap().head;
+
+        // With the pointer parked (no further mouse events), animation ticks
+        // keep scrolling and keep growing the selection upward.
+        state.apply_drag_edge_scroll();
+        state.apply_drag_edge_scroll();
+        assert_eq!(state.viewport.scroll_offset, 7);
+        let head_after = state.viewport.selection.unwrap().head;
+        assert_eq!(head_after.row, head_before.row.saturating_sub(2));
+
+        // Dragging back inside the area disarms it...
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 3, 2),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.drag_edge_scroll, None);
+
+        // ...and so does releasing the button at the edge.
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        assert!(state.viewport.drag_edge_scroll.is_some());
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        assert_eq!(state.viewport.drag_edge_scroll, None);
+        // A settled (non-dragging) selection is no longer grown by ticks.
+        let settled_head = state.viewport.selection.unwrap().head;
+        state.apply_drag_edge_scroll();
+        assert_eq!(state.viewport.selection.unwrap().head, settled_head);
+    }
+
+    #[test]
+    fn clicking_the_jump_pill_rearms_follow_instead_of_selecting() {
+        let mut state = state_with_transcript();
+        state.viewport.total_lines = 50;
+        state.viewport.visible_height = 5;
+        state.viewport.scroll_offset = 10;
+        state.viewport.auto_scroll = false;
+        state.viewport.jump_to_bottom_area = Some(Rect::new(5, 4, 10, 1));
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 7, 4),
+            &mut state,
+            now,
+        );
+
+        assert!(state.viewport.auto_scroll);
+        assert_eq!(state.viewport.scroll_offset, 45);
+        // The click was consumed by the pill: no selection was started.
+        assert_eq!(state.viewport.selection, None);
+
+        // A click elsewhere still starts a selection as usual.
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0),
+            &mut state,
+            now,
+        );
+        assert!(state.viewport.selection.is_some());
+    }
+
+    fn ready_recap(state: &mut AppState, text: &str) {
+        let attachment = SessionAttachmentId::new(1);
+        state.active_session_attachment = Some(attachment);
+        let cursor = crate::surface_projection::test_surface_cursor(2);
+        state.recap = RecapState::Ready {
+            attachment,
+            source: deepanvil_runtime::recap::RecapSourceFence {
+                cursor: cursor.clone(),
+                marker: deepanvil_runtime::recap::RecapContentMarker {
+                    thread_id: cursor.thread_id.clone(),
+                    incarnation: cursor.incarnation.clone(),
+                    completed_user_operations: 3,
+                    evidence_digest: deepanvil_runtime::surface::Sha256Digest::digest("recap"),
+                },
+            },
+            text: text.to_string(),
+            usage: deepanvil_runtime::recap::RecapUsage::Cached,
+            transcript_index: None,
+        };
+    }
+
+    #[test]
+    fn the_recap_strip_reveals_a_single_collapsible_system_message() {
+        let mut state = state_with_transcript();
+        ready_recap(&mut state, "Fixed the relay drain. Next, tag the release.");
+        render_once(&mut state, 80, 24);
+        let strip = state.viewport.recap_strip_area.expect("drawn recap strip");
+        assert!(click_at(&mut state, strip.x + 4, strip.y));
+        let index = state.transcript.messages.len() - 1;
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
+        render_once(&mut state, 80, 24);
+        let area = state
+            .collapsible_hit_areas
+            .iter()
+            .find(|area| area.message_index == index)
+            .unwrap()
+            .rect;
+        assert!(click_at(&mut state, area.x + 2, area.y));
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System {
+                expanded: false,
+                ..
+            }
+        ));
+        assert!(click_at(&mut state, strip.x + 4, strip.y));
+        assert_eq!(state.transcript.messages.len() - 1, index);
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_recap_from_another_attachment_is_neither_drawn_nor_clickable() {
+        let mut state = state_with_transcript();
+        ready_recap(&mut state, "from the side conversation");
+        state.active_session_attachment = Some(SessionAttachmentId::new(2));
+        render_once(&mut state, 80, 24);
+        assert!(state.viewport.recap_strip_area.is_none());
+        state.show_recap_in_transcript();
+        render_once(&mut state, 80, 24);
+        assert!(!state.transcript.messages.iter().any(|message| matches!(message, ChatMessage::System { text, .. } if text.starts_with("Recap\n"))));
+    }
+
+    #[test]
+    fn adjacent_wheel_events_collapse_to_a_signed_line_delta() {
+        let events = vec![
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::ScrollDown),
+        ];
+
+        assert_eq!(
+            coalesce_input_events(events, 3, |x, y| (x, y)),
+            vec![
+                BatchedInputEvent::ScrollAt {
+                    lines: -6,
+                    column: 4,
+                    row: 5
+                },
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_wheel_events_preserve_order_and_split_scroll_runs() {
+        let resize = Event::Resize(120, 40);
+        let key = Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let events = vec![
+            mouse(MouseEventKind::ScrollUp),
+            resize.clone(),
+            mouse(MouseEventKind::ScrollDown),
+            key.clone(),
+        ];
+
+        assert_eq!(
+            coalesce_input_events(events, 3, |x, y| (x, y)),
+            vec![
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column: 4,
+                    row: 5
+                },
+                BatchedInputEvent::Event(resize),
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
+                BatchedInputEvent::Event(key),
+            ]
+        );
+    }
+
+    #[test]
+    fn pointer_motion_events_are_dropped_at_intake() {
+        assert!(!should_queue_input_event(&mouse(MouseEventKind::Moved)));
+        assert!(should_queue_input_event(&mouse(MouseEventKind::Drag(
+            MouseButton::Left
+        ))));
+        assert!(should_queue_input_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ))));
+    }
+
+    #[test]
+    fn resize_invalidates_the_selection() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 8, 0),
+            &mut state,
+            now,
+        );
+        assert!(state.viewport.selection.is_some());
+
+        assert!(handle_resize_event(&Event::Resize(100, 40), &mut state));
+        assert_eq!(state.viewport.selection, None);
+        assert!(!handle_resize_event(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut state
+        ));
+    }
+
+    #[test]
+    fn double_click_tolerates_one_cell_of_jitter() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+            &mut state,
+            now,
+        );
+        // One column over: still a double click.
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 9, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 9, 0),
+            &mut state,
+            now,
+        );
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("world")
+        );
+    }
+
+    #[test]
+    fn triple_click_selects_the_logical_line() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        for _ in 0..3 {
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+                &mut state,
+                now,
+            );
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+                &mut state,
+                now,
+            );
+        }
+
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn double_click_then_drag_extends_word_wise() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        // Double click lands on "hello" (cols 0-4).
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 2, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 0),
+            &mut state,
+            now,
+        );
+        // Drag onto "world": the selection swallows both words.
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 8, 0),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0),
+            &mut state,
+            now,
+        );
+
+        assert_eq!(
+            state.viewport.pending_clipboard_copy.as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn approval_clicks_select_then_confirm_and_suppress_transcript_selection() {
+        let mut state = state_with_transcript();
+        state.status = AppStatus::WaitingApproval;
+        state.viewport.frame_area = Some(Rect::new(0, 0, 80, 24));
+        // The approval panel now renders in the composer slot, and its hit
+        // test reads `input_area` (not `frame_area`) to match; the panel
+        // fills whatever rect it is given, so a click test can hand it the
+        // same full-frame rect the old centered-modal geometry used to
+        // derive its popup from.
+        state.viewport.input_area = Some(Rect::new(0, 0, 80, 24));
+        state.approval_dialog = Some(ApprovalDialog {
+            id: "1".to_string(),
+            interaction: None,
+            tool: "bash".to_string(),
+            target: Some("ls".to_string()),
+            permission_kind: None,
+            background_task_id: None,
+            shown_mcp_definition_digest: None,
+            selected: 0,
+            options: vec![
+                ApprovalOption::Once,
+                ApprovalOption::AlwaysTool,
+                ApprovalOption::Deny,
+            ],
+            diff: None,
+            diff_scroll: 0,
+        });
+        let now = Instant::now();
+
+        let geometry_probe = crate::ui::approval_option_hit_index(&state, 40, 0);
+        assert_eq!(geometry_probe, None, "border row must not hit");
+
+        // Find the actual first option row by probing.
+        let first_option_row = (0..24)
+            .find(|row| crate::ui::approval_option_hit_index(&state, 40, *row) == Some(0))
+            .expect("dialog options must be hittable");
+
+        // Click the third option: selects it, does not confirm.
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(
+                    MouseEventKind::Down(MouseButton::Left),
+                    40,
+                    first_option_row + 2
+                ),
+                &mut state,
+                now,
+            ),
+            MouseFlow::Handled
+        );
+        assert_eq!(
+            state.approval_dialog.as_ref().map(|dialog| dialog.selected),
+            Some(2)
+        );
+        // No transcript selection was started underneath the dialog.
+        assert_eq!(state.viewport.selection, None);
+
+        // Click it again: confirm via the synthetic Enter path.
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(
+                    MouseEventKind::Down(MouseButton::Left),
+                    40,
+                    first_option_row + 2
+                ),
+                &mut state,
+                now,
+            ),
+            MouseFlow::SyntheticEnter
+        );
+    }
+
+    #[test]
+    fn plan_approval_clicks_select_then_confirm() {
+        let mut state = state_with_transcript();
+        state.viewport.frame_area = Some(Rect::new(0, 0, 100, 30));
+        state.plan_approval_dialog = Some(PlanApprovalDialog {
+            plan: "- inspect\n- implement".to_string(),
+            selected: 0,
+        });
+        let now = Instant::now();
+        let second_row = (0..30)
+            .find(|row| crate::ui::plan_approval_option_hit_index(&state, 50, *row) == Some(1))
+            .expect("second plan option should be hittable");
+
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 50, second_row),
+                &mut state,
+                now,
+            ),
+            MouseFlow::Handled
+        );
+        assert_eq!(
+            state
+                .plan_approval_dialog
+                .as_ref()
+                .map(|dialog| dialog.selected),
+            Some(1)
+        );
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 50, second_row),
+                &mut state,
+                now,
+            ),
+            MouseFlow::SyntheticEnter
+        );
+    }
+
+    #[test]
+    fn wheel_routes_to_the_focused_list() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        // The Workflows surface owns the wheel while it is open.
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        state.replace_workflow_tasks_for_test(vec![
+            test_workflow_task("a"),
+            test_workflow_task("b"),
+            test_workflow_task("c"),
+        ]);
+        state.select_workflow_index_for_test(0);
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+
+        state.clear_command_surface();
+
+        // Agents panel: wheel moves the stable agent selection.
+        let mut first_agent = test_workflow_task("agent-a");
+        first_agent.task_type = deepanvil_core::task_types::TaskType::Subagent;
+        first_agent.created_at_ms = 1_000;
+        let mut second_agent = test_workflow_task("agent-b");
+        second_agent.task_type = deepanvil_core::task_types::TaskType::Subagent;
+        second_agent.created_at_ms = 2_000;
+        state.replace_workflow_tasks_for_test(vec![first_agent, second_agent]);
+        state.show_agents();
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.agent_selected_index(), 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.agent_selected_index(), 0);
+    }
+
+    fn test_workflow_task(id: &str) -> deepanvil_core::task_types::BackgroundTaskSummary {
+        deepanvil_core::task_types::BackgroundTaskSummary {
+            id: id.to_string(),
+            parent_task_id: None,
+            task_type: deepanvil_core::task_types::TaskType::Workflow,
+            status: deepanvil_core::task_types::TaskStatus::Running,
+            is_backgrounded: false,
+            lifetime: deepanvil_core::task_types::TaskLifetime::Task,
+            description: id.to_string(),
+            created_at_ms: 1_000,
+            sequence: 0,
+            started_at_ms: Some(1_000),
+            completed_at_ms: None,
+            command: None,
+            agent_type: None,
+            server: None,
+            tool: None,
+            pending_tool_call: None,
+            name: Some(id.to_string()),
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: None,
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_popups_border_or_hint_row_stays_in_the_popup() {
+        // Only item rows were hit-tested; a click on the border or the hint
+        // row fell through to the transcript row drawn underneath.
+        let mut state = test_state();
+        for _ in 0..12 {
+            state.push_message(tool_call(
+                "bash",
+                Some("a"),
+                "completed",
+                Some("l1\nl2\nl3\nl4"),
+                false,
+            ));
+        }
+        render_once(&mut state, 60, 24);
+        state.slash_menu = Some(crate::types::SlashMenu {
+            items: vec![
+                crate::types::SlashMenuItem {
+                    command: "/help".to_string(),
+                    description: "help".to_string(),
+                },
+                crate::types::SlashMenuItem {
+                    command: "/model".to_string(),
+                    description: "model".to_string(),
+                },
+            ],
+            selected: 0,
+        });
+        state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
+        state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
+
+        // The header rule and hint both cover transcript rows.
+        for row in [10, 19] {
+            click_at(&mut state, 5, row);
+        }
+
+        assert!(
+            state.transcript.messages.iter().all(|message| matches!(
+                message,
+                ChatMessage::ToolCall {
+                    expanded: false,
+                    ..
+                }
+            )),
+            "no row under the popup may toggle"
+        );
+        assert_eq!(state.slash_menu.as_ref().map(|menu| menu.selected), Some(0));
+    }
+
+    #[test]
+    fn slash_menu_click_selects_then_accepts() {
+        let mut state = state_with_transcript();
+        state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
+        state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
+        state.slash_menu = Some(crate::types::SlashMenu {
+            items: vec![
+                crate::types::SlashMenuItem {
+                    command: "/help".to_string(),
+                    description: "help".to_string(),
+                },
+                crate::types::SlashMenuItem {
+                    command: "/model".to_string(),
+                    description: "model".to_string(),
+                },
+            ],
+            selected: 0,
+        });
+        let now = Instant::now();
+
+        // The second command title sits two rows above the footer.
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 17),
+                &mut state,
+                now,
+            ),
+            MouseFlow::Handled
+        );
+        assert_eq!(state.slash_menu.as_ref().map(|menu| menu.selected), Some(1));
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 17),
+                &mut state,
+                now,
+            ),
+            MouseFlow::SyntheticEnter
+        );
+    }
+
+    #[test]
+    fn slash_menu_click_on_the_hint_row_does_not_select_the_last_command() {
+        // Regression guard for the exact user-visible failure mode in C1:
+        // before the fix, a click on the trailing hint row resolved to the
+        // last command (here, item 1) because the hit test believed the
+        // popup was one row shorter than the one actually drawn.
+        let mut state = state_with_transcript();
+        state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
+        state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
+        state.slash_menu = Some(crate::types::SlashMenu {
+            items: vec![
+                crate::types::SlashMenuItem {
+                    command: "/help".to_string(),
+                    description: "help".to_string(),
+                },
+                crate::types::SlashMenuItem {
+                    command: "/model".to_string(),
+                    description: "model".to_string(),
+                },
+            ],
+            selected: 0,
+        });
+        let now = Instant::now();
+
+        // The hint row consumes the click without changing the selection.
+        assert_eq!(
+            handle_mouse_event(
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 19),
+                &mut state,
+                now,
+            ),
+            MouseFlow::Handled
+        );
+        assert_eq!(state.slash_menu.as_ref().map(|menu| menu.selected), Some(0));
+    }
+
+    #[test]
+    fn composer_click_positions_cursor_and_drag_selects() {
+        let mut state = state_with_transcript();
+        // `composer_click_target` now always reserves the top/bottom rule rows
+        // and the 3-column ` › ` prompt, so the outer input area needs 2 extra
+        // rows (height 4, not 2) and every click lands 3 columns / 1 row past
+        // where it would inside the old bordered composer.
+        state.viewport.input_area = Some(Rect::new(0, 20, 40, 4));
+        let mut textarea = TextArea::from(["hello world", "second line"]);
+        let now = Instant::now();
+
+        // Click on row 1, column 6 → cursor jumps there.
+        let flow = super::handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 9, 22),
+            &mut state,
+            &mut textarea,
+            now,
+        );
+        assert_eq!(flow, MouseFlow::Handled);
+        assert_eq!(textarea.cursor(), (1, 6));
+        assert!(state.viewport.composer_mouse_selecting);
+
+        // Drag to column 11 on the same row: an in-composer selection forms.
+        super::handle_mouse_event(
+            &mouse_at(MouseEventKind::Drag(MouseButton::Left), 14, 22),
+            &mut state,
+            &mut textarea,
+            now,
+        );
+        super::handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 14, 22),
+            &mut state,
+            &mut textarea,
+            now,
+        );
+        assert!(!state.viewport.composer_mouse_selecting);
+        assert_eq!(
+            textarea.selection_range(),
+            Some(((1, 6), (1, 11))),
+            "drag should leave the composer selection in place"
+        );
+
+        // A plain click (no drag) leaves no selection behind.
+        super::handle_mouse_event(
+            &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 21),
+            &mut state,
+            &mut textarea,
+            now,
+        );
+        super::handle_mouse_event(
+            &mouse_at(MouseEventKind::Up(MouseButton::Left), 5, 21),
+            &mut state,
+            &mut textarea,
+            now,
+        );
+        assert_eq!(textarea.selection_range(), None);
+        assert_eq!(textarea.cursor(), (0, 2));
+    }
+}
