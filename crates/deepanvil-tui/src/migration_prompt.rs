@@ -841,3 +841,846 @@ fn write_quit_outcome(
             )
         }
         Err(error) => {
+            writeln!(
+                out,
+                "Migration failed: {}",
+                display_migration_error(account_home, &error)
+            )?;
+            let direction = if rollback {
+                MigrationDirection::Rollback
+            } else {
+                MigrationDirection::Forward
+            };
+            writeln!(
+                out,
+                "{}",
+                failure_guidance(
+                    launched_command_name(),
+                    account_home,
+                    status,
+                    direction,
+                    Some(&error),
+                )
+            )
+        }
+    }
+}
+
+fn finish_migration(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    view: &mut ProgressView,
+    app_version: &str,
+    run_update: impl FnOnce(&UpdateAction) -> UpdateRunOutcome,
+) -> io::Result<Option<i32>> {
+    let MigrationPaths { from, to } = paths;
+    if view.is_rollback() {
+        prompt.draw(|out| write_progress(out, from, to, view))?;
+        prompt.leave_raw_mode()?;
+        return Ok(None);
+    }
+    if view.include_npm_switch {
+        view.npm_switch = StepState::Running { done: 0, total: 0 };
+        prompt.draw(|out| write_progress(out, from, to, view))?;
+        prompt.leave_raw_mode()?;
+        let action = UpdateAction::SwitchNpmPackage {
+            spec: app_version.into(),
+        };
+        match run_update(&action) {
+            UpdateRunOutcome::Updated => {
+                writeln!(prompt.out, "Done. Start DeepAnvil with `deepanvil`.")?;
+                return Ok(Some(0));
+            }
+            UpdateRunOutcome::Started => {
+                writeln!(
+                    prompt.out,
+                    "Upgrade started. After DeepAnvil exits, the installer will finish and print its result in this window. Start DeepAnvil with `deepanvil` afterwards."
+                )?;
+                return Ok(Some(0));
+            }
+            UpdateRunOutcome::Failed(code) => {
+                let status =
+                    code.map_or_else(String::new, |code| format!(" with exit code {code}"));
+                writeln!(prompt.out, "The npm package switch failed{status}.")?;
+            }
+            UpdateRunOutcome::StartFailed(error) => {
+                writeln!(
+                    prompt.out,
+                    "Could not start the npm package switch: {error}"
+                )?;
+            }
+        }
+        writeln!(prompt.out, "Run {}", action.command_display())?;
+        prompt.enter_raw_mode()?;
+        return wait_for_enter(prompt, |out| write!(out, "{PRESS_ENTER}"));
+    }
+    wait_for_enter(prompt, |out| {
+        write_progress(out, from, to, view)?;
+        write!(out, "\r\nDone. {PRESS_ENTER}")
+    })
+}
+
+fn wait_for_enter(
+    prompt: &mut Prompt,
+    draw: impl Fn(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<Option<i32>> {
+    let key = prompt.read_key(draw, |key| {
+        is_quit_key(key) || plain_key(key, KeyCode::Enter)
+    })?;
+    prompt.leave_raw_mode()?;
+    Ok(is_quit_key(key).then_some(QUIT))
+}
+
+type KeySource<'a> = dyn FnMut(Option<Duration>) -> io::Result<Option<Event>> + 'a;
+
+struct Prompt<'a> {
+    out: Box<dyn Write + 'a>,
+    warnings: Box<dyn Write + 'a>,
+    keys: Box<KeySource<'a>>,
+    rows: u16,
+    raw_mode: Option<RawModeGuard>,
+    terminal: bool,
+}
+
+impl<'a> Prompt<'a> {
+    fn new(
+        out: impl Write + 'a,
+        keys: impl FnMut(Option<Duration>) -> io::Result<Option<Event>> + 'a,
+        terminal: bool,
+    ) -> Self {
+        Self {
+            out: Box::new(out),
+            warnings: Box::new(io::sink()),
+            keys: Box::new(keys),
+            rows: 0,
+            raw_mode: None,
+            terminal,
+        }
+    }
+
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        if self.terminal {
+            terminal::enable_raw_mode()?;
+            self.raw_mode = Some(RawModeGuard);
+        }
+        Ok(())
+    }
+
+    fn leave_raw_mode(&mut self) -> io::Result<()> {
+        let result = (|| {
+            if self.terminal {
+                queue!(self.out, cursor::MoveToColumn(0))?;
+            }
+            self.out.write_all(b"\r\n")?;
+            self.out.flush()
+        })();
+        self.rows = 0;
+        self.raw_mode.take();
+        result
+    }
+
+    fn read_key(
+        &mut self,
+        draw: impl Fn(&mut Vec<u8>) -> io::Result<()>,
+        accepts: impl Fn(KeyEvent) -> bool,
+    ) -> io::Result<KeyEvent> {
+        self.draw(&draw)?;
+        loop {
+            match (self.keys)(None)? {
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release && accepts(key) => {
+                    return Ok(key);
+                }
+                Some(Event::Resize(..)) => self.draw(&draw)?,
+                Some(_) | None => {}
+            }
+        }
+    }
+
+    fn draw(&mut self, write_frame: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame)?;
+        let text = std::str::from_utf8(&frame).map_err(io::Error::other)?;
+        let text = normalize_frame_line_breaks(text);
+        if !self.terminal {
+            self.out.write_all(text.as_bytes())?;
+            return self.out.write_all(b"\r\n");
+        }
+        let (columns, _) = terminal::size().unwrap_or((80, 24));
+        let rows = frame_rows(&text, columns.max(1).into());
+        let up = self.rows.saturating_sub(1);
+        if up > 0 {
+            queue!(self.out, cursor::MoveUp(up))?;
+        }
+        queue!(
+            self.out,
+            cursor::MoveToColumn(0),
+            terminal::Clear(terminal::ClearType::FromCursorDown)
+        )?;
+        self.out.write_all(text.as_bytes())?;
+        self.out.flush()?;
+        self.rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        Ok(())
+    }
+}
+
+fn frame_rows(text: &str, columns: usize) -> usize {
+    text.split("\r\n")
+        .map(|line| line.width().div_ceil(columns).max(1))
+        .sum()
+}
+
+fn normalize_frame_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace(['\r', '\n'], "\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    #[cfg(unix)]
+    use std::ffi::CString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use deepanvil_runtime::home_migration::{MigrationEvent, MigrationStep, RunningProcess};
+
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(character: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+    }
+
+    fn shift(character: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT)
+    }
+
+    static PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+    static PROCESS_LISTER_RELEASED: AtomicBool = AtomicBool::new(false);
+    static MERGE_QUIT_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+    static MERGE_QUIT_LISTER_RELEASED: AtomicBool = AtomicBool::new(false);
+    static PANICKING_PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    fn latched_no_processes() -> io::Result<Vec<(u32, String)>> {
+        PROCESS_LISTER_ENTERED.store(true, Ordering::Release);
+        while !PROCESS_LISTER_RELEASED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        Ok(Vec::new())
+    }
+
+    fn latched_merge_quit_no_processes() -> io::Result<Vec<(u32, String)>> {
+        MERGE_QUIT_LISTER_ENTERED.store(true, Ordering::Release);
+        while !MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        Ok(Vec::new())
+    }
+
+    fn panicking_process_lister() -> io::Result<Vec<(u32, String)>> {
+        PANICKING_PROCESS_LISTER_ENTERED.store(true, Ordering::Release);
+        panic!("fixture process lister panic");
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !condition() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    struct ProcessListerLatch {
+        running: Arc<AtomicBool>,
+        entered: &'static AtomicBool,
+        released: &'static AtomicBool,
+    }
+
+    impl ProcessListerLatch {
+        fn new(worker: &MigrationWorker) -> Self {
+            Self::new_with_flags(worker, &PROCESS_LISTER_ENTERED, &PROCESS_LISTER_RELEASED)
+        }
+
+        fn new_with_flags(
+            worker: &MigrationWorker,
+            entered: &'static AtomicBool,
+            released: &'static AtomicBool,
+        ) -> Self {
+            entered.store(false, Ordering::Release);
+            released.store(false, Ordering::Release);
+            Self {
+                running: Arc::clone(&worker.running),
+                entered,
+                released,
+            }
+        }
+
+        fn is_blocked(&self) -> bool {
+            self.entered.load(Ordering::Acquire)
+                && !self.released.load(Ordering::Acquire)
+                && self.running.load(Ordering::Acquire)
+        }
+
+        fn release_and_wait(&self) -> bool {
+            self.released.store(true, Ordering::Release);
+            wait_until(Duration::from_secs(10), || {
+                !self.running.load(Ordering::Acquire)
+            })
+        }
+    }
+
+    impl Drop for ProcessListerLatch {
+        fn drop(&mut self) {
+            let _ = self.release_and_wait();
+        }
+    }
+
+    #[cfg(unix)]
+    struct DirectoryMode {
+        directory: fs::File,
+        original: fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl DirectoryMode {
+        fn set(path: &Path, mode: libc::mode_t) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let directory = fs::File::open(path).unwrap();
+            let original = directory.metadata().unwrap().permissions();
+            let guard = Self {
+                directory,
+                original,
+            };
+            let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
+            assert_eq!(
+                u64::from(guard.directory.metadata().unwrap().permissions().mode() & 0o777),
+                u64::from(mode)
+            );
+            guard
+        }
+
+        fn assert_restored(self) {
+            let directory = self.directory.try_clone().unwrap();
+            let original = self.original.clone();
+            drop(self);
+            assert_eq!(
+                directory.metadata().unwrap().permissions(),
+                original,
+                "fixture directory permissions were not restored"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DirectoryMode {
+        fn drop(&mut self) {
+            let _ = self.directory.set_permissions(self.original.clone());
+        }
+    }
+
+    fn test_steps(direction: MigrationDirection) -> Vec<MigrationStep> {
+        use MigrationStep::*;
+        let mut steps = vec![CheckProcesses, MoveHome];
+        if direction == MigrationDirection::Forward {
+            steps.push(LinkLegacy);
+        }
+        steps.extend([RewriteSessionIndex, RewriteTaskSessions, Finish]);
+        steps
+    }
+
+    fn no_processes() -> io::Result<Vec<(u32, String)>> {
+        Ok(Vec::new())
+    }
+
+    fn wait_for_test_poll(timeout: Duration) {
+        std::thread::sleep(timeout.min(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn interact_error_drops_the_prompt_before_the_launch_warning() {
+        struct PromptOutput<'a> {
+            dropped: &'a Cell<bool>,
+            writes: &'a std::cell::RefCell<Vec<Vec<u8>>>,
+        }
+
+        impl Write for PromptOutput<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes.borrow_mut().push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for PromptOutput<'_> {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let dropped = Cell::new(false);
+        let writes = std::cell::RefCell::new(Vec::<Vec<u8>>::new());
+        let prompt = Prompt::new(
+            PromptOutput {
+                dropped: &dropped,
+                writes: &writes,
+            },
+            |_| Err(io::Error::other("key source failed")),
+            false,
+        );
+        let mut warned = false;
+        let worker = MigrationWorker::new(no_processes);
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                )
+            },
+            |error| {
+                // The terminal prompt releases its raw mode guard when dropped.
+                assert!(
+                    dropped.get(),
+                    "the prompt is still alive during the warning"
+                );
+                let writes = writes.borrow();
+                assert!(
+                    writes
+                        .windows(2)
+                        .any(|pair| pair[0] == b"\r\n" && pair[1] == b"\r\n"),
+                    "leave_raw_mode must write a separate newline after the drawn frame"
+                );
+                assert_eq!(error.to_string(), "key source failed");
+                warned = true;
+            },
+        );
+        assert_eq!(outcome, None);
+        assert!(warned);
+    }
+
+    fn one_running_process() -> io::Result<Vec<(u32, String)>> {
+        Ok(vec![(4182, "deepanvil".into())])
+    }
+
+    #[test]
+    fn key_source_error_while_worker_runs_stops_startup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        let worker = MigrationWorker::new(latched_no_processes);
+        let latch = ProcessListerLatch::new(&worker);
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                Some(_) => {
+                    if !wait_until(Duration::from_secs(10), || {
+                        PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
+                    }) {
+                        return Err(io::Error::other("process lister did not enter its latch"));
+                    }
+                    Err(io::Error::other("key source failed while worker runs"))
+                }
+                _ => Err(io::Error::other("unexpected key poll")),
+            },
+            false,
+        );
+        let mut warned = false;
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                )
+            },
+            |error| {
+                assert_eq!(error.to_string(), "key source failed while worker runs");
+                warned = true;
+            },
+        );
+        assert!(latch.is_blocked(), "the lister must still hold the worker");
+        assert_eq!(
+            outcome,
+            Some(1),
+            "an active migration worker must stop startup"
+        );
+        assert!(warned);
+        assert!(
+            latch.release_and_wait(),
+            "the worker must return before the temporary home is removed"
+        );
+    }
+
+    #[test]
+    fn key_source_error_after_worker_finishes_opens_startup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                None => Err(io::Error::other("key source failed after worker")),
+                Some(_) => Ok(None),
+            },
+            false,
+        );
+        let mut warned = false;
+        let worker = MigrationWorker::new(one_running_process);
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                let result = interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                );
+                assert!(
+                    !worker.is_running(),
+                    "worker state must clear before the blocked screen reads keys"
+                );
+                result
+            },
+            |error| {
+                assert_eq!(error.to_string(), "key source failed after worker");
+                warned = true;
+            },
+        );
+
+        assert_eq!(
+            outcome, None,
+            "a finished worker leaves the home safe to open"
+        );
+        assert!(warned);
+    }
+
+    #[test]
+    fn a_panicked_migration_worker_stops_startup_and_warns() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        PANICKING_PROCESS_LISTER_ENTERED.store(false, Ordering::Release);
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                Some(_) => {
+                    assert!(wait_until(Duration::from_secs(10), || {
+                        PANICKING_PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
+                    }));
+                    Ok(None)
+                }
+                _ => Err(io::Error::other("unexpected key poll")),
+            },
+            false,
+        );
+        let worker = MigrationWorker::new(panicking_process_lister);
+        let mut warning = None;
+
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                )
+            },
+            |error| warning = Some(error.to_string()),
+        );
+
+        assert_eq!(
+            outcome,
+            Some(1),
+            "an unknown worker outcome must stop startup"
+        );
+        assert_eq!(
+            warning.as_deref(),
+            Some("migration worker stopped unexpectedly")
+        );
+        assert!(
+            worker.is_running(),
+            "a panicked worker must remain marked active"
+        );
+    }
+
+    #[test]
+    fn failed_screen_error_names_the_step_and_path() {
+        let account = Path::new("/account");
+        let from = account.join(".deepanvil");
+        let to = account.join(".deepanvil");
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: to.join("config.toml"),
+            error: io::Error::other("fixture failure"),
+        };
+        let mut output = Vec::new();
+        write_failed(&mut output, &error, &from, &to).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Migration failed: Move home at ~/.deepanvil/config.toml: fixture failure"
+        );
+    }
+
+    #[test]
+    fn finish_screen_prefers_the_running_app_version_and_shows_done() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        for switch_npm in [false, true] {
+            let mut output = Vec::new();
+            let mut prompt = Prompt::new(
+                &mut output,
+                |_| Ok(Some(Event::Key(key(KeyCode::Enter)))),
+                false,
+            );
+            let mut view = ProgressView::new(switch_npm, vec![MigrationStep::Finish], None);
+            let result = finish_migration(&mut prompt, &paths, &mut view, "0.6.7", |action| {
+                assert!(switch_npm);
+                assert_eq!(
+                    *action,
+                    UpdateAction::SwitchNpmPackage {
+                        spec: "0.6.7".into()
+                    }
+                );
+                UpdateRunOutcome::Updated
+            });
+            assert_eq!(result.unwrap(), switch_npm.then_some(0));
+            drop(prompt);
+            let expected = if switch_npm {
+                "Done. Start DeepAnvil with `deepanvil`."
+            } else {
+                "Done. Press Enter to start DeepAnvil."
+            };
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn started_npm_switch_explains_result_window_and_restart_command() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(&mut output, |_| Ok(None), false);
+        let mut view = ProgressView::new(true, vec![MigrationStep::Finish], None);
+
+        let result = finish_migration(&mut prompt, &paths, &mut view, "0.6.0", |_| {
+            UpdateRunOutcome::Started
+        });
+
+        assert_eq!(result.unwrap(), Some(0));
+        drop(prompt);
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("Upgrade started. After DeepAnvil exits, the installer will finish and print its result in this window."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Start DeepAnvil with `deepanvil` afterwards."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn failed_npm_switch_prints_both_recovery_commands() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |_| Ok(Some(Event::Key(key(KeyCode::Enter)))),
+            false,
+        );
+        let mut view = ProgressView::new(true, vec![MigrationStep::Finish], None);
+
+        assert_eq!(
+            finish_migration(&mut prompt, &paths, &mut view, "0.6.0", |_| {
+                UpdateRunOutcome::Failed(Some(1))
+            })
+            .unwrap(),
+            None
+        );
+        drop(prompt);
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Run `npm install -g @deepanvil-agent/deepanvil@0.6`, then `npm uninstall -g @deepanvil-agent/deepanvil`"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn read_key_ignores_release_events() {
+        let mut events = [
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            Event::Key(key(KeyCode::Enter)),
+        ]
+        .into_iter();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |_| {
+                events
+                    .next()
+                    .map(Some)
+                    .ok_or_else(|| io::Error::other("missing press"))
+            },
+            false,
+        );
+        assert_eq!(
+            prompt.read_key(|_| Ok(()), |_| true).unwrap().kind,
+            KeyEventKind::Press
+        );
+    }
+
+    #[test]
+    fn failed_screen_accepts_shift_and_caps_lock_ignores_other_modifiers_and_quits_on_ctrl_c_or_d()
+    {
+        for quit in [
+            key(KeyCode::Char('q')),
+            shift('q'),
+            key(KeyCode::Char('Q')),
+            shift('Q'),
+        ] {
+            assert!(
+                failure_screen_key(quit),
+                "failed screen must accept {quit:?}"
+            );
+            assert_eq!(failure_screen_continuation(quit), Some(1));
+        }
+        for quit in [ctrl('c'), ctrl('d'), ctrl('C'), ctrl('D')] {
+            assert_eq!(failure_screen_continuation(quit), Some(1));
+        }
+        assert_eq!(failure_screen_continuation(key(KeyCode::Enter)), None);
+        for ignored in [
+            ctrl('q'),
+            ctrl('Q'),
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::ALT),
+        ] {
+            assert!(!failure_screen_key(ignored));
+        }
+    }
+
+    #[test]
+    fn blocked_screen_accepts_shift_and_caps_lock_for_retry_and_launch() {
+        for letter in ['r', 'R', 'l', 'L'] {
+            for action in [key(KeyCode::Char(letter)), shift(letter)] {
+                assert!(
+                    blocked_screen_key(action),
+                    "blocked screen must accept {action:?}"
+                );
+            }
+            assert!(!blocked_screen_key(ctrl(letter)));
+        }
+    }
+
+    #[test]
+    fn offer_accepts_shift_and_caps_lock_ignores_other_modifiers_and_quits_on_ctrl_c_or_d() {
+        for modified in [
+            ctrl('j'),
+            ctrl('k'),
+            ctrl('J'),
+            ctrl('K'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT),
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(
+                offer_key(OfferChoice::MigrateNow, modified),
+                OfferKey::Ignore,
+                "modified key {modified:?} must not operate the offer"
+            );
+        }
+        for quit in [ctrl('c'), ctrl('d'), ctrl('C'), ctrl('D')] {
+            assert_eq!(offer_key(OfferChoice::MigrateNow, quit), OfferKey::Quit);
+        }
+        for (letter, choice) in [
+            ('j', OfferChoice::RemindLater),
+            ('J', OfferChoice::RemindLater),
+            ('k', OfferChoice::DontAskAgain),
+            ('K', OfferChoice::DontAskAgain),
+        ] {
+            for movement in [key(KeyCode::Char(letter)), shift(letter)] {
