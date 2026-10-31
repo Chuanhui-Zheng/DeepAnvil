@@ -1684,3 +1684,846 @@ mod tests {
             ('K', OfferChoice::DontAskAgain),
         ] {
             for movement in [key(KeyCode::Char(letter)), shift(letter)] {
+                assert_eq!(
+                    offer_key(OfferChoice::MigrateNow, movement),
+                    OfferKey::Move(choice),
+                    "the offer must move on {movement:?}"
+                );
+            }
+        }
+        for (digit, choice) in ['1', '2', '3'].into_iter().zip(OfferChoice::ALL) {
+            assert_eq!(
+                offer_key(OfferChoice::MigrateNow, shift(digit)),
+                OfferKey::Choose(choice)
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_enter_ignores_modified_enter_keys() {
+        let reads = Cell::new(0);
+        let mut events = [
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Event::Key(key(KeyCode::Enter)),
+        ]
+        .into_iter();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |_| {
+                reads.set(reads.get() + 1);
+                Ok(events.next())
+            },
+            false,
+        );
+
+        assert_eq!(wait_for_enter(&mut prompt, |_| Ok(())).unwrap(), None);
+        assert_eq!(reads.get(), 4, "only plain Enter should confirm");
+    }
+
+    #[test]
+    fn quit_outcome_running_processes_lists_each_process() {
+        let mut output = Vec::new();
+        write_quit_outcome(
+            &mut output,
+            Err(MigrationError::Running(vec![
+                RunningProcess {
+                    pid: 4182,
+                    name: "deepanvil".into(),
+                },
+                RunningProcess {
+                    pid: 5120,
+                    name: "deepanvil".into(),
+                },
+                RunningProcess {
+                    pid: 6384,
+                    name: "deepanvil-subagent-worker-task-1234".into(),
+                },
+            ])),
+            Path::new("/account"),
+            false,
+            &MigrationStatus::NotNeeded,
+        )
+        .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Can't migrate while these are running: 4182  deepanvil, 5120  deepanvil, 6384  DeepAnvil background subagent worker task-1234\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dont_ask_again_warning_names_the_refusing_home_and_future_prompt() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        let permissions = DirectoryMode::set(&paths.from, 0o555);
+        assert_eq!(
+            choose_dont_ask_again(&paths),
+            "warning: DeepAnvil couldn't save the \"Don't ask again\" choice at ~/.deepanvil: create atomic temporary file in destination directory: Permission denied (os error 13). The prompt will show again at the next launch.\n"
+        );
+        permissions.assert_restored();
+    }
+
+    #[test]
+    fn dont_ask_again_warning_names_the_blocked_marker_and_cause() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir_all(paths.from.join(home_migration::DISMISSED_FILE)).unwrap();
+        assert_eq!(
+            choose_dont_ask_again(&paths),
+            "warning: DeepAnvil couldn't save the \"Don't ask again\" choice at ~/.deepanvil/.deepanvil-migration-dismissed: destination exists and is not a regular file. The prompt will show again at the next launch.\n"
+        );
+    }
+
+    fn choose_dont_ask_again(paths: &MigrationPaths) -> String {
+        let mut warnings = Vec::new();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |timeout| {
+                assert!(timeout.is_none(), "dismissal should never start migration");
+                Ok(Some(Event::Key(key(KeyCode::Char('3')))))
+            },
+            false,
+        );
+        prompt.warnings = Box::new(&mut warnings);
+        assert_eq!(
+            interact(
+                paths,
+                Some(PendingShape::Absent),
+                None,
+                "0.6.0",
+                &mut prompt,
+                false,
+                &MigrationWorker::new(no_processes),
+            )
+            .unwrap(),
+            None,
+            "dismissal failure should allow launch"
+        );
+        drop(prompt);
+        String::from_utf8(warnings).unwrap()
+    }
+
+    #[test]
+    fn quit_outcome_permission_error_includes_recovery_guidance() {
+        let account = Path::new("/account");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let status = MigrationStatus::NotNeeded;
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: paths.to,
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, true, &status).unwrap();
+        let command = launched_command_name();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "Migration failed: Move home at ~/.deepanvil: permission denied\nFix the permissions of ~/.deepanvil, then run `{command} migrate --rollback`.\n"
+            )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_outcome_windows_access_denied_includes_combined_guidance() {
+        let account = Path::new(r"C:\account");
+        let status = MigrationStatus::Incomplete {
+            paths: MigrationPaths {
+                from: account.join(".deepanvil"),
+                to: account.join(".deepanvil"),
+            },
+            direction: MigrationDirection::Forward,
+        };
+        let kind = io::Error::from_raw_os_error(5).kind();
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: account.join(".deepanvil"),
+            error: io::Error::new(
+                kind,
+                deepanvil_platform::PlatformError::Io {
+                    kind,
+                    raw_os_error: Some(5),
+                    message: "fixture denied".into(),
+                },
+            ),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
+        let command = launched_command_name();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "Migration failed: Move home at ~/.deepanvil: fixture denied\nClose every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home, or fix the permissions of ~/.deepanvil, then run `{command} migrate` to continue.\n"
+            )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_outcome_windows_sharing_violation_only_advises_closing_programs() {
+        let account = Path::new(r"C:\account");
+        let status = MigrationStatus::Incomplete {
+            paths: MigrationPaths {
+                from: account.join(".deepanvil"),
+                to: account.join(".deepanvil"),
+            },
+            direction: MigrationDirection::Forward,
+        };
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: account.join(".deepanvil"),
+            error: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                deepanvil_platform::PlatformError::Io {
+                    kind: io::ErrorKind::PermissionDenied,
+                    raw_os_error: Some(32),
+                    message: "fixture sharing violation".into(),
+                },
+            ),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
+        let command = launched_command_name();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "Migration failed: Move home at ~/.deepanvil: fixture sharing violation\nClose every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home, then run `{command} migrate` to continue.\n"
+            )
+        );
+    }
+
+    fn resumed_merge_fixture(account: &Path) -> MigrationPaths {
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(paths.to.join("config.toml"), b"winner").unwrap();
+        fs::write(paths.from.join("config.toml"), b"clash").unwrap();
+        fs::write(paths.from.join("older-only"), b"move").unwrap();
+        fs::write(
+            paths.to.join(home_migration::JOURNAL_FILE),
+            serde_json::json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "DeepAnvil",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        paths
+    }
+
+    #[test]
+    fn interact_handoff_uses_the_planned_backup_name() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = resumed_merge_fixture(account.path());
+        home_migration::set_test_backup_stamps(&paths.to, &["20261208-120000", "20261208-120001"]);
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout| match timeout {
+                Some(timeout) => {
+                    wait_for_test_poll(timeout);
+                    Ok(None)
+                }
+                None => Ok(Some(Event::Key(key(KeyCode::Enter)))),
+            },
+            false,
+        );
+        let result = interact(
+            &paths,
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            false,
+            &MigrationWorker::new(no_processes),
+        );
+        drop(prompt);
+        home_migration::set_test_backup_stamps(&paths.to, &[]);
+
+        assert_eq!(result.unwrap(), None);
+        let text = String::from_utf8(output).unwrap();
+        let expected = "~/.deepanvil/merge-backups/20261208-120000";
+        assert!(
+            text.contains(&format!("Back up remaining entries in {expected}.")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Merge backup at {expected}.")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read(
+                paths
+                    .to
+                    .join("merge-backups")
+                    .join("20261208-120000")
+                    .join("config.toml")
+            )
+            .unwrap(),
+            b"clash"
+        );
+    }
+
+    #[test]
+    fn quitting_during_a_merge_clears_the_plan_and_reports_the_backup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = resumed_merge_fixture(account.path());
+        let mut output = Vec::new();
+        let worker = MigrationWorker::new(latched_merge_quit_no_processes);
+        let latch = ProcessListerLatch::new_with_flags(
+            &worker,
+            &MERGE_QUIT_LISTER_ENTERED,
+            &MERGE_QUIT_LISTER_RELEASED,
+        );
+        let mut quit_sent = false;
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout| {
+                let timeout = timeout.expect("quitting should continue polling the worker");
+                if !quit_sent {
+                    wait_for_test_poll(timeout);
+                    assert!(wait_until(Duration::from_secs(10), || {
+                        MERGE_QUIT_LISTER_ENTERED.load(Ordering::Acquire)
+                    }));
+                    quit_sent = true;
+                    return Ok(Some(Event::Key(ctrl('c'))));
+                }
+                if MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                assert!(
+                    latch.is_blocked(),
+                    "the worker must wait after Ctrl+C, entered={}, released={}, running={}",
+                    MERGE_QUIT_LISTER_ENTERED.load(Ordering::Acquire),
+                    MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire),
+                    worker.is_running()
+                );
+                MERGE_QUIT_LISTER_RELEASED.store(true, Ordering::Release);
+                Ok(None)
+            },
+            false,
+        );
+        let result = interact(
+            &paths,
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            false,
+            &worker,
+        )
+        .unwrap();
+        drop(prompt);
+        assert!(latch.release_and_wait(), "migration worker must finish");
+
+        assert_eq!(result, Some(QUIT));
+        assert!(quit_sent);
+        let text = String::from_utf8(output).unwrap();
+        let (before, final_frame) = text.rsplit_once("Finishing the migration\r\n").unwrap();
+        assert!(before.contains(QUITTING), "{text}");
+        assert!(!final_frame.contains("Press Ctrl+C again"), "{final_frame}");
+        assert!(
+            before.contains("Back up remaining entries in ~/.deepanvil/merge-backups/"),
+            "{text}"
+        );
+        assert!(
+            !final_frame.contains("Back up remaining entries in "),
+            "{final_frame}"
+        );
+        assert!(final_frame.contains("Migration finished."), "{final_frame}");
+        assert!(
+            final_frame.contains("Clash: config.toml saved at ~/.deepanvil/merge-backups/"),
+            "{final_frame}"
+        );
+        assert!(
+            final_frame.contains("Merge backup at ~/.deepanvil/merge-backups/"),
+            "{final_frame}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_case_a_plan_error_screen_continues_after_enter() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".deepanvil"),
+            to: account.path().join(".deepanvil"),
+        };
+        fs::create_dir_all(paths.from.join("private")).unwrap();
+        let blocked = paths.to.join("private");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("data"), b"loser").unwrap();
+        fs::write(
+            paths.from.join(home_migration::JOURNAL_FILE),
+            serde_json::json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "DeepAnvil",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let permissions = DirectoryMode::set(&blocked, 0o000);
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout| {
+                assert!(
+                    timeout.is_none(),
+                    "a plan error should stop before starting the worker"
+                );
+                Ok(Some(Event::Key(key(KeyCode::Enter))))
+            },
+            false,
+        );
+        let result = interact(
+            &paths,
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            false,
+            &MigrationWorker::new(no_processes),
+        );
+        drop(prompt);
+
+        assert_eq!(result.unwrap(), None);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.starts_with("Finishing the migration"), "{text}");
+        let failure = text
+            .lines()
+            .find(|line| line.starts_with("Migration failed:"))
+            .unwrap();
+        assert!(
+            failure.starts_with("Migration failed: Merge homes at ~/.deepanvil/private:"),
+            "{text}"
+        );
+        assert_eq!(failure.matches("~/.deepanvil/private").count(), 1, "{text}");
+        assert!(
+            text.contains("Fix the permissions of ~/.deepanvil/private"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Press Enter to continue or q to quit."),
+            "{text}"
+        );
+        assert!(paths.from.join(home_migration::JOURNAL_FILE).is_file());
+        permissions.assert_restored();
+    }
+
+    #[test]
+    fn finish_screens_show_result_backups_and_clashes_without_planning_text() {
+        let account = Path::new("/account");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let backup = paths.to.join("merge-backups").join("20261208-120000");
+        let mut view = ProgressView::new(false, Vec::new(), None);
+        view.planned_backup = Some(backup.clone());
+        let mut before = Vec::new();
+        write_progress(&mut before, &paths.from, &paths.to, &view).unwrap();
+        let before = String::from_utf8(before).unwrap();
+        assert!(
+            before.contains("Back up remaining entries in ~/.deepanvil/merge-backups/20261208-120000")
+        );
+
+        view.planned_backup = None;
+        view.merge_backups = vec![backup.clone()];
+        view.merge_clashes = vec![deepanvil_runtime::home_migration::MergeClash {
+            relative_path: PathBuf::from("config.toml"),
+            backup_path: backup.join("config.toml"),
+        }];
+        let mut after = Vec::new();
+        write_progress(&mut after, &paths.from, &paths.to, &view).unwrap();
+        let after = String::from_utf8(after).unwrap();
+        assert!(!after.contains("Back up remaining entries in"), "{after}");
+        assert!(
+            after.contains("Merge backup at ~/.deepanvil/merge-backups/20261208-120000"),
+            "{after}"
+        );
+        assert!(
+            after.contains(
+                "Clash: config.toml saved at ~/.deepanvil/merge-backups/20261208-120000/config.toml"
+            ),
+            "{after}"
+        );
+
+        let mut rollback = ProgressView::new(false, Vec::new(), Some(MigrationDirection::Rollback));
+        rollback.planned_backup = Some(backup);
+        let mut rollback_text = Vec::new();
+        write_progress(&mut rollback_text, &paths.from, &paths.to, &rollback).unwrap();
+        assert!(
+            !String::from_utf8(rollback_text)
+                .unwrap()
+                .contains("Back up remaining entries")
+        );
+    }
+
+    #[test]
+    fn resumed_merge_records_the_planned_backup_before_the_walk() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = resumed_merge_fixture(account.path());
+        let journal_path = paths.to.join(home_migration::JOURNAL_FILE);
+        let preparation = home_migration::migration_preparation(&paths).unwrap();
+        let planned_backup = preparation.backup.unwrap();
+        let mut observed_backup = None;
+        let report = home_migration::migrate_with_backup(
+            &paths,
+            no_processes,
+            Some(&planned_backup),
+            &mut |event| {
+                if matches!(
+                    event,
+                    MigrationEvent::StepStarted(MigrationStep::MergeHomes)
+                ) {
+                    let journal: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+                    observed_backup = journal["merges"][0]["backup"].as_str().map(PathBuf::from);
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(observed_backup.as_deref(), Some(planned_backup.as_path()));
+        assert_eq!(report.merge_backups, [planned_backup]);
+    }
+
+    #[test]
+    fn offer_keys_move_choose_and_quit() {
+        use OfferChoice::*;
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Down)),
+            OfferKey::Move(RemindLater)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Up)),
+            OfferKey::Move(DontAskAgain)
+        );
+        assert_eq!(
+            offer_key(RemindLater, key(KeyCode::Char('k'))),
+            OfferKey::Move(MigrateNow)
+        );
+        assert_eq!(
+            offer_key(RemindLater, key(KeyCode::Enter)),
+            OfferKey::Choose(RemindLater)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Char('3'))),
+            OfferKey::Choose(DontAskAgain)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Esc)),
+            OfferKey::Choose(RemindLater)
+        );
+        assert_eq!(offer_key(MigrateNow, ctrl('c')), OfferKey::Quit);
+        assert_eq!(offer_key(MigrateNow, ctrl('d')), OfferKey::Quit);
+    }
+
+    #[test]
+    fn offer_screen_text() {
+        let mut out = Vec::new();
+        write_offer(
+            &mut out,
+            Path::new("~/.deepanvil"),
+            Path::new("~/.deepanvil"),
+            PendingShape::Absent,
+            OfferChoice::MigrateNow,
+            "deepanvil",
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("DeepAnvil is now DeepAnvil."));
+        assert!(text.contains("> 1. Migrate now"));
+        assert!(text.contains("  2. Remind me next time"));
+        assert!(text.contains("  3. Don't ask again (run `deepanvil migrate` any time)"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+        assert!(text.contains("\r\n"));
+    }
+
+    #[test]
+    fn legacy_launch_notes_cover_bridge_and_path_states() {
+        let cases = [
+            (false, false, "DeepAnvil installer"),
+            (false, true, "use `deepanvil` from now on"),
+            (true, false, "npm install -g @deepanvil-agent/deepanvil@0.6"),
+            (true, true, "use `deepanvil` from now on"),
+        ];
+        for (bridge, on_path, expected) in cases {
+            assert!(legacy_launch_note(bridge, on_path).contains(expected));
+        }
+        assert_eq!(
+            legacy_launch_note(true, false),
+            "note: DeepAnvil is now DeepAnvil. `deepanvil` keeps working through 0.6.x; to switch to `deepanvil`, run `npm install -g @deepanvil-agent/deepanvil@0.6`, then `npm uninstall -g @deepanvil-agent/deepanvil`."
+        );
+    }
+
+    #[test]
+    fn failure_screen_uses_the_recovery_command_for_each_state() {
+        let account = Path::new("/fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        let mk_incomplete = |direction| MigrationStatus::Incomplete {
+            paths: paths.clone(),
+            direction,
+        };
+        let cases = [
+            (
+                MigrationStatus::Pending(paths.clone(), PendingShape::Absent),
+                "Close programs that use either home, resolve the error above, then run `deepanvil migrate`.",
+            ),
+            (
+                MigrationStatus::Dismissed(paths.clone(), PendingShape::Absent),
+                "Close programs that use either home, resolve the error above, then run `deepanvil migrate`.",
+            ),
+            (
+                mk_incomplete(MigrationDirection::Forward),
+                "Resolve the error above, then run `deepanvil migrate` to continue.",
+            ),
+            (
+                mk_incomplete(MigrationDirection::Rollback),
+                "Resolve the error above, then run `deepanvil migrate --rollback` to continue.",
+            ),
+        ];
+        let error = MigrationError::Io {
+            step: MigrationStep::MoveHome,
+            error: io::Error::other("fixture error"),
+        };
+        for (status, expected) in cases {
+            let mut out = Vec::new();
+            let resume = match &status {
+                MigrationStatus::Incomplete { direction, .. } => Some(*direction),
+                _ => None,
+            };
+            let view = ProgressView::new(false, test_steps(MigrationDirection::Forward), resume);
+            let guidance = failure_guidance(
+                "deepanvil",
+                account,
+                &status,
+                resume.unwrap_or(MigrationDirection::Forward),
+                Some(&error),
+            );
+            write_failure_screen(
+                &mut out,
+                &paths,
+                &view,
+                &error,
+                &["~/.deepanvil".into()],
+                &guidance,
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains(&format!("\r\n{expected}\r\nPress Enter")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_launch_note_is_only_shown_for_conflict() {
+        let account = Path::new("/fixture");
+        let paths = MigrationPaths {
+            from: account.join(".deepanvil"),
+            to: account.join(".deepanvil"),
+        };
+        for status in [
+            MigrationStatus::NotNeeded,
+            MigrationStatus::Pending(paths.clone(), PendingShape::Absent),
+            MigrationStatus::Dismissed(paths.clone(), PendingShape::Absent),
+            MigrationStatus::Incomplete {
+                paths: paths.clone(),
+                direction: MigrationDirection::Forward,
+            },
+            MigrationStatus::Incomplete {
+                paths: paths.clone(),
+                direction: MigrationDirection::Rollback,
+            },
+        ] {
+            assert!(conflict_launch_note("deepanvil", &status).is_none());
+        }
+        let text = conflict_launch_note("deepanvil", &MigrationStatus::Conflict(paths)).unwrap();
+        assert!(text.contains("Your DeepAnvil data is in ~/.deepanvil"));
+        assert!(text.contains("run `deepanvil migrate`"));
+    }
+
+    #[test]
+    fn progress_view_follows_events() {
+        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward), None);
+        view.apply(&MigrationEvent::StepStarted(MigrationStep::CheckProcesses));
+        view.apply(&MigrationEvent::StepFinished(MigrationStep::CheckProcesses));
+        view.apply(&MigrationEvent::StepStarted(
+            MigrationStep::RewriteSessionIndex,
+        ));
+        view.apply(&MigrationEvent::Progress {
+            step: MigrationStep::RewriteSessionIndex,
+            done: 812,
+            total: 1630,
+        });
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.deepanvil"), Path::new("~/.deepanvil"), &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("✓ Check processes"));
+        assert!(text.contains("▸ Update session index"));
+        assert!(text.contains("812/1630"));
+        assert!(!text.contains("Switch npm package"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn running_steps_without_counts_show_only_the_step_and_marker() {
+        let mut output = Vec::new();
+        write_step(
+            &mut output,
+            "Check processes",
+            &StepState::Running { done: 0, total: 0 },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "\r\n  ▸ Check processes"
+        );
+    }
+
+    #[test]
+    fn npm_switch_row_only_for_bridge_installs() {
+        let view = ProgressView::new(true, test_steps(MigrationDirection::Forward), None);
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.deepanvil"), Path::new("~/.deepanvil"), &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Switch npm package to @deepanvil-agent/deepanvil"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn progress_bar_is_bounded() {
+        assert_eq!(progress_bar(0, 0, 10), "[░░░░░░░░░░]");
+        assert_eq!(progress_bar(5, 10, 10), "[█████░░░░░]");
+        assert_eq!(progress_bar(12, 10, 10), "[██████████]");
+    }
+
+    #[test]
+    fn blocked_screen_lists_processes_and_keys() {
+        let mut out = Vec::new();
+        write_blocked(
+            &mut out,
+            &[RunningProcess {
+                pid: 4182,
+                name: "deepanvil".into(),
+            }],
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("4182  deepanvil"));
+        assert!(text.contains("press r to retry or l to do it later"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn completed_checklist_marks_unstarted_and_failed_steps() {
+        // Build paths with join and display so this test uses the native separators on Windows.
+        let account = Path::new("/account");
+        let from = account.join(".deepanvil");
+        let to = account.join(".deepanvil");
+        let account_display = account.display().to_string();
+        let mut view = ProgressView::new(
+            false,
+            test_steps(MigrationDirection::Forward),
+            Some(MigrationDirection::Forward),
+        );
+        view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
+        view.apply(&MigrationEvent::Warning {
+            step: MigrationStep::LinkLegacy,
+            message: format!("could not link {} to {}", from.display(), to.display()),
+        });
+        view.apply(&MigrationEvent::StepFinished(MigrationStep::LinkLegacy));
+        view.finish();
+        let mut out = Vec::new();
+        write_progress(&mut out, &from, &to, &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Finishing the migration\r\n"));
+        assert!(text.contains("- Move home"));
+        assert!(text.contains("✗ Link legacy home"));
+        assert!(text.contains("Warning: could not link ~/.deepanvil to ~/.deepanvil"));
+        assert!(!text.contains(account_display.as_str()));
+        assert!(!text.contains("0/0"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn rollback_checklist_uses_the_recorded_direction() {
+        let view = ProgressView::new(
+            false,
+            test_steps(MigrationDirection::Rollback),
+            Some(MigrationDirection::Rollback),
+        );
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.deepanvil"), Path::new("~/.deepanvil"), &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Finishing the rollback\r\n"));
+        assert!(text.contains("Move home"));
+        assert!(!text.contains("Link legacy home"));
+        assert!(!text.contains("Switch npm package"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn wrapped_frame_rows_include_blank_lines_and_wide_characters() {
+        assert_eq!(frame_rows("✓ row\r\n\r\n界界界", 4), 5);
+        assert_eq!(frame_rows("abcd\r\nabcd", 4), 2);
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(&mut output, |_| Ok(None), false);
+        prompt
+            .draw(|out| write!(out, "first\r\nsecond\nthird\rfourth"))
+            .unwrap();
+        drop(prompt);
+        let normalized = String::from_utf8(output).unwrap();
+        assert_eq!(normalized, "first\r\nsecond\r\nthird\r\nfourth\r\n");
+        assert_eq!(frame_rows(normalized.trim_end_matches("\r\n"), 80), 4);
+    }
+}
