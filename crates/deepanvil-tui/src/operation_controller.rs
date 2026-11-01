@@ -2369,3 +2369,793 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .unwrap_err();
+
+        assert!(matches!(
+            error,
+            deepanvil_runtime::surface::SurfaceClientCommandError::Unauthorized
+        ));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn transient_surface_unavailability_stops_at_deadline() {
+        let mut calls = 0;
+        let error = super::retry_transient_surface_unavailability(
+            || {
+                calls += 1;
+                Err::<(), _>(deepanvil_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
+            },
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            deepanvil_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable
+        ));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn shutdown_signals_and_joins_surface_presentation_tasks() {
+        let surface_control = TuiSurfaceTaskControl::new();
+        let monitor_control = surface_control.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let monitor_exited = Arc::clone(&exited);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let operation_id = test_surface_operation_id(7);
+        surface_control
+            .spawn_surface_presentation(
+                operation_id.clone(),
+                "test-surface-presentation",
+                move |cancellation| {
+                    started_tx.send(()).expect("signal monitor start");
+                    while !cancellation.is_cancelled() && !monitor_control.is_shutdown() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    monitor_exited.store(true, Ordering::Release);
+                },
+            )
+            .expect("spawn supervised presentation");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("presentation monitor started");
+
+        surface_control.shutdown();
+
+        assert!(exited.load(Ordering::Acquire));
+        assert!(
+            surface_control
+                .spawn_surface_presentation(operation_id, "late-surface-presentation", |_| {},)
+                .is_err(),
+            "shutdown must reject unowned presentation tasks"
+        );
+    }
+
+    #[test]
+    fn replacement_surface_presentation_retires_the_same_operation_observer() {
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let operation_id = test_surface_operation_id(9);
+        let first_exited = Arc::new(AtomicBool::new(false));
+        let first_exited_task = Arc::clone(&first_exited);
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::sync_channel(1);
+        let (first_cancelled_tx, first_cancelled_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::sync_channel(1);
+        controller
+            .spawn_surface_presentation(
+                operation_id.clone(),
+                "first-surface-presentation",
+                move |cancellation| {
+                    first_started_tx.send(()).expect("first task started");
+                    while !cancellation.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    first_cancelled_tx
+                        .send(())
+                        .expect("first task observed cancellation");
+                    release_first_rx.recv().expect("release first presentation");
+                    first_exited_task.store(true, Ordering::Release);
+                },
+            )
+            .expect("first presentation");
+        first_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first presentation started");
+
+        let (replacement_started_tx, replacement_started_rx) = std::sync::mpsc::sync_channel(1);
+        let replacement_controller = controller.clone();
+        let replacement_operation_id = operation_id.clone();
+        let (replacement_result_tx, replacement_result_rx) = std::sync::mpsc::sync_channel(1);
+        let replacement = std::thread::spawn(move || {
+            let result = replacement_controller.spawn_surface_presentation(
+                replacement_operation_id,
+                "replacement-surface-presentation",
+                move |cancellation| {
+                    replacement_started_tx
+                        .send(())
+                        .expect("replacement task started");
+                    while !cancellation.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                },
+            );
+            replacement_result_tx
+                .send(result)
+                .expect("replacement result");
+        });
+
+        first_cancelled_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first observer cancellation");
+        assert!(
+            replacement_started_rx.try_recv().is_err(),
+            "replacement must not start before the prior observer settles"
+        );
+        release_first_tx
+            .send(())
+            .expect("allow first observer to settle");
+        replacement_result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("replacement result")
+            .expect("replacement presentation");
+        replacement.join().expect("replacement spawner");
+
+        replacement_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("replacement presentation started");
+        assert!(
+            first_exited.load(Ordering::Acquire),
+            "replacement must join the previous observer before returning"
+        );
+        controller.retire_surface_presentation(&operation_id);
+    }
+
+    #[test]
+    fn shutdown_waits_for_an_observer_already_being_retired() {
+        let controller = TuiSurfaceTaskControl::new();
+        let operation_id = test_surface_operation_id(11);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        controller
+            .spawn_surface_presentation(
+                operation_id.clone(),
+                "retiring-surface-presentation",
+                move |cancellation| {
+                    started_tx.send(()).expect("observer started");
+                    while !cancellation.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    cancelled_tx.send(()).expect("observer saw cancellation");
+                    release_rx.recv().expect("release retiring observer");
+                },
+            )
+            .expect("spawn observer");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("observer started");
+
+        let retiring_controller = controller.clone();
+        let retiring_operation_id = operation_id.clone();
+        let retire = std::thread::spawn(move || {
+            retiring_controller.retire_surface_presentation(&retiring_operation_id);
+        });
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("observer entered retirement");
+
+        let (shutdown_done_tx, shutdown_done_rx) = std::sync::mpsc::sync_channel(1);
+        let shutdown_controller = controller.clone();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_controller.shutdown();
+            shutdown_done_tx.send(()).expect("shutdown result");
+        });
+        assert!(
+            shutdown_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "shutdown must wait for the transition owner to join the retiring observer"
+        );
+
+        release_tx.send(()).expect("settle retiring observer");
+        retire.join().expect("retire observer");
+        shutdown_done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown completed after retirement");
+        shutdown.join().expect("shutdown thread");
+    }
+
+    #[test]
+    fn queued_interaction_round_trip_wakes_runtime_waiter() {
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let waiting = controller.clone();
+        let waiter = std::thread::spawn(move || {
+            waiting.await_queue_interaction(
+                "main",
+                &event_tx,
+                "request-1".to_string(),
+                crate::protocol::TuiInteractionKind::UserInput,
+                |key| crate::protocol::TuiEvent::UserInputRequested {
+                    key,
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "question",
+                        Vec::new(),
+                    ),
+                },
+            )
+        });
+        let key = match event_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued event")
+        {
+            crate::protocol::TuiEvent::UserInputRequested { key, .. } => key,
+            event => panic!("unexpected queued event: {event:?}"),
+        };
+        assert!(
+            controller
+                .respond(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::UserInput("answer".to_string())
+                )
+                .expect("respond queued interaction")
+        );
+        assert_eq!(
+            waiter
+                .join()
+                .expect("waiter join")
+                .expect("waiter response"),
+            crate::protocol::TuiInteractionResponse::UserInput("answer".to_string())
+        );
+    }
+
+    #[test]
+    fn surface_delivery_watermark_survives_background_detach_until_terminal_clear() {
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let mut operation_bytes = [7; 16];
+        operation_bytes[6] = 0x77;
+        operation_bytes[8] = 0x87;
+        let operation_id =
+            SurfaceOperationId::try_from_bytes(operation_bytes).expect("operation id");
+        let mut stream_bytes = [8; 16];
+        stream_bytes[6] = 0x78;
+        stream_bytes[8] = 0x88;
+        let stream_id = SurfaceStreamId::try_from_bytes(stream_bytes).expect("stream id");
+        let watermark =
+            TuiStreamDeliveryWatermark::from([(stream_id.clone(), ByteOffset::new(17))]);
+
+        controller.remember_surface_delivery_watermark(operation_id.clone(), watermark.clone());
+        assert_eq!(
+            controller.surface_delivery_watermark(&operation_id),
+            watermark
+        );
+
+        controller.clear_surface_delivery_watermark(&operation_id);
+        assert!(
+            controller
+                .surface_delivery_watermark(&operation_id)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn queued_submission_releases_idle_surface_activation_arm() {
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        assert!(control.begin_surface_activation().expect("arm activation"));
+
+        control.cancel_surface_activation_if_idle();
+
+        assert!(
+            control
+                .begin_surface_activation()
+                .expect("re-arm activation")
+        );
+    }
+
+    fn queue(texts: &[&str]) -> PromptQueueSnapshot {
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let mut snapshot = PromptQueueSnapshot::default();
+        for (at, text) in texts.iter().enumerate() {
+            snapshot = state
+                .apply(
+                    PromptQueueAction::Add {
+                        input: (*text).into(),
+                    },
+                    at as i64,
+                )
+                .unwrap();
+        }
+        snapshot
+    }
+
+    fn texts(
+        snapshot: &PromptQueueSnapshot,
+        ids: &[deepanvil_runtime::prompt_queue::QueuedSubmissionId],
+    ) -> Vec<String> {
+        ids.iter()
+            .map(|id| {
+                snapshot
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .map(|item| item.input.text.clone())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_follow_up_sent_now_goes_ahead_of_everything_queued() {
+        let snapshot = queue(&["first", "second", "urgent"]);
+        let order = newest_first_order(&snapshot).expect("reorder");
+        assert_eq!(texts(&snapshot, &order), ["urgent", "first", "second"]);
+
+        assert_eq!(
+            newest_first_order(&queue(&["urgent"])),
+            None,
+            "alone in the queue it is already first"
+        );
+    }
+
+    #[test]
+    fn a_follow_up_sent_now_stays_behind_the_item_that_is_running() {
+        let mut snapshot = queue(&["running", "second", "urgent"]);
+        snapshot.dispatch = Some(QueueDispatchFence::Accepted {
+            submission_id: snapshot.items[0].id.clone(),
+            client_user_message_id: snapshot.items[0].client_user_message_id.clone(),
+            operation_id: "operation".into(),
+            accepted_revision: snapshot.revision,
+        });
+
+        let order = newest_first_order(&snapshot).expect("reorder");
+        assert_eq!(texts(&snapshot, &order), ["running", "urgent", "second"]);
+    }
+
+    /// Holds a turn open until it is cancelled.
+    struct WaitForCancelExecutor {
+        entered: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl deepanvil_runtime::runtime_host::ThreadOperationExecutor for WaitForCancelExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut deepanvil_runtime::thread::RuntimeThread,
+            _request: &deepanvil_runtime::runtime_host::HostedTurnRequest,
+            _generation: &deepanvil_runtime::runtime_host::GenerationContext,
+            _events: &mut deepanvil_core::event_schema::EventFactory,
+            _writer: &mut (dyn std::io::Write + Send),
+            cancel: &deepanvil_core::cancel::CancelToken,
+        ) -> std::io::Result<deepanvil_runtime::runtime_host::ThreadOperationOutcome> {
+            let _ = self.entered.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let status = if cancel.is_cancelled() {
+                deepanvil_core::event_schema::RunStatus::Cancelled
+            } else {
+                deepanvil_core::event_schema::RunStatus::Success
+            };
+            thread.lifecycle_mut().finish_task(status.clone());
+            Ok(status.into())
+        }
+    }
+
+    /// Counts the turns a thread runs and ends each at once.
+    struct CountingExecutor {
+        turns: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct HeldExecutor {
+        entered: crossbeam_channel::Sender<deepanvil_core::cancel::CancelToken>,
+        release: crossbeam_channel::Receiver<()>,
+    }
+
+    impl deepanvil_runtime::runtime_host::ThreadOperationExecutor for HeldExecutor {
+        fn run_turn(
+            &self,
+            _thread: &mut deepanvil_runtime::thread::RuntimeThread,
+            _request: &deepanvil_runtime::runtime_host::HostedTurnRequest,
+            _generation: &deepanvil_runtime::runtime_host::GenerationContext,
+            _events: &mut deepanvil_core::event_schema::EventFactory,
+            _writer: &mut (dyn std::io::Write + Send),
+            cancel: &deepanvil_core::cancel::CancelToken,
+        ) -> std::io::Result<deepanvil_runtime::runtime_host::ThreadOperationOutcome> {
+            self.entered.send(cancel.clone()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(12));
+            Ok(deepanvil_core::event_schema::RunStatus::Cancelled.into())
+        }
+    }
+
+    fn with_shutdown_waiting(
+        check: impl FnOnce(&TuiSurfaceTaskControl, &crossbeam_channel::Receiver<()>),
+    ) {
+        let home = crate::test_support::isolate_deepanvil_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().into());
+        let (entered, running) = crossbeam_channel::bounded(1);
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let host =
+            deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(HeldExecutor {
+                entered,
+                release: gate,
+            }))
+            .unwrap();
+        let main = host.start_thread(config, "main").unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (sender, _events) = crossbeam_channel::unbounded();
+        crate::hosted_session::announce_runtime_ready(&main, &sender, &control);
+        main.prompt_queue(PromptQueueAction::Add {
+            input: deepanvil_runtime::prompt_queue::PromptQueueInput::text("held queued turn"),
+        })
+        .unwrap();
+        let cancel = running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, returned) = crossbeam_channel::bounded(1);
+        let shutting_down = control.clone();
+        let worker = std::thread::spawn(move || {
+            shutting_down.shutdown();
+            let _ = done.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown did not interrupt main"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        check(&control, &returned);
+        drop(release);
+        worker.join().unwrap();
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn shutdown_bounds_only_the_tui_wait_for_an_uncooperative_queued_turn() {
+        // This bounds the TUI completion wait, not process exit: the host still joins the worker.
+        with_shutdown_waiting(|_, returned| {
+            returned
+                .recv_timeout(Duration::from_millis(5500))
+                .expect("TUI shutdown is still waiting for the held worker");
+        });
+    }
+
+    #[test]
+    fn shutdown_refuses_a_queue_approval_after_interrupt() {
+        with_shutdown_waiting(|control, _| {
+            let late = control.clone();
+            let (sender, requests) = crossbeam_channel::unbounded();
+            let (done, result) = crossbeam_channel::bounded(1);
+            let waiter = std::thread::spawn(move || {
+                let answer = late.await_queue_interaction(
+                    "main",
+                    &sender,
+                    "late".into(),
+                    crate::protocol::TuiInteractionKind::Approval,
+                    |key| crate::protocol::TuiEvent::ApprovalNeeded {
+                        key,
+                        tool: "edit".into(),
+                        target: None,
+                        preview: None,
+                        mcp_definition_changed: false,
+                    },
+                );
+                let _ = done.send(answer);
+            });
+            let refused = result.recv_timeout(Duration::from_secs(1));
+            control.cancel_queue_interactions();
+            waiter.join().unwrap();
+            assert!(
+                matches!(refused, Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+            );
+            assert!(requests.try_recv().is_err());
+        });
+    }
+
+    impl deepanvil_runtime::runtime_host::ThreadOperationExecutor for CountingExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut deepanvil_runtime::thread::RuntimeThread,
+            _request: &deepanvil_runtime::runtime_host::HostedTurnRequest,
+            _generation: &deepanvil_runtime::runtime_host::GenerationContext,
+            _events: &mut deepanvil_core::event_schema::EventFactory,
+            _writer: &mut (dyn std::io::Write + Send),
+            _cancel: &deepanvil_core::cancel::CancelToken,
+        ) -> std::io::Result<deepanvil_runtime::runtime_host::ThreadOperationOutcome> {
+            self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = deepanvil_core::event_schema::RunStatus::Success;
+            thread.lifecycle_mut().finish_task(status.clone());
+            Ok(status.into())
+        }
+    }
+
+    #[test]
+    fn a_thread_the_view_moved_away_from_does_not_wake_for_its_finished_agents() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(
+            CountingExecutor {
+                turns: Arc::clone(&turns),
+            },
+        ))
+        .expect("runtime host");
+        let main = host
+            .start_thread(config.clone(), "main")
+            .expect("main thread");
+        let other = host.start_thread(config, "other").expect("other thread");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        crate::hosted_session::announce_runtime_ready(&main, &event_tx, &control);
+        // The view moves on, as it does for a side conversation.
+        crate::hosted_session::announce_runtime_ready(&other, &event_tx, &control);
+
+        let registry = main.task_registry();
+        let agent = registry.create_subagent("survey the crate".to_string(), None);
+        registry.mark_subagent_result_pending(&agent.id);
+        registry
+            .complete(&agent.id, "survey the crate: done".to_string())
+            .expect("finish the agent");
+        std::thread::sleep(Duration::from_millis(400));
+        let woken = turns.load(std::sync::atomic::Ordering::SeqCst);
+
+        main.shutdown().expect("main shutdown");
+        other.shutdown().expect("other shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+        assert_eq!(woken, 0, "main started a turn nobody would see");
+    }
+
+    #[test]
+    fn interrupting_while_a_child_is_in_view_leaves_the_childs_turn_running() {
+        // Showing a child binds the queue to its thread, and Ctrl+C then
+        // cancelled the child's own generation directly, although focusing
+        // a child never takes over cancellation; the child stops from the
+        // Agents panel, where its task records it.
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(
+            WaitForCancelExecutor {
+                entered: entered_tx,
+            },
+        ))
+        .expect("runtime host");
+        let child = host
+            .start_thread(config, "child in view")
+            .expect("child thread");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let _ = control.bind_prompt_queue_runtime(child.clone(), &event_tx);
+        let operation = child
+            .start_turn(
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new("child work"),
+                std::io::sink(),
+            )
+            .expect("start the child turn");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the child turn is running");
+        let surface = child.surface();
+        let attachment = match surface.attach_fresh(deepanvil_runtime::surface::FreshAttachRequest {
+            request_id: deepanvil_runtime::surface::SurfaceRequestId::new(),
+            role: deepanvil_runtime::surface::SurfaceAttachmentRole::Tui,
+            requested_capabilities: std::collections::BTreeSet::from([
+                deepanvil_runtime::surface::SurfaceCapability::ReadSnapshot,
+            ]),
+            interaction_capabilities: Default::default(),
+        }) {
+            deepanvil_runtime::surface::AttachResult::FreshAttached { attachment } => attachment,
+            deepanvil_runtime::surface::AttachResult::Denied { reason } => {
+                panic!("attach to the child: denied {reason:?}")
+            }
+            deepanvil_runtime::surface::AttachResult::Unavailable { reason } => {
+                panic!("attach to the child: unavailable {reason:?}")
+            }
+            _ => panic!("attach to the child"),
+        };
+        // A turn started outside the typed surface has no surface operation;
+        // the one a focused child's live turn has is stood in for here.
+        let operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .expect("operation id");
+        control
+            .install_focused_child_surface(attachment.client.clone(), operation_id)
+            .expect("focus the child");
+
+        assert!(
+            !control.interrupt_current().expect("interrupt"),
+            "nothing of the parent's is running to interrupt"
+        );
+        assert!(
+            operation.wait_timeout(Duration::from_millis(300)).is_none(),
+            "the child's turn keeps running"
+        );
+
+        let _ = child.interrupt_active();
+        let _ = operation.wait_timeout(Duration::from_secs(10));
+        child.shutdown().expect("child shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn ctrl_enter_steers_a_turn_the_runtime_started_on_its_own() {
+        // A queued message or a wake after background agents finish runs
+        // without a TUI operation, and Ctrl+Enter then only queued the text
+        // for later instead of sending it into the running turn.
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(
+            WaitForCancelExecutor {
+                entered: entered_tx,
+            },
+        ))
+        .expect("runtime host");
+        let thread = host
+            .start_thread(config, "runtime-started turn")
+            .expect("runtime thread");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let _ = control.bind_prompt_queue_runtime(thread.clone(), &event_tx);
+        let operation = thread
+            .start_turn(
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new("woken"),
+                std::io::sink(),
+            )
+            .expect("start the turn");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the turn is running");
+
+        let outcome = control
+            .submit_now(
+                "also check the tests".to_string(),
+                deepanvil_runtime::mentions::MentionBindings::default(),
+                Vec::new(),
+            )
+            .expect("submit now");
+
+        assert!(
+            matches!(outcome, super::SubmitNowOutcome::Steered),
+            "Ctrl+Enter must steer the running turn"
+        );
+        let _ = thread.interrupt_active();
+        let _ = operation.wait_timeout(Duration::from_secs(10));
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn ctrl_enter_does_not_steer_text_the_person_did_not_type() {
+        // A steer carries text alone: steered and then put back in the queue
+        // after a failed or stopped turn, an MCP prompt's text would count
+        // as typed and its `$deploy:arg` would be invoked.
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(
+            WaitForCancelExecutor {
+                entered: entered_tx,
+            },
+        ))
+        .expect("runtime host");
+        let thread = host
+            .start_thread(config, "runtime-started turn")
+            .expect("runtime thread");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let _ = control.bind_prompt_queue_runtime(thread.clone(), &event_tx);
+        let operation = thread
+            .start_turn(
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new("woken"),
+                std::io::sink(),
+            )
+            .expect("start the turn");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the turn is running");
+
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let outcome = control
+            .submit_now(
+                server.to_string(),
+                deepanvil_runtime::mentions::MentionBindings::untyped(server),
+                Vec::new(),
+            )
+            .expect("submit now");
+
+        assert!(
+            !matches!(outcome, super::SubmitNowOutcome::Steered),
+            "text the person did not type goes with its record, not as a steer"
+        );
+        let _ = thread.interrupt_active();
+        let _ = operation.wait_timeout(Duration::from_secs(10));
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn esc_interrupts_a_turn_the_runtime_started_on_its_own() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start_with_executor(Arc::new(
+            WaitForCancelExecutor {
+                entered: entered_tx,
+            },
+        ))
+        .expect("runtime host");
+        let thread = host
+            .start_thread(config, "runtime-started turn")
+            .expect("runtime thread");
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let _ = control.bind_prompt_queue_runtime(thread.clone(), &event_tx);
+
+        // Neither the TUI nor its queue started this turn, as when a finished
+        // background agent wakes the main thread.
+        let operation = thread
+            .start_turn(
+                deepanvil_runtime::runtime_host::HostedTurnRequest::new("woken"),
+                std::io::sink(),
+            )
+            .expect("start the turn");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the turn is running");
+
+        assert!(
+            control.interrupt_current().expect("interrupt"),
+            "Esc reaches the running turn"
+        );
+        assert!(
+            operation.wait_timeout(Duration::from_secs(10)).is_some(),
+            "the turn ends instead of running on"
+        );
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("DEEPANVIL_HOME", value) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+}
