@@ -1579,3 +1579,793 @@ impl TuiSurfaceTaskControl {
             }
             deepanvil_runtime::surface::SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
+                reason,
+                permissions,
+                ..
+            } => {
+                let key = TuiInteractionKey::new(
+                    active.ui_operation_id,
+                    request_id.clone(),
+                    TuiInteractionKind::Permission,
+                );
+                let tool = tool_call_id.as_str().to_string();
+                (
+                    TuiInteractionKind::Permission,
+                    TuiEvent::PermissionApprovalNeeded {
+                        key,
+                        tool,
+                        target: None,
+                        preview: reason.as_ref().map(|value| value.as_str().to_string()),
+                        permission_kind: permission_kind(permissions),
+                    },
+                    Some(permissions.clone()),
+                )
+            }
+            deepanvil_runtime::surface::SurfaceInteractionRequest::UserInput {
+                question,
+                suggestions,
+            } => {
+                let key = TuiInteractionKey::new(
+                    active.ui_operation_id,
+                    request_id.clone(),
+                    TuiInteractionKind::UserInput,
+                );
+                (
+                    TuiInteractionKind::UserInput,
+                    TuiEvent::UserInputRequested {
+                        key,
+                        questionnaire: crate::protocol::TuiUserInputQuestionnaire {
+                            questions: vec![crate::protocol::TuiUserInputQuestion {
+                                id: "question-1".to_string(),
+                                header: "Question".to_string(),
+                                question: question.as_str().to_string(),
+                                options: suggestions
+                                    .iter()
+                                    .map(|value| crate::protocol::TuiUserInputOption {
+                                        label: value.as_str().to_string(),
+                                        description: String::new(),
+                                        preview: None,
+                                    })
+                                    .collect(),
+                                multi_select: false,
+                            }],
+                        },
+                    },
+                    None,
+                )
+            }
+            deepanvil_runtime::surface::SurfaceInteractionRequest::UserQuestionnaire {
+                questionnaire,
+            } => {
+                let key = TuiInteractionKey::new(
+                    active.ui_operation_id,
+                    request_id.clone(),
+                    TuiInteractionKind::UserInput,
+                );
+                (
+                    TuiInteractionKind::UserInput,
+                    TuiEvent::UserInputRequested {
+                        key,
+                        questionnaire: crate::protocol::TuiUserInputQuestionnaire {
+                            questions: questionnaire
+                                .questions
+                                .as_slice()
+                                .iter()
+                                .map(|question| crate::protocol::TuiUserInputQuestion {
+                                    id: question.id.as_str().to_string(),
+                                    header: question.header.as_str().to_string(),
+                                    question: question.question.as_str().to_string(),
+                                    options: question
+                                        .options
+                                        .as_slice()
+                                        .iter()
+                                        .map(|option| crate::protocol::TuiUserInputOption {
+                                            label: option.label.as_str().to_string(),
+                                            description: option.description.as_str().to_string(),
+                                            preview: option
+                                                .preview
+                                                .as_ref()
+                                                .map(|value| value.as_str().to_string()),
+                                        })
+                                        .collect(),
+                                    multi_select: question.multi_select,
+                                })
+                                .collect(),
+                        },
+                    },
+                    None,
+                )
+            }
+            deepanvil_runtime::surface::SurfaceInteractionRequest::McpElicitation {
+                server_name,
+                message,
+                request,
+                ..
+            } => {
+                let key = TuiInteractionKey::new(
+                    active.ui_operation_id,
+                    request_id.clone(),
+                    TuiInteractionKind::McpElicitation,
+                );
+                let (mode, url, requested_schema_json) = match request {
+                    deepanvil_runtime::surface::SurfaceMcpElicitationRequest::Form {
+                        requested_schema,
+                        ..
+                    } => (
+                        crate::protocol::TuiMcpElicitationMode::Form,
+                        None,
+                        requested_schema.as_ref().map(|value| {
+                            serde_json::to_string(value)
+                                .expect("surface MCP schema is serializable")
+                        }),
+                    ),
+                    deepanvil_runtime::surface::SurfaceMcpElicitationRequest::Url {
+                        raw_url,
+                        requested_schema,
+                    } => (
+                        crate::protocol::TuiMcpElicitationMode::Url,
+                        raw_url.as_ref().map(|value| value.as_str().to_string()),
+                        requested_schema.as_ref().map(|value| {
+                            serde_json::to_string(value)
+                                .expect("surface MCP schema is serializable")
+                        }),
+                    ),
+                };
+                (
+                    TuiInteractionKind::McpElicitation,
+                    TuiEvent::McpElicitationRequested {
+                        key,
+                        server_name: server_name.as_str().to_string(),
+                        mode,
+                        message: message.as_str().to_string(),
+                        url,
+                        requested_schema_json,
+                    },
+                    None,
+                )
+            }
+            _ => return None,
+        };
+        let key = match &event {
+            TuiEvent::ApprovalNeeded { key, .. }
+            | TuiEvent::PermissionApprovalNeeded { key, .. }
+            | TuiEvent::UserInputRequested { key, .. }
+            | TuiEvent::McpElicitationRequested { key, .. } => key.clone(),
+            _ => return None,
+        };
+        active
+            .interactions
+            .entry(key)
+            .or_insert(SurfaceInteractionBinding {
+                client: active.client.clone(),
+                interaction_id: interaction.interaction_id.clone(),
+                kind,
+                permissions,
+                legacy_user_input,
+            });
+        Some(event)
+    }
+
+    pub(crate) fn respond_surface_interaction(
+        &self,
+        key: &TuiInteractionKey,
+        response: &TuiInteractionResponse,
+    ) -> io::Result<bool> {
+        let binding = {
+            let hosted = self.lock_hosted();
+            hosted
+                .surface_active
+                .iter()
+                .chain(hosted.focused_child_surface.iter())
+                .chain(hosted.followed_surfaces.values())
+                .find_map(|active| active.interactions.get(key).cloned())
+        };
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let answer = match (binding.kind, response) {
+            (TuiInteractionKind::Approval, TuiInteractionResponse::Approval(approved)) => {
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: if *approved {
+                        deepanvil_runtime::surface::SurfaceAllowDeny::Allow
+                    } else {
+                        deepanvil_runtime::surface::SurfaceAllowDeny::Deny
+                    },
+                }
+            }
+            (TuiInteractionKind::Permission, TuiInteractionResponse::Permission(decision)) => {
+                let permissions = binding
+                    .permissions
+                    .clone()
+                    .ok_or_else(|| io::Error::other("typed TUI permission profile is missing"))?;
+                let decision = match decision {
+                    crate::protocol::TuiPermissionDecision::AllowOnce => {
+                        deepanvil_runtime::surface::SurfacePermissionClientDecision::Allow {
+                            scope: deepanvil_runtime::surface::PermissionGrantScope::Turn,
+                            permissions,
+                            strict_auto_review: false,
+                        }
+                    }
+                    crate::protocol::TuiPermissionDecision::AllowSession => {
+                        deepanvil_runtime::surface::SurfacePermissionClientDecision::Allow {
+                            scope: deepanvil_runtime::surface::PermissionGrantScope::Session,
+                            permissions,
+                            strict_auto_review: false,
+                        }
+                    }
+                    crate::protocol::TuiPermissionDecision::Deny => {
+                        deepanvil_runtime::surface::SurfacePermissionClientDecision::Deny {
+                            scope: deepanvil_runtime::surface::PermissionGrantScope::Turn,
+                            permissions,
+                            strict_auto_review: false,
+                        }
+                    }
+                };
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision,
+                }
+            }
+            (
+                TuiInteractionKind::UserInput,
+                TuiInteractionResponse::UserQuestionnaire(
+                    crate::protocol::TuiUserInputResponse::Submitted { answers },
+                ),
+            ) => {
+                let response = deepanvil_runtime::surface::SurfaceUserInputResponse {
+                    answers: answers
+                        .iter()
+                        .map(|answer| {
+                            Ok(deepanvil_runtime::surface::SurfaceUserInputQuestionAnswer {
+                                question_id: deepanvil_runtime::surface::NonEmptyText::try_new(
+                                    answer.question_id.clone(),
+                                )
+                                .map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "empty questionnaire answer id",
+                                    )
+                                })?,
+                                answers: answer
+                                    .answers
+                                    .iter()
+                                    .cloned()
+                                    .map(deepanvil_runtime::surface::DisplayText::new)
+                                    .collect(),
+                            })
+                        })
+                        .collect::<io::Result<Vec<_>>>()?,
+                };
+                let decision = if binding.legacy_user_input {
+                    let answer = response
+                        .answers
+                        .iter()
+                        .flat_map(|answer| answer.answers.iter())
+                        .map(|answer| answer.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    deepanvil_runtime::surface::SurfaceUserInputDecision::Answer(
+                        deepanvil_runtime::surface::DisplayText::new(answer),
+                    )
+                } else {
+                    deepanvil_runtime::surface::SurfaceUserInputDecision::Submitted(response)
+                };
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::UserInput { decision }
+            }
+            (
+                TuiInteractionKind::UserInput,
+                TuiInteractionResponse::UserQuestionnaire(
+                    crate::protocol::TuiUserInputResponse::Chat { message },
+                ),
+            ) => {
+                let message = deepanvil_runtime::surface::DisplayText::new(message.clone());
+                let decision = if binding.legacy_user_input {
+                    deepanvil_runtime::surface::SurfaceUserInputDecision::Answer(message)
+                } else {
+                    deepanvil_runtime::surface::SurfaceUserInputDecision::Chat(message)
+                };
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::UserInput { decision }
+            }
+            (
+                TuiInteractionKind::UserInput,
+                TuiInteractionResponse::UserQuestionnaire(
+                    crate::protocol::TuiUserInputResponse::Cancelled,
+                ),
+            ) => deepanvil_runtime::surface::SurfaceClientInteractionAnswer::UserInput {
+                decision: deepanvil_runtime::surface::SurfaceUserInputDecision::Cancel,
+            },
+            (TuiInteractionKind::UserInput, TuiInteractionResponse::UserInput(answer)) => {
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: deepanvil_runtime::surface::SurfaceUserInputDecision::Answer(
+                        deepanvil_runtime::surface::DisplayText::new(answer.clone()),
+                    ),
+                }
+            }
+            (
+                TuiInteractionKind::McpElicitation,
+                TuiInteractionResponse::McpElicitation {
+                    accepted,
+                    content_json,
+                },
+            ) => {
+                let decision = if *accepted {
+                    let content = serde_json::from_str(content_json.as_deref().unwrap_or("{}"))
+                        .map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid typed MCP elicitation content: {error}"),
+                            )
+                        })?;
+                    deepanvil_runtime::surface::SurfaceMcpElicitationDecision::Accept { content }
+                } else {
+                    deepanvil_runtime::surface::SurfaceMcpElicitationDecision::Decline
+                };
+                deepanvil_runtime::surface::SurfaceClientInteractionAnswer::McpElicitation { decision }
+            }
+            _ => return Ok(false),
+        };
+        match binding.client.respond_interaction_by_id(
+            deepanvil_runtime::surface::SurfaceRequestId::new(),
+            binding.interaction_id,
+            answer,
+        ) {
+            Ok(deepanvil_runtime::surface::MutationReply::Committed { .. }) => {
+                let mut hosted = self.lock_hosted();
+                let hosted = &mut *hosted;
+                if let Some(surface) = hosted
+                    .surface_active
+                    .iter_mut()
+                    .chain(hosted.focused_child_surface.iter_mut())
+                    .chain(hosted.followed_surfaces.values_mut())
+                    .find(|surface| surface.ui_operation_id == key.operation_id)
+                {
+                    surface.interactions.remove(key);
+                }
+                Ok(true)
+            }
+            Ok(deepanvil_runtime::surface::MutationReply::Deferred { .. })
+            | Ok(deepanvil_runtime::surface::MutationReply::Uncommitted { .. }) => Err(
+                io::Error::other("typed TUI interaction response was not committed"),
+            ),
+            Err(error) => Err(io::Error::other(format!(
+                "typed TUI interaction response failed: {error:?}"
+            ))),
+        }
+    }
+
+    pub(crate) fn respond(
+        &self,
+        key: &TuiInteractionKey,
+        response: &TuiInteractionResponse,
+    ) -> io::Result<bool> {
+        if self.respond_surface_interaction(key, response)? {
+            return Ok(true);
+        }
+        self.respond_queue_interaction(key, response)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_surface_active(&self) -> bool {
+        self.lock_hosted().surface_active.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_surface_active(&self, timeout: Duration) -> bool {
+        let hosted = self.lock_hosted();
+        let (hosted, _) = self
+            .hosted
+            .changed
+            .wait_timeout_while(hosted, timeout, |hosted| {
+                hosted.surface_active.is_none() && !hosted.shutdown
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hosted.surface_active.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_surface_inactive(&self, timeout: Duration) -> bool {
+        let hosted = self.lock_hosted();
+        let (hosted, _) = self
+            .hosted
+            .changed
+            .wait_timeout_while(hosted, timeout, |hosted| {
+                hosted.surface_active.is_some() && !hosted.shutdown
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hosted.surface_active.is_none()
+    }
+
+    pub(crate) fn bind_followed_surface(
+        &self,
+        client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        self.lock_hosted().followed_surfaces.insert(
+            operation_id.clone(),
+            SurfaceActiveOperation {
+                reader: Default::default(),
+                client,
+                operation_id,
+                goal_fence: None,
+                ui_operation_id: self.surface_ids.allocate(),
+                interactions: HashMap::new(),
+                background_requested: false,
+                background_handoff_pending: false,
+            },
+        );
+    }
+
+    pub(crate) fn unbind_followed_surface(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        self.lock_hosted().followed_surfaces.remove(operation_id);
+    }
+
+    pub(crate) fn main_reader(
+        &self,
+        operation: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> Option<MainReader> {
+        let hosted = self.lock_hosted();
+        hosted
+            .surface_active
+            .as_ref()
+            .filter(|active| &active.operation_id == operation)
+            .or_else(|| hosted.followed_surfaces.get(operation))
+            .map(|active| active.reader.clone())
+    }
+
+    pub(crate) fn note_follow_recovery(
+        &self,
+        operation: deepanvil_runtime::surface::SurfaceOperationId,
+        message: &'static str,
+    ) {
+        self.lock_hosted().follow_recovery = Some((operation, message));
+    }
+
+    pub(crate) fn follow_recovery(
+        &self,
+        operation: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> Option<&'static str> {
+        self.lock_hosted()
+            .follow_recovery
+            .as_ref()
+            .filter(|(owner, _)| owner == operation)
+            .map(|(_, message)| *message)
+    }
+
+    pub(crate) fn install_focused_child_surface(
+        &self,
+        client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> io::Result<()> {
+        let mut hosted = self.lock_hosted();
+        if hosted.shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "TUI operation controller is shutting down",
+            ));
+        }
+        hosted.focused_child_surface = Some(SurfaceActiveOperation {
+            reader: Default::default(),
+            client,
+            operation_id,
+            goal_fence: None,
+            ui_operation_id: self.surface_ids.allocate(),
+            interactions: HashMap::new(),
+            background_requested: false,
+            background_handoff_pending: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn clear_focused_child_surface(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        let mut hosted = self.lock_hosted();
+        if hosted
+            .focused_child_surface
+            .as_ref()
+            .is_some_and(|surface| &surface.operation_id == operation_id)
+        {
+            hosted.focused_child_surface = None;
+        }
+    }
+
+    pub(crate) fn clear_any_focused_child_surface(&self) {
+        self.lock_hosted().focused_child_surface = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_focused_child_surface(&self) -> bool {
+        self.lock_hosted().focused_child_surface.is_some()
+    }
+
+    fn lock_hosted(&self) -> MutexGuard<'_, HostedOperationInner> {
+        self.hosted
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Clone)]
+struct SurfaceActiveOperation {
+    reader: MainReader,
+    client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+    operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+    goal_fence: Option<deepanvil_runtime::surface::SurfaceGoalFence>,
+    ui_operation_id: OperationId,
+    interactions: HashMap<TuiInteractionKey, SurfaceInteractionBinding>,
+    background_requested: bool,
+    background_handoff_pending: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MainReader(Arc<Mutex<ReaderDelivery>>);
+
+#[derive(Default)]
+struct ReaderDelivery {
+    draining: bool,
+    seeded: Option<deepanvil_runtime::surface::SurfaceCursor>,
+}
+
+impl MainReader {
+    pub(crate) fn begin(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .draining = true;
+    }
+
+    pub(crate) fn seed(&self, cursor: &deepanvil_runtime::surface::SurfaceCursor) -> bool {
+        let mut reader = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if !reader.draining {
+            return false;
+        }
+        reader.seeded.get_or_insert_with(|| cursor.clone());
+        true
+    }
+
+    pub(crate) fn close(&self) -> Option<deepanvil_runtime::surface::SurfaceCursor> {
+        let mut reader = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        reader.draining = false;
+        reader.seeded.take()
+    }
+}
+
+#[derive(Clone)]
+struct SurfaceInteractionBinding {
+    client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+    interaction_id: deepanvil_runtime::surface::SurfaceInteractionId,
+    kind: TuiInteractionKind,
+    permissions: Option<deepanvil_runtime::surface::SurfacePermissionProfile>,
+    legacy_user_input: bool,
+}
+
+impl std::fmt::Debug for SurfaceActiveOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SurfaceActiveOperation")
+            .field("operation_id", &self.operation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn cancel_surface_if_active(hosted: &mut HostedOperationInner) -> bool {
+    cancel_surface_if_active_checked(hosted).unwrap_or(false)
+}
+
+/// What `Ctrl+Enter` did with a follow-up while a turn runs.
+#[derive(Debug)]
+pub(crate) enum SubmitNowOutcome {
+    /// The running turn took it through its steer channel.
+    Steered,
+    /// It could not join the running turn, so it was queued first.
+    Queued(deepanvil_runtime::prompt_queue::PromptQueueSnapshot),
+    /// No operation is active yet; the caller defers it like a queued prompt.
+    NoActiveOperation,
+}
+
+/// Steers `prompt` into the thread's running turn. `false` when nothing is
+/// running or the turn ended before the steer landed.
+fn steer_running_turn(
+    runtime: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    prompt: &str,
+) -> bool {
+    let Ok(deepanvil_runtime::runtime_host::RuntimeThreadState::Running { generation, .. }) =
+        runtime.state()
+    else {
+        return false;
+    };
+    matches!(
+        runtime.steer_operation(generation.operation_id(), prompt),
+        Ok(deepanvil_runtime::runtime_host::SteerOperationResult::Accepted { .. })
+    )
+}
+
+/// The queue order that puts the item `Add` just appended first — right after
+/// a running item, which the runtime keeps at the front while it is being
+/// dispatched. `None` when it is already there.
+pub(crate) fn newest_first_order(
+    snapshot: &deepanvil_runtime::prompt_queue::PromptQueueSnapshot,
+) -> Option<Vec<deepanvil_runtime::prompt_queue::QueuedSubmissionId>> {
+    let front = usize::from(snapshot.running_item().is_some());
+    let mut ordered_ids = snapshot
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
+    if ordered_ids.len() <= front + 1 {
+        return None;
+    }
+    let newest = ordered_ids.pop()?;
+    ordered_ids.insert(front, newest);
+    Some(ordered_ids)
+}
+
+fn cancel_surface_if_active_checked(hosted: &mut HostedOperationInner) -> io::Result<bool> {
+    let Some(surface) = hosted.surface_active.as_ref() else {
+        return Ok(false);
+    };
+    if surface.background_handoff_pending {
+        hosted.interrupt_requested = true;
+        return Ok(true);
+    }
+    let surface = surface.clone();
+    cancel_surface_operation_checked(&surface.client, surface.operation_id)?;
+    Ok(true)
+}
+
+fn cancel_surface_operation_checked(
+    client: &deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+    operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+) -> io::Result<()> {
+    let request_id = deepanvil_runtime::surface::SurfaceRequestId::new();
+    match retry_transient_surface_unavailability(
+        || client.cancel_operation(request_id.clone(), operation_id.clone()),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| io::Error::other(format!("typed surface cancel failed: {error:?}")))?
+    {
+        deepanvil_runtime::surface::MutationReply::Committed { .. } => Ok(()),
+        deepanvil_runtime::surface::MutationReply::Deferred { mutation, .. } => {
+            Err(io::Error::other(format!(
+                "typed surface cancel deferred: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )))
+        }
+        deepanvil_runtime::surface::MutationReply::Uncommitted { mutation } => Err(io::Error::other(
+            format!("typed surface cancel did not commit: {mutation:?}"),
+        )),
+    }
+}
+
+fn retry_transient_surface_unavailability<T>(
+    mut operation: impl FnMut() -> Result<T, deepanvil_runtime::surface::SurfaceClientCommandError>,
+    timeout: Duration,
+) -> Result<T, deepanvil_runtime::surface::SurfaceClientCommandError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match operation() {
+            Err(deepanvil_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn permission_kind(
+    profile: &deepanvil_runtime::surface::SurfacePermissionProfile,
+) -> deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind {
+    if profile
+        .network
+        .as_ref()
+        .is_some_and(|network| network.enabled == Some(true) || !network.domains.is_empty())
+    {
+        return deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind::NetworkBlock;
+    }
+    deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind::CapabilityBoundary
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::{TuiSurfaceTaskControl, newest_first_order};
+    use deepanvil_runtime::prompt_queue::{
+        PromptQueueAction, PromptQueueSnapshot, PromptQueueState, QueueDispatchFence,
+    };
+    use deepanvil_runtime::surface::{ByteOffset, SurfaceOperationId, SurfaceStreamId};
+
+    use crate::surface_projection::TuiStreamDeliveryWatermark;
+
+    fn test_surface_operation_id(seed: u8) -> SurfaceOperationId {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        SurfaceOperationId::try_from_bytes(bytes).expect("surface operation id")
+    }
+
+    #[test]
+    fn a_submit_a_thread_is_handling_is_named_on_that_thread_until_it_is_done() {
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let token = crate::protocol::SubmitToken::new(3);
+        assert_eq!(control.submit_token(), None);
+
+        {
+            let handling = control.handle_submit(Some(token));
+            assert_eq!(control.submit_token(), Some(token));
+            assert!(!handling.operation_became_active());
+            // The operations of another thread are not this submit's.
+            let other = control.clone();
+            std::thread::spawn(move || assert_eq!(other.submit_token(), None))
+                .join()
+                .expect("the other thread");
+            assert_eq!(control.submit_token(), Some(token));
+        }
+
+        assert_eq!(control.submit_token(), None, "it is done");
+        // A submit that was given no token has none to carry.
+        let handling = control.handle_submit(None);
+        assert_eq!(control.submit_token(), None);
+        assert!(!handling.operation_became_active());
+        drop(handling);
+
+        // One handled inside another ends first, and leaves the other named.
+        let outer = control.handle_submit(Some(token));
+        let inner = control.handle_submit(Some(crate::protocol::SubmitToken::new(4)));
+        assert_eq!(
+            control.submit_token(),
+            Some(crate::protocol::SubmitToken::new(4))
+        );
+        drop(inner);
+        assert_eq!(control.submit_token(), Some(token));
+        drop(outer);
+        assert_eq!(control.submit_token(), None);
+    }
+
+    #[test]
+    fn typed_surface_control_is_constructible_without_a_local_interaction_broker() {
+        let control = TuiSurfaceTaskControl::new();
+
+        assert!(!control.is_shutdown());
+        control.shutdown();
+        assert!(control.is_shutdown());
+    }
+
+    #[test]
+    fn transient_surface_unavailability_retries_until_success() {
+        let mut calls = 0;
+        let result = super::retry_transient_surface_unavailability(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(deepanvil_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
+                } else {
+                    Ok("committed")
+                }
+            },
+            std::time::Duration::from_secs(1),
+        );
+
+        assert_eq!(result.unwrap(), "committed");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn permanent_surface_error_is_not_retried() {
+        let mut calls = 0;
+        let error = super::retry_transient_surface_unavailability(
+            || {
+                calls += 1;
+                Err::<(), _>(deepanvil_runtime::surface::SurfaceClientCommandError::Unauthorized)
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
