@@ -8594,3 +8594,784 @@ fn mcp_rows_show_pending_saved_changes_and_only_available_actions() {
         .mcp_catalog
         .servers
         .push(crate::surface_projection::McpServerView {
+            name: "docs".into(),
+            status: crate::surface_projection::McpServerStatusView::Connected,
+            prompts_error: None,
+        });
+    fixture.state.mcp_server_configs = vec![deepanvil_core::mcp_types::McpServerConfig {
+        name: "docs".into(),
+        ..config
+    }];
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("connected · saved: disabled"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    let saved = deepanvil_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+        .unwrap()
+        .servers;
+    assert_eq!(
+        saved[0].tool_loading,
+        deepanvil_core::mcp_types::McpToolLoading::OnDemand
+    );
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Takes effect in new sessions."), "{frame}");
+    assert!(frame.contains("saved: disabled, on demand"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        !frame.contains("to reconnect") && !frame.contains("to log"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn mcp_opens_with_no_servers_and_offers_to_add_one() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/mcp");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("+ Add a server") && !frame.contains("deepanvil mcp add"),
+        "{frame}"
+    );
+    assert!(fixture.state.transcript.messages.is_empty());
+}
+
+fn mcp_surface_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.config.mcp_servers = vec![deepanvil_core::mcp_types::McpServerConfig {
+        name: "docs".into(),
+        command: Some("docs-mcp".into()),
+        ..Default::default()
+    }];
+    fixture.shared_config.lock().unwrap().mcp_servers = fixture.config.mcp_servers.clone();
+    fixture.state.mcp_server_configs = fixture.config.mcp_servers.clone();
+    fixture
+        .state
+        .mcp_catalog
+        .prompts
+        .push(crate::surface_projection::McpPromptView {
+            server: "docs".into(),
+            name: "summarize".into(),
+            description: Some("Summarize a document".into()),
+            arguments: vec![],
+        });
+    submit_slash(&mut fixture, "/mcp");
+    fixture
+}
+
+#[test]
+fn adding_a_server_writes_the_user_config_and_says_new_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("notes".into()));
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("notes-mcp".into()));
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("--label 'my notes'".into()));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let stored = deepanvil_core::config::user_edit::list_user_mcp_servers_in(dir.path()).unwrap();
+    assert_eq!(stored.servers.len(), 1);
+    assert_eq!(stored.servers[0].name, "notes");
+    assert_eq!(stored.servers[0].args, ["--label", "my notes"]);
+    assert!(
+        fixture.state.mcp_server_configs.is_empty(),
+        "the active catalog is unchanged"
+    );
+    assert_eq!(
+        fixture.shared_config.lock().unwrap().mcp_servers.len(),
+        0,
+        "saving does not edit the active attachment's configuration"
+    );
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Takes effect in new sessions."), "{frame}");
+}
+
+#[test]
+fn removing_a_server_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = mcp_surface_fixture();
+    deepanvil_core::config::user_edit::add_user_mcp_server_in(
+        dir.path(),
+        &fixture.config.mcp_servers[0],
+    )
+    .unwrap();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_some());
+    let read = || {
+        deepanvil_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+            .unwrap()
+            .servers
+    };
+    assert_eq!(read().len(), 1);
+    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Remove MCP server?"));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(read().is_empty());
+    assert!(
+        fixture
+            .state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            == Some("Takes effect in new sessions.")
+    );
+}
+
+#[test]
+fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
+    let mut fixture = mcp_surface_fixture();
+    let change = "Changed since 2026-12-21: description.";
+    let tool =
+        |name: &str, definition_change: Option<&str>| crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: name.into(),
+            rule_name: format!("mcp__docs__{name}"),
+            read_only: true,
+            definition_change: definition_change.map(str::to_string),
+            definition_digest: definition_change.map(|_| format!("digest-of-{name}")),
+        };
+    fixture.state.mcp_catalog.tools = vec![tool("search", Some(change)), tool("fetch", None)];
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("search changed · read-only · mcp__docs__search"),
+        "{frame}"
+    );
+
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains(change), "{frame}");
+    assert!(
+        frame.contains("Ctrl+A to accept the new definition"),
+        "{frame}"
+    );
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_some());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Accept the new definition?"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::McpAcceptToolDefinition { tool, digest })
+            if tool == "mcp__docs__search" && digest == "digest-of-search"
+    ));
+
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(!frame.contains("Ctrl+A to accept"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_none());
+    assert!(fixture.action_rx.try_recv().is_err());
+}
+
+#[test]
+fn prompts_tab_prefills_the_prompt_command() {
+    let mut fixture = mcp_surface_fixture();
+    surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(textarea_text(&fixture.textarea), "/mcp__docs__summarize ");
+    assert!(fixture.state.command_surface.is_none());
+}
+
+#[test]
+fn golden_mcp_surface() {
+    let mut fixture = mcp_surface_fixture();
+    assert_surface_goldens(&mut fixture, "mcp");
+    surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    crate::test_support::assert_golden("surface-mcp-add-120x34", &frame);
+}
+
+fn open_mcp_in_test_dir(fixture: &mut Fixture, dir: &std::path::Path) {
+    crate::surfaces::mcp::open(
+        &mut fixture.state,
+        Some(dir.to_path_buf()),
+        fixture.config.mcp_servers.clone(),
+    );
+}
+
+fn skills_fixture() -> (Fixture, crate::test_support::DeepAnvilHomeGuard) {
+    let home = crate::test_support::isolate_deepanvil_home();
+    for (name, description, body) in [
+        (
+            "fixture-review",
+            "Review a change with evidence",
+            "Check the diff before reviewing.",
+        ),
+        (
+            "fixture-tests",
+            "Run the smallest check first",
+            "Run the focused test.",
+        ),
+    ] {
+        let dir = home.path().join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/skills");
+    for character in "fixture-".chars() {
+        surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    (fixture, home)
+}
+
+#[test]
+fn skills_surface_lists_each_skill_once_with_its_description() {
+    let (mut fixture, _home) = skills_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 80, 34);
+    assert_eq!(frame.matches("fixture-review").count(), 1, "{frame}");
+    assert!(
+        frame.contains("Review a change with evidence · user"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("Run the smallest check first · user"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn skill_preview_only_shows_the_body() {
+    let (mut fixture, _home) = skills_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("Check the diff before reviewing."),
+        "{frame}"
+    );
+    assert!(!frame.contains("name: fixture-review"), "{frame}");
+}
+
+#[cfg(unix)]
+#[test]
+fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening() {
+    let home = crate::test_support::isolate_deepanvil_home();
+    let project = tempfile::tempdir().unwrap();
+    // Keep project discovery inside the fixture even under a repository root.
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        project.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .unwrap();
+    let dir = project.path().join(".deepanvil/skills/fixture-project-preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("SKILL.md");
+    std::fs::write(&path, "---\nname: Preview\n---\nOriginal body\n").unwrap();
+    let outside = home.path().join("outside.md");
+    std::fs::write(&outside, "Outside preview fixture").unwrap();
+    let mut fixture = Fixture::new();
+    fixture.state.workspace_path = project.path().display().to_string();
+    fixture.config.cwd = Some(project.path().to_path_buf());
+    submit_slash(&mut fixture, "/skills");
+    route_surface_event(&mut fixture, Event::Paste("fixture-project-preview".into()));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Original body"), "{frame}");
+    std::fs::remove_file(&path).unwrap();
+    symlink(outside, path).unwrap();
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(!frame.contains("Outside preview fixture"), "{frame}");
+    assert!(frame.contains("outside its allowed root"), "{frame}");
+}
+
+#[test]
+fn skills_panel_prefills_a_reference_that_backspace_removes_whole() {
+    let (mut fixture, _home) = skills_fixture();
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(textarea_text(&fixture.textarea), "$fixture-review ");
+    assert!(fixture.state.command_surface.is_none());
+    assert!(fixture.action_rx.is_empty());
+    assert_eq!(fixture.state.atomic_skill_tokens.bindings().len(), 1);
+
+    surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(textarea_text(&fixture.textarea), "$fixture-review");
+    surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(textarea_text(&fixture.textarea), "");
+    assert!(fixture.state.atomic_skill_tokens.is_empty());
+}
+
+#[test]
+fn switching_skills_resets_the_preview_scroll() {
+    let (mut fixture, home) = skills_fixture();
+    let skill = home.path().join("skills/fixture-review/SKILL.md");
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(skill)
+        .unwrap()
+        .write_all("More detail\n".repeat(30).as_bytes())
+        .unwrap();
+    draw_surface_fixture(&mut fixture, 120, 24);
+    surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::SHIFT);
+    assert!(
+        fixture
+            .state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .detail_scroll
+            > 0
+    );
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        fixture
+            .state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .detail_scroll,
+        0
+    );
+    assert!(draw_surface_fixture(&mut fixture, 120, 24).contains("Run the focused test."));
+}
+
+#[test]
+fn golden_skills_surface() {
+    let (mut fixture, _home) = skills_fixture();
+    assert_surface_goldens(&mut fixture, "skills");
+}
+
+#[test]
+fn skills_preview_closes_when_search_leaves_no_selection() {
+    let (mut fixture, _home) = skills_fixture();
+    surface_key(&mut fixture, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let selected = crate::surfaces::view(&fixture.state, surface, 80)
+        .items
+        .iter()
+        .position(|item| item.id == "fixture-review")
+        .unwrap();
+    fixture.state.command_surface.as_mut().unwrap().selected = selected;
+    draw_surface_fixture(&mut fixture, 80, 24);
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+    let preview = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(
+        preview.contains("Check the diff before reviewing."),
+        "{preview}"
+    );
+
+    route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+    let empty = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(empty.contains("No skills match."), "{empty}");
+    assert!(
+        !empty.contains("Check the diff before reviewing."),
+        "{empty}"
+    );
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    let list = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(list.contains("Space to preview"), "{list}");
+}
+
+#[test]
+fn cost_and_status_open_tabs_of_one_surface() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = Fixture::new();
+    for (command, tab) in [("/cost", 0), ("/status", 1)] {
+        submit_slash(&mut fixture, command);
+        let surface = fixture
+            .state
+            .command_surface
+            .as_ref()
+            .expect("usage and status surface");
+        assert_eq!(surface.kind, SurfaceKind::UsageStatus);
+        assert_eq!(surface.tab, tab);
+    }
+}
+
+#[test]
+fn status_no_longer_writes_to_the_transcript() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = Fixture::new();
+    fixture
+        .state
+        .push_message(crate::transcript_state::ChatMessage::User(
+            "Previous message".into(),
+        ));
+    submit_slash(&mut fixture, "/status");
+    assert_eq!(fixture.state.transcript.messages.len(), 1);
+    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Usage & status"));
+}
+
+fn usage_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.state = crate::test_support::golden_state();
+    fixture
+        .state
+        .update(TuiEvent::SurfaceProjectionSynced(Box::new(
+            crate::surface_projection::SurfaceProjectionState {
+                cursor: crate::surface_projection::test_surface_cursor(1),
+                session_id: Some("session-1".into()),
+                title: "Release triage".into(),
+                usage_revision: 1,
+                usage: deepanvil_core::cost_types::UsageTotals {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_tokens: 25,
+                    estimated_cost_usd: 0.127475,
+                    service: deepanvil_core::cost_types::ServiceUsageTotals {
+                        cost_usd: 0.002475,
+                        deepseek_searches: 2,
+                        deepseek_fetches: 1,
+                        deepseek_ocr_pages: 1,
+                    },
+                },
+                context_revision: 1,
+                context_used_tokens: 250,
+                context_limit_tokens: 1000,
+                workflow_tasks: vec![],
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            },
+        )));
+    fixture.state.cwd = "/work/demo-app".into();
+    fixture.config.cwd = Some("/work/demo-app".into());
+    fixture.config.execution_profile = deepanvil_core::capability::ExecutionProfile::ReadOnly;
+    fixture
+}
+
+#[test]
+fn top_bar_shows_the_pricing_window_cache_and_context() {
+    use deepanvil_runtime::pricing::rates;
+    let mut fixture = usage_fixture();
+    fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.workspace_git =
+        Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+    fixture.state.status = AppStatus::Running;
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    for (now, pricing) in [
+        (rates::off_peak_instant(), "Off-peak · half price"),
+        (rates::peak_instant(), "Peak"),
+    ] {
+        fixture.state.console.as_mut().unwrap().clock = Some(now);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let line = frame.lines().next().unwrap();
+        assert!(line.starts_with("demo-app  git:main ▾"), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "Running · deepseek-flash · $0.13 · cache 25% · ctx 25% · {pricing}"
+            )),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn top_bar_at_100_columns_keeps_status_and_pricing() {
+    let mut fixture = usage_fixture();
+    fixture.state.workspace_path = format!("/work/{}", "修复流程".repeat(12));
+    fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Detached(
+        "a1b2c3d4".repeat(8),
+    ));
+    fixture.state.status = AppStatus::Running;
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    for (width, model, cache) in [(128, true, true), (117, true, false), (100, false, false)] {
+        let frame = draw_surface_fixture(&mut fixture, width, 29);
+        let line = frame.lines().next().unwrap();
+        assert!(
+            line.contains('…') && line.contains("git:@a1b2c3d4"),
+            "{line}"
+        );
+        assert!(line.contains("Running") && line.contains("$0.13"), "{line}");
+        assert!(line.ends_with("Off-peak · half price"), "{line}");
+        assert!(!line.contains("ctx "), "{line}");
+        assert_eq!(line.contains("deepseek-flash"), model, "{line}");
+        assert_eq!(line.contains("cache 25%"), cache, "{line}");
+    }
+}
+
+#[test]
+fn top_bar_omits_diff_stats_until_review_loads() {
+    let mut fixture = Fixture::new();
+    fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.workspace_git =
+        Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let line = frame.lines().next().unwrap();
+    assert_eq!(
+        line.split("Idle").next().unwrap().trim_end(),
+        "demo-app  git:main ▾"
+    );
+}
+
+#[test]
+fn usage_shows_cache_hit_rate_and_tool_fees() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = usage_fixture();
+    submit_slash(&mut fixture, "/cost");
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("usage surface");
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    for (label, value) in [
+        ("Cache hit rate", "25.0%"),
+        ("Search", "2 searches · $0.0015"),
+        ("Fetch", "1 fetch · $0.00075"),
+        ("OCR", "1 page · $0.000225"),
+    ] {
+        assert_eq!(
+            view.items
+                .iter()
+                .find(|item| item.title == label)
+                .unwrap()
+                .meta[0]
+                .text,
+            value
+        );
+    }
+}
+
+#[test]
+fn usage_shows_token_spend_status_summary_and_the_filtered_ocr_fee() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = usage_fixture();
+    submit_slash(&mut fixture, "/cost");
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    assert!(
+        view.items
+            .iter()
+            .any(|item| item.title == "Token spend" && item.meta[0].text == "$0.13")
+    );
+    route_surface_event(&mut fixture, Event::Paste("OCR".into()));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("OCR 1 page · $0.000225"), "{frame}");
+    submit_slash(&mut fixture, "/status");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("150 tokens · $0.13 cost · $0.002475 fees"),
+        "{frame}"
+    );
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    assert!(view.items.iter().any(
+        |item| item.meta[0].text == "750 tokens left before compaction (compacts at 1,000)"
+    ));
+}
+
+#[test]
+fn status_uses_the_singular_for_one_token() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = usage_fixture();
+    fixture.state.update(TuiEvent::AcpMetricsUpdated(
+        crate::protocol::AcpMetricsSnapshot {
+            usage: deepanvil_core::cost_types::UsageTotals {
+                input_tokens: 1,
+                ..Default::default()
+            },
+            context_used_tokens: 1,
+            context_limit_tokens: 2,
+        },
+    ));
+    submit_slash(&mut fixture, "/status");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("1 token ·"), "{frame}");
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    assert!(
+        view.items.iter().any(|item| {
+            item.meta[0].text == "1 token left before compaction (compacts at 2)"
+        })
+    );
+}
+
+#[test]
+fn usage_hides_pricing_detail_when_search_has_no_matches() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    for width in [120, 80] {
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/cost");
+        draw_surface_fixture(&mut fixture, width, 34);
+        if width == 80 {
+            surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        }
+        let before = draw_surface_fixture(&mut fixture, width, 34);
+        assert!(before.contains("DeepSeek pricing"), "{before}");
+
+        for c in "zzzz".chars() {
+            surface_key(&mut fixture, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let empty = draw_surface_fixture(&mut fixture, width, 34);
+        assert!(empty.contains("No values match."), "{empty}");
+        assert!(!empty.contains("DeepSeek pricing"), "{empty}");
+        assert!(
+            !fixture
+                .state
+                .surface_geometry
+                .as_ref()
+                .unwrap()
+                .has_detail()
+        );
+    }
+}
+
+#[test]
+fn golden_usage_status_surface() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = usage_fixture();
+    submit_slash(&mut fixture, "/cost");
+    assert_surface_goldens(&mut fixture, "usage");
+    route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+    crate::test_support::assert_golden(
+        "surface-usage-no-matches-120x34",
+        &draw_surface_fixture(&mut fixture, 120, 34),
+    );
+    submit_slash(&mut fixture, "/status");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    crate::test_support::assert_golden("surface-status-120x34", &frame);
+}
+
+#[test]
+fn golden_command_surface() {
+    let mut fixture = surface_fixture(5);
+    let mut state = crate::test_support::golden_state();
+    state.command_surface = fixture.state.command_surface.take();
+    state.push_message(crate::transcript_state::ChatMessage::User(
+        "Find a saved session".into(),
+    ));
+    fixture.state = state;
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(
+                &format!("command-surface-{width}x{height}"),
+                &frame,
+            );
+        }
+    }
+}
+
+#[test]
+fn running_slash_menu_owns_escape_after_a_console_column_click() {
+    use crate::console::{ConsoleFocus, DetailsTab};
+
+    for task_id in [None, Some("child".into())] {
+        let mut fixture = Fixture::new();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: task_id.clone(),
+        });
+        fixture.state.enter_running();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for ch in "/sta".chars() {
+            surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Show session status"), "{frame}");
+        let details = fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .details_area
+            .unwrap();
+        route_surface_event(&mut fixture, mouse_down(details.x, details.y + 1));
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, ConsoleFocus::Details);
+        assert_eq!(console.details_tab, DetailsTab::Review);
+        assert!(fixture.state.slash_menu.is_some());
+
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(fixture.state.slash_menu.is_none());
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, ConsoleFocus::Details);
+        assert_eq!(console.details_tab, DetailsTab::Review);
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&fixture.textarea),
+            "/sta"
+        );
+        assert_eq!(
+            fixture.state.conversation_target().task_id(),
+            task_id.as_deref()
+        );
+        assert_eq!(fixture.state.status, AppStatus::Running);
+        assert!(fixture.action_rx.is_empty());
+    }
+}
+
+#[test]
+fn running_slash_commands_keep_their_routes_with_console_keys() {
+    use crate::console::{ConsoleFocus, DetailsTab};
+
+    for task_id in [None, Some("child".to_string())] {
+        for highlighted in [true, false] {
+            let mut fixture = Fixture::new();
+            fixture.state.update(TuiEvent::ChildFocusChanged {
+                task_id: task_id.clone(),
+            });
+            fixture.state.enter_running();
+            draw_surface_fixture(&mut fixture, 160, 40);
+
+            let status = if highlighted { "/sta" } else { "/status " };
+            for ch in status.chars() {
+                surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+            }
+            for open in [true, false, true] {
+                console_key(&mut fixture, 't');
+                assert_eq!(fixture.state.console.is_some(), open);
+                assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+                assert_eq!(
+                    crate::composer_textarea::textarea_text(&fixture.textarea),
+                    status
+                );
+            }
+            console_key(&mut fixture, 'o');
+            assert!(fixture.state.console.is_some());
+            assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+            assert_eq!(
+                crate::composer_textarea::textarea_text(&fixture.textarea),
+                status
+            );
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+            for open in [false, true, false] {
+                console_key(&mut fixture, 'o');
+                assert_eq!(fixture.state.console.is_some(), open);
+                assert_eq!(
+                    fixture.state.command_surface.as_ref().unwrap().kind,
+                    SurfaceKind::UsageStatus
+                );
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Usage & status"));
+            }
+            surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+            console_key(&mut fixture, 't');
+            let cost = if highlighted { "/cos" } else { "/cost " };
+            for ch in cost.chars() {
+                surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+            }
+            assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details);
+            assert_eq!(console.details_tab, DetailsTab::Usage);
+            assert!(fixture.state.command_surface.is_none());
+            assert_eq!(
+                fixture.state.conversation_target().task_id(),
+                task_id.as_deref()
+            );
+            assert_eq!(fixture.state.status, AppStatus::Running);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+}
