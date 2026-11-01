@@ -7032,3 +7032,784 @@ fn blocking_layer_input_matrix() {
         Implement,
         Settings,
         Submit,
+        ConsoleToggle,
+        QuestionnaireEdit,
+    }
+    use Effect::*;
+    // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel, Ctrl+T, Ctrl+O.
+    let expected = [
+        (
+            Setup,
+            [Exit, Exit, Inert, Inert, Inert, Inert, TranscriptWheel],
+        ),
+        (
+            FullAccess,
+            [Settings, Close, Inert, Inert, Inert, Inert, TranscriptWheel],
+        ),
+        (
+            Approval,
+            [Answer, Answer, Inert, Inert, Inert, Inert, TranscriptWheel],
+        ),
+        (
+            PlanApproval,
+            [Implement, Close, Inert, Inert, DraftPaste, Inert, PlanWheel],
+        ),
+        (
+            Recovery,
+            [
+                Close,
+                Close,
+                Inert,
+                Find,
+                DraftPaste,
+                ComposerClick,
+                TranscriptWheel,
+            ],
+        ),
+        (
+            Questionnaire,
+            [
+                Answer,
+                Answer,
+                QuestionnaireEdit,
+                Inert,
+                QuestionnaireEdit,
+                Inert,
+                TranscriptWheel,
+            ],
+        ),
+        (
+            ImageViewer,
+            [
+                Inert,
+                Close,
+                Inert,
+                Inert,
+                DraftPaste,
+                Inert,
+                TranscriptWheel,
+            ],
+        ),
+        (Confirm, [Submit, Close, Inert, Inert, Inert, Inert, Inert]),
+        (
+            CommandSurface,
+            [
+                Submit,
+                Close,
+                SurfaceQuestion,
+                Inert,
+                SurfacePaste,
+                Inert,
+                TranscriptWheel,
+            ],
+        ),
+    ];
+    let events = [
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)),
+        Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+        Event::Paste("pasted".into()),
+        mouse_down(3, 20),
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 3,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        }),
+        Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+    ];
+    let mut mismatches = Vec::new();
+    for (layer, effects) in expected {
+        for (column, (event, expected)) in events
+            .iter()
+            .zip(effects.into_iter().chain([
+                if layer == Questionnaire {
+                    QuestionnaireEdit
+                } else {
+                    Inert
+                },
+                if layer == CommandSurface {
+                    ConsoleToggle
+                } else {
+                    Inert
+                },
+            ]))
+            .enumerate()
+        {
+            let mut fixture = if matches!(layer, Confirm | CommandSurface) {
+                surface_fixture(2)
+            } else {
+                Fixture::new()
+            };
+            fixture.textarea = TextArea::default();
+            if matches!(column, 0 | 5) {
+                fixture.textarea.insert_str("draft");
+            }
+            let state = &mut fixture.state;
+            let key = |kind| {
+                TuiInteractionKey::new(
+                    deepanvil_core::cancel::OperationIdAllocator::new().allocate(),
+                    "request",
+                    kind,
+                )
+            };
+            match layer {
+                Setup => {
+                    state.status = AppStatus::Setup;
+                    state.setup_selection = crate::setup_actions::SETUP_EXIT_SELECTION;
+                }
+                FullAccess => {
+                    state.full_access_confirmation = Some(FullAccessConfirmation {
+                        reply_id: None,
+                        selected: 0,
+                        model: None,
+                        reasoning_effort: None,
+                    })
+                }
+                Approval => state.update(TuiEvent::ApprovalNeeded {
+                    key: key(TuiInteractionKind::Approval),
+                    tool: "bash".into(),
+                    target: None,
+                    preview: None,
+                    mcp_definition_changed: false,
+                }),
+                PlanApproval => {
+                    state.plan_approval_dialog = Some(PlanApprovalDialog {
+                        plan: "A plan".into(),
+                        selected: 0,
+                    })
+                }
+                Recovery => state.recovery_prompt_visible = true,
+                Questionnaire => state.update(TuiEvent::UserInputRequested {
+                    key: key(TuiInteractionKind::UserInput),
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "Pick one",
+                        vec!["Yes".into()],
+                    ),
+                }),
+                ImageViewer => {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgba8(1, 1)
+                        .write_to(&mut png, image::ImageFormat::Png)
+                        .unwrap();
+                    state.image_viewer = Some(
+                        crate::image_preview::ImageViewerState::open(
+                            crate::composer_images::TuiImage {
+                                label: "Preview".into(),
+                                media_type: "image/png".into(),
+                                encoded: Some(png.into_inner().into()),
+                                width: 1,
+                                height: 1,
+                                source_name: None,
+                            },
+                        )
+                        .unwrap(),
+                    );
+                }
+                Confirm => {
+                    state.confirm = Some(ConfirmRequest {
+                        title: "Run?".into(),
+                        body: vec![],
+                        confirm_label: "Run".into(),
+                        action: UserAction::Submit("confirmed".into(), Default::default())
+                            .into(),
+                    })
+                }
+                CommandSurface => {}
+            }
+            assert_eq!(state.blocking_layer(), Some(layer));
+            if column >= 7 {
+                state.console = Some(Default::default());
+            }
+            draw_surface_fixture(&mut fixture, 100, 24);
+            let state = &mut fixture.state;
+            if layer == Recovery {
+                state.viewport.input_area = Some(Rect::new(0, 19, 100, 4));
+            }
+            state.viewport.total_lines = 100;
+            state.viewport.visible_height = 12;
+            state.viewport.scroll_offset = 20;
+            while fixture.action_rx.try_recv().is_ok() {}
+            let cursor = fixture.textarea.cursor();
+            let text = textarea_text(&fixture.textarea);
+            let before_question = format!("{:?}", fixture.state.user_input_dialog);
+            let mut exit = None;
+            for event in
+                crate::input_event_actions::coalesce_input_events([event.clone()], 3, |x, y| {
+                    (x, y)
+                })
+            {
+                exit = fixture.route(event, Instant::now(), || Ok(())).unwrap();
+            }
+            let state = &fixture.state;
+            let effects = match fixture.action_rx.try_recv().ok() {
+                Some(UserAction::RespondToInteraction { .. }) => Answer,
+                Some(UserAction::ImplementApprovedPlan { .. }) => Implement,
+                Some(UserAction::SetModel(_)) => Settings,
+                Some(UserAction::Submit(_, ..) | UserAction::SubmitWithMentions { .. }) => {
+                    Submit
+                }
+                Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
+                None if exit.is_some() => Exit,
+                None if column >= 7 && state.console.is_none() => ConsoleToggle,
+                None if state.transcript.search.open => Find,
+                None if state.blocking_layer() != Some(layer) => Close,
+                None if textarea_text(&fixture.textarea) == "pasted" => DraftPaste,
+                None if state.viewport.composer_mouse_selecting
+                    && fixture.textarea.cursor() != cursor =>
+                {
+                    ComposerClick
+                }
+                None if state.viewport.scroll_offset == 21 && layer == PlanApproval => {
+                    PlanWheel
+                }
+                None if state.viewport.scroll_offset == 23 => TranscriptWheel,
+                None if state
+                    .command_surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.query == "?") =>
+                {
+                    SurfaceQuestion
+                }
+                None if state
+                    .command_surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.query == "pasted") =>
+                {
+                    SurfacePaste
+                }
+                None if format!("{:?}", state.user_input_dialog) != before_question => {
+                    QuestionnaireEdit
+                }
+                None => {
+                    assert_eq!(
+                        textarea_text(&fixture.textarea),
+                        text,
+                        "{layer:?} column {column}"
+                    );
+                    assert_eq!(
+                        fixture.textarea.cursor(),
+                        cursor,
+                        "{layer:?} column {column}"
+                    );
+                    assert_eq!(
+                        state.viewport.scroll_offset, 20,
+                        "{layer:?} column {column}"
+                    );
+                    Inert
+                }
+            };
+            if effects != expected {
+                mismatches.push(format!(
+                    "{layer:?} column {column}: expected {expected:?}, got {effects:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+fn saved_sessions_fixture() -> Fixture {
+    saved_sessions_fixture_with_age(chrono::TimeDelta::zero())
+}
+
+fn saved_sessions_fixture_with_age(age: chrono::TimeDelta) -> Fixture {
+    let now = chrono::Utc::now() - age;
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/work/demo-app".into();
+    let sessions = [
+        ("other", "Other thread", "/work/tools"),
+        ("first", "Fix auth refresh", "/work/demo-app"),
+        ("second", "Review the release checklist", "/work/demo-app"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, title, cwd))| {
+        serde_json::from_value(serde_json::json!({
+            "session_id": id, "storage_identity": id, "title": title, "cwd": cwd,
+            "provider": "deepseek", "model": "deepseek-flash", "created_at": now,
+            "updated_at": now + chrono::TimeDelta::seconds(index as i64), "path": format!("{id}.jsonl"), "archived": false,
+            "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        }))
+        .unwrap()
+    })
+    .collect();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        deepanvil_runtime::history::SessionSummaryPage {
+            sessions,
+            next_offset: None,
+            backfill_complete: true,
+        },
+    );
+    fixture
+}
+
+#[test]
+fn resume_opens_the_sessions_surface_with_its_query() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/resume todo");
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("sessions surface");
+    assert_eq!(surface.kind, crate::command_surface::SurfaceKind::Sessions);
+    assert_eq!(surface.query, "todo");
+}
+
+#[test]
+fn resume_paints_while_the_catalog_loads_and_updates_without_input() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+
+    submit_slash(&mut fixture, "/resume");
+    let loading = draw_surface_fixture(&mut fixture, 100, 30);
+    assert!(loading.contains("Sessions · this project"), "{loading}");
+    assert!(
+        loading.contains("Loading saved conversations…"),
+        "{loading}"
+    );
+
+    fixture
+        .state
+        .update(results.recv_timeout(Duration::from_secs(5)).unwrap());
+    let loaded = draw_surface_fixture(&mut fixture, 100, 30);
+    assert!(
+        loaded.contains("No saved conversations in this project. Ctrl+A shows all projects."),
+        "{loaded}"
+    );
+}
+
+#[test]
+fn sessions_group_by_project_and_show_two_line_items() {
+    let mut fixture = saved_sessions_fixture();
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    let project = frame.find("demo-app").unwrap();
+    let title = frame.find("Fix auth refresh").unwrap();
+    let metadata = frame[title..].find("just now · deepseek-flash").unwrap();
+    assert!(project < title && title + metadata < frame.find("Other thread").unwrap());
+}
+
+#[test]
+fn sessions_show_readable_history_health_labels() {
+    use deepanvil_runtime::history::StoredSessionHealth;
+
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/work/demo-app".into();
+    for (health, label) in [
+        (StoredSessionHealth::Healthy, "Healthy"),
+        (StoredSessionHealth::RecoverableTail, "Recoverable tail"),
+        (StoredSessionHealth::Quarantined, "Quarantined"),
+        (StoredSessionHealth::InspectionLimited, "Inspection limited"),
+        (StoredSessionHealth::NewerVersion, "Newer version"),
+    ] {
+        let mut page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        page.sessions[0].health = health;
+        crate::surfaces::sessions::show_session_page(&mut fixture.state, page);
+
+        let frame = draw_surface_fixture(&mut fixture, 160, 34);
+        assert!(frame.contains(&format!("History {label}")), "{frame}");
+        if health != StoredSessionHealth::Healthy {
+            assert!(frame.contains(&format!("· {label}")), "{frame}");
+        }
+        let variant = format!("{health:?}");
+        if variant != label {
+            assert!(!frame.contains(&variant), "{frame}");
+        }
+    }
+}
+
+fn paged_sessions(
+    ids: &[(&str, &str)],
+    next_offset: Option<usize>,
+    backfill_complete: bool,
+) -> deepanvil_runtime::history::SessionSummaryPage {
+    deepanvil_runtime::history::SessionSummaryPage {
+        sessions: ids.iter().map(|(id, cwd)| serde_json::from_value(serde_json::json!({
+            "session_id": id, "storage_identity": id, "title": id, "cwd": cwd,
+            "provider": "deepseek", "created_at": chrono::Utc::now(),
+            "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"), "archived": false,
+            "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        })).unwrap()).collect(),
+        next_offset,
+        backfill_complete,
+    }
+}
+
+fn selected_session_id(fixture: &Fixture) -> String {
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    crate::surfaces::view(&fixture.state, surface, 120).items[surface.selected]
+        .id
+        .clone()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn sessions_show_both_spellings_of_a_symlinked_project_in_one_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&project).unwrap();
+    if symlink(&project, &alias).is_err() {
+        return;
+    }
+
+    let project = project.to_str().unwrap();
+    let alias = alias.to_str().unwrap();
+    for (workspace, saved_cwd) in [(project, alias), (alias, project)] {
+        let mut fixture = Fixture::new();
+        fixture.state.project_path = workspace.into();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&[("a-saved-via-alias", saved_cwd)], Some(1), true),
+        );
+        let mut next = paged_sessions(
+            &[
+                ("b-saved-via-workspace", workspace),
+                ("other", "/elsewhere"),
+            ],
+            None,
+            true,
+        );
+        next.sessions[1].updated_at = chrono::Utc::now();
+        crate::surfaces::sessions::with_pages([(1, next)], || {
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(frame.contains("a-saved-via-alias"), "{frame}");
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "b-saved-via-workspace");
+            surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        });
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        let groups: Vec<_> = view
+            .items
+            .iter()
+            .map(|item| item.group.as_deref())
+            .collect();
+        assert_eq!(
+            groups,
+            [Some(workspace), Some(workspace), Some("/elsewhere")]
+        );
+    }
+}
+
+#[test]
+fn sessions_group_missing_projects_by_the_saved_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("removed-project");
+    let missing = missing.to_str().unwrap();
+    let other_spelling = format!("{missing}{}.", std::path::MAIN_SEPARATOR);
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = missing.into();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(
+            &[("a", missing), ("b", missing), ("c", &other_spelling)],
+            None,
+            true,
+        ),
+    );
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    let groups: Vec<_> = view
+        .items
+        .iter()
+        .map(|item| item.group.as_deref())
+        .collect();
+    assert_eq!(groups, [Some(missing), Some(missing)]);
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    let groups: Vec<_> = view
+        .items
+        .iter()
+        .map(|item| item.group.as_deref())
+        .collect();
+    assert_eq!(
+        groups,
+        [Some(missing), Some(missing), Some(other_spelling.as_str())]
+    );
+}
+
+#[test]
+fn sessions_wheel_loads_row_21_and_deduplicates_repeated_records() {
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/project".into();
+    let ids: Vec<_> = (1..=20).map(|i| format!("{i:02}")).collect();
+    let entries: Vec<_> = ids.iter().map(|id| (id.as_str(), "/project")).collect();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(&entries, Some(20), true),
+    );
+    fixture.state.command_surface.as_mut().unwrap().selected = 19;
+    let mut next = paged_sessions(
+        &[("20", "/project"), ("21", "/project"), ("22", "/project")],
+        None,
+        true,
+    );
+    next.sessions[2].archived = true;
+    crate::surfaces::sessions::with_pages([(20, next)], || {
+        crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);
+        assert_eq!(selected_session_id(&fixture), "21");
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(
+            crate::surfaces::view(&fixture.state, surface, 120)
+                .items
+                .len(),
+            21
+        );
+    });
+}
+
+#[test]
+fn sessions_navigation_tracks_the_selected_id_when_a_page_regroups_projects() {
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/project".into();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(&[("a", "/project"), ("b", "/elsewhere")], Some(2), true),
+    );
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(selected_session_id(&fixture), "b");
+    crate::surfaces::sessions::with_pages(
+        [(
+            2,
+            paged_sessions(&[("c", "/project"), ("d", "/elsewhere")], None, true),
+        )],
+        || {
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "d");
+        },
+    );
+}
+
+#[test]
+fn sessions_navigation_retries_backfill_after_a_non_advancing_offset() {
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/project".into();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(&[("a", "/project")], Some(1), false),
+    );
+    crate::surfaces::sessions::with_pages(
+        [
+            (0, paged_sessions(&[("a", "/project")], Some(1), false)),
+            (1, paged_sessions(&[], Some(1), false)),
+            (
+                0,
+                paged_sessions(&[("a", "/project"), ("b", "/project")], None, true),
+            ),
+        ],
+        || {
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "a");
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "b");
+        },
+    );
+}
+
+#[test]
+fn sessions_keep_selection_beyond_page_one_when_backfill_finishes() {
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = "/project".into();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(&[("a", "/project"), ("b", "/project")], Some(2), false),
+    );
+    fixture.state.command_surface.as_mut().unwrap().selected = 1;
+    crate::surfaces::sessions::with_pages(
+        [
+            (
+                0,
+                paged_sessions(&[("new", "/project"), ("a", "/project")], Some(2), true),
+            ),
+            (
+                2,
+                paged_sessions(&[("b", "/project"), ("c", "/project")], None, true),
+            ),
+        ],
+        || {
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "c");
+        },
+    );
+}
+
+#[test]
+fn sessions_ask_before_archiving_the_selected_conversation() {
+    let mut fixture = saved_sessions_fixture();
+    surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert!(fixture.action_rx.is_empty());
+    assert!(
+        draw_surface_fixture(&mut fixture, 120, 34).contains("Archive saved conversation?")
+    );
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(fixture.action_rx.is_empty());
+    surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    draw_surface_fixture(&mut fixture, 120, 34);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(fixture.action_rx.try_recv(), Ok(UserAction::ArchiveSavedSession { session_id }) if session_id == "second")
+    );
+}
+
+#[test]
+fn sessions_toggle_to_archived_and_unarchive_without_confirmation() {
+    for path in ["archived.jsonl", "archived.jsonl.zst"] {
+        let mut fixture = saved_sessions_fixture();
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34)
+                .contains("Ctrl+G to show archived conversations")
+        );
+        let mut page = paged_sessions(
+            &[("stored", "/project"), ("archived", "/project")],
+            None,
+            true,
+        );
+        page.sessions[1].archived = true;
+        page.sessions[1].path = path.into();
+        fixture.state.project_path = "/project".into();
+        crate::surfaces::sessions::with_pages([(0, page)], || {
+            surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        });
+        assert_eq!(selected_session_id(&fixture), "archived");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Ctrl+E to unarchive"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(selected_session_id(&fixture), "archived");
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert!(fixture.state.confirm.is_none());
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::UnarchiveSavedSession { session_id }) if session_id == "archived")
+        );
+    }
+}
+
+#[test]
+fn ctrl_d_asks_before_deleting_a_session() {
+    let mut fixture = saved_sessions_fixture();
+    surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_some());
+    assert!(fixture.action_rx.is_empty());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Delete saved conversation?"));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(fixture.action_rx.try_recv(), Ok(UserAction::DeleteSavedSession { session_id }) if session_id == "second" || session_id == "first")
+    );
+}
+
+#[test]
+fn a_surface_opened_while_running_refuses_idle_only_actions_with_a_notice() {
+    let mut fixture = saved_sessions_fixture();
+    fixture.state.enter_running();
+    for (code, modifiers) in [
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::Char('f'), KeyModifiers::CONTROL),
+    ] {
+        surface_key(&mut fixture, code, modifiers);
+        let frame = draw_surface_fixture(&mut fixture, 80, 12);
+        assert!(
+            frame.contains("Finish or stop the current turn first."),
+            "{frame}"
+        );
+        assert_eq!(fixture.state.status, AppStatus::Running);
+        assert!(fixture.action_rx.is_empty());
+    }
+}
+
+#[test]
+fn sessions_stay_open_and_resume_becomes_available_when_the_turn_ends() {
+    let mut fixture = saved_sessions_fixture();
+    fixture.state.enter_running();
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(fixture.action_rx.is_empty());
+    fixture.state.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    assert!(
+        fixture.state.command_surface.is_some(),
+        "ordinary completion should leave sessions open"
+    );
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::ResumeSavedSession { .. })
+    ));
+}
+
+#[test]
+fn launch_time_picker_opens_the_sessions_surface_over_the_welcome_screen() {
+    let mut fixture = saved_sessions_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("Sessions")
+            && frame.contains("/resume to continue a saved conversation"),
+        "{frame}"
+    );
+    assert_eq!(fixture.state.status, AppStatus::Idle);
+    assert!(fixture.state.viewport.transcript_area.is_some());
+}
+
+fn submit_slash(fixture: &mut Fixture, command: &str) {
+    crate::slash_command_actions::handle_slash_command(
+        command,
+        &mut fixture.config,
+        &fixture.shared_config,
+        &mut fixture.state,
+        &fixture.action_tx,
+    );
+}
+
+fn assert_surface_goldens(fixture: &mut Fixture, name: &str) {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let frame = draw_surface_fixture(fixture, width, height);
+            crate::test_support::assert_golden(
+                &format!("surface-{name}-{width}x{height}"),
+                &frame,
+            );
+        }
+    }
+}
+
+fn schedule_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.state = crate::test_support::golden_state();
+    fixture.state.alarm_time_zone = Some(chrono::FixedOffset::east_opt(0).unwrap());
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00Z")
+        .unwrap()
+        .timestamp_millis();
+    fixture.state.alarm_now_ms = Some(Box::new(move || Some(now)));
+    fixture
+        .state
+        .update(TuiEvent::AlarmsUpdated(Some(deepanvil_runtime::AlarmsView {
+            alarms: [
+                ("a1", "Review the build", -3 * 60_000),
+                ("a2", "Check CI\nRead the full report", 10 * 60_000),
+                ("a3", "Review the release", 153_480_000),
+            ]
+            .map(|(id, note, delay)| deepanvil_runtime::Alarm {
+                id: id.into(),
+                note: note.into(),
+                set_at_ms: now - 60 * 60_000,
+                due_at_ms: now + delay,
+            })
+            .into(),
+            hold: Some(deepanvil_runtime::AlarmHold::Limit),
+            read_only: false,
+        })));
+    submit_slash(&mut fixture, "/schedule");
+    fixture
