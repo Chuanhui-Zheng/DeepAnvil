@@ -1562,3 +1562,785 @@ fn the_console_resumes_a_conversation_from_an_deepanvil_worktree() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
     let worktree = project.join(".deepanvil/worktrees/wt-1207-aaaa");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let folder = worktree.to_str().unwrap();
+    for searching in [false, true] {
+        let mut fixture = console_threads_fixture();
+        fixture.state.project_path = project.display().to_string();
+        let catalog = SessionCatalog::from_page(
+            &fixture.state.project_path,
+            paged_sessions(&[("saved-in-worktree", folder)], None, true),
+        );
+        if searching {
+            crate::console::actions::start_resume_search(
+                &mut fixture.state,
+                "saved-in-worktree".into(),
+            );
+            let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+            threads.search.as_mut().unwrap().catalog = Some(catalog);
+        } else {
+            let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+            threads.expanded.insert(catalog.key(folder).into_owned());
+            threads.catalog = Some(catalog);
+            click_console_row(&mut fixture, "saved-in-worktree", 2);
+        }
+
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved-in-worktree"
+            ),
+            "searching={searching}"
+        );
+    }
+}
+
+#[test]
+fn threads_search_names_the_current_worktree_folder() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.project_path = "/app".into();
+    fixture.state.workspace_path = "/app/.deepanvil/worktrees/demo".into();
+    fixture
+        .state
+        .replace_session_identity_for_test(None, Some("Current worktree conversation".into()));
+    crate::console::actions::set_threads_query(&mut fixture.state, "Current worktree".into());
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("just now · worktree demo"), "{frame}");
+}
+
+#[test]
+fn threads_and_sessions_rows_name_the_worktree() {
+    use crate::session_catalog::SessionCatalog;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let worktree = project.join(".deepanvil/worktrees/修复");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut fixture = console_threads_fixture();
+    fixture.state.project_path = project.display().to_string();
+    let folder = worktree.to_str().unwrap();
+    let mut page = paged_sessions(&[("Saved in worktree", folder)], None, true);
+    page.sessions[0].updated_at = chrono::Utc::now();
+    let catalog = SessionCatalog::from_page(&fixture.state.project_path, page.clone());
+    let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+    threads.expanded.insert(catalog.key(folder).into_owned());
+    threads.catalog = Some(catalog);
+
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("just now · worktree 修 复"), "{frame}");
+
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(14, 25)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::console::threads::render(
+                frame,
+                frame.area(),
+                &mut fixture.state,
+                &fixture.theme,
+            );
+        })
+        .unwrap();
+    let narrow_threads = terminal.backend().buffer();
+    assert!((0..25).any(|y| {
+        let line: String = (0..14).map(|x| narrow_threads[(x, y)].symbol()).collect();
+        line.trim() == "just now"
+    }));
+
+    crate::surfaces::sessions::show_session_page(&mut fixture.state, page);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("just now · worktree 修 复"), "{frame}");
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    let item = &view.items[0];
+    assert!(item.meta.iter().any(|field| field.text == "worktree 修复"));
+    let narrow =
+        crate::chrome::item_lines(&fixture.theme, false, None, &item.title, &item.meta, 14);
+    assert_eq!(narrow[1].to_string().trim(), "just now");
+}
+
+#[test]
+fn large_threads_catalog_reuses_its_rows_for_end_and_streaming() {
+    let mut fixture = console_threads_fixture();
+    let workspace = fixture.state.project_path.clone();
+    let names: Vec<_> = (0..5000)
+        .map(|index| format!("thread-{index:04}"))
+        .collect();
+    let sessions: Vec<_> = names
+        .iter()
+        .map(|id| (id.as_str(), workspace.as_str()))
+        .collect();
+    let page = paged_sessions(&sessions, None, true);
+    fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+        crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+    );
+    draw_surface_fixture(&mut fixture, 160, 40);
+    let builds = |fixture: &Fixture| {
+        fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .threads
+            .projection_builds
+            .get()
+    };
+    let before = builds(&fixture);
+    surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+    let end = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(
+        end.contains("› Usage") && end.contains("thread-4999"),
+        "{end}"
+    );
+    fixture.state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    fixture
+        .state
+        .update(TuiEvent::MessageDelta("Streaming answer".into()));
+    let streamed = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(streamed.contains("› Usage"), "{streamed}");
+    assert_eq!(
+        builds(&fixture),
+        before,
+        "stable inputs reuse the row projection"
+    );
+}
+
+#[test]
+fn threads_catalog_reads_on_a_worker_while_the_console_can_draw() {
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    let (release, proceed) = mpsc::bounded(1);
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, offset, _| {
+            assert_eq!(offset, 0);
+            assert_eq!(
+                std::thread::current().name(),
+                Some("deepanvil-tui-threads-catalog")
+            );
+            proceed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            Ok(paged_sessions(
+                &[("Loaded saved thread", workspace)],
+                None,
+                true,
+            ))
+        },
+        || {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("New thread"));
+            assert!(!frame.contains("Loaded saved thread"));
+            release.send(()).unwrap();
+        },
+    );
+    fixture.state.update(
+        results
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+    );
+    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Loaded saved thread"));
+}
+
+#[test]
+fn reopening_threads_waits_for_the_catalog_reader_and_uses_latest_query() {
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    let (reads, requests) = mpsc::unbounded();
+    let (release, proceed) = mpsc::unbounded();
+    let timeout = Duration::from_secs(2);
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, _, query| {
+            reads.send(query.map(str::to_owned)).unwrap();
+            proceed.recv_timeout(timeout).ok();
+            Ok(paged_sessions(
+                &[(query.unwrap_or("old"), workspace)],
+                None,
+                true,
+            ))
+        },
+        || {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert_eq!(requests.recv_timeout(timeout).unwrap(), None);
+            console_key(&mut fixture, 't');
+            console_key(&mut fixture, 't');
+            draw_surface_fixture(&mut fixture, 160, 40);
+            submit_slash(&mut fixture, "/resume intermediate");
+            crate::console::actions::set_threads_query(&mut fixture.state, "latest".into());
+            assert_eq!(
+                requests.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            release.send(()).unwrap();
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert_eq!(
+                requests.recv_timeout(timeout).unwrap().as_deref(),
+                Some("latest")
+            );
+            release.send(()).unwrap();
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("› latest"), "{frame}");
+            assert!(requests.is_empty());
+        },
+    );
+}
+
+#[test]
+fn threads_discards_a_browse_page_received_during_empty_search() {
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console = Some(Default::default());
+    fixture.state.console_event_tx = Some(events);
+    let timeout = Duration::from_secs(2);
+    let titles = std::sync::Mutex::new(
+        ["First browse page", "Search page", "Restored browse page"].into_iter(),
+    );
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, _, query| {
+            assert_eq!(query, None);
+            let title = titles.lock().unwrap().next().unwrap();
+            Ok(paged_sessions(&[(title, workspace)], None, true))
+        },
+        || {
+            crate::console::catalog_loading::request(&mut fixture.state, false);
+            crate::console::actions::begin_threads_search(&mut fixture.state);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let threads = &fixture.state.console.as_ref().unwrap().threads;
+            assert!(threads.catalog.is_none());
+            assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Search page"));
+            crate::console::actions::leave_search_mode(&mut fixture.state);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(
+                draw_surface_fixture(&mut fixture, 160, 40).contains("Restored browse page")
+            );
+        },
+    );
+}
+
+#[test]
+fn threads_discards_a_page_from_a_closed_search_with_the_same_query() {
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console = Some(Default::default());
+    fixture.state.console_event_tx = Some(events);
+    let timeout = Duration::from_secs(2);
+    let titles =
+        std::sync::Mutex::new(["login before closing", "login after reopening"].into_iter());
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, _, query| {
+            assert_eq!(query, Some("login"));
+            let title = titles.lock().unwrap().next().unwrap();
+            Ok(paged_sessions(&[(title, workspace)], None, true))
+        },
+        || {
+            crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+            crate::console::actions::leave_search_mode(&mut fixture.state);
+            crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let threads = &fixture.state.console.as_ref().unwrap().threads;
+            assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("login after reopening"), "{frame}");
+        },
+    );
+}
+
+#[test]
+fn threads_refreshes_an_empty_query_result_after_backfill() {
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    let (release, proceed) = mpsc::bounded(1);
+    let (reads, queries) = mpsc::unbounded();
+    let first_read = std::sync::atomic::AtomicBool::new(true);
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, offset, query| {
+            assert_eq!(offset, 0);
+            reads.send(query.map(str::to_owned)).unwrap();
+            let page = if first_read.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                paged_sessions(&[], Some(0), false)
+            } else {
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                paged_sessions(&[("needle in history", workspace)], None, true)
+            };
+            Ok(page)
+        },
+        || {
+            fixture.state.console = Some(Default::default());
+            crate::console::actions::start_resume_search(&mut fixture.state, "needle".into());
+            let timeout = std::time::Duration::from_secs(2);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert_eq!(
+                queries.recv_timeout(timeout).unwrap().as_deref(),
+                Some("needle")
+            );
+            assert!(
+                !fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .threads
+                    .visible_catalog()
+                    .unwrap()
+                    .backfill_complete()
+            );
+            release.send(()).unwrap();
+            fixture
+                .state
+                .update(results.recv_timeout(timeout).expect("backfill refresh"));
+            assert_eq!(
+                queries.recv_timeout(timeout).unwrap().as_deref(),
+                Some("needle")
+            );
+            let catalog = fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .visible_catalog()
+                .unwrap();
+            assert!(catalog.backfill_complete());
+            assert_eq!(catalog.sessions()[0].title, "needle in history");
+            let selection = &fixture.state.console.as_ref().unwrap().threads.selected_id;
+            let identity =
+                crate::session_picker_actions::session_catalog_identity(&catalog.sessions()[0]);
+            assert!(
+                matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == identity)
+            );
+        },
+    );
+}
+
+#[test]
+fn threads_ctrl_r_retries_the_same_catalog_query_after_a_failure() {
+    let mut fixture = console_threads_fixture();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    let timeout = std::time::Duration::from_secs(2);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, offset, query| {
+            assert_eq!((offset, query), (0, Some("retry")));
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                Err(io::Error::other("offline index"))
+            } else {
+                Ok(paged_sessions(&[("retry result", workspace)], None, true))
+            }
+        },
+        || {
+            route_surface_event(&mut fixture, Event::Paste("retry".into()));
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                frame.contains("Could not load saved") && frame.contains("Ctrl+R to retry."),
+                "{frame}"
+            );
+            console_key(&mut fixture, 'r');
+            fixture.state.update(
+                results
+                    .recv_timeout(timeout)
+                    .expect("retry of the current query"),
+            );
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                frame.contains("retry result") && !frame.contains("Ctrl+R to retry."),
+                "{frame}"
+            );
+        },
+    );
+}
+
+#[test]
+fn threads_navigation_near_the_catalog_end_reads_page_two_on_the_worker() {
+    use crate::console::ConsoleFocus;
+    use crate::console::threads::{ConsoleEntry, RowIdentity};
+    let timeout = std::time::Duration::from_secs(2);
+    for key in [KeyCode::End, KeyCode::PageDown, KeyCode::Up] {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (reads, offsets) = mpsc::unbounded();
+        let mut console = crate::console::ConsoleState {
+            focus: ConsoleFocus::Threads,
+            ..Default::default()
+        };
+        // Up crosses into the final catalog row from the first entry.
+        if key == KeyCode::Up {
+            console.threads.selected_id =
+                Some(RowIdentity::Entry(ConsoleEntry::GoalsWorkflows));
+        }
+        fixture.state.console = Some(console);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, _| {
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some("deepanvil-tui-threads-catalog")
+                );
+                reads.send(offset).unwrap();
+                let page = if offset == 0 {
+                    paged_sessions(&[("Page one thread", workspace)], Some(1), true)
+                } else {
+                    paged_sessions(&[("Page two thread", workspace)], None, true)
+                };
+                Ok(page)
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                fixture
+                    .state
+                    .update(results.recv_timeout(timeout).expect("first page"));
+                draw_surface_fixture(&mut fixture, 160, 40);
+                assert_eq!(offsets.recv_timeout(timeout).unwrap(), 0);
+                surface_key(&mut fixture, key, KeyModifiers::NONE);
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .unwrap_or_else(|_| panic!("{key:?} requests page two")),
+                );
+                assert_eq!(offsets.recv_timeout(timeout).unwrap(), 1);
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                let catalog = threads.catalog.as_ref().unwrap();
+                assert_eq!(
+                    catalog
+                        .sessions()
+                        .iter()
+                        .map(|session| session.title.as_str())
+                        .collect::<Vec<_>>(),
+                    ["Page one thread", "Page two thread"]
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn threads_refresh_preserves_the_selection_on_an_already_loaded_later_page() {
+    let mut fixture = console_threads_fixture();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    let timeout = Duration::from_secs(2);
+    crate::console::catalog_loading::with_catalog_loader(
+        |workspace, offset, _| match offset {
+            0 => Ok(paged_sessions(&[("first page", workspace)], Some(1), true)),
+            1 => Ok(paged_sessions(&[("second page", workspace)], None, true)),
+            _ => panic!("unexpected offset {offset}"),
+        },
+        || {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            draw_surface_fixture(&mut fixture, 160, 40);
+            surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            fixture.state.console.as_mut().unwrap().threads.selected_id = Some(
+                crate::console::threads::RowIdentity::Saved("second page".into()),
+            );
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› second page"));
+            fixture.state.update(TuiEvent::SavedSessionsUpdated {
+                sessions: vec![],
+                next_offset: None,
+                backfill_complete: true,
+                notice: "Saved catalog changed".into(),
+            });
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            let refreshed = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(refreshed.contains("› second page"), "{refreshed}");
+        },
+    );
+}
+
+#[test]
+fn threads_keeps_the_current_project_header_selected_and_collapsed_after_loading() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    fixture.state.project_path = workspace.path().display().to_string();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+    let page = paged_sessions(&[("saved", &fixture.state.project_path)], None, true);
+    fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(
+        frame.contains("› ▸") && !frame.contains("Current conversation"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn threads_selects_the_nearest_surviving_row_above_a_removed_selection() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.replace_workflow_tasks_for_test(vec![]);
+    select_saved_preview(&mut fixture, "");
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+    let page = paged_sessions(
+        &[
+            ("inserted", "/work/demo-app"),
+            ("current", "/work/demo-app"),
+        ],
+        None,
+        true,
+    );
+    fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("› ● current"), "{frame}");
+}
+
+#[test]
+fn threads_selection_survives_an_agent_task_update() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.replace_workflow_tasks_for_test(vec![]);
+    select_saved_preview(&mut fixture, "");
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("› Saved parser tests"), "{frame}");
+    let agent = console_conversation_fixture().state.workflow_tasks()[0].clone();
+    fixture.state.replace_workflow_tasks_for_test(vec![agent]);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+    );
+}
+
+#[test]
+fn paste_follows_console_column_focus_and_preserves_the_draft() {
+    let mut fixture = console_threads_fixture();
+    let draft = textarea_text(&fixture.textarea);
+    route_surface_event(&mut fixture, Event::Paste("saved parser".into()));
+    assert_eq!(
+        fixture.state.console.as_ref().unwrap().threads.query,
+        "saved parser"
+    );
+    assert_eq!(textarea_text(&fixture.textarea), draft);
+    draw_surface_fixture(&mut fixture, 120, 34);
+    for _ in 0..2 {
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    }
+    route_surface_event(&mut fixture, Event::Paste("leave the draft alone".into()));
+    assert_eq!(textarea_text(&fixture.textarea), draft);
+}
+
+#[test]
+fn threads_lists_new_thread_current_project_first_and_entries_last() {
+    let mut fixture = console_threads_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let mut previous = 0;
+    for text in [
+        "+ New thread",
+        "Search threads",
+        "/work/demo-app",
+        "Current conversation",
+        "Saved parser tests",
+        "/work/tools · 1",
+        "Goals & workflows",
+        "Skills",
+        "MCP",
+        "Settings",
+        "Usage",
+    ] {
+        let position = frame[previous..]
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text} in {frame}"));
+        previous += position + text.len();
+    }
+    assert!(!frame.contains("Other project task"));
+}
+
+#[test]
+fn threads_search_starts_from_the_search_row() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+    click_console_row(&mut fixture, "Search threads", 2);
+    assert!(
+        fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .threads
+            .search
+            .is_some()
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("Search conversations"), "{frame}");
+    assert!(!frame.contains("+ New thread"), "{frame}");
+    assert_eq!(
+        fixture.state.console.as_ref().unwrap().focus,
+        crate::console::ConsoleFocus::Threads
+    );
+}
+
+#[test]
+fn threads_search_starts_with_slash_or_printable_input() {
+    for (key, modifiers, query) in [
+        ('/', KeyModifiers::NONE, ""),
+        ('登', KeyModifiers::NONE, "登"),
+        ('L', KeyModifiers::SHIFT, "L"),
+    ] {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::Char(key), modifiers);
+        assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, query);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("+ New thread"), "{frame}");
+    }
+}
+
+#[test]
+fn threads_search_navigation_previews_the_selected_conversation() {
+    let mut fixture = console_threads_fixture();
+    route_surface_event(&mut fixture, Event::Paste("saved".into()));
+    draw_surface_fixture(&mut fixture, 160, 40);
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .preview
+            .active
+            .is_some()
+    );
+}
+
+#[test]
+fn threads_search_loads_more_matching_conversations_from_the_catalog_worker() {
+    let (mut fixture, results) = preview_fixture();
+    let timeout = Duration::from_secs(2);
+    let (release_page, wait_for_preview) = mpsc::bounded(1);
+    crate::console::catalog_loading::with_catalog_loader(
+        move |workspace, offset, query| {
+            assert_eq!(query, Some("login"));
+            match offset {
+                0 => Ok(paged_sessions(&[("login first", workspace)], Some(1), true)),
+                1 => {
+                    wait_for_preview.recv_timeout(timeout).unwrap();
+                    Ok(paged_sessions(&[("login second", workspace)], None, true))
+                }
+                _ => panic!("unexpected catalog offset {offset}"),
+            }
+        },
+        || {
+            route_surface_event(&mut fixture, Event::Paste("login".into()));
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("1 matches"));
+            crate::console::preview::with_loader(
+                |_| Ok(Vec::new()),
+                || surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE),
+            );
+            let deadline = std::time::Instant::now() + timeout;
+            let preview = results
+                .recv_deadline(deadline)
+                .expect("preview completes first");
+            assert!(matches!(
+                preview,
+                TuiEvent::ConversationPreviewLoaded { .. }
+            ));
+            release_page.send(()).unwrap();
+            fixture.state.update(preview);
+            loop {
+                let event = results
+                    .recv_deadline(deadline)
+                    .expect("second catalog page");
+                fixture.state.update(event);
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                if threads.visible_catalog().unwrap().sessions().len() == 2 {
+                    break;
+                }
+            }
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("2 matches"), "{frame}");
+        },
+    );
+}
+
+#[test]
+fn threads_search_shortcut_moves_focus_from_the_composer() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+    let draft = textarea_text(&fixture.textarea);
+    console_key(&mut fixture, 's');
+    assert_eq!(
+        fixture.state.console.as_ref().unwrap().focus,
+        crate::console::ConsoleFocus::Threads
+    );
+    assert_eq!(textarea_text(&fixture.textarea), draft);
+}
+
+#[test]
+fn threads_search_enter_opens_the_match_and_restores_the_list() {
+    let mut fixture = console_threads_fixture();
+    route_surface_event(&mut fixture, Event::Paste("parser".into()));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(
+        frame.contains("+ New thread") && frame.contains("Search threads"),
+        "{frame}"
+    );
+    assert!(
+        matches!(fixture.state.console.as_ref().unwrap().threads.selected_id.as_ref(), Some(crate::console::threads::RowIdentity::Saved(id)) if id == "saved")
+    );
+}
+
+#[test]
+fn threads_search_opens_main_from_a_live_child() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("reviewer".into()),
+    });
+    fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Idle);
+    route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::ReturnToParentThread)
+    ));
+    let console = fixture.state.console.as_ref().unwrap();
+    assert_eq!(console.focus, crate::console::ConsoleFocus::Center);
+    assert!(console.threads.search.is_none());
+}
+
+#[test]
+fn threads_search_stays_open_when_main_is_busy_behind_a_child() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("reviewer".into()),
+    });
+    fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Running);
+    route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(fixture.action_rx.is_empty());
+    let console = fixture.state.console.as_ref().unwrap();
+    assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+    assert!(console.threads.search.is_some());
+    assert_eq!(
+        console.threads.notice.as_deref(),
