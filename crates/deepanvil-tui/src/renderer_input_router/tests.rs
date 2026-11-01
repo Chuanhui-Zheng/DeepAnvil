@@ -7813,3 +7813,784 @@ fn schedule_fixture() -> Fixture {
         })));
     submit_slash(&mut fixture, "/schedule");
     fixture
+}
+
+#[test]
+fn golden_schedule_panel_and_console_page() {
+    let mut fixture = schedule_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 160, 34);
+    assert!(frame.contains("Held after 20 wakes without you"), "{frame}");
+    assert!(frame.contains("Enter to continue"), "{frame}");
+    assert!(
+        frame.contains("a1 · 14:19 (3 min late) · Review the build"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("a2 · 14:32 (in 10 min) · Check CI"),
+        "{frame}"
+    );
+    assert!(frame.contains("a3 · Dec 3 09:00"), "{frame}");
+    assert_surface_goldens(&mut fixture, "schedule");
+
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    console_key(&mut fixture, 'o');
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("Read the full report"), "{frame}");
+    assert!(!frame.contains("◷"), "{frame}");
+    crate::test_support::assert_golden("console-page-schedule-160x40", &frame);
+
+    let frame = draw_surface_fixture(&mut fixture, 139, 34);
+    assert!(frame.contains("Space to preview"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+    let detail = draw_surface_fixture(&mut fixture, 139, 34);
+    assert!(detail.contains("Read the full report"), "{detail}");
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("Check CI".into()));
+    let frame = draw_surface_fixture(&mut fixture, 139, 34);
+    assert!(frame.contains("Alt+Space to preview"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::ALT);
+    let detail = draw_surface_fixture(&mut fixture, 139, 34);
+    assert!(detail.contains("Read the full report"), "{detail}");
+}
+
+#[test]
+fn schedule_uses_the_live_view_and_clamps_the_filtered_selection() {
+    let mut fixture = schedule_fixture();
+    draw_surface_fixture(&mut fixture, 120, 34);
+    for key in ['R', 'e', 'v', 'i', 'e', 'w'] {
+        surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+    }
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 1);
+    let mut view = fixture.state.alarms.clone().unwrap();
+    view.alarms.pop();
+    fixture
+        .state
+        .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+    assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("a1 · 14:19") && !frame.contains("a3 ·"),
+        "{frame}"
+    );
+    assert!(!frame.contains("a2 ·"), "{frame}");
+
+    surface_key(&mut fixture, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    surface_key(&mut fixture, KeyCode::Char('2'), KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("a2 · 14:32") && !frame.contains("a1 ·"),
+        "{frame}"
+    );
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(fixture.state.command_surface.is_none());
+    submit_slash(&mut fixture, "/schedule");
+
+    view.alarms.truncate(1);
+    view.hold = None;
+    fixture
+        .state
+        .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("a1 · 14:19") && !frame.contains("a2 ·"),
+        "{frame}"
+    );
+
+    view.read_only = true;
+    fixture.state.update(TuiEvent::AlarmsUpdated(Some(view)));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("This conversation's alarms were saved by a newer version of DeepAnvil."),
+        "{frame}"
+    );
+    assert!(!frame.contains("Ctrl+D"), "{frame}");
+    console_key(&mut fixture, 'd');
+    assert!(fixture.state.confirm.is_none());
+
+    fixture.state.update(TuiEvent::AlarmsUpdated(None));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame
+            .contains("Alarms are available only in the main conversation of the terminal UI."),
+        "{frame}"
+    );
+
+    fixture
+        .state
+        .update(TuiEvent::AlarmsUpdated(Some(Default::default())));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Nothing is scheduled."), "{frame}");
+}
+
+fn assert_recurring_schedule_shortcut(key: char) {
+    let store = deepanvil_runtime::schedules::ScheduleStore::restore(None, None);
+    store.set_clock(std::sync::Arc::new(|| 0));
+    crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+    for console in [false, true] {
+        let mut fixture = schedule_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        if fixture.state.console.is_some() != console {
+            fixture.state.toggle_console().unwrap();
+        }
+        assert_eq!(fixture.state.console.is_some(), console);
+        fixture.state.alarms = None;
+        fixture.state.schedules = Some(store.view());
+        fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(
+            fixture.state.console_layout() != crate::console::ConsoleLayout::Off,
+            console
+        );
+        console_key(&mut fixture, key);
+        let action = fixture.action_rx.try_recv().unwrap();
+        match (key, action) {
+            (
+                's',
+                UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Pause { id }),
+            )
+            | (
+                'r',
+                UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::RunNow { id }),
+            ) => assert_eq!(id, "s1"),
+            (_, action) => panic!("unexpected action {action:?}"),
+        }
+    }
+}
+
+#[test]
+fn recurring_schedule_ctrl_s_reaches_both_layouts() {
+    assert_recurring_schedule_shortcut('s');
+}
+
+#[test]
+fn recurring_schedule_ctrl_s_resumes_a_paused_task_in_both_layouts() {
+    use deepanvil_runtime::schedules::{PausedBy, ScheduleStore};
+
+    let store = ScheduleStore::restore(None, None);
+    store.set_clock(std::sync::Arc::new(|| 0));
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+    store.pause(&task.id, PausedBy::Person).unwrap();
+    for console in [false, true] {
+        let mut fixture = schedule_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        if fixture.state.console.is_some() != console {
+            fixture.state.toggle_console().unwrap();
+        }
+        fixture.state.alarms = None;
+        fixture.state.schedules = Some(store.view());
+        fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Ctrl+S to resume"), "{frame}");
+        console_key(&mut fixture, 's');
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Resume { id })) if id == task.id
+        ));
+    }
+}
+
+#[test]
+fn recurring_schedule_ctrl_r_reaches_both_layouts() {
+    assert_recurring_schedule_shortcut('r');
+}
+
+#[test]
+fn schedule_cancel_uses_the_highlighted_alarm_and_standard_confirmation() {
+    let mut fixture = schedule_fixture();
+    draw_surface_fixture(&mut fixture, 120, 34);
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    console_key(&mut fixture, 'd');
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Cancel alarm a2?"), "{frame}");
+    assert!(
+        frame.contains("Check CI") && frame.contains("Read the full report"),
+        "{frame}"
+    );
+    assert_eq!(
+        fixture.state.confirm.as_ref().unwrap().confirm_label,
+        "Cancel alarm"
+    );
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(fixture.state.confirm.is_none());
+    assert!(fixture.action_rx.try_recv().is_err());
+
+    console_key(&mut fixture, 'd');
+    draw_surface_fixture(&mut fixture, 120, 34);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(fixture.action_rx.try_recv(),
+        Ok(UserAction::AlarmControl(deepanvil_runtime::runtime_host::AlarmControl::Cancel { id })) if id == "a2"
+    ));
+    assert!(fixture.state.command_surface.is_some());
+    surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::NONE);
+    assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "d");
+    assert!(fixture.action_rx.try_recv().is_err());
+    assert!(fixture.state.confirm.is_none());
+}
+
+#[test]
+fn schedule_enter_continues_each_hold_even_with_no_matching_rows() {
+    use deepanvil_runtime::AlarmHold;
+    use deepanvil_runtime::runtime_host::AlarmControl;
+
+    let mut fixture = schedule_fixture();
+    draw_surface_fixture(&mut fixture, 120, 34);
+    surface_key(&mut fixture, KeyCode::Char('q'), KeyModifiers::NONE);
+    let mut view = fixture.state.alarms.clone().unwrap();
+    for (hold, title) in [
+        (Some(AlarmHold::Limit), "Held after 20 wakes without you"),
+        (
+            Some(AlarmHold::Interrupted),
+            "Waiting for your next message",
+        ),
+        (None, "Nothing matches."),
+    ] {
+        view.hold = hold;
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains(title), "{frame}");
+        assert_eq!(
+            frame.contains("Enter to continue"),
+            hold.is_some(),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        if hold.is_some() {
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::AlarmControl(AlarmControl::Continue))
+            ));
+        } else {
+            assert!(fixture.action_rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn schedule_opens_during_a_turn_and_shows_a_control_error_without_ending_it() {
+    let mut fixture = schedule_fixture();
+    fixture.state.clear_command_surface();
+    fixture.state.enter_running();
+    route_surface_event(&mut fixture, Event::Paste("/schedule".into()));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("Search alarms and tasks"), "{frame}");
+    assert!(fixture.action_rx.try_recv().is_err());
+
+    console_key(&mut fixture, 'o');
+    let expected = deepanvil_runtime::AlarmError::UnknownId("a1".into()).to_string();
+    fixture
+        .state
+        .update(TuiEvent::AlarmControlRejected(expected.clone()));
+    assert_eq!(fixture.state.status, AppStatus::Running);
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains(&expected), "{frame}");
+}
+
+#[test]
+fn expand_hint_preserves_sessions_content_on_short_frames() {
+    let mut fixture = saved_sessions_fixture();
+    console_key(&mut fixture, 'a');
+    let frame = draw_surface_fixture(&mut fixture, 120, 24);
+    assert!(frame.contains("Other thread"), "{frame}");
+    assert!(frame.contains("History Healthy"), "{frame}");
+}
+
+#[test]
+fn golden_sessions_surface() {
+    let mut fixture = saved_sessions_fixture_with_age(
+        chrono::TimeDelta::days(2) + chrono::TimeDelta::minutes(1),
+    );
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert_surface_goldens(&mut fixture, "sessions");
+}
+
+fn empty_sessions_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    crate::surfaces::sessions::show_session_page(
+        &mut fixture.state,
+        paged_sessions(&[], None, true),
+    );
+    fixture
+}
+
+fn show_empty_archive(fixture: &mut Fixture) {
+    crate::surfaces::sessions::with_pages([(0, paged_sessions(&[], None, true))], || {
+        surface_key(fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    });
+}
+
+#[test]
+fn sessions_preview_stays_closed_after_visiting_an_empty_archive() {
+    let mut fixture = saved_sessions_fixture();
+    draw_surface_fixture(&mut fixture, 80, 24);
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+    let preview = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(preview.contains("Session ID"), "{preview}");
+    show_empty_archive(&mut fixture);
+    let empty = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(empty.contains("No archived conversations."), "{empty}");
+    let active = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+    crate::surfaces::sessions::with_pages([(0, active)], || {
+        surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    });
+    let list = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(list.contains("Space to preview"), "{list}");
+    assert!(!list.contains("Session ID"), "{list}");
+}
+
+#[test]
+fn sessions_preview_stays_closed_after_an_empty_refresh() {
+    let mut fixture = saved_sessions_fixture();
+    draw_surface_fixture(&mut fixture, 80, 24);
+    surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+    let preview = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(preview.contains("Session ID"), "{preview}");
+    crate::surfaces::sessions::refresh(
+        &mut fixture.state,
+        Vec::new(),
+        None,
+        true,
+        "Updated".into(),
+    );
+    let sessions = paged_sessions(&[("saved", "/work/demo-app")], None, true).sessions;
+    crate::surfaces::sessions::refresh(
+        &mut fixture.state,
+        sessions,
+        None,
+        true,
+        "Updated".into(),
+    );
+    let list = draw_surface_fixture(&mut fixture, 80, 24);
+    assert!(list.contains("Space to preview"), "{list}");
+    assert!(!list.contains("Session ID"), "{list}");
+}
+
+#[test]
+fn sessions_empty_project_offers_only_view_toggles() {
+    let mut fixture = empty_sessions_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("No saved conversations in this project. Ctrl+A shows all projects."),
+        "{frame}"
+    );
+    assert!(frame.contains(
+        "Ctrl+A to show all projects · Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close"
+    ), "{frame}");
+    assert!(!frame.contains("Enter to resume"), "{frame}");
+    assert!(!frame.contains("Ctrl+Y to copy"), "{frame}");
+
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("No saved conversations."), "{frame}");
+}
+
+#[test]
+fn sessions_empty_archive_offers_only_view_toggles() {
+    let mut fixture = empty_sessions_fixture();
+    show_empty_archive(&mut fixture);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("No archived conversations."), "{frame}");
+    assert!(frame.contains(
+        "Ctrl+A to show all projects · Ctrl+T to show test sessions · Ctrl+G to show active conversations · Esc to close"
+    ), "{frame}");
+    assert!(!frame.contains("Ctrl+E to unarchive"), "{frame}");
+    assert!(!frame.contains("Ctrl+Y to copy"), "{frame}");
+}
+
+#[test]
+fn sessions_empty_search_keeps_the_no_matches_message() {
+    let mut fixture = saved_sessions_fixture();
+    crate::surfaces::sessions::with_pages([(0, paged_sessions(&[], None, true))], || {
+        route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+    });
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("No saved conversations match."), "{frame}");
+    assert!(!frame.contains("Enter to resume"), "{frame}");
+}
+
+#[test]
+fn golden_sessions_empty_views() {
+    let mut fixture = empty_sessions_fixture();
+    crate::test_support::assert_golden(
+        "surface-sessions-empty-project-120x34",
+        &draw_surface_fixture(&mut fixture, 120, 34),
+    );
+    show_empty_archive(&mut fixture);
+    crate::test_support::assert_golden(
+        "surface-sessions-empty-archived-120x34",
+        &draw_surface_fixture(&mut fixture, 120, 34),
+    );
+}
+
+#[test]
+fn form_only_surfaces_close_on_the_first_escape() {
+    for command in ["/config", "/model", "/mode"] {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, command);
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .is_some_and(|surface| surface.form.is_some())
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none(), "{command}");
+    }
+}
+
+#[test]
+fn config_model_and_mode_open_the_same_surface() {
+    for (command, focus) in [("/config", 0), ("/model", 0), ("/mode", 2)] {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, command);
+        let surface = fixture
+            .state
+            .command_surface
+            .as_ref()
+            .expect("model surface");
+        assert_eq!(surface.kind, SurfaceKind::ModelMode);
+        assert_eq!(surface.form.as_ref().unwrap().focus, focus);
+    }
+}
+
+#[test]
+fn model_items_show_cache_hit_and_miss_prices() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/model");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("$0.15/M in · $0.003/M cached · $0.6/M out"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn peak_label_reflects_the_clock() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/model");
+    set_model_surface_clock(&mut fixture, deepanvil_runtime::pricing::rates::peak_instant());
+    assert!(
+        draw_surface_fixture(&mut fixture, 120, 34).contains("Peak · prices are doubled until")
+    );
+    set_model_surface_clock(
+        &mut fixture,
+        deepanvil_runtime::pricing::rates::off_peak_instant(),
+    );
+    assert!(
+        draw_surface_fixture(&mut fixture, 120, 34).contains("Off-peak · half price until")
+    );
+}
+
+#[test]
+fn choosing_full_auto_still_asks_for_full_access() {
+    let mut fixture = Fixture::new();
+    fixture.state.approval_mode = ApprovalMode::AutoEdit;
+    submit_slash(&mut fixture, "/mode");
+    surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(fixture.state.full_access_confirmation.is_some());
+    assert!(fixture.action_rx.is_empty());
+}
+
+#[test]
+fn choosing_pro_during_auto_edit_only_sends_the_model_and_waits_for_acknowledgement() {
+    let mut fixture = Fixture::new();
+    fixture.state.model_name = deepanvil_core::model::FLASH_MODEL.into();
+    fixture.state.approval_mode = ApprovalMode::AutoEdit;
+    fixture.state.enter_running();
+    submit_slash(&mut fixture, "/model");
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let UserAction::SetModel(encoded) = fixture.action_rx.try_recv().unwrap() else {
+        panic!("expected settings action");
+    };
+    let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+    assert_eq!(intent.model.as_deref(), Some(deepanvil_core::model::PRO_MODEL));
+    assert_eq!(intent.approval_mode, None);
+    assert_eq!(intent.reasoning_effort, None);
+    assert!(fixture.state.command_surface.is_some());
+    assert!(fixture.state.transcript.messages.is_empty());
+    fixture.state.update(TuiEvent::SettingsUpdated {
+        model: deepanvil_core::model::PRO_MODEL.into(),
+        reasoning_effort: fixture.state.reasoning_effort,
+        approval_mode: ApprovalMode::AutoEdit,
+    });
+    fixture.state.update(TuiEvent::SettingsReply {
+        id: intent.reply_id.unwrap(),
+        result: Ok(()),
+    });
+    assert!(fixture.state.command_surface.is_none());
+    assert!(
+        matches!(&fixture.state.transcript.messages[0], crate::transcript_state::ChatMessage::System { text, .. } if text.contains(deepanvil_core::model::PRO_MODEL))
+    );
+}
+
+#[test]
+fn submitting_a_mode_change_keeps_the_form_open_for_a_runtime_refusal() {
+    let mut fixture = Fixture::new();
+    fixture.state.approval_mode = ApprovalMode::AutoEdit;
+    fixture.state.enter_running();
+    submit_slash(&mut fixture, "/mode");
+    surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let UserAction::SetModel(encoded) = fixture.action_rx.try_recv().unwrap() else {
+        panic!("expected settings action");
+    };
+    let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+    let message = "Finish the current turn before changing mode.";
+    fixture.state.update(TuiEvent::SettingsReply {
+        id: intent.reply_id.unwrap(),
+        result: Err(message.into()),
+    });
+    assert!(fixture.state.command_surface.is_some());
+    assert!(fixture.state.transcript.messages.is_empty());
+    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains(message));
+}
+
+#[test]
+fn model_with_an_argument_still_applies_directly() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/model deepseek-v4-flash");
+    let Ok(UserAction::SetModel(encoded)) = fixture.action_rx.try_recv() else {
+        panic!("expected model selection");
+    };
+    let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+    assert_eq!(intent.model.as_deref(), Some(deepanvil_core::model::FLASH_MODEL));
+    assert!(intent.reply_id.is_some());
+    assert!(fixture.state.command_surface.is_none());
+}
+
+#[test]
+fn model_form_shows_inline_effort_and_mode_choices() {
+    let mut fixture = Fixture::new();
+    fixture.state.reasoning_effort = deepanvil_core::config::ReasoningEffort::Max;
+    fixture.state.approval_mode = ApprovalMode::FullAuto;
+    submit_slash(&mut fixture, "/mode");
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("effort  ○ low  ○ high  ● max"), "{frame}");
+    assert!(
+        frame.contains("› mode  ○ suggest  ○ auto-edit  ● full-auto  ○ plan"),
+        "{frame}"
+    );
+    surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("› mode  ○ suggest  ○ auto-edit  ○ full-auto  ● plan"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn model_pricing_label_includes_the_local_day_and_fractional_offset() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/model");
+    set_model_surface_clock(&mut fixture, "2026-11-29T01:00:00Z".parse().unwrap());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("Off-peak · half price until Mon 09:00"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn sessions_hints_follow_the_project_filter_and_ctrl_n_moves_selection() {
+    let mut fixture = saved_sessions_fixture();
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("Ctrl+A to show this project only"),
+        "{frame}"
+    );
+    assert!(!frame.contains("to start a new session"), "{frame}");
+    let before = selected_session_id(&fixture);
+    surface_key(&mut fixture, KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert!(fixture.action_rx.is_empty());
+    assert_ne!(selected_session_id(&fixture), before);
+}
+
+#[test]
+fn golden_model_mode_surface() {
+    let mut fixture = Fixture::new();
+    fixture.state.model_name = deepanvil_core::model::FLASH_MODEL.into();
+    submit_slash(&mut fixture, "/model");
+    set_model_surface_clock(
+        &mut fixture,
+        deepanvil_runtime::pricing::rates::off_peak_instant(),
+    );
+    assert_surface_goldens(&mut fixture, "model");
+}
+
+fn set_model_surface_clock(fixture: &mut Fixture, now: chrono::DateTime<chrono::Utc>) {
+    let surface = fixture.state.command_surface.as_mut().unwrap();
+    let crate::command_surface::SurfaceData::ModelMode(data) = &mut surface.data else {
+        panic!("model surface")
+    };
+    data.clock = Some(now);
+}
+
+#[test]
+fn mcp_add_never_shows_url_credentials_in_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("notes".into()));
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let user = "fixture-user";
+    let password = ["fixture", "password"].join("-");
+    let query = "fixture-query-value";
+    route_surface_event(
+        &mut fixture,
+        Event::Paste(format!(
+            "https://{user}:{password}@example.invalid/mcp?key={query}"
+        )),
+    );
+    let before = draw_surface_fixture(&mut fixture, 120, 34);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let after = draw_surface_fixture(&mut fixture, 120, 34);
+    for frame in [&before, &after] {
+        for value in [user, password.as_str(), query] {
+            assert!(!frame.contains(value), "credential was rendered");
+        }
+    }
+    assert!(after.contains("token from the environment"));
+    assert!(
+        deepanvil_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+            .unwrap()
+            .servers
+            .is_empty()
+    );
+}
+
+#[test]
+fn mcp_argument_values_are_masked_in_form_and_saved_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("notes".into()));
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("notes-mcp".into()));
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let args = "--api-key fixture-one --token=fixture-two --password 'fixture three' --secret fixture-four --auth fixture-five -H 'Authorization: Bearer fixture-six' --header='authorization: Basic fixture-seven' sk-fixture-eight --label notes";
+    route_surface_event(&mut fixture, Event::Paste(args.into()));
+    let form = draw_surface_fixture(&mut fixture, 240, 34);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let detail = draw_surface_fixture(&mut fixture, 240, 34);
+    let stored = deepanvil_core::config::user_edit::list_user_mcp_servers_in(dir.path()).unwrap();
+    assert_eq!(stored.servers[0].args, shlex::split(args).unwrap());
+    for frame in [form, detail] {
+        assert!(
+            frame.contains("--api-key") && frame.contains("<redacted>"),
+            "{frame}"
+        );
+        for word in [
+            "fixture-one",
+            "fixture-two",
+            "fixture three",
+            "fixture-four",
+            "fixture-five",
+            "fixture-six",
+            "fixture-seven",
+            "fixture-eight",
+        ] {
+            assert!(!frame.contains(word), "credential was rendered");
+        }
+    }
+}
+
+#[test]
+fn mcp_add_shows_the_focused_name_and_error_at_80_by_12() {
+    let mut fixture = Fixture::new();
+    submit_slash(&mut fixture, "/mcp");
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 80, 12);
+    assert!(frame.contains("Name  server name"), "{frame}");
+    assert!(frame.contains("invalid MCP server name"), "{frame}");
+}
+
+#[test]
+fn remote_mcp_surface_shows_only_remote_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    fixture.state.attached_session = true;
+    fixture
+        .state
+        .mcp_catalog
+        .servers
+        .push(crate::surface_projection::McpServerView {
+            name: "remote-notes".into(),
+            status: crate::surface_projection::McpServerStatusView::Connected,
+            prompts_error: None,
+        });
+    deepanvil_core::config::user_edit::add_user_mcp_server_in(
+        dir.path(),
+        &deepanvil_core::mcp_types::McpServerConfig {
+            name: "local-only".into(),
+            command: Some("fixture".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("remote-notes") && !frame.contains("local-only"),
+        "{frame}"
+    );
+    for text in ["Add a server", "to reconnect", "to remove", "to log in"] {
+        assert!(!frame.contains(text), "{frame}");
+    }
+    surface_key(&mut fixture, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(fixture.action_rx.try_recv().is_err());
+}
+
+#[test]
+fn invalid_saved_mcp_entry_remains_visible_with_its_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[[mcp_servers]]\nname = 'bad-notes'\ncommand = 'fixture'\ntool_timeout_ms = 'soon'\n",
+    )
+    .unwrap();
+    let mut fixture = Fixture::new();
+    open_mcp_in_test_dir(&mut fixture, dir.path());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.lines().any(|line| line.contains("invalid MCP server entry") && line.contains("bad-notes")), "{frame}");
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.trim_start().starts_with("›") && line.contains("bad-notes")),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("tool_timeout_ms") && !frame.contains("soon"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn mcp_rows_show_pending_saved_changes_and_only_available_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    let mut config = deepanvil_core::mcp_types::McpServerConfig {
+        name: "docs".into(),
+        command: Some("docs-mcp".into()),
+        ..Default::default()
+    };
+    deepanvil_core::config::user_edit::add_user_mcp_server_in(dir.path(), &config).unwrap();
+    config.name = "saved-only".into();
+    deepanvil_core::config::user_edit::add_user_mcp_server_in(dir.path(), &config).unwrap();
+    fixture
+        .state
+        .mcp_catalog
+        .servers
+        .push(crate::surface_projection::McpServerView {
