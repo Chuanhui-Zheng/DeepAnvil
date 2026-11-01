@@ -745,3 +745,749 @@ pub enum TuiEvent {
     RuntimeTurnStarted {
         turn_id: String,
         wake: Option<deepanvil_runtime::runtime_host::RuntimeWake>,
+    },
+    /// A turn moved to the background parked on a tool call that needs an
+    /// answer before it can continue.
+    BackgroundApprovalNeeded {
+        call_id: Option<String>,
+        tool: Option<String>,
+    },
+    /// Letting the parked call `call_id` go on, as the mode does, failed:
+    /// the call waits for the person.
+    BackgroundReleaseFailed {
+        call_id: String,
+    },
+    MentionSearchDirty {
+        generation: deepanvil_file_search::SessionGeneration,
+    },
+    MentionCatalogDirty {
+        generation: u64,
+    },
+    MentionRuntimeReady(RuntimeSurfaceThreadHandle),
+    ChildQueueUpdated {
+        thread_id: String,
+        attachment: SessionAttachmentId,
+        snapshot: deepanvil_runtime::prompt_queue::PromptQueueSnapshot,
+        edit: Option<ChildQueueEdit>,
+    },
+    CommittedChildUserMessage(ChatMessage),
+    ClipboardImagePasteCompleted {
+        request_id: u64,
+        result: Result<Vec<crate::clipboard_image::ClipboardImagePayload>, String>,
+    },
+    QueuedMessagesReturned {
+        task_id: String,
+        label: String,
+        entries: Vec<deepanvil_runtime::prompt_queue::QueuedSubmission>,
+    },
+    SubmissionRejected {
+        routing_refusal: bool,
+        token: Option<SubmitToken>,
+        /// Roll back the local turn presentation when the submit entered it.
+        reset_turn: bool,
+        queued_id: Option<u64>,
+        prompt: String,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+        message: String,
+    },
+    /// A follow-up or a queue edit that was not delivered because the
+    /// controller runs a turn on another conversation than the one on
+    /// screen. Unlike `SubmissionRejected` and `OperationRejected` it leaves
+    /// the conversation in view, which may be running, as it is: it gives
+    /// the text back, when there is any, and says why.
+    RefusedElsewhere {
+        prompt: Option<String>,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+        message: String,
+    },
+    OperationRejected(String),
+    SideConversationToggleRejected {
+        message: String,
+        ends_operation: bool,
+    },
+    AlarmControlRejected(String),
+    ScheduleCommandDone(String),
+    ScheduleCommandRejected(String),
+    ScheduleRead {
+        request: ScheduleReadRequest,
+        result: Result<ScheduleReadResult, String>,
+    },
+    ScheduleHistoryCleared {
+        request: ScheduleReadRequest,
+        result: Result<deepanvil_runtime::schedules::Cleared, String>,
+    },
+    ScheduleRunOpened(ScheduleRunRequest),
+    ScheduleRunReturned(ScheduleRunRequest),
+    CommandAccepted(OptimisticCommand),
+    CommandRefused {
+        text: String,
+        action: Option<OptimisticCommand>,
+    },
+    Diagnostic(TuiDiagnostic),
+    Error(String),
+    /// The ACP attachment behind the TUI ended for good: it could not attach,
+    /// or gave up reconnecting. Nothing would answer input any more, so the
+    /// TUI exits and prints why.
+    BackendExited(String),
+    /// SIGINT, SIGTERM or SIGHUP asked the TUI to stop (unix; see
+    /// `termination_signals`), or its terminal hung up, which counts as the
+    /// SIGHUP that usually comes with it. The TUI quits as an ordinary exit
+    /// does, with the signal's exit code.
+    TerminationSignal {
+        signal: deepanvil_runtime::termination_signals::TerminationSignal,
+    },
+    CompactionStarted,
+    OperationUsageFinalized(deepanvil_core::cost_types::UsageTotals),
+    SessionCompleted {
+        status: String,
+    },
+    RecapPending {
+        request_id: deepanvil_runtime::recap::RecapRequestId,
+        attachment: SessionAttachmentId,
+        source: deepanvil_runtime::recap::RecapSourceFence,
+        trigger: deepanvil_runtime::recap::RecapTrigger,
+    },
+    RecapReady {
+        request_id: deepanvil_runtime::recap::RecapRequestId,
+        attachment: SessionAttachmentId,
+        source: deepanvil_runtime::recap::RecapSourceFence,
+        text: String,
+        usage: deepanvil_runtime::recap::RecapUsage,
+    },
+    RecapFailed {
+        request_id: deepanvil_runtime::recap::RecapRequestId,
+        attachment: SessionAttachmentId,
+        source: deepanvil_runtime::recap::RecapSourceFence,
+        message: String,
+    },
+    RecapSkipped {
+        request_id: deepanvil_runtime::recap::RecapRequestId,
+        attachment: SessionAttachmentId,
+        reason: deepanvil_runtime::recap::RecapSkipReason,
+    },
+    Compacted {
+        before_messages: usize,
+        after_messages: usize,
+        reason: String,
+        strategy: String,
+        collapsed_messages: usize,
+        status_text: String,
+    },
+    SettingsReply {
+        id: u64,
+        result: Result<(), String>,
+    },
+    SettingsUpdated {
+        model: String,
+        reasoning_effort: deepanvil_core::config::ReasoningEffort,
+        approval_mode: ApprovalMode,
+    },
+    PlanImplementationStarted {
+        prompt: String,
+    },
+    GoalStatus(Option<deepanvil_core::goal_types::ThreadGoal>),
+    Backtracked {
+        prompt: String,
+        /// The conversation has no surface to read again, as with history
+        /// off: its only view is cut where the person's last message began.
+        cut_in_view: bool,
+        /// The person typed none of `prompt`: it goes back to the composer
+        /// marked so, and sent again, invokes nothing.
+        untyped: bool,
+    },
+    NothingToBacktrack,
+    /// The rewindable checkpoints of the conversation in view, listed when
+    /// `/rewind` opens: the rewind dialog shows them, or says there are none.
+    RewindCheckpoints(Vec<RewindCheckpointView>),
+    RewindDisabled,
+    RewindPreviewFailed {
+        target: String,
+        mode: RewindMode,
+        message: String,
+    },
+    /// The dry-run of a rewind: what applying its mode to its target would
+    /// do, for the dialog's confirm page.
+    RewindPreviewed(RewindOutcome),
+    /// A rewind was applied: the conversation is truncated before the
+    /// `user_ordinal`-th user message, the prompt of the target message is
+    /// restored to the composer, and the files report describes what
+    /// changed.
+    RewindCompleted(RewindOutcome),
+    /// A rewind, or its dry-run, failed: the dialog stays open, showing the
+    /// error, so the user can pick again or cancel.
+    RewindFailed(String),
+    /// The reconnect, login or logout `/mcp` started for the MCP server the
+    /// catalog names `server` is over, however it went.
+    McpActionFinished {
+        server: String,
+    },
+    /// The person accepted, in `/mcp`, the definition `digest` of the
+    /// changed MCP tool `tool` (`mcp__<server>__<tool>`): it is trusted now.
+    McpToolDefinitionAccepted {
+        tool: String,
+        digest: String,
+    },
+    /// The login `/mcp` runs for the MCP server the catalog names `server`
+    /// asked the browser to open `url`, which the panel shows for a user who
+    /// has no browser to open.
+    McpLoginUrl {
+        server: String,
+        url: String,
+    },
+    /// What the MCP server the catalog names `server` made of its prompt
+    /// `prompt`, which `/mcp__{server}__{prompt}` ran in the conversation
+    /// `attachment` as the run `token`: the message to send as the user's
+    /// there, as the composer holds one (its text, then a label for each
+    /// attached image), or what the conversation says instead.
+    McpPromptExpanded {
+        server: String,
+        prompt: String,
+        attachment: Option<SessionAttachmentId>,
+        token: u64,
+        message: Result<(String, Vec<ComposerImageAttachment>), ChatMessage>,
+    },
+    /// How the MCP servers that started with the TUI stand now, before a
+    /// thread has taken them: once a thread's catalog is in view, it is the
+    /// one `/mcp` shows.
+    McpCatalogPrestart(crate::surface_projection::McpCatalogView),
+    MainMcpCatalogWhileVisiting(crate::surface_projection::McpCatalogView),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiTaskLifecycle {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub turn: u32,
+}
+
+/// Said when background commands are asked for before a conversation runs.
+pub(crate) const TERMINAL_UNAVAILABLE: &str =
+    "Background commands are unavailable until a conversation starts.";
+
+/// A read of main's background commands, tagged so a late answer can be
+/// dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadRequest {
+    pub token: u64,
+    /// The command to read a page of; `None` reads only the list.
+    pub task_id: Option<String>,
+    pub offset: usize,
+    /// Whether to read the list of commands too. Page reads between list
+    /// reads leave it out.
+    pub list: bool,
+}
+
+/// The most output one read returns.
+pub(crate) const TERMINAL_PAGE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadResult {
+    /// Main's thread, so a resumed or switched conversation is noticed.
+    pub thread_id: String,
+    /// The commands, when the request asked for the list.
+    pub tasks: Option<Vec<deepanvil_runtime::terminal_view::TerminalTaskView>>,
+    pub page: Option<deepanvil_runtime::terminal_view::TerminalOutputPage>,
+}
+
+/// A read-only child transcript lookup. The runtime validates the task's
+/// current surface publication revision before returning any transcript content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTranscriptRequest {
+    pub task_id: String,
+    pub expected_revision: u64,
+}
+
+/// A safe, UI-owned representation of a runtime transcript read error.
+/// `current_revision` is present only for stale task fences; no opaque runtime
+/// token or filesystem path crosses this boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskTranscriptError {
+    pub code: SurfaceReadErrorCode,
+    pub message: String,
+    pub current_revision: Option<u64>,
+}
+
+/// Typed result consumed by the TUI transcript detail state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskTranscriptResult {
+    Found(TaskTranscriptSnapshot),
+    NotFound(TaskTranscriptError),
+    Invalid(TaskTranscriptError),
+    Stale(TaskTranscriptError),
+    Unavailable(TaskTranscriptError),
+}
+
+impl TaskTranscriptResult {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(TaskTranscriptError {
+            code: SurfaceReadErrorCode::InvalidRequest,
+            message: message.into(),
+            current_revision: None,
+        })
+    }
+
+    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable(TaskTranscriptError {
+            code: SurfaceReadErrorCode::RuntimeUnavailable,
+            message: message.into(),
+            current_revision: None,
+        })
+    }
+
+    pub(crate) fn from_surface(result: SurfaceReadResult<TaskTranscriptSnapshot>) -> Self {
+        match result {
+            SurfaceReadResult::Found { value, .. } => Self::Found(value),
+            SurfaceReadResult::NotFound { error, .. } => Self::NotFound(error.into()),
+            SurfaceReadResult::Invalid { error, .. } => Self::Invalid(error.into()),
+            SurfaceReadResult::Stale { error, .. } => Self::Stale(error.into()),
+            SurfaceReadResult::Unavailable { error, .. } => Self::Unavailable(error.into()),
+        }
+    }
+}
+
+impl From<SurfaceReadError> for TaskTranscriptError {
+    fn from(error: SurfaceReadError) -> Self {
+        let current_revision = match error.current_revision {
+            Some(SurfaceReadRevision::Task { revision, .. }) => Some(revision.get()),
+            _ => None,
+        };
+        // Runtime diagnostics can contain provider-controlled text. Keep the
+        // TUI contract on stable, path-free messages rather than forwarding a
+        // raw error string across the surface boundary.
+        let message = match error.code {
+            SurfaceReadErrorCode::InvalidRequest => "invalid task transcript request",
+            SurfaceReadErrorCode::NotFound => "task transcript was not found",
+            SurfaceReadErrorCode::StaleRevision => "task transcript revision is stale",
+            SurfaceReadErrorCode::BindingMismatch => "task transcript binding is invalid",
+            SurfaceReadErrorCode::CapabilityDenied => "task transcript access was denied",
+            SurfaceReadErrorCode::ThreadOwnedElsewhere => {
+                "task transcript belongs to another thread"
+            }
+            SurfaceReadErrorCode::ThreadClosed => "task transcript thread is closed",
+            SurfaceReadErrorCode::InvalidCursor
+            | SurfaceReadErrorCode::StoreUnavailable
+            | SurfaceReadErrorCode::RuntimeUnavailable => "task transcript is unavailable",
+        }
+        .to_string();
+        Self {
+            code: error.code,
+            message,
+            current_revision,
+        }
+    }
+}
+
+/// A number the renderer gives a submit it must know the fate of, so that the
+/// events about it can be told from those about the commands and turns that
+/// came before it: a submit and the operation it starts are matched by this,
+/// not by the order the events come in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubmitToken(u64);
+
+impl SubmitToken {
+    pub(crate) fn new(number: u64) -> Self {
+        Self(number)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChildInputContext {
+    pub(crate) owner: String,
+    pub(crate) thread_id: String,
+    pub(crate) surface: RuntimeSurfaceThreadHandle,
+    pub(crate) roots: Vec<std::path::PathBuf>,
+    pub(crate) scheduled_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChildQueueEdit {
+    Deleted(deepanvil_runtime::prompt_queue::QueuedSubmissionId),
+    RevisionConflict {
+        id: deepanvil_runtime::prompt_queue::QueuedSubmissionId,
+        message: String,
+    },
+}
+
+/// The destination the renderer accepted before it deferred or sent a message.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubmissionTarget {
+    pub(crate) destination: MessageTarget,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) main_thread: Option<String>,
+    pub(crate) operation: Option<SurfaceOperationId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MessageTarget {
+    #[default]
+    Main,
+    Side {
+        thread: String,
+    },
+    Agent {
+        owner: String,
+        task_id: String,
+        thread: String,
+    },
+    ReadOnly,
+}
+
+impl SubmissionTarget {
+    pub(crate) fn is_agent_view(&self) -> bool {
+        matches!(
+            self.destination,
+            MessageTarget::Agent { .. } | MessageTarget::ReadOnly
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduleCommand {
+    Pause { id: String },
+    Resume { id: String },
+    Delete { id: String },
+    RunNow { id: String },
+    ClearHistory(ScheduleReadRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleReadRequest {
+    pub(crate) token: u64,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) owner: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) kind: ScheduleReadKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleReadKind {
+    Size,
+    Page { before: Option<String> },
+    ClearPreview,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleRunRow {
+    pub(crate) record: deepanvil_runtime::schedules::RunRecord,
+    pub(crate) conversation_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduleReadResult {
+    Size(deepanvil_runtime::schedules::RecordsSize),
+    ClearPreview(deepanvil_runtime::schedules::RecordsSize),
+    Page {
+        rows: Vec<ScheduleRunRow>,
+        size: Option<deepanvil_runtime::schedules::RecordsSize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunRequest {
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) owner: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+}
+
+/// Where the "always allow" rule chosen with an answer to an approval was
+/// kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptApprovalRule {
+    /// In the session's allowlist.
+    ForTheSession,
+    /// In the session's allowlist, and saved to the user config.
+    InTheConfig,
+}
+
+#[derive(Debug, Clone)]
+pub enum UserAction {
+    OpenToolImages {
+        call_id: String,
+    },
+    StartSideConversation {
+        prompt: Option<String>,
+    },
+    ToggleSideConversation,
+    CloseSideConversation,
+    /// Focus a live child whose surface binding was visible at
+    /// `expected_revision`. The controller re-reads the parent surface and
+    /// rejects stale or unbound requests before changing attachments.
+    FocusChildThread {
+        task_id: String,
+        expected_revision: u64,
+    },
+    /// Return from a live child attachment to the exact parent attachment.
+    ReturnToParentThread,
+    NewSession,
+    NewSessionIn {
+        cwd: PathBuf,
+    },
+    ForkCurrentSession {
+        title: Option<String>,
+    },
+    RenameCurrentSession {
+        title: String,
+    },
+    ResumeSavedSession {
+        session_id: String,
+    },
+    ForkSavedSession {
+        session_id: String,
+    },
+    RenameSavedSession {
+        session_id: String,
+        title: String,
+    },
+    ArchiveSavedSession {
+        session_id: String,
+    },
+    UnarchiveSavedSession {
+        session_id: String,
+    },
+    DeleteSavedSession {
+        session_id: String,
+    },
+    Submit(String, SubmissionTarget),
+    SubmitWithMentions {
+        target: SubmissionTarget,
+        prompt: String,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+        /// Names this submit to the renderer that sent it: the events that say
+        /// whether a turn started for it (`TuiEvent::OperationActive`,
+        /// `TuiEvent::TurnNotStarted`) carry it back, and those of any other
+        /// submit or operation do not.
+        token: Option<SubmitToken>,
+    },
+    QueuePrompt {
+        target: SubmissionTarget,
+        prompt: String,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+    },
+    /// `Ctrl+Enter` while a turn runs: steer the follow-up into the running
+    /// turn when it can take it, else queue it ahead of every other one.
+    SubmitNow {
+        target: SubmissionTarget,
+        prompt: String,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+    },
+    PromptQueueControl(
+        deepanvil_runtime::prompt_queue::PromptQueueAction,
+        SubmissionTarget,
+    ),
+    AlarmControl(deepanvil_runtime::runtime_host::AlarmControl),
+    ScheduleCommand(ScheduleCommand),
+    #[doc(hidden)]
+    ReadSchedule(ScheduleReadRequest),
+    FocusScheduleRun(ScheduleRunRequest),
+    SubmitQueued {
+        target: SubmissionTarget,
+        id: u64,
+        prompt: String,
+        bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+    },
+    PasteImages {
+        request_id: u64,
+        request: ImagePasteRequest,
+    },
+    ImplementApprovedPlan {
+        prompt: String,
+        approval_mode: ApprovalMode,
+    },
+    SubmitWorkflowNotification(PendingWorkflowNotification),
+    RunWorkflow {
+        name: String,
+        args: Option<String>,
+    },
+    SetModel(String),
+    Remember {
+        scope: TuiMemoryScope,
+        note: String,
+    },
+    Compact,
+    GoalShow,
+    GoalSet(GoalDraft),
+    GoalEdit(GoalDraft),
+    GoalClear,
+    GoalPause,
+    GoalResume,
+    ResolveBackgroundApproval {
+        id: String,
+        approved: bool,
+        /// On an approval, the digest of the changed MCP tool definition
+        /// whose change the card showed, which the approval confirms.
+        confirmed_mcp_definition_digest: Option<String>,
+        /// The "always allow" rule the person chose with the answer, which
+        /// the TUI kept as they chose it, whatever becomes of the answer.
+        kept_rule: Option<KeptApprovalRule>,
+        /// The approval mode let the call go on, not a person, and a line
+        /// said so already.
+        by_the_mode: bool,
+    },
+    StopTask {
+        task_id: String,
+        origin: deepanvil_runtime::surface::StopOrigin,
+        target: Option<SubmissionTarget>,
+    },
+    ResumeTask {
+        task_id: String,
+    },
+    RetryTask {
+        task_id: String,
+    },
+    FollowUpTask {
+        task_id: String,
+        prompt: String,
+    },
+    ForegroundTask {
+        task_id: String,
+    },
+    ReadTaskTranscript(TaskTranscriptRequest),
+    /// Reads main's background commands, and a page of one when `task_id` is
+    /// set. The dispatcher answers it without the controller.
+    ReadTerminal(TerminalReadRequest),
+    /// Stops one of main's background commands.
+    StopTerminalTask {
+        task_id: String,
+    },
+    RespondToInteraction {
+        key: TuiInteractionKey,
+        response: TuiInteractionResponse,
+    },
+    Backtrack,
+    /// `/rewind`: list the conversation's rewindable checkpoints, which come
+    /// back as `TuiEvent::RewindCheckpoints`.
+    ListRewindCheckpoints,
+    /// `/rewind`: apply `mode` to the checkpoint `target`, or with
+    /// `dry_run`, report what that would do as `TuiEvent::RewindPreviewed`.
+    RewindToCheckpoint {
+        target: String,
+        mode: RewindMode,
+        dry_run: bool,
+    },
+    BackgroundCurrentTurn,
+    Interrupt,
+    Cancel,
+    ResumeOperation {
+        operation_id: SurfaceOperationId,
+    },
+    CancelOperation {
+        operation_id: SurfaceOperationId,
+    },
+    RequestRecap,
+    RequestAutomaticRecap {
+        focus_cycle: u64,
+    },
+    CancelRecap,
+    /// `r` in `/mcp`: reconnect the MCP server named `server` (its config
+    /// or catalog name).
+    McpReconnect {
+        server: String,
+    },
+    /// `l` in `/mcp`: log in to the MCP server with OAuth in the browser,
+    /// then reconnect it. `cancel` stops the login until the browser is back
+    /// with a code.
+    McpLogin {
+        server: McpServerConfig,
+        cancel: deepanvil_mcp::oauth::McpLoginCancel,
+    },
+    /// `o` in `/mcp`: delete the login saved for the MCP server with this
+    /// config name, then reconnect it.
+    McpLogout {
+        server: String,
+    },
+    /// `a` in `/mcp`'s tools tab, confirmed: trust the new definition of
+    /// the MCP tool named `tool` (`mcp__<server>__<tool>`), which changed
+    /// since the person last confirmed it. `digest` names the definition
+    /// they were shown; one that changed again since is not trusted.
+    McpAcceptToolDefinition {
+        tool: String,
+        digest: String,
+    },
+    /// `/mcp__{server}__{prompt} args…` in the conversation `attachment`:
+    /// have the MCP server the catalog names `server` expand its prompt
+    /// `prompt` with `arguments` (name, value), which `McpPromptExpanded`
+    /// brings back with the run's `token`.
+    RunMcpPrompt {
+        target: SubmissionTarget,
+        server: String,
+        prompt: String,
+        arguments: Vec<(String, String)>,
+        attachment: Option<SessionAttachmentId>,
+        token: u64,
+    },
+    /// First-run setup is done: the workspace's security disclosure was
+    /// accepted and an API key is set. The MCP servers held back until then
+    /// start connecting.
+    SetupFinished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticCommand {
+    NewSession,
+    ResumeSavedSession,
+    ForkCurrentSession,
+    ForkSavedSession,
+    RenameCurrentSession,
+    Compact,
+    RunWorkflow,
+    GoalSet,
+    GoalEdit,
+    GoalClear,
+    GoalPause,
+    GoalResume,
+}
+
+impl UserAction {
+    pub(crate) fn optimistic_command(&self) -> Option<OptimisticCommand> {
+        Some(match self {
+            Self::NewSession | Self::NewSessionIn { .. } => OptimisticCommand::NewSession,
+            Self::ResumeSavedSession { .. } => OptimisticCommand::ResumeSavedSession,
+            Self::ForkCurrentSession { .. } => OptimisticCommand::ForkCurrentSession,
+            Self::ForkSavedSession { .. } => OptimisticCommand::ForkSavedSession,
+            Self::RenameCurrentSession { .. } => OptimisticCommand::RenameCurrentSession,
+            Self::Compact => OptimisticCommand::Compact,
+            Self::RunWorkflow { .. } => OptimisticCommand::RunWorkflow,
+            Self::GoalSet(_) => OptimisticCommand::GoalSet,
+            Self::GoalEdit(_) => OptimisticCommand::GoalEdit,
+            Self::GoalClear => OptimisticCommand::GoalClear,
+            Self::GoalPause => OptimisticCommand::GoalPause,
+            Self::GoalResume => OptimisticCommand::GoalResume,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn command_refused(&self, text: String) -> TuiEvent {
+        TuiEvent::CommandRefused {
+            text,
+            action: self.optimistic_command(),
+        }
+    }
+
+    pub(crate) fn stop_task(task_id: String) -> Self {
+        Self::StopTask {
+            task_id,
+            origin: deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        }
+    }
+
+    pub(crate) fn submission_target(&self) -> Option<&SubmissionTarget> {
+        match self {
+            Self::Submit(_, target)
+            | Self::SubmitWithMentions { target, .. }
+            | Self::QueuePrompt { target, .. }
+            | Self::SubmitNow { target, .. }
+            | Self::SubmitQueued { target, .. }
+            | Self::PromptQueueControl(_, target) => Some(target),
+            _ => None,
+        }
+    }
+}
