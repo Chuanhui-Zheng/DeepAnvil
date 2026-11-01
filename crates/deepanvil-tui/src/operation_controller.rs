@@ -789,3 +789,793 @@ impl TuiSurfaceTaskControl {
 
     /// Lets the MCP servers held back for first-run setup start. Returns
     /// whether they were held back, once.
+    pub(crate) fn release_mcp_prestart(&self) -> bool {
+        std::mem::take(&mut self.lock_hosted().mcp_prestart_held)
+    }
+
+    /// Keeps `prestarted`, the MCP servers that started with the TUI, for
+    /// `/mcp` and the MCP prompt commands to use, and for the first thread
+    /// to take.
+    pub(crate) fn set_prestart_mcp(&self, prestarted: PrestartedMcp) {
+        let replaced = self.lock_hosted().prestart_mcp.replace(prestarted);
+        // Stopping servers takes no lock of the controller's.
+        if let Some(replaced) = replaced {
+            replaced.close();
+        }
+    }
+
+    /// The MCP servers that started with the TUI, while no thread has taken
+    /// them.
+    #[cfg(test)]
+    pub(crate) fn prestart_mcp_registry(&self) -> Option<deepanvil_mcp::McpRegistry> {
+        self.lock_hosted()
+            .prestart_mcp
+            .as_ref()
+            .map(|prestarted| prestarted.registry().clone())
+    }
+
+    pub(crate) fn prestart_mcp_registry_for(
+        &self,
+        configs: &[deepanvil_core::mcp_types::McpServerConfig],
+    ) -> Option<deepanvil_mcp::McpRegistry> {
+        self.lock_hosted()
+            .prestart_mcp
+            .as_ref()
+            .filter(|prestarted| prestarted.configs == configs)
+            .map(|prestarted| prestarted.registry().clone())
+    }
+
+    /// Hands the MCP servers that started with the TUI over to `thread`,
+    /// when it is the thread that took them: it closes them when it ends,
+    /// and the renderer hears no more of them from here.
+    pub(crate) fn hand_over_prestart_mcp(
+        &self,
+        thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    ) {
+        let prestarted = self.lock_hosted().prestart_mcp.take();
+        if let Some(prestarted) = prestarted {
+            if prestarted.registry().is_same(&thread.mcp_registry()) {
+                thread.adopt_mcp_registry();
+            } else {
+                prestarted.close();
+            }
+        }
+    }
+
+    /// Stops the MCP servers that started with the TUI, those still
+    /// connecting too, unless a thread has taken them, as quitting does.
+    pub(crate) fn close_prestart_mcp(&self) {
+        let prestarted = self.lock_hosted().prestart_mcp.take();
+        // Stopping servers takes no lock of the controller's.
+        if let Some(prestarted) = prestarted {
+            prestarted.close();
+        }
+    }
+
+    /// The MCP servers `/mcp` and the MCP prompt commands act on now: those
+    /// of main while visiting an agent, the side's own in a side conversation,
+    /// or those that started with the TUI before there is a thread.
+    pub(crate) fn mcp_servers(&self) -> Option<McpServers> {
+        self.main_or_side_runtime()
+            .map(|runtime| McpServers::Thread(Box::new(runtime)))
+            .or_else(|| {
+                self.lock_hosted()
+                    .prestart_mcp
+                    .as_ref()
+                    .map(|prestarted| McpServers::Prestarted(prestarted.registry().clone()))
+            })
+    }
+
+    pub(crate) fn set_mcp_credentials_path(&self, credentials_path: Option<PathBuf>) {
+        self.lock_hosted().mcp_credentials_path = credentials_path;
+    }
+
+    /// Where `/mcp` saves and deletes MCP logins: the config's
+    /// `mcp_credentials_path`, which a test config leaves unset.
+    pub(crate) fn mcp_credentials_path(&self) -> Option<PathBuf> {
+        self.lock_hosted().mcp_credentials_path.clone()
+    }
+
+    pub(crate) fn pause_current_goal(&self) -> io::Result<bool> {
+        let surface = self.lock_hosted().surface_active.clone();
+        let Some(surface) = surface else {
+            return Ok(false);
+        };
+        let Some(goal_fence) = surface.goal_fence else {
+            return Ok(false);
+        };
+        match surface
+            .client
+            .pause_goal_operation(deepanvil_runtime::surface::SurfaceRequestId::new(), goal_fence)
+            .map_err(|error| io::Error::other(format!("typed Goal pause failed: {error:?}")))?
+        {
+            deepanvil_runtime::surface::MutationReply::Committed { .. } => Ok(true),
+            deepanvil_runtime::surface::MutationReply::Deferred { mutation, .. } => {
+                Err(io::Error::other(format!(
+                    "typed Goal pause deferred: request={:?} commit={:?}",
+                    mutation.request_id, mutation.commit_id
+                )))
+            }
+            deepanvil_runtime::surface::MutationReply::Uncommitted { mutation } => Err(
+                io::Error::other(format!("typed Goal pause did not commit: {mutation:?}")),
+            ),
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        // The MCP servers no thread took stop, with no lock held.
+        self.close_prestart_mcp();
+        let main = self.main_runtime();
+        let side = self
+            .view()
+            .filter(|view| view.side_active())
+            .and_then(|_| self.runtime_thread())
+            .filter(|side| {
+                main.as_ref()
+                    .is_none_or(|main| main.thread_id() != side.thread_id())
+            });
+        let _transition = self
+            .hosted
+            .surface_presentation_transition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_shutdown() {
+            return;
+        }
+        self.lock_hosted().queue_interactions_closed = true;
+        for runtime in main.iter().chain(&side) {
+            Self::pause_running_queue(runtime);
+        }
+        self.cancel_queue_interactions();
+        self.process_interrupt.force_kill();
+        let surface_cancelled = cancel_surface_if_active(&mut self.lock_hosted());
+        if side.is_some() || !surface_cancelled {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let completions: Vec<_> = main
+                .into_iter()
+                .chain(side)
+                .filter_map(|runtime| {
+                    self.interrupt_runtime_turn(Some(runtime), true)
+                        .ok()
+                        .flatten()
+                })
+                .collect();
+            for completion in completions {
+                let _ = completion
+                    .wait_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+        let surface_presentation_tasks = {
+            let mut hosted = self.lock_hosted();
+            hosted.shutdown = true;
+            if let Some(stop) = hosted.queue_watcher_stop.take() {
+                stop.store(true, Ordering::Release);
+            }
+            hosted.surface_delivery_watermarks = HashMap::new();
+            hosted.surface_terminal_deliveries = HashSet::new();
+            for task in &hosted.surface_presentation_tasks {
+                task.cancelled.store(true, Ordering::Release);
+            }
+            std::mem::take(&mut hosted.surface_presentation_tasks)
+        };
+        self.hosted.changed.notify_all();
+        for task in surface_presentation_tasks {
+            let _ = task.handle.join();
+        }
+    }
+
+    pub(crate) fn begin_surface_activation(&self) -> io::Result<bool> {
+        let mut hosted = self.lock_hosted();
+        if hosted.shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "TUI surface task control is shutting down",
+            ));
+        }
+        if hosted.surface_activation_armed {
+            return Ok(false);
+        }
+        if hosted.surface_active.is_some() {
+            return Err(io::Error::other("TUI operation is still active"));
+        }
+        hosted.surface_activation_armed = true;
+        hosted.interrupt_requested = false;
+        drop(hosted);
+        self.hosted.changed.notify_all();
+        Ok(true)
+    }
+
+    pub(crate) fn cancel_surface_activation(&self) {
+        let mut hosted = self.lock_hosted();
+        hosted.surface_activation_armed = false;
+        hosted.interrupt_requested = false;
+        drop(hosted);
+        self.hosted.changed.notify_all();
+    }
+
+    /// Drop a pre-activation arm left by an input that was redirected to the
+    /// runtime queue. A real typed operation owns `surface_active` and must
+    /// never have its activation state cleared by this recovery path.
+    pub(crate) fn cancel_surface_activation_if_idle(&self) {
+        let mut hosted = self.lock_hosted();
+        if hosted.surface_active.is_none() {
+            hosted.surface_activation_armed = false;
+            hosted.interrupt_requested = false;
+        }
+        drop(hosted);
+        self.hosted.changed.notify_all();
+    }
+
+    pub(crate) fn bind_prompt_queue_runtime(
+        &self,
+        runtime: deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+        event_tx: &Sender<TuiEvent>,
+    ) -> Option<Arc<AtomicBool>> {
+        let _order = self
+            .hosted
+            .settings_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut hosted = self.lock_hosted();
+        let watcher_needs_restart = hosted
+            .queue_runtime
+            .as_ref()
+            .is_none_or(|current| current.thread_id() != runtime.thread_id())
+            || hosted
+                .queue_watcher_stop
+                .as_ref()
+                .is_none_or(|stop| stop.load(Ordering::Acquire));
+        if watcher_needs_restart {
+            if let Some(stop) = hosted.queue_watcher_stop.take() {
+                stop.store(true, Ordering::Release);
+            }
+            hosted.queue_watcher_stop = Some(Arc::new(AtomicBool::new(false)));
+        }
+        // The thread the view leaves is no longer shown: it must not start a
+        // turn of its own for finished agents until the view comes back.
+        if let Some(previous) = hosted.queue_runtime.as_ref()
+            && previous.thread_id() != runtime.thread_id()
+        {
+            previous.detach_prompt_queue_surface();
+        }
+        hosted.settings_target_thread_id = Some(runtime.thread_id().to_string());
+        hosted.queue_runtime = Some(runtime);
+        *hosted
+            .queue_event_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(event_tx.clone());
+        watcher_needs_restart.then(|| {
+            hosted
+                .queue_watcher_stop
+                .as_ref()
+                .expect("queue watcher stop token")
+                .clone()
+        })
+    }
+
+    pub(crate) fn pending_queue_interactions(&self, thread_id: &str) -> Vec<TuiEvent> {
+        self.lock_hosted()
+            .queue_interactions
+            .values()
+            .filter(|pending| pending.thread_id == thread_id)
+            .map(|pending| pending.event.clone())
+            .collect()
+    }
+
+    pub(crate) fn prompt_queue_event_sender(&self) -> Arc<Mutex<Option<Sender<TuiEvent>>>> {
+        self.lock_hosted().queue_event_tx.clone()
+    }
+
+    pub(crate) fn hand_off_deliveries(
+        &self,
+        stop: &Arc<AtomicBool>,
+        deliveries: &[PresentedDelivery],
+    ) -> bool {
+        // Keep the handoff and cursor update ordered with runtime rebinding.
+        let mut hosted = self.lock_hosted();
+        if stop.load(Ordering::Acquire)
+            || hosted
+                .queue_watcher_stop
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, stop))
+        {
+            return false;
+        }
+        let HostedOperationInner {
+            queue_runtime,
+            queue_event_tx,
+            last_delivery_ids,
+            ..
+        } = &mut *hosted;
+        let Some(runtime) = queue_runtime.as_ref() else {
+            return false;
+        };
+        let thread_id = runtime.thread_id();
+        let start = last_delivery_ids
+            .get(thread_id)
+            .and_then(|id| deliveries.iter().position(|delivery| &delivery.id == id))
+            .map_or(0, |index| index + 1);
+        let sender = queue_event_tx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(sender) = sender.as_ref() {
+            for delivery in &deliveries[start..] {
+                if sender.send(TuiEvent::Delivery(delivery.clone())).is_err() {
+                    return false;
+                }
+                last_delivery_ids.insert(thread_id.to_owned(), delivery.id.clone());
+            }
+        }
+        true
+    }
+
+    pub(crate) fn await_queue_interaction(
+        &self,
+        thread_id: &str,
+        event_tx: &Sender<TuiEvent>,
+        request_id: String,
+        kind: TuiInteractionKind,
+        event: impl FnOnce(TuiInteractionKey) -> TuiEvent,
+    ) -> io::Result<TuiInteractionResponse> {
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        let (key, event) = {
+            let mut hosted = self.lock_hosted();
+            if hosted.queue_interactions_closed || hosted.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "TUI surface task control is shutting down",
+                ));
+            }
+            let key = TuiInteractionKey::new(self.surface_ids.allocate(), request_id, kind);
+            let event = event(key.clone());
+            hosted.queue_interactions.insert(
+                key.clone(),
+                PendingQueueInteraction {
+                    thread_id: thread_id.to_owned(),
+                    event: event.clone(),
+                    response: response_tx,
+                },
+            );
+            (key, event)
+        };
+        if event_tx.send(event).is_err() {
+            self.lock_hosted().queue_interactions.remove(&key);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUI event channel closed while requesting queued interaction",
+            ));
+        }
+        let response = response_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "queued runtime interaction response channel closed",
+            )
+        })?;
+        self.lock_hosted().queue_interactions.remove(&key);
+        response
+    }
+
+    pub(crate) fn respond_queue_interaction(
+        &self,
+        key: &TuiInteractionKey,
+        response: &TuiInteractionResponse,
+    ) -> io::Result<bool> {
+        let Some(sender) = self.lock_hosted().queue_interactions.remove(key) else {
+            return Ok(false);
+        };
+        sender.response.send(Ok(response.clone())).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "queued runtime interaction waiter closed",
+            )
+        })?;
+        Ok(true)
+    }
+
+    fn cancel_queue_interactions(&self) {
+        let waiters = {
+            let mut hosted = self.lock_hosted();
+            hosted
+                .queue_interactions
+                .drain()
+                .map(|(_, pending)| pending.response)
+                .collect::<Vec<_>>()
+        };
+        for sender in waiters {
+            let _ = sender.send(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "queued runtime interaction cancelled",
+            )));
+        }
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.lock_hosted().shutdown
+    }
+
+    pub(crate) fn spawn_surface_presentation(
+        &self,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+        name: &str,
+        task: impl FnOnce(SurfacePresentationCancellation) + Send + 'static,
+    ) -> io::Result<()> {
+        let _transition = self
+            .hosted
+            .surface_presentation_transition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let completed = {
+            let mut hosted = self.lock_hosted();
+            if hosted.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "TUI surface task control is shutting down",
+                ));
+            }
+            let mut completed = Vec::new();
+            let mut running = Vec::with_capacity(hosted.surface_presentation_tasks.len());
+            for presentation in hosted.surface_presentation_tasks.drain(..) {
+                if presentation.operation_id == operation_id || presentation.handle.is_finished() {
+                    presentation.cancelled.store(true, Ordering::Release);
+                    completed.push(presentation.handle);
+                } else {
+                    running.push(presentation);
+                }
+            }
+            hosted.surface_presentation_tasks = running;
+            completed
+        };
+        for task in completed {
+            let _ = task.join();
+        }
+        let mut hosted = self.lock_hosted();
+        if hosted.shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "TUI surface task control is shutting down",
+            ));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = SurfacePresentationCancellation {
+            cancelled: Arc::clone(&cancelled),
+        };
+        let handle = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || task(cancellation))?;
+        hosted
+            .surface_presentation_tasks
+            .push(SurfacePresentationTask {
+                operation_id,
+                cancelled,
+                handle,
+            });
+        Ok(())
+    }
+
+    pub(crate) fn retire_surface_presentation(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        let _transition = self
+            .hosted
+            .surface_presentation_transition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retired = {
+            let mut hosted = self.lock_hosted();
+            let mut retired = Vec::new();
+            let mut running = Vec::with_capacity(hosted.surface_presentation_tasks.len());
+            for presentation in hosted.surface_presentation_tasks.drain(..) {
+                if &presentation.operation_id == operation_id {
+                    presentation.cancelled.store(true, Ordering::Release);
+                    retired.push(presentation.handle);
+                } else {
+                    running.push(presentation);
+                }
+            }
+            hosted.surface_presentation_tasks = running;
+            retired
+        };
+        for task in retired {
+            let _ = task.join();
+        }
+    }
+
+    pub(crate) fn begin_surface_background_handoff(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> bool {
+        let mut hosted = self.lock_hosted();
+        let Some(surface) = hosted
+            .surface_active
+            .as_mut()
+            .filter(|surface| &surface.operation_id == operation_id)
+        else {
+            return false;
+        };
+        if surface.background_handoff_pending || !std::mem::take(&mut surface.background_requested)
+        {
+            return false;
+        }
+        surface.background_handoff_pending = true;
+        true
+    }
+
+    pub(crate) fn commit_surface_background_handoff(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> bool {
+        let mut hosted = self.lock_hosted();
+        let committed = hosted.surface_active.as_ref().is_some_and(|surface| {
+            &surface.operation_id == operation_id && surface.background_handoff_pending
+        });
+        if committed {
+            hosted.surface_active = None;
+            hosted.surface_activation_armed = false;
+            hosted.interrupt_requested = false;
+        }
+        drop(hosted);
+        self.hosted.changed.notify_all();
+        committed
+    }
+
+    /// The turn shown in the foreground parked on a call its provider ran
+    /// in the background: the runtime holds it, as after a hand-off, until
+    /// the call is answered.
+    pub(crate) fn release_parked_surface(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> bool {
+        let mut hosted = self.lock_hosted();
+        let released = hosted
+            .surface_active
+            .as_ref()
+            .is_some_and(|surface| &surface.operation_id == operation_id);
+        if released {
+            hosted.surface_active = None;
+            hosted.surface_activation_armed = false;
+            hosted.interrupt_requested = false;
+        }
+        drop(hosted);
+        self.hosted.changed.notify_all();
+        released
+    }
+
+    pub(crate) fn rollback_surface_background_handoff(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        let cancel = {
+            let mut hosted = self.lock_hosted();
+            let should_cancel = hosted.shutdown || hosted.interrupt_requested;
+            let Some(surface) = hosted
+                .surface_active
+                .as_mut()
+                .filter(|surface| &surface.operation_id == operation_id)
+            else {
+                return;
+            };
+            if !surface.background_handoff_pending {
+                return;
+            }
+            surface.background_handoff_pending = false;
+            should_cancel.then(|| (surface.client.clone(), surface.operation_id.clone()))
+        };
+        if let Some((client, operation_id)) = cancel {
+            let _ = client
+                .cancel_operation(deepanvil_runtime::surface::SurfaceRequestId::new(), operation_id);
+        }
+    }
+
+    pub(crate) fn install_surface(
+        &self,
+        client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> io::Result<()> {
+        self.install_surface_with_goal(client, operation_id, None)
+    }
+
+    pub(crate) fn install_surface_goal(
+        &self,
+        client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+        goal_fence: deepanvil_runtime::surface::SurfaceGoalFence,
+    ) -> io::Result<()> {
+        self.install_surface_with_goal(client, operation_id, Some(goal_fence))
+    }
+
+    fn install_surface_with_goal(
+        &self,
+        client: deepanvil_runtime::surface::RuntimeSurfaceClientHandle,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+        goal_fence: Option<deepanvil_runtime::surface::SurfaceGoalFence>,
+    ) -> io::Result<()> {
+        self.retire_surface_presentation(&operation_id);
+        let mut cancel_committed = false;
+        let background_requested = loop {
+            let mut hosted = self.lock_hosted();
+            if hosted.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "TUI operation controller is shutting down",
+                ));
+            }
+            if hosted.surface_active.is_some() {
+                return Err(io::Error::other("TUI operation is still active"));
+            }
+            if hosted.interrupt_requested && !cancel_committed {
+                drop(hosted);
+                cancel_surface_operation_checked(&client, operation_id.clone())?;
+                cancel_committed = true;
+                continue;
+            }
+            let background_requested = hosted.background_requested;
+            hosted.background_requested = false;
+            hosted.surface_active = Some(SurfaceActiveOperation {
+                reader: Default::default(),
+                client: client.clone(),
+                operation_id: operation_id.clone(),
+                goal_fence,
+                ui_operation_id: self.surface_ids.allocate(),
+                interactions: HashMap::new(),
+                background_requested,
+                background_handoff_pending: false,
+            });
+            let thread = std::thread::current().id();
+            if let Some(submit) = hosted
+                .handling_submits
+                .iter_mut()
+                .rev()
+                .find(|submit| submit.thread == thread)
+            {
+                submit.operation_active = true;
+            }
+            hosted.surface_activation_armed = false;
+            hosted.interrupt_requested = false;
+            break background_requested;
+        };
+        self.hosted.changed.notify_all();
+        if background_requested {
+            self.hosted.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_surface(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        let mut hosted = self.lock_hosted();
+        if hosted
+            .surface_active
+            .as_ref()
+            .is_some_and(|active| &active.operation_id == operation_id)
+        {
+            hosted.surface_active = None;
+        }
+        hosted.surface_activation_armed = false;
+        hosted.interrupt_requested = false;
+        drop(hosted);
+        self.hosted.changed.notify_all();
+    }
+
+    pub(crate) fn remember_surface_delivery_watermark(
+        &self,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+        watermark: TuiStreamDeliveryWatermark,
+    ) {
+        self.lock_hosted()
+            .surface_delivery_watermarks
+            .insert(operation_id, watermark);
+    }
+
+    pub(crate) fn surface_delivery_watermark(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> TuiStreamDeliveryWatermark {
+        self.lock_hosted()
+            .surface_delivery_watermarks
+            .get(operation_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_surface_delivery_watermark(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        self.lock_hosted()
+            .surface_delivery_watermarks
+            .remove(operation_id);
+    }
+
+    pub(crate) fn surface_terminal_was_delivered(
+        &self,
+        operation_id: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> bool {
+        self.lock_hosted()
+            .surface_terminal_deliveries
+            .contains(operation_id)
+    }
+
+    pub(crate) fn remember_surface_terminal_delivery(
+        &self,
+        operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+    ) {
+        self.lock_hosted()
+            .surface_terminal_deliveries
+            .insert(operation_id);
+    }
+
+    pub(crate) fn register_surface_interaction(
+        &self,
+        interaction: &deepanvil_runtime::surface::SurfaceInteractionView,
+    ) -> Option<TuiEvent> {
+        let mut hosted = self.lock_hosted();
+        let active = if hosted
+            .surface_active
+            .as_ref()
+            .is_some_and(|active| active.operation_id == interaction.fence.operation_id)
+        {
+            hosted
+                .surface_active
+                .as_mut()
+                .expect("active surface checked")
+        } else if hosted
+            .focused_child_surface
+            .as_ref()
+            .is_some_and(|active| active.operation_id == interaction.fence.operation_id)
+        {
+            hosted
+                .focused_child_surface
+                .as_mut()
+                .expect("focused child surface checked")
+        } else {
+            hosted
+                .followed_surfaces
+                .get_mut(&interaction.fence.operation_id)?
+        };
+        let request_id = format!("{:?}", interaction.interaction_id);
+        let legacy_user_input = matches!(
+            interaction.request,
+            deepanvil_runtime::surface::SurfaceInteractionRequest::UserInput { .. }
+        );
+        let (kind, event, permissions) = match &interaction.request {
+            deepanvil_runtime::surface::SurfaceInteractionRequest::ToolApproval {
+                tool,
+                description,
+                preview,
+                mcp_definition_changed,
+                ..
+            } => {
+                let target = if crate::types::ApprovalDialog::is_confirmation_preview(
+                    tool.name.as_str(),
+                    preview.as_ref().map(|value| value.as_str()),
+                ) {
+                    Some(description.as_str().to_owned())
+                } else {
+                    tool.target.as_ref().map(|value| value.as_str().to_owned())
+                };
+                let key = TuiInteractionKey::new(
+                    active.ui_operation_id,
+                    request_id.clone(),
+                    TuiInteractionKind::Approval,
+                );
+                (
+                    TuiInteractionKind::Approval,
+                    TuiEvent::ApprovalNeeded {
+                        key,
+                        tool: tool.name.as_str().to_string(),
+                        target,
+                        preview: preview
+                            .as_ref()
+                            .or(Some(description))
+                            .map(|value| value.as_str().to_string()),
+                        mcp_definition_changed: *mcp_definition_changed,
+                    },
+                    None,
+                )
+            }
+            deepanvil_runtime::surface::SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id,
