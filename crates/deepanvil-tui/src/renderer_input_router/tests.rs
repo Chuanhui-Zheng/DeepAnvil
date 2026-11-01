@@ -5470,3 +5470,784 @@ fn a_refused_side_hunk_comment_is_reported_and_dropped() {
     let side_changed = |active| TuiEvent::SideConversationChanged {
         active,
         available: true,
+        parent_thread_id: main_thread.clone(),
+        parent_title: "Main".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    };
+    receive(&mut fixture, side_changed(true));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::ToggleSideConversation)
+    ));
+
+    let reason = "failed to switch to the main conversation: unavailable";
+    receive(
+        &mut fixture,
+        TuiEvent::SideConversationToggleRejected {
+            message: reason.into(),
+            ends_operation: true,
+        },
+    );
+    let frame = draw_surface_fixture(&mut fixture, 240, 40);
+    assert!(frame.lines().nth(1).unwrap().contains(reason), "{frame}");
+
+    let draft = textarea_text(&fixture.textarea);
+    receive(&mut fixture, side_changed(false));
+    assert_eq!(textarea_text(&fixture.textarea), draft);
+}
+
+#[test]
+fn a_repeated_enter_keeps_the_review_quote_in_the_draft() {
+    let mut fixture = review_comment_fixture();
+    fixture.state.enter_running();
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let draft = textarea_text(&fixture.textarea);
+    route_surface_event(
+        &mut fixture,
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        )),
+    );
+    assert!(fixture.action_rx.is_empty());
+    assert!(draft.contains("+new parser"));
+    assert_eq!(textarea_text(&fixture.textarea), draft);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::QueuePrompt { .. })
+    ));
+}
+
+#[test]
+fn a_hunk_comment_while_running_appends_to_the_draft() {
+    let mut fixture = review_comment_fixture();
+    fixture.state.enter_running();
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+    assert!(fixture.action_rx.is_empty());
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::QueuePrompt { .. })
+    ));
+}
+
+#[test]
+fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
+    let mut fixture = console_conversation_fixture();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    crate::console::review::fixture_snapshot(&mut fixture.state);
+    draw_surface_fixture(&mut fixture, 160, 40);
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let review = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(review.contains("← Overview · Review"));
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+    draw_surface_fixture(&mut fixture, 99, 30);
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(textarea_text(&fixture.textarea).is_empty());
+    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_foreground_command_after_review_loads() {
+    use std::process::{Command, Stdio};
+
+    let directory = tempfile::tempdir().unwrap();
+    if !crate::console::review::init_test_repository(directory.path()) {
+        return;
+    }
+    let mut command = Command::new("sleep");
+    command
+        .arg("30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    deepanvil_tools::process::prepare_non_interactive_command(&mut command);
+    let (child, job, _) = deepanvil_tools::process::spawn_user_trusted(
+        command,
+        "foreground command",
+        directory.path(),
+    )
+    .unwrap();
+    let pid = child.id();
+    let foreground = std::thread::spawn(move || {
+        deepanvil_tools::process::wait_for_child_output_with_timeout(
+            child,
+            job,
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    });
+    let interrupt = deepanvil_tools::process::global_process_interrupt_handle();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while interrupt.current() != Some(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(interrupt.current(), Some(pid));
+
+    let mut fixture = Fixture::new();
+    fixture.state.workspace_path = directory.path().display().to_string();
+    fixture.state.console = Some(Default::default());
+    fixture.state.enter_running();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    crate::console::review::with_worker(|| crate::console::review::refresh(&mut fixture.state));
+    assert!(matches!(
+        results.recv_timeout(Duration::from_secs(2)).unwrap(),
+        TuiEvent::ReviewLoaded {
+            result: Ok(Some(_)),
+            ..
+        }
+    ));
+    crate::workspace_status::snapshot(directory.path());
+
+    let (event_tx, _event_rx) = mpsc::unbounded();
+    let (_dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        fixture.action_rx.clone(),
+        event_tx,
+        crate::operation_controller::TuiSurfaceTaskControl::new(),
+        1,
+        1,
+    )
+    .unwrap();
+    surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let output = foreground.join().unwrap();
+    assert!(
+        !output.timed_out,
+        "Ctrl+C should have stopped the foreground command"
+    );
+    assert!(!output.status.success());
+}
+
+#[test]
+fn review_refreshes_after_a_turn_completes() {
+    let directory = tempfile::tempdir().unwrap();
+    if !crate::console::review::init_test_repository(directory.path()) {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let (events, results) = mpsc::unbounded();
+    fixture.state.console_event_tx = Some(events);
+    fixture.state.workspace_path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .display()
+        .to_string();
+    let timeout = Duration::from_secs(4);
+    crate::console::review::with_worker(|| {
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.update(results.recv_timeout(timeout).unwrap());
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Review · No changes"));
+        click_console_row(&mut fixture, "Review · No changes", 117);
+        fixture.state.update(results.recv_timeout(timeout).unwrap());
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40)
+                .contains("No changes in the working tree.")
+        );
+        std::fs::write(directory.path().join("new-file.txt"), "new file").unwrap();
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        fixture.state.update(results.recv_timeout(timeout).unwrap());
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new-file.txt"));
+        std::fs::remove_file(directory.path().join("new-file.txt")).unwrap();
+        surface_key(&mut fixture, KeyCode::Char('r'), KeyModifiers::NONE);
+        fixture.state.update(results.recv_timeout(timeout).unwrap());
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40)
+                .contains("No changes in the working tree.")
+        );
+    });
+}
+
+fn begin_usage_turn(fixture: &mut Fixture) {
+    fixture.state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+}
+
+fn set_usage_totals(fixture: &mut Fixture, tokens: u64, cost: f64) {
+    fixture.state.update(TuiEvent::AcpMetricsUpdated(
+        crate::protocol::AcpMetricsSnapshot {
+            usage: deepanvil_core::cost_types::UsageTotals {
+                input_tokens: tokens,
+                output_tokens: tokens / 10,
+                cache_tokens: tokens * 9 / 10,
+                estimated_cost_usd: cost,
+                ..Default::default()
+            },
+            context_used_tokens: 1_500,
+            context_limit_tokens: 10_000,
+        },
+    ));
+}
+
+#[test]
+fn turn_usage_records_each_completed_operation() {
+    let mut fixture = console_conversation_fixture();
+    set_usage_totals(&mut fixture, 100, 0.5);
+    for (tokens, cost) in [(100, 0.0123), (200, 0.0246)] {
+        begin_usage_turn(&mut fixture);
+        fixture.state.update(TuiEvent::OperationUsageFinalized(
+            deepanvil_core::cost_types::UsageTotals {
+                input_tokens: tokens,
+                output_tokens: tokens / 10,
+                cache_tokens: tokens * 9 / 10,
+                estimated_cost_usd: cost,
+                ..Default::default()
+            },
+        ));
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+    }
+    set_usage_totals(&mut fixture, 400, 0.5369);
+    let turns = fixture.state.surface_metrics.turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        (
+            turns[0].index,
+            turns[0].input_tokens,
+            turns[0].output_tokens,
+            turns[0].cache_tokens
+        ),
+        (1, 100, 10, 90)
+    );
+    assert_eq!(
+        (
+            turns[1].index,
+            turns[1].input_tokens,
+            turns[1].output_tokens,
+            turns[1].cache_tokens
+        ),
+        (2, 200, 20, 180)
+    );
+    assert!((turns[1].cost_usd - 0.0246).abs() < 1e-9);
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    crate::console::actions::focus_usage(&mut fixture.state);
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(
+        frame.contains("#2") && frame.contains("$0.0123") && frame.contains("90% cached"),
+        "{frame}"
+    );
+    crate::test_support::assert_golden("console-usage-160x40", &frame);
+}
+
+#[test]
+fn turn_usage_ignores_agent_views_and_resets_on_switch() {
+    let mut fixture = Fixture::new();
+    let activate = |state: &mut AppState, id| {
+        let event = crate::protocol::AttachedTuiEvent {
+            attachment: Some(crate::protocol::SessionAttachmentId::new(id)),
+            event: TuiEvent::SessionAttachmentActivated,
+        };
+        crate::attachment_routing::accept_attached_tui_event(
+            state,
+            TuiEvent::Attached(Box::new(event)),
+        )
+        .unwrap();
+    };
+    activate(&mut fixture.state, 1);
+    let main = crate::surface_projection::SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(2),
+        session_id: Some("main".into()),
+        title: "Main session".into(),
+        usage_revision: 1,
+        usage: Default::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: vec![],
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    fixture
+        .state
+        .update(TuiEvent::SessionProjectionReset(Box::new(main.clone())));
+    begin_usage_turn(&mut fixture);
+    set_usage_totals(&mut fixture, 100, 1.0);
+    fixture.state.update(TuiEvent::OperationUsageFinalized(
+        deepanvil_core::cost_types::UsageTotals {
+            input_tokens: 100,
+            ..Default::default()
+        },
+    ));
+    fixture.state.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
+    begin_usage_turn(&mut fixture);
+    activate(&mut fixture.state, 2);
+    fixture.state.update(TuiEvent::FinishedChildProjection {
+        task_id: "reviewer".into(),
+        main_status: crate::types::SideParentStatus::Idle,
+        projection: None,
+        closed_queue: None,
+    });
+    assert_eq!(
+        fixture.state.conversation_target().task_id(),
+        Some("reviewer")
+    );
+    assert_eq!(
+        fixture.state.surface_metrics.turns().len(),
+        1,
+        "entry keeps completed turns"
+    );
+    set_usage_totals(&mut fixture, 200, 2.0);
+    fixture.state.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    activate(&mut fixture.state, 1);
+    fixture.state.update(TuiEvent::ReturnedMainProjection(
+        Box::new(main.clone()),
+        None,
+    ));
+    assert!(fixture.state.conversation_target().task_id().is_none());
+    fixture.state.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    let turns = fixture.state.surface_metrics.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].input_tokens, 100);
+    activate(&mut fixture.state, 3);
+    let replacement = crate::surface_projection::SurfaceProjectionState {
+        session_id: Some("replacement".into()),
+        ..main
+    };
+    fixture
+        .state
+        .update(TuiEvent::SessionProjectionReset(Box::new(replacement)));
+    assert!(fixture.state.surface_metrics.turns().is_empty());
+}
+
+#[test]
+fn plan_tab_falls_back_to_the_last_archived_plan() {
+    use deepanvil_core::plan_types::{PlanItem, PlanStatus};
+    let mut fixture = console_conversation_fixture();
+    fixture.state.clear_plan_panel();
+    for step in ["Old plan contents", "Latest archived task"] {
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::PlanUpdate {
+                explanation: Some("Check the todo parser".into()),
+                plan: vec![PlanItem {
+                    step: step.into(),
+                    status: PlanStatus::Completed,
+                }],
+            });
+    }
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+    let details = (1..40)
+        .map(|row| {
+            (113..160)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        details.contains("Latest archived task") && !details.contains("Old plan contents"),
+        "{details}"
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    crate::test_support::assert_golden("console-plan-160x40", &frame);
+}
+
+#[test]
+fn golden_console_threads() {
+    let mut fixture = console_threads_fixture();
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    crate::test_support::assert_golden("console-overview-agents-160x40", &frame);
+    fixture.state.replace_workflow_tasks_for_test(vec![]);
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    crate::test_support::assert_golden("console-threads-160x40", &frame);
+}
+
+#[test]
+fn golden_console_threads_search() {
+    for (name, query, width, height) in [
+        ("console-threads-search-160x40", "saved", 160, 40),
+        ("console-threads-search-empty-160x40", "", 160, 40),
+        ("console-threads-search-120x34", "saved", 120, 34),
+    ] {
+        let mut fixture = console_threads_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        if !query.is_empty() {
+            route_surface_event(&mut fixture, Event::Paste(query.into()));
+        }
+        let frame = draw_surface_fixture(&mut fixture, width, height);
+        crate::test_support::assert_golden(name, &frame);
+    }
+}
+
+#[test]
+fn golden_console_overview_agent_open() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
+    fixture.state.background_workflow_tasks = fixture.state.workflow_tasks().to_vec();
+    fixture.state.set_conversation_target(
+        deepanvil_core::conversation::ConversationTarget::subagent("reviewer"),
+    );
+    fixture.state.focused_workflow_tasks.clear();
+    fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Details;
+    fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let mut columns = frame.lines().nth(1).unwrap().split('│');
+    assert_eq!(columns.next().unwrap().trim_end(), "Threads");
+    let center = columns.next().unwrap();
+    assert!(center.starts_with("← Main · Review the test case · running"));
+    assert!(center.ends_with("Esc to return"), "{center}");
+
+    let narrow =
+        crate::console::overview::child_header(&fixture.state, &fixture.theme, 39).unwrap();
+    assert_eq!(
+        narrow.to_string(),
+        "← Main · Review the test case · running"
+    );
+    crate::test_support::assert_golden("console-overview-agent-open-160x40", &frame);
+}
+
+#[test]
+fn two_columns_draw_overview_over_the_center_when_focused() {
+    let mut fixture = console_conversation_fixture();
+    draw_surface_fixture(&mut fixture, 120, 34);
+    console_key(&mut fixture, 't');
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("Overview") && !frame.contains("Completing a finished todo"),
+        "{frame}"
+    );
+    crate::test_support::assert_golden("console-two-overview-120x34", &frame);
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Add a regression case"));
+    fixture.state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+        reply_id: None,
+        selected: 1,
+        model: None,
+        reasoning_effort: None,
+    });
+    let blocked = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        blocked.contains("Enable Full Access?") && !blocked.contains("Overview"),
+        "{blocked}"
+    );
+    fixture.state.full_access_confirmation = None;
+    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Overview"));
+    crate::test_support::assert_golden("console-two-plan-120x34", &frame);
+}
+
+#[test]
+fn shrinking_below_the_threshold_shows_the_conversation_view_and_growing_restores_the_console()
+{
+    use crate::console::ConsoleFocus;
+    let (mut fixture, results) = preview_fixture();
+    load_preview(&mut fixture, &results, "saved parser");
+    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Saved transcript for saved"));
+    for (width, height) in [(99, 30), (160, 23)] {
+        route_surface_event(&mut fixture, Event::Resize(width, height));
+        let fallback = draw_surface_fixture(&mut fixture, width, height);
+        assert!(
+            fallback.contains("Completing a finished todo") && !fallback.contains("Preview ·"),
+            "{fallback}"
+        );
+        route_surface_event(&mut fixture, Event::Resize(160, 40));
+        let restored = draw_surface_fixture(&mut fixture, 160, 40);
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, ConsoleFocus::Threads);
+        assert_eq!(console.threads.query, "saved parser");
+        assert!(
+            restored.contains("› Saved parser tests")
+                && restored.contains("Saved transcript for saved"),
+            "{restored}"
+        );
+        assert!(results.is_empty());
+    }
+}
+
+#[test]
+fn shrinking_with_a_console_page_open_keeps_its_query_and_selection() {
+    let mut fixture = mcp_surface_fixture();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 'o');
+    surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+    route_surface_event(&mut fixture, Event::Paste("summarize".into()));
+    draw_surface_fixture(&mut fixture, 160, 40);
+    let identity = |fixture: &Fixture| {
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view =
+            crate::surfaces::view(&fixture.state, surface, surface.input_width(&fixture.state));
+        (
+            surface.tab,
+            surface.query.clone(),
+            surface.selected,
+            view.items.get(surface.selected).map(|item| item.id.clone()),
+        )
+    };
+    let initial = identity(&fixture);
+    assert!(initial.3.is_some());
+    route_surface_event(&mut fixture, mouse_down(10, 5));
+    assert_eq!(
+        fixture.state.console.as_ref().unwrap().focus,
+        crate::console::ConsoleFocus::Center
+    );
+    for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+        route_surface_event(&mut fixture, Event::Resize(width, height));
+        let frame = draw_surface_fixture(&mut fixture, width, height);
+        assert!(
+            frame.contains("summarize") && frame.contains("MCP"),
+            "{frame}"
+        );
+        assert_eq!(identity(&fixture), initial);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().painted_page,
+            page
+        );
+    }
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(
+        fixture
+            .state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .query
+            .is_empty()
+    );
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(fixture.state.command_surface.is_none() && fixture.state.console.is_some());
+
+    let mut fixture = mcp_surface_fixture();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 'o');
+    surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    route_surface_event(&mut fixture, Event::Paste("work notes".into()));
+    for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+        route_surface_event(&mut fixture, Event::Resize(width, height));
+        let frame = draw_surface_fixture(&mut fixture, width, height);
+        assert!(frame.contains("work notes"), "{frame}");
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().painted_page,
+            page
+        );
+    }
+}
+
+#[test]
+fn golden_responsive_console_layouts() {
+    let mut fixture = console_conversation_fixture();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    for (width, height, golden) in [
+        (140, 30, "console-three-140x30"),
+        (120, 34, "console-two-120x34"),
+        (100, 24, "console-two-100x24"),
+        (99, 30, "console-off-99x30"),
+        (160, 23, "console-off-160x23"),
+    ] {
+        route_surface_event(&mut fixture, Event::Resize(width, height));
+        let frame = draw_surface_fixture(&mut fixture, width, height);
+        crate::test_support::assert_golden(golden, &frame);
+    }
+}
+
+#[test]
+fn centered_dialogs_stay_centered_on_the_frame_in_the_console() {
+    let mut fixture = console_conversation_fixture();
+    let confirmation = crate::types::FullAccessConfirmation {
+        reply_id: None,
+        selected: 1,
+        model: None,
+        reasoning_effort: None,
+    };
+    fixture.state.full_access_confirmation = Some(confirmation.clone());
+    let normal = draw_surface_fixture(&mut fixture, 160, 40);
+    let position = |view: &str| {
+        view.lines().enumerate().find_map(|(row, text)| {
+            text.find("Enable Full Access?")
+                .map(|x| (row, unicode_width::UnicodeWidthStr::width(&text[..x])))
+        })
+    };
+    fixture.state.full_access_confirmation = None;
+    console_key(&mut fixture, 't');
+    fixture.state.full_access_confirmation = Some(confirmation);
+    let console = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(position(&normal).is_some());
+    assert_eq!(position(&console), position(&normal));
+}
+
+#[test]
+fn wheel_over_the_center_scrolls_the_conversation() {
+    let mut fixture = Fixture::new();
+    for line in 0..60 {
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::User(format!(
+                "Message {line}"
+            )));
+    }
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    draw_surface_fixture(&mut fixture, 160, 40);
+    let area = fixture
+        .state
+        .viewport
+        .transcript_area
+        .expect("painted transcript");
+    assert_eq!((area.x, area.y, area.width), (35, 1, 77));
+    let offset = fixture.state.viewport.scroll_offset;
+    for column in [10, 159, 40] {
+        fixture
+            .route(
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column,
+                    row: area.y + 2,
+                },
+                Instant::now(),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture.state.viewport.scroll_offset,
+            if column == 40 { offset - 3 } else { offset }
+        );
+    }
+}
+
+#[test]
+fn option_row_shows_the_mode_key_only_when_it_can_cycle() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    fixture.state.status = AppStatus::Compacting;
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(!frame.contains("⇧Tab"), "{frame}");
+    fixture.state.status = AppStatus::Idle;
+    submit_slash(&mut fixture, "/model");
+    assert_eq!(
+        fixture.state.command_surface.as_ref().unwrap().kind,
+        SurfaceKind::ModelMode
+    );
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(!frame.contains("⇧Tab"), "{frame}");
+}
+
+#[test]
+fn option_row_click_opens_model_and_mode() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+    route_surface_event(&mut fixture, mouse_down(20, 39));
+    assert!(fixture.state.command_surface.is_none());
+    route_surface_event(&mut fixture, mouse_down(40, 39));
+    assert_eq!(
+        fixture.state.command_surface.as_ref().unwrap().kind,
+        SurfaceKind::ModelMode
+    );
+    assert!(fixture.state.console.is_some());
+}
+
+#[test]
+fn a_click_on_the_option_rows_location_opens_work_location() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let loc = fixture
+        .state
+        .viewport
+        .option_row_location_area
+        .expect("option_row_location_area painted");
+    route_surface_event(&mut fixture, mouse_down(loc.x, loc.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("WorkLocation opened");
+    assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+    assert_eq!(surface.tab, 0);
+}
+
+#[test]
+fn the_rest_of_the_option_row_still_opens_model_and_mode() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let row = fixture.state.viewport.option_row_area.unwrap();
+    let loc = fixture.state.viewport.option_row_location_area.unwrap();
+    assert!(row.x < loc.x);
+    route_surface_event(&mut fixture, mouse_down(row.x + 1, row.y));
+    assert_eq!(
+        fixture.state.command_surface.as_ref().unwrap().kind,
+        SurfaceKind::ModelMode
+    );
+}
+
+#[test]
+fn a_click_on_the_top_bars_branch_opens_work_location() {
+    let mut fixture = Fixture::new();
+    let root = fixture.state.project_path.clone();
+    fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let branch_area = fixture
+        .state
+        .console
+        .as_ref()
+        .unwrap()
+        .top_bar_branch_area
+        .expect("top_bar_branch_area painted for branch");
+    route_surface_event(&mut fixture, mouse_down(branch_area.x + 1, branch_area.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("WorkLocation opened");
+    assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+    assert_eq!(surface.tab, 1);
+
+    // Close surface, switch into a DeepAnvil worktree path, and click top bar again -> tab 0 (Locations).
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    fixture.state.workspace_path = format!("{root}/.deepanvil/worktrees/wt-1207-abcd");
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let wt_area = fixture
+        .state
+        .console
+        .as_ref()
+        .unwrap()
+        .top_bar_branch_area
+        .expect("top_bar_branch_area painted for worktree");
+    route_surface_event(&mut fixture, mouse_down(wt_area.x + 1, wt_area.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
