@@ -871,3 +871,875 @@ impl AppState {
             let _ = self.event_tx.send(UserAction::PromptQueueControl(
                 deepanvil_runtime::prompt_queue::PromptQueueAction::Start {
                     expected_revision: self.runtime_queue_revision(),
+                },
+                self.submission_target(false),
+            ));
+        }
+    }
+
+    pub(crate) fn queued_follow_up_pending_or_in_flight(&self) -> bool {
+        self.queued_submission.pending_or_in_flight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_submission_in_flight(&self) -> bool {
+        self.queued_submission.in_flight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_queued_submission_dispatch(
+        &mut self,
+        error: String,
+    ) -> Option<QueuedUserMessage> {
+        let message = self.queued_submission.fail_dispatch(error)?;
+        self.remove_after_last_user();
+        self.set_status(AppStatus::Idle);
+        Some(message)
+    }
+
+    pub(crate) fn report_queued_input_error(&mut self, error: String) {
+        self.visible_queue_mut().report_error(error);
+    }
+
+    pub(crate) fn queued_submission_view(&self) -> Option<QueuedSubmissionView> {
+        if self.conversation_target().task_id().is_some() {
+            if self.finished_child || self.child_queue.snapshot().closed.is_some() {
+                return None;
+            }
+            self.child_queue.view()
+        } else {
+            self.queued_submission.view()
+        }
+    }
+
+    fn visible_queue_mut(&mut self) -> &mut QueuedSubmissionState {
+        if self.conversation_target().task_id().is_some() {
+            &mut self.child_queue
+        } else {
+            &mut self.queued_submission
+        }
+    }
+
+    pub(crate) fn reset_queued_user_messages(&mut self) {
+        self.queued_submission.reset();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_pending_visible_text(&self) -> Vec<&str> {
+        self.queued_submission.pending_visible_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_pending_submission_binding_count(&self, index: usize) -> Option<usize> {
+        self.queued_submission
+            .pending_submission_binding_count(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_in_flight_id(&self) -> Option<u64> {
+        self.queued_submission.in_flight_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_autosend_enabled(&self) -> bool {
+        self.queued_submission.autosend_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_input_error(&self) -> Option<&str> {
+        self.queued_submission.error()
+    }
+}
+
+/// What a runtime queue action came to. A start that finds the queue paused
+/// again, at a newer revision, was sent before an interrupt: the user's next
+/// message restarts the queue, and that start can land after the message's
+/// own turn was interrupted. The user has taken over since, so the paused
+/// queue is the answer, not an error.
+///
+/// A pause that finds the queue already paused at a newer revision asked for
+/// what holds. One Esc pauses twice, from the interrupt itself and from the
+/// input that queued follow-ups, each with the revision it last saw; the
+/// later of the two is not a failure to report.
+pub(crate) fn settled_queue_action(
+    action: &deepanvil_runtime::prompt_queue::PromptQueueAction,
+    result: Result<
+        deepanvil_runtime::prompt_queue::PromptQueueSnapshot,
+        deepanvil_runtime::prompt_queue::PromptQueueMutationError,
+    >,
+) -> Result<
+    deepanvil_runtime::prompt_queue::PromptQueueSnapshot,
+    deepanvil_runtime::prompt_queue::PromptQueueMutationError,
+> {
+    match result {
+        Err(deepanvil_runtime::prompt_queue::PromptQueueMutationError::RevisionConflict { current })
+            if current.paused
+                && matches!(
+                    action,
+                    deepanvil_runtime::prompt_queue::PromptQueueAction::Start { .. }
+                        | deepanvil_runtime::prompt_queue::PromptQueueAction::Pause { .. }
+                ) =>
+        {
+            Ok(current)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    use deepanvil_runtime::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    use super::*;
+    use crate::protocol::TuiEvent;
+
+    fn app_state() -> AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        AppState::new(
+            tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        )
+    }
+
+    fn queued(text: &str) -> QueuedUserMessage {
+        QueuedUserMessage::from_composer(text.to_string(), Vec::new(), MentionBindings::default())
+            .unwrap()
+    }
+
+    fn image_message() -> QueuedUserMessage {
+        let payload = crate::clipboard_image::ClipboardImagePayload {
+            media_type: "image/png".to_string(),
+            data: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            width: 2,
+            height: 1,
+            source_name: None,
+        };
+        let mut images = ComposerImageState::default();
+        let request = images.begin_paste().unwrap();
+        let (label, _, _) = images
+            .complete_paste(request, "inspect", 7, vec![payload])
+            .unwrap();
+        let visible = format!("inspect{label}");
+        let attachments = images.attachments_for_text(&visible);
+        QueuedUserMessage::from_composer_with_images(
+            visible,
+            Vec::new(),
+            MentionBindings::default(),
+            attachments,
+        )
+        .unwrap()
+    }
+
+    fn binding(text: &str, visible: &str) -> MentionBindings {
+        let start = text.find(visible).expect("visible mention");
+        MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start,
+                end: start + visible.len(),
+                visible: visible.to_string(),
+                target: MentionTarget::File {
+                    root: PathBuf::from("/workspace"),
+                    path: visible.trim_start_matches('@').to_string(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        )
+    }
+
+    #[test]
+    fn queued_message_rejects_blank_input_and_preserves_atomic_composer_state() {
+        assert!(
+            QueuedUserMessage::from_composer(
+                " \n ".to_string(),
+                Vec::new(),
+                MentionBindings::default(),
+            )
+            .is_none()
+        );
+
+        let visible = "review @item.rs [Pasted Content 1001 chars]";
+        let pasted = "body\n".repeat(201);
+        let message = QueuedUserMessage::from_composer(
+            visible.to_string(),
+            vec![("[Pasted Content 1001 chars]".to_string(), pasted.clone())],
+            binding(visible, "@item.rs"),
+        )
+        .expect("queued message");
+
+        assert_eq!(message.visible_text(), visible);
+        assert_eq!(
+            message.submission_text(),
+            format!("review @item.rs {}", pasted.trim())
+        );
+        assert_eq!(message.composer_bindings().bindings().len(), 1);
+        assert_eq!(message.submission_bindings().bindings().len(), 1);
+
+        let restored = message.into_composer_state();
+        assert_eq!(restored.visible_text, visible);
+        assert_eq!(restored.pending_pastes.len(), 1);
+        assert_eq!(restored.mention_bindings.bindings().len(), 1);
+    }
+
+    #[test]
+    fn queued_message_preserves_image_attachments_for_edit_restore() {
+        let message = image_message();
+        assert_eq!(message.images().len(), 1);
+        assert_eq!(message.submission_text(), "inspect");
+        let restored = message.into_composer_state();
+        assert_eq!(restored.visible_text, "inspect [Image #1]");
+        assert_eq!(restored.images.len(), 1);
+    }
+
+    #[test]
+    fn queued_preview_collapses_whitespace_and_never_expands_large_paste() {
+        let visible = "alpha\n  beta [Pasted Content 1001 chars]";
+        let message = QueuedUserMessage::from_composer(
+            visible.to_string(),
+            vec![(
+                "[Pasted Content 1001 chars]".to_string(),
+                "secret payload\n".repeat(100),
+            )],
+            MentionBindings::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            message.preview_text(),
+            "alpha beta [Pasted Content 1001 chars]"
+        );
+        assert!(!message.preview_text().contains("secret payload"));
+    }
+
+    #[test]
+    fn runtime_queue_preview_bounds_a_one_mib_whitespace_free_token() {
+        let preview = compact_preview(&"x".repeat(1024 * 1024));
+
+        assert_eq!(preview.chars().count(), 256);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn runtime_queue_preview_labels_image_only_input() {
+        let input = deepanvil_runtime::prompt_queue::PromptQueueInput {
+            text: String::new(),
+            mention_bindings: MentionBindings::default(),
+            images: vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Url {
+                    url: "https://example.com/image.png".to_string(),
+                },
+                detail: deepanvil_core::conversation::ImageDetail::High,
+            }],
+        };
+
+        assert_eq!(runtime_queue_preview_text(&input), "[Image #1]");
+    }
+
+    #[test]
+    fn queued_preview_snapshot_reads_at_most_head_and_tail() {
+        let queue = (0..64)
+            .map(|index| {
+                QueuedUserMessage::from_composer(
+                    format!("item {index}"),
+                    Vec::new(),
+                    MentionBindings::default(),
+                )
+                .unwrap()
+            })
+            .collect::<VecDeque<_>>();
+        let reads = Cell::new(0);
+        let snapshot = QueuedPreviewSnapshot::from_queue_with_probe(&queue, || {
+            reads.set(reads.get() + 1);
+        })
+        .unwrap();
+        assert_eq!(snapshot.len, 64);
+        assert_eq!(snapshot.first, "item 0");
+        assert_eq!(snapshot.second, None);
+        assert_eq!(snapshot.latest.as_deref(), Some("item 63"));
+        assert!(reads.get() <= 2);
+    }
+
+    #[test]
+    fn queued_preview_snapshot_reads_both_items_for_length_two() {
+        let queue = ["first", "second"]
+            .into_iter()
+            .map(|text| {
+                QueuedUserMessage::from_composer(
+                    text.to_string(),
+                    Vec::new(),
+                    MentionBindings::default(),
+                )
+                .unwrap()
+            })
+            .collect::<VecDeque<_>>();
+        let snapshot = QueuedPreviewSnapshot::from_queue(&queue).unwrap();
+        assert_eq!(snapshot.first, "first");
+        assert_eq!(snapshot.second.as_deref(), Some("second"));
+        assert_eq!(snapshot.latest, None);
+    }
+
+    /// A queued message that holds marked text, as one queued before the
+    /// queue kept the composer's own text does, shows without the marker
+    /// lines in the strip and as the row of its turn.
+    #[test]
+    fn a_queued_message_shows_without_its_marker_lines() {
+        let source = deepanvil_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://notes from MCP server docs"),
+        );
+        let marked = format!(
+            "check @memo\n\n{}",
+            deepanvil_core::external_content::mark(&source, "Memo.")
+        );
+        let snapshot = crate::test_support::runtime_queue_running_the_first(&[&marked, &marked]);
+        let sent = snapshot.items[0]
+            .client_user_message_id
+            .turn_id()
+            .as_str()
+            .to_string();
+        let preview = QueuedPreviewSnapshot::from_projection(&snapshot).expect("preview");
+        assert_eq!(preview.first, "check @memo Memo.");
+
+        let mut queue = QueuedSubmissionState::default();
+        queue.replace_runtime_projection(snapshot, None);
+        assert_eq!(
+            queue
+                .message_for_turn(&sent)
+                .map(|(text, _)| text)
+                .as_deref(),
+            Some("check @memo\n\nMemo.")
+        );
+    }
+
+    /// A queued message that has been sent is the turn under way, which the
+    /// conversation shows as the user's message: the strip lists only the
+    /// ones still waiting, and none once they have all been sent.
+    #[test]
+    fn a_sent_queued_message_leaves_the_queue_preview() {
+        let preview = QueuedPreviewSnapshot::from_projection(
+            &crate::test_support::runtime_queue_running_the_first(&["sent", "waiting"]),
+        )
+        .expect("preview");
+        assert_eq!(preview.len, 1);
+        assert_eq!(preview.first, "waiting");
+        assert_eq!(preview.second, None);
+
+        assert!(
+            QueuedPreviewSnapshot::from_projection(
+                &crate::test_support::runtime_queue_running_the_first(&["sent"])
+            )
+            .is_none()
+        );
+    }
+
+    /// Alt+Up takes back the latest message still waiting, never the one
+    /// already sent, which is no longer in the queue as the strip shows it.
+    #[test]
+    fn editing_the_latest_queued_message_skips_the_one_sent() {
+        let mut queue = QueuedSubmissionState::default();
+        let snapshot = crate::test_support::runtime_queue_running_the_first(&["sent"]);
+        queue.replace_runtime_projection(snapshot, None);
+        assert!(queue.begin_latest_edit().is_none());
+
+        let snapshot = crate::test_support::runtime_queue_running_the_first(&["sent", "waiting"]);
+        let waiting = snapshot.items[1].id.clone();
+        queue.replace_runtime_projection(snapshot, None);
+        assert!(matches!(
+            queue.begin_latest_edit(),
+            Some(deepanvil_runtime::prompt_queue::PromptQueueAction::Delete { id, .. }) if id == waiting
+        ));
+    }
+
+    #[test]
+    fn pause_and_start_are_routed_through_runtime_queue_control() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let mut runtime = deepanvil_runtime::prompt_queue::PromptQueueState::from_snapshot(
+            deepanvil_runtime::prompt_queue::PromptQueueSnapshot::default(),
+        );
+        let snapshot = runtime
+            .apply(
+                deepanvil_runtime::prompt_queue::PromptQueueAction::Add {
+                    input: "queued".into(),
+                },
+                1,
+            )
+            .unwrap();
+        state.update(TuiEvent::PromptQueueUpdated(snapshot));
+
+        let pause_revision = state.runtime_queue_revision();
+        state.request_runtime_queue_pause();
+        state.suspend_queued_follow_up_autosend();
+        let pause = rx.try_recv().expect("runtime pause action");
+        assert!(matches!(
+            &pause,
+            UserAction::PromptQueueControl(
+                deepanvil_runtime::prompt_queue::PromptQueueAction::Pause { expected_revision }, _
+            ) if *expected_revision == pause_revision
+        ));
+        let snapshot = runtime
+            .apply(
+                match pause {
+                    UserAction::PromptQueueControl(action, _) => action,
+                    other => panic!("unexpected pause action: {other:?}"),
+                },
+                2,
+            )
+            .unwrap();
+        state.update(TuiEvent::PromptQueueControlUpdated {
+            deleted_id: None,
+            snapshot,
+        });
+        assert!(!state.queued_autosend_enabled());
+
+        let start_revision = state.runtime_queue_revision();
+        state.request_runtime_queue_start();
+        state.resume_queued_follow_up_autosend();
+        let start = rx.try_recv().expect("runtime start action");
+        assert!(matches!(
+            &start,
+            UserAction::PromptQueueControl(
+                deepanvil_runtime::prompt_queue::PromptQueueAction::Start { expected_revision }, _
+            ) if *expected_revision == start_revision
+        ));
+        let snapshot = runtime
+            .apply(
+                match start {
+                    UserAction::PromptQueueControl(action, _) => action,
+                    other => panic!("unexpected start action: {other:?}"),
+                },
+                3,
+            )
+            .unwrap();
+        state.update(TuiEvent::PromptQueueControlUpdated {
+            deleted_id: None,
+            snapshot,
+        });
+        assert!(state.queued_autosend_enabled());
+    }
+
+    #[test]
+    fn a_new_message_restarts_a_queue_an_interrupt_paused_even_when_it_is_empty() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        // Esc paused the runtime queue with nothing in it.
+        let mut runtime = deepanvil_runtime::prompt_queue::PromptQueueState::from_snapshot(
+            deepanvil_runtime::prompt_queue::PromptQueueSnapshot::default(),
+        );
+        let snapshot = runtime
+            .apply(
+                deepanvil_runtime::prompt_queue::PromptQueueAction::Pause {
+                    expected_revision: runtime.snapshot().revision,
+                },
+                1,
+            )
+            .unwrap();
+        assert!(snapshot.paused && snapshot.items.is_empty());
+        state.update(TuiEvent::PromptQueueUpdated(snapshot));
+
+        // The user carries on with a message of their own.
+        state.request_runtime_queue_start();
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(UserAction::PromptQueueControl(
+                    deepanvil_runtime::prompt_queue::PromptQueueAction::Start { .. },
+                    _
+                ))
+            ),
+            "the queue would stay paused, and follow-ups queued later would never send"
+        );
+    }
+
+    #[test]
+    fn queued_message_retains_only_exact_active_overlapping_paste_placeholder() {
+        let base = "[Pasted Content 1001 chars]";
+        let suffixed = "[Pasted Content 1001 chars] #2";
+        let message = QueuedUserMessage::from_composer(
+            suffixed.to_string(),
+            vec![
+                (base.to_string(), "base payload".to_string()),
+                (suffixed.to_string(), "second payload".to_string()),
+            ],
+            MentionBindings::default(),
+        )
+        .unwrap();
+
+        let restored = message.into_composer_state();
+        assert_eq!(
+            restored.pending_pastes,
+            vec![(suffixed.to_string(), "second payload".to_string())]
+        );
+    }
+
+    /// An MCP prompt back in the composer is queued with none of it typed,
+    /// whatever is trimmed, expanded or taken out on both sides of it.
+    #[test]
+    fn a_queued_mcp_prompt_stays_untyped_through_trims_pastes_and_image_labels() {
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let untyped_of = |bindings: &MentionBindings, text: &str| {
+            bindings
+                .untyped_ranges()
+                .map(|range| text[range].to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // White space at both ends.
+        let spaced = format!("  {server}\n");
+        let message = QueuedUserMessage::from_composer(
+            spaced.clone(),
+            Vec::new(),
+            MentionBindings::untyped(&spaced),
+        )
+        .unwrap();
+        assert_eq!(message.visible_text(), server);
+        assert_eq!(
+            untyped_of(message.composer_bindings(), message.visible_text()),
+            [server]
+        );
+        assert_eq!(
+            untyped_of(message.submission_bindings(), message.submission_text()),
+            [server]
+        );
+
+        // A paste on either side.
+        let first = "[Pasted Content 1001 chars]";
+        let second = "[Pasted Content 1001 chars] #2";
+        let visible = format!("{first} {server} {second}");
+        let start = first.len() + 1;
+        let message = QueuedUserMessage::from_composer(
+            visible.clone(),
+            vec![
+                (first.to_string(), "first\npaste".to_string()),
+                (second.to_string(), "second\npaste".to_string()),
+            ],
+            MentionBindings::new(&visible)
+                .with_untyped_ranges(std::iter::once(start..start + server.len())),
+        )
+        .unwrap();
+        assert_eq!(
+            message.submission_text(),
+            format!("first\npaste {server} second\npaste")
+        );
+        assert_eq!(
+            untyped_of(message.submission_bindings(), message.submission_text()),
+            [server]
+        );
+
+        // An image on either side.
+        let payload = || crate::clipboard_image::ClipboardImagePayload {
+            media_type: "image/png".to_string(),
+            data: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            width: 2,
+            height: 1,
+            source_name: None,
+        };
+        let mut images = ComposerImageState::default();
+        let request = images.begin_paste().unwrap();
+        let (before, _, _) = images
+            .complete_paste(request, "", 0, vec![payload()])
+            .unwrap();
+        let visible = format!("{before}{server} ");
+        let request = images.begin_paste().unwrap();
+        let (after, _, _) = images
+            .complete_paste(request, &visible, visible.len(), vec![payload()])
+            .unwrap();
+        let visible = format!("{visible}{after}");
+        let attachments = images.attachments_for_text(&visible);
+        assert_eq!(attachments.len(), 2);
+        let message = QueuedUserMessage::from_composer_with_images(
+            visible.clone(),
+            Vec::new(),
+            MentionBindings::new(&visible)
+                .with_untyped_ranges(std::iter::once(before.len()..before.len() + server.len())),
+            attachments,
+        )
+        .unwrap();
+        assert_eq!(message.submission_text(), server);
+        assert_eq!(
+            untyped_of(message.submission_bindings(), message.submission_text()),
+            [server]
+        );
+    }
+
+    #[test]
+    fn queued_message_preserves_mention_between_multiple_paste_replacements() {
+        let first = "[Pasted Content 1001 chars]";
+        let second = "[Pasted Content 1001 chars] #2";
+        let visible = format!("{first} review @item.rs {second}");
+        let mention_start = visible.find("@item.rs").unwrap();
+        let message = QueuedUserMessage::from_composer(
+            visible.clone(),
+            vec![
+                (first.to_string(), "first payload".to_string()),
+                (second.to_string(), "second payload".to_string()),
+            ],
+            MentionBindings::from_bindings(
+                &visible,
+                vec![MentionBinding {
+                    start: mention_start,
+                    end: mention_start + "@item.rs".len(),
+                    visible: "@item.rs".to_string(),
+                    target: MentionTarget::File {
+                        root: PathBuf::from("/workspace"),
+                        path: "item.rs".to_string(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(message.submission_bindings().bindings().len(), 1);
+        assert_eq!(
+            message.submission_bindings().bindings()[0].visible,
+            "@item.rs"
+        );
+        assert_eq!(
+            &message.submission_text()[message.submission_bindings().bindings()[0].start
+                ..message.submission_bindings().bindings()[0].end],
+            "@item.rs"
+        );
+    }
+
+    #[test]
+    #[ignore = "legacy local queue dispatch shim removed"]
+    fn failed_dispatch_restores_fifo_and_reports_error_atomically() {
+        let mut state = QueuedSubmissionState::default();
+        for text in ["first", "second"] {
+            state
+                .enqueue(
+                    QueuedUserMessage::from_composer(
+                        text.to_string(),
+                        Vec::new(),
+                        MentionBindings::default(),
+                    )
+                    .unwrap(),
+                    crate::channels::USER_ACTION_CAPACITY,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            state.begin_next().unwrap().visible_text(),
+            "first",
+            "the FIFO head must own the admission fence"
+        );
+        state.fail_dispatch("follow-up action queue is full".to_string());
+
+        assert_eq!(state.pending_visible_text(), vec!["first", "second"]);
+        assert!(state.in_flight_id().is_none());
+        assert!(state.autosend_enabled());
+        assert_eq!(state.error(), Some("follow-up action queue is full"));
+    }
+
+    #[test]
+    #[ignore = "legacy local queue dispatch shim removed"]
+    fn queued_follow_ups_promote_fifo_restore_lifo_and_fence_admission() {
+        let mut state = app_state();
+        state.enqueue_user_message(queued("first")).unwrap();
+        state.enqueue_user_message(queued("second")).unwrap();
+        state.enqueue_user_message(queued("third")).unwrap();
+        state.set_status(AppStatus::Idle);
+
+        let action = state.begin_next_queued_message().expect("first action");
+        assert!(matches!(
+            action,
+            UserAction::SubmitQueued { prompt, .. } if prompt == "first"
+        ));
+        assert_eq!(state.queued_pending_visible_text(), vec!["second", "third"]);
+        assert!(state.queued_submission_in_flight());
+        assert!(state.begin_next_queued_message().is_none());
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::User(text)) if text == "first"
+        ));
+        assert!(!state.input_history.iter().any(|entry| entry == "first"));
+        state.commit_queued_submission_admission();
+        assert_eq!(
+            state.input_history.last().map(String::as_str),
+            Some("first")
+        );
+
+        state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        assert!(state.queued_submission_in_flight());
+        let id = state.queued_in_flight_id().unwrap();
+        state.update(TuiEvent::QueuedSubmissionStarted { id });
+        assert!(!state.queued_submission_in_flight());
+        assert_eq!(
+            state.pop_latest_queued_message().unwrap().visible_text(),
+            "third"
+        );
+        assert_eq!(state.queued_pending_visible_text(), vec!["second"]);
+    }
+
+    #[test]
+    fn queued_follow_up_capacity_matches_user_action_mailbox() {
+        let mut state = app_state();
+        for index in 0..crate::channels::USER_ACTION_CAPACITY {
+            state
+                .enqueue_user_message(queued(&format!("queued {index}")))
+                .unwrap();
+        }
+        let rejected = state
+            .enqueue_user_message(queued("overflow"))
+            .expect_err("65th item rejected");
+        assert_eq!(rejected.visible_text(), "overflow");
+        assert_eq!(
+            state.queued_pending_visible_text().len(),
+            crate::channels::USER_ACTION_CAPACITY
+        );
+    }
+
+    #[test]
+    #[ignore = "legacy local queue dispatch shim removed"]
+    fn queued_dispatch_failure_and_rejection_preserve_distinct_paths() {
+        let mut state = app_state();
+        state.enqueue_user_message(queued("first")).unwrap();
+        state.set_status(AppStatus::Idle);
+        state.begin_next_queued_message().unwrap();
+
+        let rolled_back = state
+            .fail_queued_submission_dispatch("follow-up action queue is full".to_string())
+            .unwrap();
+        assert_eq!(rolled_back.visible_text(), "first");
+        assert_eq!(state.queued_pending_visible_text(), vec!["first"]);
+        assert_eq!(
+            state.queued_input_error(),
+            Some("follow-up action queue is full")
+        );
+        assert!(
+            !state
+                .transcript
+                .messages
+                .iter()
+                .any(|message| matches!(message, ChatMessage::User(text) if text == "first"))
+        );
+        assert!(!state.input_history.iter().any(|entry| entry == "first"));
+
+        state.begin_next_queued_message().unwrap();
+        state.update(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
+            reset_turn: true,
+            queued_id: state.queued_in_flight_id(),
+            prompt: "first".to_string(),
+            bindings: MentionBindings::default(),
+            images: Vec::new(),
+            message: "rejected".to_string(),
+        });
+        let restored = state.take_rejected_queued_composer_state().unwrap();
+        assert_eq!(restored.visible_text, "first");
+        assert!(!state.queued_submission_in_flight());
+        assert!(!state.queued_autosend_enabled());
+        assert!(state.queued_pending_visible_text().is_empty());
+    }
+
+    #[test]
+    #[ignore = "legacy local queue dispatch shim removed"]
+    fn unrelated_turn_start_and_rejection_do_not_consume_queued_admission_fence() {
+        let mut state = app_state();
+        state.enqueue_user_message(queued("queued prompt")).unwrap();
+        state.set_status(AppStatus::Idle);
+        state.begin_next_queued_message().unwrap();
+
+        state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        let live_id = state.queued_in_flight_id().unwrap();
+
+        state.update(TuiEvent::QueuedSubmissionStarted { id: u64::MAX });
+        assert_eq!(state.queued_in_flight_id(), Some(live_id));
+
+        state.update(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
+            reset_turn: true,
+            queued_id: Some(u64::MAX),
+            prompt: "other prompt".to_string(),
+            bindings: MentionBindings::default(),
+            images: Vec::new(),
+            message: "other rejection".to_string(),
+        });
+        assert!(state.queued_submission_in_flight());
+    }
+
+    #[test]
+    fn a_start_or_pause_refused_by_a_newer_pause_settles_on_the_paused_queue() {
+        use deepanvil_runtime::prompt_queue::{
+            PromptQueueAction, PromptQueueMutationError, PromptQueueSnapshot, PromptQueueState,
+            QueueRevision,
+        };
+
+        let mut runtime = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let paused = runtime
+            .apply(
+                PromptQueueAction::Pause {
+                    expected_revision: QueueRevision::ZERO,
+                },
+                1,
+            )
+            .unwrap();
+        // The interrupt during the next message's turn pauses it again.
+        let repaused = runtime
+            .apply(
+                PromptQueueAction::Pause {
+                    expected_revision: paused.revision,
+                },
+                2,
+            )
+            .unwrap();
+        let stale_start = PromptQueueAction::Start {
+            expected_revision: paused.revision,
+        };
+
+        let settled = settled_queue_action(&stale_start, runtime.apply(stale_start.clone(), 3));
+        assert_eq!(settled.unwrap(), repaused);
+
+        // A pause that lost the race to another pause has what it asked for.
+        let stale_pause = PromptQueueAction::Pause {
+            expected_revision: paused.revision,
+        };
+        let settled = settled_queue_action(&stale_pause, runtime.apply(stale_pause.clone(), 4));
+        assert_eq!(settled.unwrap(), repaused);
+
+        // Any other refusal stays one: the queue runs again, so a pause at a
+        // revision it has left behind did not get what it asked for.
+        let started = runtime
+            .apply(
+                PromptQueueAction::Start {
+                    expected_revision: repaused.revision,
+                },
+                5,
+            )
+            .unwrap();
+        assert!(!started.paused);
+        assert!(matches!(
+            settled_queue_action(&stale_pause, runtime.apply(stale_pause.clone(), 6)),
+            Err(PromptQueueMutationError::RevisionConflict { .. })
+        ));
+    }
+}
