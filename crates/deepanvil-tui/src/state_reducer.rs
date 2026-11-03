@@ -1449,3 +1449,728 @@ impl AppState {
             }
             TuiEvent::ScheduleCommandDone(message) => {
                 if let Some(surface) = self
+                    .command_surface
+                    .as_mut()
+                    .filter(|surface| surface.kind == crate::command_surface::SurfaceKind::Schedule)
+                {
+                    surface.notice = Some(message);
+                }
+            }
+            TuiEvent::AlarmControlRejected(message)
+            | TuiEvent::ScheduleCommandRejected(message) => {
+                if let Some(surface) = self
+                    .command_surface
+                    .as_mut()
+                    .filter(|surface| surface.kind == crate::command_surface::SurfaceKind::Schedule)
+                {
+                    surface.notice = Some(message.clone());
+                }
+                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                    DiagnosticContext::Operation,
+                    message,
+                )));
+            }
+            TuiEvent::OperationRejected(message)
+            | TuiEvent::SideConversationToggleRejected {
+                message,
+                ends_operation: true,
+            } => {
+                self.transcript.awaiting_conversation = false;
+                self.surface_metrics.discard_turn();
+                self.cancel_latest_queued_edit();
+                self.user_input_dialog = None;
+                self.reset_assistant_stream();
+                self.flush_pending_deliveries();
+                self.clear_receiving_tool_progress();
+                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                    DiagnosticContext::Operation,
+                    message,
+                )));
+                self.set_status(AppStatus::Idle);
+            }
+            TuiEvent::RefusedElsewhere {
+                prompt, message, ..
+            } => {
+                // A queue edit that was refused is not in flight any more;
+                // the conversation in view goes on as it was.
+                if prompt.is_none() {
+                    self.cancel_latest_queued_edit();
+                }
+                if prompt.is_some() {
+                    self.push_message(ChatMessage::System {
+                        text: message,
+                        expanded: false,
+                    });
+                } else {
+                    self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                        DiagnosticContext::Input,
+                        message,
+                    )));
+                }
+            }
+            TuiEvent::Diagnostic(diagnostic) => {
+                self.finish_assistant_stream();
+                self.clear_receiving_tool_progress();
+                // Whatever its form, it explains the end of the turn, so the
+                // turn's failed status after it adds nothing.
+                self.turn_diagnostic_seen = true;
+                let answered_no = self.denied_approval_stops_turn;
+                if diagnostic.code() == "permission.approval_unavailable" {
+                    self.denied_approval_stops_turn = false;
+                }
+                let line = crate::approval_actions::closing_line(
+                    diagnostic,
+                    &self.transcript.messages,
+                    answered_no,
+                );
+                self.push_message(line);
+            }
+            // The renderer exits on it before it gets here.
+            TuiEvent::BackendExited(reason) => {
+                self.exit_message = Some(reason);
+            }
+            // The renderer quits on it before it gets here.
+            TuiEvent::TerminationSignal { signal } => {
+                if signal == deepanvil_runtime::termination_signals::TerminationSignal::Hangup {
+                    self.terminal_lost = true;
+                }
+            }
+            TuiEvent::Error(msg)
+            | TuiEvent::SideConversationToggleRejected {
+                message: msg,
+                ends_operation: false,
+            } => {
+                self.finish_assistant_stream();
+                self.clear_receiving_tool_progress();
+                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                    DiagnosticContext::Runtime,
+                    msg,
+                )));
+            }
+            TuiEvent::StartupWarning(msg) => {
+                self.finish_assistant_stream();
+                if self.announced_startup_warnings.insert(msg.clone()) {
+                    self.push_notice(msg);
+                }
+            }
+            TuiEvent::Notice(msg) => {
+                self.finish_assistant_stream();
+                self.push_notice(msg);
+            }
+            TuiEvent::TurnKeptInForeground(msg) => {
+                self.finish_assistant_stream();
+                self.push_message(ChatMessage::System {
+                    text: msg,
+                    expanded: false,
+                });
+                // The background key showed the turn idle before the runtime
+                // answered; it is still running here. Only the status comes
+                // back: what else the key started stays started. A refusal
+                // that comes later, when an agent reports or main streams
+                // again after a request made while main ran a tool, lands on
+                // the view on screen then, which may no longer be the one
+                // the key was pressed in. Stage 2's work on returning to
+                // main is to revisit this.
+                if self.status == AppStatus::Idle {
+                    self.enter_running();
+                }
+            }
+            TuiEvent::McpActionFinished { server } => {
+                self.mcp_actions_in_flight.remove(&server);
+            }
+            TuiEvent::McpToolDefinitionAccepted { tool, digest } => {
+                // A call to the tool that waits on another definition, as
+                // on the one trusted before this change, no longer waits on
+                // the definition trusted now.
+                let replaced = self
+                    .workflow_tasks()
+                    .iter()
+                    .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
+                    .filter_map(|task| Some((task, task.pending_tool_call.as_ref()?)))
+                    .filter(|(_, call)| {
+                        call.name == tool && call.mcp_definition_digest.as_ref() != Some(&digest)
+                    })
+                    .map(|(task, call)| (task.id.clone(), call.id.clone()))
+                    .collect::<Vec<_>>();
+                self.parked_on_a_replaced_definition.extend(replaced);
+                self.accepted_mcp_definitions.insert(tool, digest);
+            }
+            TuiEvent::McpPromptExpanded {
+                server,
+                prompt,
+                attachment,
+                token,
+                message,
+            } => self.submit_mcp_prompt_expansion(&server, &prompt, attachment, token, message),
+            // Once a thread's catalog is in view the servers are its: a
+            // prestart catalog sent before it took them is out of date.
+            TuiEvent::McpCatalogPrestart(catalog) => {
+                if self.mcp_servers_before_start() {
+                    self.mcp_catalog = catalog;
+                }
+            }
+            TuiEvent::MainMcpCatalogWhileVisiting(catalog) => {
+                if self.conversation_target().task_id().is_some() {
+                    self.mcp_catalog = catalog;
+                    self.surface_mcp_catalog_applied = true;
+                }
+            }
+            TuiEvent::McpLoginUrl { server, url } => {
+                if let Some(crate::types::McpActionInFlight::LoggingIn {
+                    authorization_url, ..
+                }) = self.mcp_actions_in_flight.get_mut(&server)
+                {
+                    *authorization_url = Some(url);
+                }
+            }
+            TuiEvent::BackgroundApprovalNeeded { call_id, tool } => {
+                // Already continued under the session's policy, and said so:
+                // announcing it as waiting now would contradict that.
+                if call_id
+                    .as_ref()
+                    .is_some_and(|id| self.continued_background_approvals.contains(id))
+                {
+                    return;
+                }
+                let text = match tool {
+                    Some(tool) => {
+                        format!(
+                            "Background session needs approval for {tool} before it can continue."
+                        )
+                    }
+                    None => "Background session needs approval before it can continue.".to_string(),
+                };
+                self.finish_assistant_stream();
+                self.push_message(ChatMessage::System {
+                    text,
+                    expanded: false,
+                });
+            }
+            TuiEvent::BackgroundReleaseFailed { call_id } => {
+                // Said to go on, and still waiting: now for the person.
+                if self.continued_background_approvals.remove(&call_id) {
+                    self.calls_the_mode_could_not_let_go.insert(call_id.clone());
+                    let tool = self
+                        .workflow_tasks()
+                        .iter()
+                        .filter_map(|task| task.pending_tool_call.as_ref())
+                        .find(|call| call.id == call_id)
+                        .map(|call| call.name.clone());
+                    self.update(TuiEvent::BackgroundApprovalNeeded {
+                        call_id: Some(call_id),
+                        tool,
+                    });
+                }
+            }
+            TuiEvent::RecapPending {
+                request_id,
+                attachment,
+                source,
+                trigger,
+            } => {
+                self.begin_recap(request_id, attachment, source, trigger);
+            }
+            TuiEvent::RecapReady {
+                request_id,
+                attachment,
+                source,
+                text,
+                usage,
+            } => {
+                let matching_trigger = match &self.recap {
+                    RecapState::Pending {
+                        request_id: expected_id,
+                        attachment: expected_attachment,
+                        source: expected_source,
+                        trigger,
+                    } if *expected_id == request_id
+                        && *expected_attachment == attachment
+                        && *expected_source == source
+                        && self.active_session_attachment == Some(attachment) =>
+                    {
+                        Some(*trigger)
+                    }
+                    _ => None,
+                };
+                if let Some(trigger) = matching_trigger {
+                    self.recap = RecapState::Ready {
+                        attachment,
+                        source,
+                        text,
+                        usage,
+                        transcript_index: None,
+                    };
+                    if trigger == deepanvil_runtime::recap::RecapTrigger::Manual {
+                        self.show_recap_in_transcript();
+                    }
+                }
+            }
+            TuiEvent::RecapFailed {
+                request_id,
+                attachment,
+                source,
+                message,
+            } => {
+                let matching_trigger = match &self.recap {
+                    RecapState::Pending {
+                        request_id: expected_id,
+                        attachment: expected_attachment,
+                        source: expected_source,
+                        trigger,
+                    } if *expected_id == request_id
+                        && *expected_attachment == attachment
+                        && *expected_source == source
+                        && self.active_session_attachment == Some(attachment) =>
+                    {
+                        Some(*trigger)
+                    }
+                    _ => None,
+                };
+                if matching_trigger == Some(deepanvil_runtime::recap::RecapTrigger::Manual) {
+                    self.recap = RecapState::Failed {
+                        attachment,
+                        source,
+                        message,
+                    };
+                } else if matching_trigger == Some(deepanvil_runtime::recap::RecapTrigger::Automatic) {
+                    self.recap = RecapState::Hidden;
+                }
+            }
+            TuiEvent::RecapSkipped {
+                request_id,
+                attachment,
+                reason,
+            } => {
+                let manual = match &self.recap {
+                    RecapState::Requested => true,
+                    RecapState::Pending {
+                        request_id: expected_id,
+                        attachment: expected_attachment,
+                        trigger,
+                        ..
+                    } if *expected_id == request_id && *expected_attachment == attachment => {
+                        *trigger == deepanvil_runtime::recap::RecapTrigger::Manual
+                    }
+                    _ => return,
+                };
+                // Only an explicit `/recap` says why nothing came back; a
+                // cancelled or superseded request just goes away.
+                self.recap = match reason {
+                    deepanvil_runtime::recap::RecapSkipReason::EmptyEvidence if manual => {
+                        RecapState::Notice("nothing to recap yet".to_string())
+                    }
+                    deepanvil_runtime::recap::RecapSkipReason::Ineligible if manual => {
+                        RecapState::Notice("unavailable for this conversation".to_string())
+                    }
+                    _ => RecapState::Hidden,
+                };
+            }
+            TuiEvent::MentionSearchDirty { .. }
+            | TuiEvent::MentionCatalogDirty { .. }
+            | TuiEvent::MentionRuntimeReady(_)
+            | TuiEvent::ClipboardImagePasteCompleted { .. } => {}
+            // The renderer's runtime owner acts on these before they get here.
+            TuiEvent::OperationActive { .. } | TuiEvent::TurnNotStarted { .. } => {}
+            TuiEvent::CompactionStarted => {
+                self.invalidate_recap();
+                self.set_status(AppStatus::Compacting);
+            }
+            TuiEvent::SettingsReply { id, result } => {
+                crate::full_access_confirmation_actions::settings_reply(self, id, result);
+            }
+            TuiEvent::SettingsUpdated {
+                model,
+                reasoning_effort,
+                approval_mode,
+            } => {
+                let previous_mode = self.approval_mode;
+                if approval_mode == ApprovalMode::Plan && previous_mode != ApprovalMode::Plan {
+                    self.pre_plan_approval_mode = Some(previous_mode);
+                } else if approval_mode != ApprovalMode::Plan && previous_mode == ApprovalMode::Plan
+                {
+                    self.pre_plan_approval_mode = None;
+                    self.plan_approval_dialog = None;
+                }
+                self.model_name = model;
+                self.reasoning_effort = reasoning_effort;
+                self.approval_mode = approval_mode;
+                if approval_mode == ApprovalMode::FullAuto {
+                    self.full_access_confirmation = None;
+                }
+            }
+            TuiEvent::PlanImplementationStarted { prompt } => {
+                self.record_prompt(prompt.clone());
+                self.push_message(ChatMessage::User(prompt));
+                self.enter_running();
+                self.scroll_to_bottom();
+            }
+            TuiEvent::OperationUsageFinalized(usage) => {
+                if self.tracks_main_turn_usage() {
+                    self.surface_metrics.set_terminal_usage(usage);
+                }
+            }
+            TuiEvent::SessionCompleted { status } => {
+                if self.tracks_main_turn_usage() {
+                    self.surface_metrics.finish_turn();
+                } else {
+                    self.surface_metrics.discard_turn();
+                }
+                crate::console::review::refresh(self);
+                self.provider_retry = None;
+                self.denied_approval_stops_turn = false;
+                self.invalidate_recap();
+                // What the turn showed explains its end, but never a lost
+                // connection, which comes from outside the turn.
+                let fallback_diagnostic =
+                    if status != "disconnected" && self.current_turn_has_diagnostic() {
+                        None
+                    } else {
+                        TuiDiagnostic::from_completion_status(&status)
+                    };
+                self.clear_terminal_interactions();
+                self.surface_geometry = None;
+                self.clear_receiving_tool_progress();
+                self.flush_proposed_plan_parser();
+                self.finish_assistant_stream();
+                self.promote_trailing_reasoning();
+                self.archive_current_plan();
+                let proposed_plan = (status == "success"
+                    && self.approval_mode == ApprovalMode::Plan)
+                    .then(|| self.current_turn_proposed_plan())
+                    .flatten();
+                if let Some(diagnostic) = fallback_diagnostic {
+                    self.push_message(ChatMessage::Diagnostic(diagnostic));
+                }
+                self.finalize_turn();
+                self.set_status(AppStatus::Idle);
+                if let Some(plan) = proposed_plan {
+                    self.clear_command_surface();
+                    self.plan_approval_dialog = Some(PlanApprovalDialog { plan, selected: 0 });
+                    self.request_runtime_queue_pause();
+                    self.suspend_queued_follow_up_autosend();
+                }
+                self.last_completed_at = Some(Instant::now());
+                self.scroll_to_bottom();
+            }
+            TuiEvent::Compacted {
+                before_messages,
+                after_messages,
+                reason,
+                strategy,
+                collapsed_messages,
+                status_text,
+            } => {
+                self.finish_assistant_stream();
+                self.push_action_receipt(&format_compaction_notice(
+                    &reason,
+                    &strategy,
+                    before_messages,
+                    after_messages,
+                    collapsed_messages,
+                    &status_text,
+                ));
+                self.set_status(AppStatus::Idle);
+            }
+            TuiEvent::GoalStatus(goal) => {
+                let mut should_keep_running = false;
+                match goal {
+                    Some(goal) => {
+                        should_keep_running =
+                            self.status == AppStatus::Running && goal.status.should_continue();
+                        let notice = format_goal_notice(&goal);
+                        self.push_goal_notice(notice);
+                    }
+                    None => {
+                        self.finish_assistant_stream();
+                        self.push_message(ChatMessage::System {
+                            text: "No goal is currently set.".to_string(),
+                            expanded: false,
+                        });
+                    }
+                }
+                if !should_keep_running {
+                    self.set_status(AppStatus::Idle);
+                }
+            }
+            TuiEvent::Backtracked {
+                prompt,
+                cut_in_view,
+                ..
+            } => {
+                // The kept conversation was shown just before, read again
+                // from the surface (`TuiEvent::ConversationRewound`), unless
+                // there is no surface to read.
+                self.invalidate_recap();
+                if cut_in_view {
+                    self.remove_after_last_user();
+                }
+                self.push_message(ChatMessage::System {
+                    text: format!("Backtracked to previous prompt: {}", prompt.trim()),
+                    expanded: false,
+                });
+                self.set_status(AppStatus::Idle);
+            }
+            TuiEvent::NothingToBacktrack => {}
+            TuiEvent::RewindCheckpoints(checkpoints) => {
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Loaded(checkpoints));
+            }
+            TuiEvent::RewindDisabled => {
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Disabled);
+            }
+            TuiEvent::RewindPreviewed(outcome) => {
+                let report = outcome.report;
+                if let Some(mode) = deepanvil_core::rewind::RewindMode::parse(&report.mode) {
+                    crate::surfaces::rewind::receive_preview(
+                        self,
+                        report.target_message_id.clone(),
+                        mode,
+                        Ok(report),
+                    );
+                }
+            }
+            TuiEvent::RewindPreviewFailed {
+                target,
+                mode,
+                message,
+            } => {
+                crate::surfaces::rewind::receive_preview(self, target, mode, Err(message));
+            }
+            TuiEvent::RewindCompleted(outcome) => {
+                self.apply_rewind_completed(outcome);
+            }
+            TuiEvent::RewindFailed(message) => {
+                if let Some(rewind) = self.rewind.as_mut() {
+                    rewind.pending = false;
+                    rewind.error = Some(message);
+                    return;
+                }
+                if self.status == AppStatus::Compacting {
+                    // A summarize that failed leaves the conversation as it
+                    // was; its compacting status must not outlive the dialog.
+                    self.set_status(AppStatus::Idle);
+                }
+                self.push_message(ChatMessage::Error(message));
+            }
+        }
+    }
+
+    /// Applies an applied rewind to the view. A truncate's kept
+    /// conversation was shown just before, read again from the surface
+    /// (`TuiEvent::ConversationRewound`); a rule marks where it was cut, at
+    /// the target message numbered as `/rewind` lists it. The files report
+    /// becomes a notice. The prompt of the target message goes back to the
+    /// composer in `runtime_event_actions`.
+    fn apply_rewind_completed(&mut self, outcome: deepanvil_core::rewind::RewindOutcome) {
+        self.rewind = None;
+        if self
+            .command_surface
+            .as_ref()
+            .is_some_and(|surface| surface.kind == crate::command_surface::SurfaceKind::Rewind)
+        {
+            self.clear_command_surface();
+        }
+        self.invalidate_recap();
+        let summarized = deepanvil_core::rewind::RewindMode::parse(&outcome.report.mode)
+            .is_some_and(deepanvil_core::rewind::RewindMode::is_summarize)
+            || outcome
+                .report
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| {
+                    matches!(
+                        conversation.kind.as_str(),
+                        "summarize_from" | "summarize_up_to"
+                    )
+                });
+        if summarized {
+            // The visible history is not cut by a summarize: the summary
+            // replaces earlier context only.
+            self.push_message(ChatMessage::System {
+                text: "Conversation summarized (Ctrl+O for history)".to_string(),
+                expanded: false,
+            });
+        } else if crate::rewound_view::cuts_conversation(&outcome) {
+            self.push_message(ChatMessage::System {
+                text: format!("── Rewound to message #{} ──", outcome.user_ordinal + 1),
+                expanded: false,
+            });
+        }
+        let files = &outcome.report.files;
+        let skipped = files.skipped.len();
+        if files.changed > 0 || files.deleted > 0 || files.unchanged > 0 || skipped > 0 {
+            let mut text = format!(
+                "Restored {} files (+{} −{}), deleted {}",
+                files.changed,
+                outcome.report.stats.insertions,
+                outcome.report.stats.deletions,
+                files.deleted
+            );
+            if skipped > 0 {
+                text.push_str(&format!(", skipped {skipped}"));
+            }
+            self.push_message(ChatMessage::System {
+                text,
+                expanded: false,
+            });
+        }
+        self.set_status(AppStatus::Idle);
+    }
+
+    pub(crate) fn push_goal_notice(&mut self, notice: String) {
+        // The live Goal banner is the source of truth for current status, so the
+        // transcript only needs a notice when the rendered line actually changes.
+        // Collapsing consecutive identical notices keeps the periodic refreshes
+        // emitted between auto-continuation turns (which land while the app is
+        // Idle) from stacking duplicate lines.
+        let duplicate = self
+            .transcript
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                ChatMessage::System { text, .. } if text.starts_with("Goal ") => Some(text),
+                _ => None,
+            })
+            == Some(&notice);
+        if !duplicate {
+            self.finish_assistant_stream();
+            self.push_message(ChatMessage::System {
+                text: notice,
+                expanded: false,
+            });
+        }
+    }
+
+    pub(crate) fn receiving_tool_call_message_index(&self, id: &str) -> Option<usize> {
+        let is_receiving = |message: &ChatMessage| {
+            matches!(
+                message,
+                ChatMessage::ToolCall {
+                    id: existing_id,
+                    status,
+                    ..
+                } if existing_id == id && status == "receiving"
+            )
+        };
+        let first = self.tool_call_message_index(id)?;
+        let first_message = self.transcript.messages.get(first)?;
+        if is_receiving(first_message) {
+            return Some(first);
+        }
+        self.transcript
+            .messages
+            .get(first + 1..)?
+            .iter()
+            .rposition(is_receiving)
+            .map(|offset| first + 1 + offset)
+    }
+
+    pub(crate) fn sync_subagent_transcript_messages(&mut self) {
+        let tasks = self
+            .visible_conversation_tasks()
+            .iter()
+            .filter(|task| task.task_type == deepanvil_core::task_types::TaskType::Subagent)
+            .cloned()
+            .collect::<Vec<_>>();
+        for task in &tasks {
+            let batch_key = crate::subagent_lines::batch_key(task).to_owned();
+            if self.announced_subagent_batches.insert(batch_key) {
+                self.finish_assistant_stream();
+                self.push_message(ChatMessage::System {
+                    text: crate::subagent_lines::delegating_line(
+                        task.subagent_batch_size.unwrap_or(1) as usize,
+                    ),
+                    expanded: false,
+                });
+            }
+        }
+    }
+
+    fn begin_main_turn_usage(&mut self, started_at_ms: Option<u64>) {
+        if self.tracks_main_turn_usage() {
+            let at = started_at_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .unwrap_or_else(chrono::Utc::now);
+            self.surface_metrics
+                .begin_turn(deepanvil_runtime::pricing::rates::is_peak(at));
+        }
+    }
+
+    fn reset_child_view(
+        &mut self,
+        task_id: String,
+        main_status: Option<SideParentStatus>,
+        finished: bool,
+    ) {
+        let selected = if self.conversation_target().task_id() == Some(&task_id) {
+            self.agent_dock_selected_task_id.take()
+        } else {
+            self.returned_queue_notices.clear();
+            Some(task_id.clone())
+        };
+        if self.conversation_target().task_id().is_none() {
+            self.main_session_behind_child
+                .clone_from(&self.surface_session);
+        }
+        let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
+        self.clear_command_surface();
+        self.reset_view_projection();
+        if let Some(status) = main_status {
+            self.main_behind_child = Some(status);
+        }
+        self.invalidate_recap();
+        self.background_workflow_tasks = background_tasks;
+        self.set_conversation_target(ConversationTarget::subagent(task_id));
+        self.agent_dock_selected_task_id = selected;
+        self.finished_child = finished;
+        self.task_transcript = None;
+        self.panel_mode = PanelMode::Conversation;
+    }
+
+    fn reset_main_projection(
+        &mut self,
+        projection: SurfaceProjectionState,
+        lifecycle: Option<crate::protocol::LifecycleDelivery>,
+        replace_session: bool,
+    ) {
+        if !SurfaceSessionProjectionState::accepts_reset(&projection)
+            || !SurfaceOperationProjectionState::accepts_reset(&projection)
+        {
+            return;
+        }
+        let conversation =
+            uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string();
+        if self.conversation_target().task_id().is_some()
+            || self
+                .surface_session
+                .thread_id()
+                .is_some_and(|id| id != conversation)
+        {
+            self.returned_queue_notices.clear();
+        }
+        // Another conversation's calls may have the same ids: what was
+        // remembered of the calls parked in this one does not hold for them.
+        if self.parked_calls_conversation.as_ref() != Some(&conversation) {
+            self.continued_background_approvals.clear();
+            self.calls_the_mode_could_not_let_go.clear();
+            self.asked_parked_calls.clear();
+            self.parked_calls_conversation = Some(conversation);
+        }
+        if replace_session {
+            self.reset_session_projection();
+        } else {
+            self.reset_view_projection();
+        }
+        self.transcript.awaiting_conversation = true;
+        self.invalidate_recap();
+        self.task_transcript = None;
+        self.lifecycle_cursor = lifecycle;
+        self.apply_surface_projection_state(projection);
+    }
+
+    fn apply_surface_projection_state(&mut self, projection: SurfaceProjectionState) -> bool {
+        let mut projection = projection;
+        let mut surface_session = self.surface_session.clone();
