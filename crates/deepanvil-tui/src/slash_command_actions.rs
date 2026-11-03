@@ -735,3 +735,739 @@ pub(crate) fn decode_settings_intent(value: &str) -> Option<SettingsIntent> {
         "plan" => Some(ApprovalMode::Plan),
         _ => return None,
     };
+    let full_access_confirmed = match fields.get(3).copied().unwrap_or("-") {
+        "-" => false,
+        "full-access-confirmed" => true,
+        _ => return None,
+    };
+    let reply_id = fields.get(4).map(|id| id.parse().ok()).unwrap_or(Some(0))?;
+    if full_access_confirmed && approval_mode != Some(ApprovalMode::FullAuto) {
+        return None;
+    }
+    (model.is_some() || reasoning_effort.is_some() || approval_mode.is_some()).then_some(
+        SettingsIntent {
+            model,
+            reasoning_effort,
+            approval_mode,
+            full_access_confirmed,
+            reply_id: (reply_id != 0).then_some(reply_id),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::TuiEvent;
+    use crate::surface_projection::SurfaceProjectionState;
+    use crate::test_support::test_run_config;
+    use crate::types::PanelMode;
+
+    fn state() -> AppState {
+        let (action_tx, _) = mpsc::unbounded();
+        AppState::new(
+            action_tx,
+            "test".to_string(),
+            "deepseek-v4-pro".to_string(),
+            "/tmp/project".to_string(),
+        )
+    }
+
+    #[test]
+    fn tasks_toggles_the_dock_and_agents_still_opens_the_panel() {
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        let mut dock_state = state();
+        handle_slash_command("/tasks", &mut config, &shared, &mut dock_state, &action_tx);
+
+        assert!(dock_state.tasks_dock_expanded);
+        assert_eq!(dock_state.panel_mode, PanelMode::Conversation);
+
+        handle_slash_command("/tasks", &mut config, &shared, &mut dock_state, &action_tx);
+
+        assert!(!dock_state.tasks_dock_expanded);
+
+        let mut panel_state = state();
+        handle_slash_command(
+            "/agents",
+            &mut config,
+            &shared,
+            &mut panel_state,
+            &action_tx,
+        );
+
+        assert_eq!(panel_state.panel_mode, PanelMode::Agents);
+    }
+
+    #[test]
+    fn low_reasoning_effort_round_trips_through_settings_intent() {
+        let encoded = encode_settings_intent(
+            Some("deepseek-flash"),
+            Some(deepanvil_core::config::ReasoningEffort::Low),
+            None,
+        );
+
+        let decoded = decode_settings_intent(&encoded).expect("decode low effort intent");
+
+        assert_eq!(
+            decoded.reasoning_effort,
+            Some(deepanvil_core::config::ReasoningEffort::Low)
+        );
+    }
+
+    #[test]
+    fn settings_intent_keeps_legacy_payloads_and_scopes_confirmation_to_full_access() {
+        let legacy = decode_settings_intent("__deepanvil_runtime_settings__:-|-|auto-edit")
+            .expect("legacy settings intent");
+        assert_eq!(legacy.approval_mode, Some(ApprovalMode::AutoEdit));
+        assert!(!legacy.full_access_confirmed);
+        assert!(
+            decode_settings_intent("__deepanvil_runtime_settings__:-|-|auto-edit|full-access-confirmed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn retired_model_aliases_decode_to_canonical_flash() {
+        for alias in [
+            deepanvil_core::model::LEGACY_FLASH_MODEL,
+            deepanvil_core::model::LEGACY_VISION_MODEL,
+        ] {
+            let encoded = encode_settings_intent(Some(alias), None, None);
+            let decoded = decode_settings_intent(&encoded).expect("decode model alias");
+            assert_eq!(
+                decoded.model.as_deref(),
+                Some(deepanvil_core::model::FLASH_MODEL)
+            );
+        }
+    }
+
+    #[test]
+    fn copy_slash_command_stages_nth_final_response() {
+        let mut state = state();
+        state.push_message(ChatMessage::Assistant("older".to_string()));
+        state.push_message(ChatMessage::AssistantChunk {
+            text: "unfinished".to_string(),
+            trailing_blank: false,
+        });
+        state.push_message(ChatMessage::Assistant("latest".to_string()));
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        handle_slash_command("/copy 2", &mut config, &shared, &mut state, &action_tx);
+
+        assert!(!state.transcript.messages.iter().any(
+            |message| matches!(message, ChatMessage::System { text, .. } if text.contains("Copied"))
+        ));
+        assert_eq!(
+            state
+                .viewport
+                .response_copies
+                .pending
+                .front()
+                .map(|(position, text)| (*position, text.as_str())),
+            Some((2, "older"))
+        );
+    }
+
+    #[test]
+    fn copy_slash_command_rejects_invalid_or_missing_indices() {
+        for command in ["/copy 0", "/copy nope", "/copy 2"] {
+            let mut state = state();
+            state.push_message(ChatMessage::Assistant("only".to_string()));
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let (action_tx, _) = mpsc::unbounded();
+
+            handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+
+            assert!(
+                state.viewport.pending_clipboard_copy.is_none(),
+                "accepted {command}"
+            );
+            assert!(matches!(
+                state.transcript.messages.last(),
+                Some(ChatMessage::Error(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn status_slash_command_reports_session_snapshot() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut state = state();
+        let recoverable_operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
+        ])
+        .unwrap();
+        state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+            SurfaceProjectionState {
+                cursor: crate::surface_projection::test_surface_cursor(1),
+                session_id: Some("session-1".to_string()),
+                title: "Release triage".to_string(),
+                usage_revision: 1,
+                usage: deepanvil_core::cost_types::UsageTotals {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_tokens: 25,
+                    estimated_cost_usd: 0.125,
+                    service: Default::default(),
+                },
+                context_revision: 1,
+                context_used_tokens: 250,
+                context_limit_tokens: 1_000,
+                workflow_tasks: Vec::new(),
+                current_goal: None,
+                foreground_operation_id: Some(recoverable_operation_id.clone()),
+                recoverable_operation_id: Some(recoverable_operation_id),
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            },
+        )));
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Plan;
+        config.execution_profile = deepanvil_core::capability::ExecutionProfile::ReadOnly;
+        state.approval_mode = ApprovalMode::Plan;
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        handle_slash_command("/status", &mut config, &shared, &mut state, &action_tx);
+
+        let surface = state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&state, surface, 120);
+        for (label, value) in [
+            ("Title", "Release triage"),
+            ("ID", "session-1"),
+            ("Model", "deepseek-v4-pro"),
+            ("Endpoint", "https://api.deepseek.com"),
+            ("Mode", "plan"),
+            ("Capability profile", "read-only"),
+            ("Shell sandbox", "read-only"),
+            ("Working directory", "/tmp/project"),
+            (
+                "Context left",
+                "750 tokens left before compaction (compacts at 1,000)",
+            ),
+            ("Recoverable", "yes"),
+        ] {
+            let item = view.items.iter().find(|item| item.title == label).unwrap();
+            assert!(
+                item.meta[0].text.contains(value),
+                "{label}: {}",
+                item.meta[0].text
+            );
+        }
+    }
+
+    #[test]
+    fn base_url_command_reads_sets_and_resets_the_session_endpoint() {
+        let mut state = state();
+        let mut config = test_run_config();
+        config.base_url = None;
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        handle_slash_command("/base-url", &mut config, &shared, &mut state, &action_tx);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "Current base URL: default: https://api.deepseek.com"
+        ));
+
+        handle_slash_command(
+            "/base-url https://api.siliconflow.cn/v1///",
+            &mut config,
+            &shared,
+            &mut state,
+            &action_tx,
+        );
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.siliconflow.cn/v1")
+        );
+        assert_eq!(
+            shared.lock().unwrap().base_url.as_deref(),
+            Some("https://api.siliconflow.cn/v1")
+        );
+
+        handle_slash_command("/base-url", &mut config, &shared, &mut state, &action_tx);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "Current base URL: https://api.siliconflow.cn/v1 (custom)"
+        ));
+
+        handle_slash_command(
+            "/base-url reset",
+            &mut config,
+            &shared,
+            &mut state,
+            &action_tx,
+        );
+        assert_eq!(config.base_url, None);
+        assert_eq!(shared.lock().unwrap().base_url, None);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn base_url_command_rejects_values_that_are_not_http_endpoints() {
+        let mut state = state();
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        for command in ["/base-url ftp://example.test", "/base-url https://"] {
+            handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+            assert_eq!(config.base_url, None, "accepted {command}");
+            assert!(matches!(
+                state.transcript.messages.last(),
+                Some(ChatMessage::Error(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn mode_and_plan_commands_use_committed_state_and_current_default() {
+        let mut state = state();
+        state.approval_mode = ApprovalMode::FullAuto;
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Suggest;
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        handle_slash_command("/mode", &mut config, &shared, &mut state, &action_tx);
+
+        assert!(matches!(
+            state.command_surface.as_ref(),
+            Some(surface) if surface.kind == crate::command_surface::SurfaceKind::ModelMode
+        ));
+
+        handle_slash_command("/plan off", &mut config, &shared, &mut state, &action_tx);
+        let UserAction::SetModel(intent) = action_rx.try_recv().expect("plan settings action")
+        else {
+            panic!("expected settings action");
+        };
+        assert_eq!(
+            decode_settings_intent(&intent)
+                .expect("settings intent")
+                .approval_mode,
+            Some(ApprovalMode::default())
+        );
+    }
+
+    #[test]
+    fn full_auto_mode_command_opens_confirmation_without_dispatching() {
+        let mut state = state();
+        state.approval_mode = ApprovalMode::AutoEdit;
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        handle_slash_command(
+            "/mode full-auto",
+            &mut config,
+            &shared,
+            &mut state,
+            &action_tx,
+        );
+
+        assert!(state.full_access_confirmation.is_some());
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn status_reports_confirmed_full_access_execution_policy() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut state = state();
+        state.approval_mode = ApprovalMode::FullAuto;
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.execution_profile = deepanvil_core::capability::ExecutionProfile::TrustedHost;
+        config.active_permission_profile = None;
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        handle_slash_command("/status", &mut config, &shared, &mut state, &action_tx);
+
+        let surface = state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&state, surface, 120);
+        for (label, value) in [
+            ("Mode", "full-auto"),
+            ("Capability profile", "trusted-host"),
+            (
+                "Shell sandbox",
+                "danger-full-access (full-auto bypasses the folder-trust gate)",
+            ),
+            ("Permission profile", "None"),
+        ] {
+            assert_eq!(
+                view.items
+                    .iter()
+                    .find(|item| item.title == label)
+                    .unwrap()
+                    .meta[0]
+                    .text,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn fork_slash_command_dispatches_typed_action_only_while_idle() {
+        for (status, should_dispatch) in [(AppStatus::Idle, true), (AppStatus::Running, false)] {
+            let mut state = state();
+            state.status = status;
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let (action_tx, action_rx) = mpsc::unbounded();
+
+            handle_slash_command(
+                "/fork auth experiment",
+                &mut config,
+                &shared,
+                &mut state,
+                &action_tx,
+            );
+
+            if should_dispatch {
+                assert!(matches!(
+                    action_rx.try_recv(),
+                    Ok(UserAction::ForkCurrentSession { title: Some(title) })
+                        if title == "auth experiment"
+                ));
+                assert_eq!(state.status, AppStatus::Running);
+            } else {
+                assert!(action_rx.try_recv().is_err());
+                assert!(matches!(
+                    state.transcript.messages.last(),
+                    Some(ChatMessage::Error(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn skills_slash_command_opens_the_surface_without_writing_transcript() {
+        let _home = crate::test_support::isolate_deepanvil_home();
+        let mut state = state();
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        let outcome = handle_slash_command("/skills", &mut config, &shared, &mut state, &action_tx);
+
+        assert!(matches!(outcome, Some(SlashOutcome::Continue)));
+        assert_eq!(
+            state.command_surface.unwrap().kind,
+            crate::command_surface::SurfaceKind::Skills
+        );
+        assert!(state.transcript.messages.is_empty());
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    fn mcp_state(servers: &[&str]) -> AppState {
+        let mut state = state();
+        state.mcp_catalog = crate::surface_projection::McpCatalogView {
+            servers: servers
+                .iter()
+                .map(|name| crate::surface_projection::McpServerView {
+                    name: (*name).to_string(),
+                    status: crate::surface_projection::McpServerStatusView::Connected,
+                    prompts_error: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        state
+    }
+
+    fn remote_mcp_server(name: &str) -> deepanvil_core::mcp_types::McpServerConfig {
+        deepanvil_core::mcp_types::McpServerConfig {
+            name: name.to_string(),
+            transport: deepanvil_core::mcp_types::McpTransportKind::Http,
+            url: Some("https://docs.example/mcp".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The daemon connects a session's MCP servers when it opens the
+    /// session, reading the saved logins then (`SharedSessions::open` starts
+    /// a thread, whose registry connects the servers). A new daemon session
+    /// so uses a new login, while reattaching reuses the live session's
+    /// servers until the daemon restarts and reopens it.
+    #[test]
+    fn attached_sessions_explain_mcp_is_unavailable() {
+        let mut state = mcp_state(&["docs"]);
+        state.attached_session = true;
+        let mut config = test_run_config();
+        config.mcp_servers = vec![remote_mcp_server("docs")];
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        handle_slash_command("/mcp", &mut config, &shared, &mut state, &action_tx);
+
+        assert!(action_rx.is_empty());
+        let surface = state.command_surface.as_ref().expect("MCP surface");
+        assert!(
+            surface
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("MCP management is not available in an attached daemon session")
+        );
+    }
+
+    /// A conversation whose runtime has started, with the MCP server
+    /// `github` and its prompts `review_pr <pr> [branch]` and `status`.
+    fn mcp_prompt_state() -> AppState {
+        let mut state = mcp_state(&["github"]);
+        state.mcp_catalog.prompts = vec![
+            crate::surface_projection::McpPromptView {
+                server: "github".to_string(),
+                name: "review_pr".to_string(),
+                description: Some("Review a pull request".to_string()),
+                arguments: vec![("pr".to_string(), true), ("branch".to_string(), false)],
+            },
+            crate::surface_projection::McpPromptView {
+                server: "github".to_string(),
+                name: "status".to_string(),
+                description: None,
+                arguments: Vec::new(),
+            },
+        ];
+        state
+    }
+
+    #[test]
+    fn a_missing_required_argument_shows_usage() {
+        let mut state = mcp_prompt_state();
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        for (command, usage) in [
+            (
+                "/mcp__github__review_pr",
+                "usage: /mcp__github__review_pr <pr> [branch]",
+            ),
+            (
+                "/mcp__github__review_pr   ",
+                "usage: /mcp__github__review_pr <pr> [branch]",
+            ),
+            // A prompt that takes no arguments runs only without any.
+            ("/mcp__github__status now", "usage: /mcp__github__status"),
+        ] {
+            let outcome =
+                handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+
+            assert!(matches!(outcome, Some(SlashOutcome::Continue)), "{command}");
+            assert!(action_rx.try_recv().is_err(), "{command} ran");
+            assert!(
+                matches!(
+                    state.transcript.messages.last(),
+                    Some(ChatMessage::Error(text)) if text == usage
+                ),
+                "{command}: {:?}",
+                state.transcript.messages.last()
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompt_for_a_server_still_connecting_says_so() {
+        use crate::surface_projection::{McpPromptView, McpServerStatusView, McpServerView};
+
+        const STILL_CONNECTING: &str =
+            "MCP server GitHub is still connecting; try again in a moment.";
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut config = test_run_config();
+        config.mcp_servers = vec![remote_mcp_server("GitHub")];
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let listed = |status| McpServerView {
+            name: "github".to_string(),
+            status,
+            prompts_error: None,
+        };
+
+        // The server is connecting, and has listed no prompt yet: the
+        // command is the server's, under the name its config gives it.
+        let mut state = mcp_state(&[]);
+        state.mcp_catalog.servers = vec![listed(McpServerStatusView::Starting)];
+        for command in ["/mcp__github__review_pr 12", "/mcp__github__"] {
+            let outcome =
+                handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+            assert!(matches!(outcome, Some(SlashOutcome::Continue)), "{command}");
+            assert!(
+                matches!(
+                    state.transcript.messages.last(),
+                    Some(ChatMessage::System { text, .. }) if text == STILL_CONNECTING
+                ),
+                "{command}: {:?}",
+                state.transcript.messages.last()
+            );
+        }
+        assert!(action_rx.try_recv().is_err());
+
+        // Otherwise it is an unknown command, which the caller reports: a
+        // server that has connected, one that failed, one still connecting
+        // that lists prompts already (a stdio server being reconnected keeps
+        // them), another server's name, and an attached daemon session.
+        let review_pr = McpPromptView {
+            server: "github".to_string(),
+            name: "review_pr".to_string(),
+            description: None,
+            arguments: Vec::new(),
+        };
+        let mut connected = mcp_state(&["github"]);
+        let mut failed = mcp_state(&[]);
+        failed.mcp_catalog.servers = vec![listed(McpServerStatusView::Failed(
+            "MCP server closed stdout".to_string(),
+        ))];
+        let mut reconnecting = mcp_state(&[]);
+        reconnecting.mcp_catalog.servers = vec![listed(McpServerStatusView::Starting)];
+        reconnecting.mcp_catalog.prompts = vec![review_pr];
+        let mut other = mcp_state(&[]);
+        other.mcp_catalog.servers = vec![McpServerView {
+            name: "github_enterprise".to_string(),
+            status: McpServerStatusView::Starting,
+            prompts_error: None,
+        }];
+        let mut attached = mcp_state(&[]);
+        attached.mcp_catalog.servers = vec![listed(McpServerStatusView::Starting)];
+        attached.attached_session = true;
+        for state in [
+            &mut connected,
+            &mut failed,
+            &mut reconnecting,
+            &mut other,
+            &mut attached,
+        ] {
+            let before = state.transcript.messages.len();
+            let outcome = handle_slash_command(
+                "/mcp__github__nope 12",
+                &mut config,
+                &shared,
+                state,
+                &action_tx,
+            );
+            assert!(outcome.is_none());
+            assert_eq!(state.transcript.messages.len(), before);
+        }
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_child_mcp_prompt_for_a_server_still_connecting_says_so() {
+        use deepanvil_core::conversation::ConversationTarget;
+
+        let mut state = mcp_state(&[]);
+        state.set_conversation_target(ConversationTarget::subagent("child"));
+        state.child_mcp_catalog.servers = vec![crate::surface_projection::McpServerView {
+            name: "srv".into(),
+            status: crate::surface_projection::McpServerStatusView::Starting,
+            prompts_error: None,
+        }];
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut run = |state: &mut AppState| {
+            handle_slash_command("/mcp__srv__x", &mut config, &shared, state, &action_tx)
+        };
+
+        assert!(matches!(run(&mut state), Some(SlashOutcome::Continue)));
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "MCP server srv is still connecting; try again in a moment."
+        ));
+
+        state.child_mcp_catalog.prompts = vec![crate::surface_projection::McpPromptView {
+            server: "srv".into(),
+            name: "other".into(),
+            description: None,
+            arguments: Vec::new(),
+        }];
+        assert!(
+            run(&mut state).is_none(),
+            "child server already listed prompts"
+        );
+        state.child_mcp_catalog.prompts.clear();
+        state.set_conversation_target(ConversationTarget::Main);
+        assert!(run(&mut state).is_none(), "main has no such server");
+        assert_eq!(state.transcript.messages.len(), 1);
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rename_slash_command_prefills_or_dispatches_typed_action() {
+        let mut state = state();
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        assert!(matches!(
+            handle_slash_command(
+                "/rename",
+                &mut config,
+                &shared,
+                &mut state,
+                &action_tx,
+            ),
+            Some(SlashOutcome::Prefill(value)) if value == "/rename "
+        ));
+        assert!(action_rx.try_recv().is_err());
+
+        handle_slash_command(
+            "/rename release triage",
+            &mut config,
+            &shared,
+            &mut state,
+            &action_tx,
+        );
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::RenameCurrentSession { title }) if title == "release triage"
+        ));
+        assert_eq!(state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn composer_goal_commands_preserve_visible_paste_bindings() {
+        for (visible, is_edit) in [
+            ("/goal [Pasted Content 1001 chars]", false),
+            ("/goal edit [Pasted Content 1001 chars]", true),
+        ] {
+            let mut state = state();
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let pending = vec![("[Pasted Content 1001 chars]".to_string(), "x".repeat(1001))];
+            let expanded = visible.replace(&pending[0].0, &pending[0].1);
+
+            let outcome = handle_composer_slash_command(
+                visible,
+                &expanded,
+                &pending,
+                &mut config,
+                &shared,
+                &mut state,
+                &action_tx,
+            );
+
+            assert!(matches!(outcome, Some(SlashOutcome::Continue)));
+            let action = action_rx.try_recv().expect("Goal action");
+            let draft = match action {
+                UserAction::GoalSet(draft) if !is_edit => draft,
+                UserAction::GoalEdit(draft) if is_edit => draft,
+                other => panic!("unexpected Goal action: {other:?}"),
+            };
+            assert_eq!(draft.objective, pending[0].0);
+            assert_eq!(draft.pending_pastes, pending);
+        }
+    }
+}
