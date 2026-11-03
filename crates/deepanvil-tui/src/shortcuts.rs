@@ -705,3 +705,709 @@ pub const SHORTCUT_HINTS: &[ShortcutHint] = &[
         action: "insert newline",
     },
     ShortcutHint {
+        scope: ShortcutScope::Running,
+        keys: "alt+up",
+        action: "edit latest queued message",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Running,
+        keys: "up/down",
+        action: "edit multiline input, otherwise scroll",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Running,
+        keys: "pgup/pgdn",
+        action: "scroll one page",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Running,
+        keys: "ctrl+u",
+        action: "clear input, or scroll half page when empty",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Running,
+        keys: "ctrl+d",
+        action: "delete forward, or scroll when input is empty",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "up/down/j/k",
+        action: "move selection",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "tab",
+        action: "toggle selection",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "enter",
+        action: "confirm selected action",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "1/2/3",
+        action: "allow options",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "4 / esc",
+        action: "deny",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "pgup/pgdn",
+        action: "page through a long preview",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Approval,
+        keys: "y/A/a/n",
+        action: "legacy direct keys",
+    },
+];
+
+fn scope_has_registered_binding(scope: ShortcutScope) -> bool {
+    match scope {
+        ShortcutScope::Global => !GLOBAL_BINDINGS.is_empty(),
+        ShortcutScope::Editor => !EDITOR_BINDINGS.is_empty(),
+        ShortcutScope::Idle => !IDLE_BINDINGS.is_empty(),
+        ShortcutScope::Running => !RUNNING_BINDINGS.is_empty(),
+        ShortcutScope::Approval => !APPROVAL_BINDINGS.is_empty(),
+        // Image viewer keys are handled directly in composer_image_actions,
+        // not through one of this file's KeyBinding resolver tables.
+        ShortcutScope::ImageViewer => false,
+    }
+}
+
+fn match_binding<T: Copy>(event: KeyEvent, bindings: &[(T, KeyBinding)]) -> Option<T> {
+    let lookup = |event| {
+        bindings
+            .iter()
+            .find(|(_, binding)| binding.is_press(event))
+            .map(|(action, _)| *action)
+    };
+    lookup(event).or_else(|| {
+        let KeyCode::Char(character) = event.code else {
+            return None;
+        };
+        // Prefer an explicit shifted binding. Otherwise keep the unshifted
+        // action available when the terminal reports Shift with a Ctrl letter.
+        if character.is_ascii_alphabetic()
+            && event
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            lookup(KeyEvent {
+                modifiers: event.modifiers.difference(KeyModifiers::SHIFT),
+                ..event
+            })
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn fold_ascii_letter(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(character) => KeyCode::Char(character.to_ascii_lowercase()),
+        _ => code,
+    }
+}
+
+fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
+    let KeyCode::Char(ch) = key else {
+        return (key, modifiers);
+    };
+
+    if modifiers.is_empty() {
+        if let Some(ctrl_char) = c0_control_char_to_ctrl_char(ch) {
+            return (KeyCode::Char(ctrl_char), KeyModifiers::CONTROL);
+        }
+    }
+
+    if ch.is_ascii_uppercase() && !modifiers.contains(KeyModifiers::CONTROL) {
+        modifiers.insert(KeyModifiers::SHIFT);
+    }
+
+    (fold_ascii_letter(key), modifiers)
+}
+
+fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
+    let code = u32::from(ch);
+    match code {
+        0x00 => Some(' '),
+        0x01..=0x1a => char::from_u32(code - 0x01 + u32::from('a')),
+        0x1c..=0x1f => char::from_u32(code - 0x1c + u32::from('4')),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use crate::input_adapter::decode_key;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn control_binding_matches_raw_c0_characters() {
+        let binding = KeyBinding::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+
+        assert!(binding.is_press(key(KeyCode::Char('\n'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn shifted_binding_matches_uppercase_characters() {
+        let binding = KeyBinding::new(KeyCode::Char('a'), KeyModifiers::SHIFT);
+
+        assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::NONE)));
+        assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+        assert!(!binding.is_press(key(KeyCode::Char('a'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn release_events_do_not_trigger_shortcuts() {
+        let binding = KeyBinding::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        };
+
+        assert!(!binding.is_press(release));
+    }
+
+    #[test]
+    fn control_cancel_accepts_legacy_caps_lock_events() {
+        assert_eq!(
+            global_shortcut(key(KeyCode::Char('C'), KeyModifiers::CONTROL)),
+            Some(GlobalShortcut::Cancel)
+        );
+        assert_eq!(
+            global_shortcut(key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            Some(GlobalShortcut::Cancel)
+        );
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )
+        };
+        assert_eq!(global_shortcut(release), None);
+    }
+
+    #[test]
+    fn kitty_ctrl_shift_c_falls_back_to_cancel() {
+        for bytes in [b"\x1b[99;6u".as_slice(), b"\x1b[99:67;6u", b"\x1b[99;70u"] {
+            let key = decode_key(bytes);
+            assert_eq!(
+                global_shortcut(key),
+                Some(GlobalShortcut::Cancel),
+                "Ctrl+Shift+C should fall back to cancel for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_ctrl_o_distinguishes_shift_from_caps_lock() {
+        for (bytes, expected, caps_lock) in [
+            (b"\x1b[111:79;6u".as_slice(), IdleShortcut::ExpandAll, false),
+            (b"\x1b[111;5u", IdleShortcut::ExpandToolOutput, false),
+            (b"\x1b[111;69u", IdleShortcut::ExpandToolOutput, true),
+            (b"\x1b[111:79;70u", IdleShortcut::ExpandAll, true),
+        ] {
+            let event = decode_key(bytes);
+            assert_eq!(
+                event
+                    .state
+                    .contains(crossterm::event::KeyEventState::CAPS_LOCK),
+                caps_lock,
+                "kitty lock state for {bytes:?}"
+            );
+            assert_eq!(
+                idle_shortcut(event),
+                Some(expected),
+                "kitty Ctrl+O for {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_shortcuts_resolve_history_navigation() {
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(IdleShortcut::HistoryPrevious)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            Some(IdleShortcut::HistoryNext)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Up, KeyModifiers::NONE)),
+            Some(IdleShortcut::HistoryPrevious)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Down, KeyModifiers::NONE)),
+            Some(IdleShortcut::HistoryNext)
+        );
+    }
+
+    #[test]
+    fn idle_shortcuts_distinguish_enter_from_shift_enter() {
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(IdleShortcut::Submit)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Some(IdleShortcut::Newline)
+        );
+    }
+
+    #[test]
+    fn idle_shortcuts_resolve_tool_output_expand() {
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            Some(IdleShortcut::ExpandToolOutput)
+        );
+        // Legacy terminals send Ctrl+O as the C0 byte 0x0f.
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('\u{f}'), KeyModifiers::NONE)),
+            Some(IdleShortcut::ExpandToolOutput)
+        );
+        // A letter is text: a message can start with it.
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_shortcuts_resolve_expand_all() {
+        assert_eq!(
+            idle_shortcut(key(
+                KeyCode::Char('O'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(IdleShortcut::ExpandAll)
+        );
+        assert_eq!(
+            idle_shortcut(key(
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(IdleShortcut::ExpandAll)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('E'), KeyModifiers::SHIFT)),
+            None
+        );
+    }
+
+    #[test]
+    fn expand_hint_documents_ctrl_o_and_ctrl_shift_o() {
+        let hint = shortcut_hints()
+            .find(|hint| hint.scope == ShortcutScope::Idle && hint.keys.contains("ctrl+o"))
+            .expect("an Idle-scope hint for ctrl+o");
+        assert_eq!(hint.keys, "ctrl+o · ctrl+shift+o");
+        assert_eq!(hint.action, "expand latest tool output · expand all");
+    }
+
+    #[test]
+    fn ctrl_enter_submits_now_while_running() {
+        assert_eq!(
+            running_shortcut(key(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Some(RunningShortcut::SubmitNow)
+        );
+        // plain Enter still queues
+        assert_eq!(
+            running_shortcut(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(RunningShortcut::SubmitQueued)
+        );
+    }
+
+    #[test]
+    fn running_shortcuts_resolve_background_current_turn() {
+        assert_eq!(
+            running_shortcut(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            Some(RunningShortcut::BackgroundCurrentTurn)
+        );
+    }
+
+    #[test]
+    fn queued_message_shortcuts_are_context_specific() {
+        assert_eq!(
+            resolve_shortcut(ShortcutContext::Idle, key(KeyCode::Up, KeyModifiers::ALT)),
+            Some(ShortcutAction::Idle(IdleShortcut::EditLatestQueued))
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Running,
+                key(KeyCode::Up, KeyModifiers::ALT)
+            ),
+            Some(ShortcutAction::Running(RunningShortcut::EditLatestQueued))
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Running,
+                key(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            Some(ShortcutAction::Running(RunningShortcut::SubmitQueued))
+        );
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            assert_eq!(
+                resolve_shortcut(ShortcutContext::Running, key(KeyCode::Enter, modifiers)),
+                Some(ShortcutAction::Running(RunningShortcut::Newline))
+            );
+        }
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Running,
+                key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            ),
+            Some(ShortcutAction::Running(RunningShortcut::Newline))
+        );
+    }
+
+    #[test]
+    fn global_ctrl_f_opens_transcript_search() {
+        assert_eq!(
+            global_shortcut(key(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            Some(GlobalShortcut::OpenTranscriptSearch)
+        );
+    }
+
+    #[test]
+    fn search_shortcut_hint_is_backed_by_a_binding() {
+        assert!(shortcut_hints().any(|hint| {
+            hint.scope == ShortcutScope::Global
+                && hint.keys == "ctrl+f"
+                && hint.has_registered_binding
+        }));
+        assert!(shortcut_hints().any(|hint| {
+            hint.scope == ShortcutScope::Global
+                && hint.keys == "ctrl+s"
+                && hint.action == "search conversations"
+                && hint.has_registered_binding
+        }));
+    }
+
+    #[test]
+    fn question_mark_toggles_help() {
+        assert_eq!(
+            global_shortcut(key(KeyCode::Char('?'), KeyModifiers::NONE)),
+            Some(GlobalShortcut::ToggleShortcuts)
+        );
+    }
+
+    #[test]
+    fn shortcut_resolver_keeps_global_and_editor_contexts_separate() {
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Idle,
+                key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Global,
+                key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+            ),
+            Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Editor,
+                key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+            ),
+            Some(ShortcutAction::Editor(EditorShortcut::DeleteToLineEnd))
+        );
+    }
+
+    #[test]
+    fn editor_shortcuts_cover_readline_navigation_and_deletion() {
+        for (code, modifiers, expected) in [
+            (
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::MoveLineStart,
+            ),
+            (
+                KeyCode::Char('e'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::MoveLineEnd,
+            ),
+            (
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::MoveLeft,
+            ),
+            (
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::MoveRight,
+            ),
+            (
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::DeleteBackwardWord,
+            ),
+            (
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::ClearInput,
+            ),
+            (
+                KeyCode::Char('d'),
+                KeyModifiers::CONTROL,
+                EditorShortcut::DeleteForward,
+            ),
+        ] {
+            assert_eq!(editor_shortcut(key(code, modifiers)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn known_cross_context_collisions_are_explicitly_classified() {
+        for (code, modifiers, context) in [
+            (
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Global,
+            ),
+            (
+                KeyCode::Char('k'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Global,
+            ),
+            (
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Idle,
+            ),
+            (
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Idle,
+            ),
+            (
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Idle,
+            ),
+            (
+                KeyCode::Char('d'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Idle,
+            ),
+            (
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Running,
+            ),
+            (
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Running,
+            ),
+            (
+                KeyCode::Char('d'),
+                KeyModifiers::CONTROL,
+                ShortcutContext::Running,
+            ),
+            (KeyCode::Esc, KeyModifiers::NONE, ShortcutContext::Idle),
+            (KeyCode::Esc, KeyModifiers::NONE, ShortcutContext::Running),
+        ] {
+            let event = key(code, modifiers);
+            assert!(
+                resolve_shortcut(ShortcutContext::Editor, event).is_some(),
+                "{event:?} must have an editor meaning"
+            );
+            assert!(
+                resolve_shortcut(context, event).is_some(),
+                "{event:?} must keep its {context:?} fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_slash_toggles_side_conversation() {
+        assert_eq!(
+            global_shortcut(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL,)),
+            Some(GlobalShortcut::ToggleSideConversation)
+        );
+    }
+
+    #[test]
+    fn shortcut_resolver_interprets_same_key_by_context() {
+        assert_eq!(
+            resolve_shortcut(ShortcutContext::Idle, key(KeyCode::Up, KeyModifiers::NONE)),
+            Some(ShortcutAction::Idle(IdleShortcut::HistoryPrevious))
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Running,
+                key(KeyCode::Up, KeyModifiers::NONE)
+            ),
+            Some(ShortcutAction::Running(RunningShortcut::ScrollUp))
+        );
+        assert_eq!(
+            resolve_shortcut(
+                ShortcutContext::Approval,
+                key(KeyCode::Up, KeyModifiers::NONE)
+            ),
+            Some(ShortcutAction::Approval(ApprovalShortcut::SelectAllow))
+        );
+    }
+
+    #[test]
+    fn esc_denies_an_approval() {
+        // The approval panel's hint has always read "Esc deny" (ui.rs's
+        // `render_approval_panel`), but until now no binding backed it, so
+        // the key was silently swallowed by `handle_approval_dialog_key`'s
+        // catch-all arm. Pin the resolver half of the fix here; the
+        // approval_dialog_actions test pins that it actually resolves the
+        // dialog end to end.
+        assert_eq!(
+            approval_shortcut(key(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(ApprovalShortcut::Deny)
+        );
+    }
+
+    #[test]
+    fn advertised_help_keys_reach_their_actions() {
+        use KeyCode::{BackTab, Char, Down, End, Enter, Esc, F, Home, PageDown, PageUp, Tab, Up};
+        use ShortcutScope::*;
+        let plain = |code| key(code, KeyModifiers::NONE);
+        let ctrl = |code| key(code, KeyModifiers::CONTROL);
+        let alt = |code| key(code, KeyModifiers::ALT);
+        let shift = |code| key(code, KeyModifiers::SHIFT);
+        let mut checked = Vec::new();
+        macro_rules! bindings {
+            ($scope:ident, $resolve:ident, $kind:ident, $label:literal, $($event:expr => $action:ident),+ $(,)?) => {{
+                checked.push(($scope, $label));
+                $(assert_eq!($resolve($event), Some($kind::$action), "Help key {:?} in {}", $event, $label);)+
+            }};
+        }
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+t", ctrl(Char('t')) => ToggleConsole);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
+        assert!(
+            global_shortcut(ctrl(Char('s'))).is_some(),
+            "Ctrl+S should have a registered action"
+        );
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+s", ctrl(Char('s')) => SearchConversations);
+        bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+c", ctrl(Char('c')) => Cancel);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+home/end", ctrl(Home) => ScrollTop, ctrl(End) => ScrollBottom);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+l", ctrl(Char('l')) => ClearScreen);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+a/e", ctrl(Char('a')) => MoveLineStart, ctrl(Char('e')) => MoveLineEnd);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+b/f / alt+b/f", ctrl(Char('b')) => MoveLeft, ctrl(Char('f')) => MoveRight, alt(Char('b')) => MoveWordLeft, alt(Char('f')) => MoveWordRight);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+w/d/k/u", ctrl(Char('w')) => DeleteBackwardWord, ctrl(Char('d')) => DeleteForward, ctrl(Char('k')) => DeleteToLineEnd, ctrl(Char('u')) => ClearInput);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "enter", plain(Enter) => Submit);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "up/down / ctrl+p/ctrl+n", plain(Up) => HistoryPrevious, plain(Down) => HistoryNext, ctrl(Char('p')) => HistoryPrevious, ctrl(Char('n')) => HistoryNext);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "esc", plain(Esc) => Backtrack);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+o · ctrl+shift+o", ctrl(Char('o')) => ExpandToolOutput, key(Char('o'), KeyModifiers::CONTROL | KeyModifiers::SHIFT) => ExpandAll);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+b", ctrl(Char('b')) => BackgroundCurrentTurn);
+        bindings!(Running, running_shortcut, RunningShortcut, "esc / ctrl+g", plain(Esc) => Interrupt, ctrl(Char('g')) => Interrupt);
+        bindings!(Running, running_shortcut, RunningShortcut, "enter", plain(Enter) => SubmitQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+enter", ctrl(Enter) => SubmitNow);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "up/down", plain(Up) => ScrollUp, plain(Down) => ScrollDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "up/down/j/k", plain(Up) => SelectAllow, plain(Down) => SelectDeny, plain(Char('j')) => SelectDeny, plain(Char('k')) => SelectAllow);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "tab", plain(Tab) => ToggleSelection);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "enter", plain(Enter) => Confirm);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "4 / esc", plain(Esc) => Deny);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "pgup/pgdn", plain(PageUp) => PreviewPageUp, plain(PageDown) => PreviewPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "y/A/a/n", plain(Char('y')) => Approve, plain(Char('a')) => Approve, plain(Char('n')) => Deny);
+
+        use crate::{
+            clipboard_image::ImagePasteRequest,
+            protocol::UserAction,
+            types::{AppState, ApprovalDialog, ApprovalOption},
+        };
+        // Each paste key starts from an idle composer: a second paste while
+        // the first is still in flight is refused on purpose.
+        for event in [ctrl(Char('v')), alt(Char('v'))]
+            .into_iter()
+            .take(if cfg!(windows) { 2 } else { 1 })
+        {
+            let (paste_tx, paste_rx) = crossbeam_channel::unbounded();
+            let mut paste_state = AppState::new(
+                paste_tx.clone(),
+                "test".into(),
+                deepanvil_core::model::VISION_MODEL.into(),
+                "/tmp".into(),
+            );
+            assert!(crate::composer_image_actions::handle_image_paste_shortcut(
+                event,
+                &mut paste_state,
+                &paste_tx
+            ));
+            assert!(matches!(
+                paste_rx.try_recv(),
+                Ok(UserAction::PasteImages {
+                    request: ImagePasteRequest::Clipboard,
+                    ..
+                })
+            ));
+        }
+        checked.push((Editor, "ctrl+v / win alt+v"));
+        let dialog = ApprovalDialog {
+            id: "fixture".into(),
+            interaction: None,
+            tool: "bash".into(),
+            target: None,
+            permission_kind: None,
+            background_task_id: None,
+            shown_mcp_definition_digest: None,
+            selected: 0,
+            options: ApprovalDialog::options_for("bash", Some("cargo test")),
+            diff: None,
+            diff_scroll: 0,
+        };
+        for (key, action) in [
+            ('1', ApprovalOption::Once),
+            ('2', ApprovalOption::AlwaysTarget),
+            ('3', ApprovalOption::AlwaysTool),
+            ('4', ApprovalOption::Deny),
+            ('A', ApprovalOption::AlwaysTarget),
+        ] {
+            assert_eq!(dialog.option_for_key(key), Some(action));
+        }
+        checked.push((Approval, "1/2/3"));
+        // These actions have direct handlers, exercised through the renderer and composer tests.
+        checked.extend([
+            (Global, "shift+tab"),
+            (Editor, "enter on image"),
+            (ImageViewer, "+/- · arrows · 0"),
+        ]);
+        assert_eq!(
+            approval_shortcut(shift(BackTab)),
+            Some(ApprovalShortcut::ToggleSelection)
+        );
+        assert_eq!(checked.len(), SHORTCUT_HINTS.len());
+        for hint in SHORTCUT_HINTS {
+            assert!(
+                checked.contains(&(hint.scope, hint.keys)),
+                "unverified Help row: {hint:?}"
+            );
+        }
+    }
+}
