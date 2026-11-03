@@ -1749,3 +1749,878 @@ mod tests {
             ),
             ("/rewind", "", vec![TuiEvent::RewindCompleted(rewound)]),
             (
+                "a message given back",
+                "my draft",
+                vec![TuiEvent::SubmissionRejected {
+                    routing_refusal: false,
+                    token: None,
+                    reset_turn: false,
+                    queued_id: None,
+                    prompt: server.into(),
+                    bindings: MentionBindings::untyped(server),
+                    images: Vec::new(),
+                    message: "not now".into(),
+                }],
+            ),
+            (
+                "a queued message given back",
+                "my draft",
+                vec![TuiEvent::PromptQueueUpdated(returned)],
+            ),
+        ];
+        let check = |title: &str, draft: &str, state: &mut AppState, textarea: &TextArea| {
+            let text = textarea_text(textarea);
+            let expected = if draft.is_empty() {
+                unix.clone()
+            } else {
+                format!("{draft}\n\n{unix}")
+            };
+            assert_eq!(text, expected, "{title}: the input");
+            assert_eq!(state.mention_bindings.text(), text, "{title}: the bindings");
+            // The next frame reads the input as it did before.
+            state.mention_bindings.reconcile_at(
+                &text,
+                crate::composer_textarea::textarea_cursor_byte_index(textarea),
+            );
+            let typed = state
+                .mention_bindings
+                .typed_parts()
+                .and_then(|typed| typed.parts(&text).map(|parts| parts.join("|")));
+            let draft_typed = if draft.is_empty() {
+                String::new()
+            } else {
+                format!("{draft}\n\n")
+            };
+            assert_eq!(typed, Some(draft_typed), "{title}: what is typed");
+        };
+        for (title, draft, events) in events {
+            let (actions, _sent) = mpsc::unbounded();
+            let mut state =
+                AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+            let theme = Theme::named(ThemeName::Dark);
+            let mut vim = VimState::new(false);
+            let mut textarea = make_textarea_with_text(draft, &vim, &theme);
+            state.mention_bindings = MentionBindings::new(draft);
+            for event in events {
+                handle_runtime_event(
+                    event,
+                    &mut state,
+                    &actions,
+                    &bridge::PendingWorkflowNotifications::new(),
+                    &mut textarea,
+                    &mut vim,
+                    &theme,
+                    &mut test_presentation(),
+                );
+            }
+            check(title, draft, &mut state, &textarea);
+        }
+
+        // Alt+Up on the queued message: it comes back once the runtime has
+        // taken it out of the queue.
+        let (actions, _sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("", &vim, &theme);
+        let snapshot = queued();
+        state.update(TuiEvent::PromptQueueUpdated(snapshot.clone()));
+        let Some(PromptQueueAction::Delete { id, .. }) = state.begin_latest_queued_edit() else {
+            panic!("Alt+Up takes the queued message");
+        };
+        let mut deleted = snapshot.clone();
+        deleted.items.clear();
+        deleted.revision =
+            deepanvil_runtime::prompt_queue::QueueRevision::from_u64(snapshot.revision.get() + 1);
+        handle_runtime_event(
+            TuiEvent::PromptQueueControlUpdated {
+                deleted_id: Some(id),
+                snapshot: deleted,
+            },
+            &mut state,
+            &actions,
+            &bridge::PendingWorkflowNotifications::new(),
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut test_presentation(),
+        );
+        check("Alt+Up", "", &mut state, &textarea);
+
+        // Back in a conversation whose draft held it.
+        let (actions, _sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("", &vim, &theme);
+        state.conversation_drafts.insert(
+            "side".into(),
+            crate::queued_input::QueuedComposerState {
+                visible_text: server.into(),
+                images: Vec::new(),
+                mention_bindings: MentionBindings::untyped(server),
+                pending_pastes: Vec::new(),
+            },
+        );
+        restore_conversation_draft(&mut state, "main", "side", &mut textarea, &mut vim, &theme);
+        check("a conversation switch", "", &mut state, &textarea);
+    }
+
+    /// A queued message the runtime could not start comes back to the
+    /// composer after what is there, with its mention and its image, once,
+    /// and a notice names it and says why.
+    #[test]
+    fn a_queued_message_the_runtime_gave_back_comes_back_once_with_why() {
+        use crate::composer_images::ComposerImageState;
+        use deepanvil_core::conversation::{ImageDetail, ImageInput, ImageSource};
+        use deepanvil_runtime::prompt_queue::{
+            PromptQueueAction, PromptQueueInput, PromptQueueSnapshot, PromptQueueState,
+            ReturnedSubmission,
+        };
+
+        let (actions, sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("a draft", &vim, &theme);
+        let text = "read @gone.txt";
+        let image = ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.com/shot.png".into(),
+            },
+            detail: ImageDetail::High,
+        };
+        let input = PromptQueueInput {
+            text: text.into(),
+            mention_bindings: MentionBindings::from_bindings(
+                text,
+                vec![MentionBinding {
+                    start: 5,
+                    end: text.len(),
+                    visible: "@gone.txt".into(),
+                    target: MentionTarget::File {
+                        root: std::env::temp_dir(),
+                        path: "gone.txt".into(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            ),
+            images: vec![image.clone()],
+        };
+        let mut queue = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let mut snapshot = queue.apply(PromptQueueAction::Add { input }, 1).unwrap();
+        let submission = snapshot.items.remove(0);
+        let reason = "failed to resolve bound @gone.txt: No such file or directory (os error 2)";
+        snapshot.returned.push(ReturnedSubmission {
+            submission,
+            reason: reason.into(),
+        });
+
+        for _ in 0..2 {
+            handle_runtime_event(
+                TuiEvent::PromptQueueUpdated(snapshot.clone()),
+                &mut state,
+                &actions,
+                &bridge::PendingWorkflowNotifications::new(),
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut test_presentation(),
+            );
+        }
+
+        let combined = textarea_text(&textarea);
+        assert_eq!(combined, "a draft\n\nread @gone.txt [Image #1] ");
+        assert_eq!(
+            ComposerImageState::image_inputs(
+                &state.composer_images.attachments_for_text(&combined)
+            ),
+            vec![image]
+        );
+        let bindings = state.mention_bindings.bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(&combined[bindings[0].start..bindings[0].end], "@gone.txt");
+        let notices = state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::System { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![format!(
+                "The queued message \"read @gone.txt [Image #1]\" came back to the composer: {reason}"
+            )]
+        );
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn a_hand_back_is_a_notice_not_an_invalid_input_card() {
+        let (actions, sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+        let reason = crate::hosted_view::FINISHED_AGENT;
+        handle_runtime_event(
+            TuiEvent::RefusedElsewhere {
+                prompt: Some("send to an ended agent".into()),
+                bindings: MentionBindings::default(),
+                images: Vec::new(),
+                message: reason.into(),
+            },
+            &mut state,
+            &actions,
+            &bridge::PendingWorkflowNotifications::new(),
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut test_presentation(),
+        );
+        assert_eq!(textarea_text(&textarea), "send to an ended agent");
+        assert!(
+            matches!(state.transcript.messages.as_slice(), [ChatMessage::System {text, ..}] if text == reason)
+        );
+        let frame = crate::test_support::frame_string(&mut state, 120, 40);
+        assert!(frame.contains(reason), "{frame}");
+        assert!(
+            !frame.contains("Input was not accepted")
+                && !frame.contains("Correct the input and submit it again."),
+            "{frame}"
+        );
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn submission_rejection_restores_prompt_to_composer() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let visible_prompt = "review @gone.txt [Image #1] ";
+        let rejected_prompt = "review @gone.txt";
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        let bindings = MentionBindings::from_bindings(
+            rejected_prompt,
+            vec![MentionBinding {
+                start: 7,
+                end: 16,
+                visible: "@gone.txt".to_string(),
+                target: MentionTarget::File {
+                    root: std::env::temp_dir(),
+                    path: "gone.txt".to_string(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+        let mut images = crate::composer_images::ComposerImageState::default();
+        let request = images.begin_paste().unwrap();
+        let _ = images
+            .complete_paste(
+                request,
+                "review @gone.txt",
+                "review @gone.txt".len(),
+                vec![crate::clipboard_image::ClipboardImagePayload {
+                    media_type: "image/png".to_string(),
+                    data: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+                    width: 2,
+                    height: 1,
+                    source_name: None,
+                }],
+            )
+            .unwrap();
+        let attachments = images.attachments_for_text(visible_prompt);
+        state.push_message(crate::transcript_state::ChatMessage::User(
+            visible_prompt.to_string(),
+        ));
+        state.enter_running();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim_state = VimState::new(false);
+        let mut textarea = TextArea::default();
+        let mut presentation = TerminalPresentation::new(
+            false,
+            crate::terminal_presentation::TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+
+        handle_runtime_event(
+            TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: None,
+                reset_turn: true,
+                queued_id: None,
+                prompt: rejected_prompt.to_string(),
+                bindings,
+                images: attachments,
+                message: "bound file is no longer available".to_string(),
+            },
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim_state,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(textarea_text(&textarea), visible_prompt);
+        assert_eq!(state.mention_bindings.bindings().len(), 1);
+        assert_eq!(
+            state
+                .composer_images
+                .attachments_for_text(visible_prompt)
+                .len(),
+            1
+        );
+        assert_eq!(state.status, AppStatus::Idle);
+    }
+
+    #[test]
+    fn a_follow_up_refused_elsewhere_comes_back_to_the_composer() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.enter_running();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim_state = VimState::new(false);
+        let mut textarea = TextArea::default();
+        let mut presentation = test_presentation();
+
+        handle_runtime_event(
+            TuiEvent::RefusedElsewhere {
+                prompt: Some("more".to_string()),
+                bindings: MentionBindings::default(),
+                images: Vec::new(),
+                message: "why".to_string(),
+            },
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim_state,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(textarea_text(&textarea), "more");
+        assert_eq!(state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn alarm_limit_notifies_the_terminal_on_a_visible_transition() {
+        use deepanvil_runtime::{AlarmHold, AlarmsView};
+        let mut state = crate::test_support::test_state();
+        let limit = TuiEvent::AlarmsUpdated(Some(AlarmsView {
+            hold: Some(AlarmHold::Limit),
+            ..AlarmsView::default()
+        }));
+        assert!(terminal_notification_for_event(&limit, &state).is_none());
+        state.update(limit);
+        let reached = TuiEvent::AlarmLimitReached;
+        assert_eq!(
+            terminal_notification_for_event(&reached, &state)
+                .unwrap()
+                .message(),
+            "Alarms are held after 20 wakes without you."
+        );
+        state.panel_mode = crate::types::PanelMode::Agents;
+        assert!(terminal_notification_for_event(&reached, &state).is_none());
+        state.panel_mode = crate::types::PanelMode::Conversation;
+        state.set_conversation_target(deepanvil_core::conversation::ConversationTarget::subagent(
+            "agent",
+        ));
+        assert!(terminal_notification_for_event(&reached, &state).is_none());
+    }
+
+    #[test]
+    fn terminal_notification_for_event_matches_fixed_safe_matrix() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let state = AppState::new(
+            action_tx,
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let cases = [
+            (
+                TuiEvent::ApprovalNeeded {
+                    key: interaction_key(TuiInteractionKind::Approval, "approval"),
+                    tool: "secret-tool".to_string(),
+                    target: Some("secret-target".to_string()),
+                    preview: Some("secret-preview".to_string()),
+                    mcp_definition_changed: false,
+                },
+                "Approval required",
+            ),
+            (
+                TuiEvent::PermissionApprovalNeeded {
+                    key: interaction_key(TuiInteractionKind::Permission, "permission"),
+                    tool: "secret-tool".to_string(),
+                    target: Some("secret-target".to_string()),
+                    preview: Some("secret-preview".to_string()),
+                    permission_kind:
+                        deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind::CapabilityBoundary,
+                },
+                "Permission approval required",
+            ),
+            (
+                TuiEvent::UserInputRequested {
+                    key: interaction_key(TuiInteractionKind::UserInput, "input"),
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "secret-question",
+                        vec!["secret-choice".to_string()],
+                    ),
+                },
+                "Input required",
+            ),
+            (
+                TuiEvent::McpElicitationRequested {
+                    key: interaction_key(TuiInteractionKind::McpElicitation, "mcp"),
+                    server_name: "secret-server".to_string(),
+                    mode: TuiMcpElicitationMode::Form,
+                    message: "secret-message".to_string(),
+                    url: Some("secret-url".to_string()),
+                    requested_schema_json: Some("secret-schema".to_string()),
+                },
+                "MCP input required",
+            ),
+            (
+                TuiEvent::SessionCompleted {
+                    status: "success".to_string(),
+                },
+                "Task completed",
+            ),
+            (
+                TuiEvent::SessionCompleted {
+                    status: "verification_failed".to_string(),
+                },
+                "Task verification_failed",
+            ),
+            (
+                TuiEvent::WorkflowNotification {
+                    id: "secret-id".to_string(),
+                    notice: crate::test_support::workflow_result("secret-prompt"),
+                    status: "completed".to_string(),
+                    summary: "secret-summary".to_string(),
+                },
+                "Workflow completed",
+            ),
+            (
+                TuiEvent::WorkflowNotification {
+                    id: "secret-id".to_string(),
+                    notice: crate::test_support::workflow_result("secret-prompt"),
+                    status: "failed".to_string(),
+                    summary: "secret-summary".to_string(),
+                },
+                "Workflow failed",
+            ),
+        ];
+
+        for (event, expected) in cases {
+            let notification = notification_message(&event, &state).expect("notification");
+            assert_eq!(notification.message(), expected);
+            for secret in [
+                "secret-tool",
+                "secret-target",
+                "secret-preview",
+                "secret-question",
+                "secret-choice",
+                "secret-server",
+                "secret-message",
+                "secret-url",
+                "secret-schema",
+                "secret-id",
+                "secret-prompt",
+                "secret-summary",
+            ] {
+                assert!(!notification.message().contains(secret));
+            }
+        }
+        assert!(notification_message(&TuiEvent::Notice("ignored".to_string()), &state).is_none());
+    }
+
+    #[test]
+    fn terminal_notification_for_event_skips_allowlisted_approval() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx,
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state
+            .approval_allowlist
+            .insert(AppState::approval_key_target("bash", "cargo test"));
+
+        let event = TuiEvent::ApprovalNeeded {
+            key: interaction_key(TuiInteractionKind::Approval, "approval"),
+            tool: "bash".to_string(),
+            target: Some("cargo test".to_string()),
+            preview: None,
+            mcp_definition_changed: false,
+        };
+
+        assert!(terminal_notification_for_event(&event, &state).is_none());
+    }
+
+    /// The race: an on-demand MCP server's tool changed, and the approval
+    /// arrives before the TUI's catalog has heard of the change, so the
+    /// catalog still shows the tool unchanged and the person's session
+    /// "always allow" for it still looks current. The approval says the
+    /// tool changed, and that alone makes the TUI ask the person.
+    #[test]
+    fn a_changed_mcp_tool_is_asked_even_before_the_catalog_knows_it_changed() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state
+            .approval_allowlist
+            .insert(AppState::approval_key_tool("mcp__docs__search"));
+        state.mcp_catalog.tools = vec![crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: "search".into(),
+            rule_name: "mcp__docs__search".into(),
+            read_only: true,
+            definition_change: None,
+            definition_digest: None,
+        }];
+        assert!(
+            state.approval_is_allowlisted("mcp__docs__search", None),
+            "the catalog has not heard of the change yet"
+        );
+        let key = interaction_key(TuiInteractionKind::Approval, "approval");
+        let event = TuiEvent::ApprovalNeeded {
+            key: key.clone(),
+            tool: "mcp__docs__search".to_string(),
+            target: None,
+            preview: Some("Changed since 2026-12-21: description.".to_string()),
+            mcp_definition_changed: true,
+        };
+
+        assert_eq!(
+            terminal_notification_for_event(&event, &state)
+                .map(|notification| notification.message().to_string())
+                .as_deref(),
+            Some("Approval required")
+        );
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut textarea = TextArea::default();
+        let mut vim = VimState::new(false);
+        handle_runtime_event(
+            event,
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert!(
+            action_rx.try_recv().is_err(),
+            "the session allowance answered for a changed tool"
+        );
+        assert_eq!(state.status, AppStatus::WaitingApproval);
+        assert_eq!(
+            state
+                .approval_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.interaction.as_ref()),
+            Some(&key)
+        );
+    }
+
+    #[test]
+    fn report_delivery_notifies_an_unfocused_terminal_once_with_its_label() {
+        use deepanvil_runtime::schedules::delivery::DeliveryKind;
+
+        let labels = ["Daily report", "Backup · failed", "CI · failed, now paused"];
+        for (enabled, focused) in [(true, false), (true, true), (false, false)] {
+            let mut state = crate::test_support::test_state();
+            let (action_tx, _action_rx) = mpsc::unbounded();
+            let pending = bridge::PendingWorkflowNotifications::new();
+            let theme = Theme::named(ThemeName::Dark);
+            let mut presentation = TerminalPresentation::new(
+                enabled,
+                crate::terminal_presentation::TerminalPresentationProfile {
+                    osc9_supported: true,
+                    tmux_passthrough: false,
+                },
+            );
+            presentation.set_focused(focused);
+            let mut textarea = TextArea::default();
+            let mut vim = VimState::new(false);
+            let mut alarm = crate::test_support::delivery("alarm", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            let deliveries = labels
+                .into_iter()
+                .map(|label| crate::test_support::delivery(label, label, Some("Private body")));
+            for delivery in deliveries.clone().chain(deliveries).chain([alarm]) {
+                handle_runtime_event(
+                    TuiEvent::Delivery(delivery),
+                    &mut state,
+                    &action_tx,
+                    &pending,
+                    &mut textarea,
+                    &mut vim,
+                    &theme,
+                    &mut presentation,
+                );
+            }
+            let mut bytes = Vec::new();
+            presentation
+                .write_pending(&mut bytes, AppStatus::Idle)
+                .unwrap();
+            let output = String::from_utf8(bytes).unwrap();
+            for label in labels {
+                assert_eq!(
+                    output.matches(&format!("\x1b]9;{label}\x1b\\")).count(),
+                    usize::from(enabled && !focused),
+                    "{output:?}"
+                );
+            }
+            assert!(!output.contains("Alarm due") && !output.contains("Private body"));
+        }
+    }
+
+    #[test]
+    fn handle_runtime_event_enqueues_only_when_presentation_is_unfocused() {
+        for (focused, expected_pending) in [(true, 0), (false, 1)] {
+            let (action_tx, _action_rx) = mpsc::unbounded();
+            let mut state = AppState::new(
+                action_tx.clone(),
+                "test".to_string(),
+                "mock".to_string(),
+                "/tmp".to_string(),
+            );
+            state.enter_running();
+            let pending = bridge::PendingWorkflowNotifications::new();
+            let theme = Theme::named(ThemeName::Dark);
+            let mut vim_state = VimState::new(false);
+            let mut textarea = TextArea::default();
+            let mut presentation = TerminalPresentation::new(
+                true,
+                crate::terminal_presentation::TerminalPresentationProfile {
+                    osc9_supported: true,
+                    tmux_passthrough: false,
+                },
+            );
+            presentation.set_focused(focused);
+
+            handle_runtime_event(
+                TuiEvent::SessionCompleted {
+                    status: "success".to_string(),
+                },
+                &mut state,
+                &action_tx,
+                &pending,
+                &mut textarea,
+                &mut vim_state,
+                &theme,
+                &mut presentation,
+            );
+
+            assert_eq!(presentation.pending_len_for_test(), expected_pending);
+        }
+    }
+
+    #[test]
+    fn new_session_started_clears_composer_without_resetting_projection() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.enter_running();
+        let mut textarea = make_textarea_with_text("stale composer", &VimState::new(false), &theme);
+        let mut vim = VimState::new(false);
+
+        handle_runtime_event(
+            TuiEvent::NewSessionStarted,
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert!(textarea_text(&textarea).is_empty());
+        assert_eq!(state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn runtime_status_transitions_clear_pending_vim_commands_but_streaming_does_not() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.enter_running();
+        let mut textarea = TextArea::from(["draft"]);
+        let mut vim = VimState::new(true);
+        vim.seed_pending_count_for_test();
+
+        handle_runtime_event(
+            TuiEvent::MessageDelta("streaming".to_string()),
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert!(vim.has_pending_command_for_test());
+
+        handle_runtime_event(
+            TuiEvent::UserInputRequested {
+                key: interaction_key(TuiInteractionKind::UserInput, "input"),
+                questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                    "question",
+                    Vec::new(),
+                ),
+            },
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+        assert!(!vim.has_pending_command_for_test());
+        vim.handle(
+            ratatui_textarea::Input {
+                key: ratatui_textarea::Key::Char('i'),
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            &mut textarea,
+            &theme,
+        );
+        assert_eq!(vim.mode, crate::vim::VimMode::Insert);
+    }
+
+    #[test]
+    fn runtime_status_transition_flushes_pending_insert_escape_before_new_owner() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.enter_running();
+        let started = Instant::now();
+        let mut vim =
+            VimState::with_insert_escape(true, Some(VimInsertEscapeSequence::parse("jj").unwrap()));
+        vim.mode = crate::vim::VimMode::Insert;
+        let mut textarea = TextArea::from(["draft"]);
+        textarea.move_cursor(CursorMove::End);
+        vim.handle_at(vim_insert_input('j'), &mut textarea, &theme, started);
+
+        handle_runtime_event(
+            TuiEvent::UserInputRequested {
+                key: interaction_key(TuiInteractionKind::UserInput, "input"),
+                questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                    "question",
+                    Vec::new(),
+                ),
+            },
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(textarea_text(&textarea), "draftj");
+        assert!(!vim.has_pending_insert_escape_for_test());
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+    }
+
+    #[test]
+    fn idle_workflow_auto_submission_clears_pending_vim_command() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state
+            .pending_workflow_notifications
+            .push_back(PendingWorkflowNotification {
+                id: "workflow-1".to_string(),
+                notice: crate::test_support::workflow_result("internal workflow"),
+            });
+        let mut textarea = TextArea::from(["draft"]);
+        let mut vim = VimState::new(true);
+        vim.seed_pending_count_for_test();
+
+        handle_runtime_event(
+            TuiEvent::Notice("wake".to_string()),
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(state.status, AppStatus::Running);
+        assert!(!vim.has_pending_command_for_test());
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::SubmitWorkflowNotification(notification))
+                if notification.id == "workflow-1"
+        ));
+    }
+}
