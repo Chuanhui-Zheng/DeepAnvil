@@ -922,3 +922,927 @@ pub(crate) mod tests {
         // The thread's projections, as its MCP servers connect.
         let projection = |seq: u64, status: McpServerStatusView| {
             TuiEvent::SurfaceProjectionSynced(Box::new(SurfaceProjectionState {
+                cursor: crate::surface_projection::test_surface_cursor(seq),
+                session_id: Some("session-1".to_string()),
+                title: "New conversation".to_string(),
+                usage_revision: 0,
+                usage: Default::default(),
+                context_revision: 0,
+                context_used_tokens: 0,
+                context_limit_tokens: 0,
+                workflow_tasks: Vec::new(),
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: McpCatalogView {
+                    servers: vec![McpServerView {
+                        name: "docs".to_string(),
+                        status,
+                        prompts_error: None,
+                    }],
+                    ..McpCatalogView::default()
+                },
+            }))
+        };
+
+        // The runtime is ready: the catalog is discovered.
+        assert_eq!(
+            handle(
+                &mut owner,
+                TuiEvent::MentionRuntimeReady(thread.typed_surface())
+            ),
+            1
+        );
+        // A server still connecting will list its resources once it is done.
+        assert_eq!(
+            handle(&mut owner, projection(1, McpServerStatusView::Starting)),
+            1
+        );
+        // It is: the catalog is discovered again, with them.
+        assert_eq!(
+            handle(&mut owner, projection(2, McpServerStatusView::Connected)),
+            2
+        );
+        // Nothing changed for the servers since.
+        assert_eq!(
+            handle(&mut owner, projection(3, McpServerStatusView::Connected)),
+            2
+        );
+
+        owner.shutdown();
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    }
+
+    /// A TUI waiting for the history of the conversation `--resume` named,
+    /// with `prompt` given on the command line, if any.
+    struct ResumingTui {
+        _root: tempfile::TempDir,
+        owner: RendererRuntimeEventOwner,
+        state: AppState,
+        config: RunConfig,
+        action_tx: mpsc::Sender<UserAction>,
+        action_rx: mpsc::Receiver<UserAction>,
+        pending: bridge::PendingWorkflowNotifications,
+        theme: Theme,
+        vim_state: VimState,
+        textarea: TextArea<'static>,
+        presentation: TerminalPresentation,
+    }
+
+    pub(crate) fn deliver_to_hosted_view(
+        runtime: &crate::agent_runtime::TuiAgentRuntime,
+        state: &mut AppState,
+        event: TuiEvent,
+    ) {
+        let mut tui = ResumingTui::waiting_for_history(None);
+        tui.owner.connect_finished_view(runtime);
+        std::mem::swap(&mut tui.state, state);
+        tui.receive(event);
+        std::mem::swap(&mut tui.state, state);
+    }
+
+    impl ResumingTui {
+        fn waiting_for_history(prompt: Option<&str>) -> Self {
+            let root = tempfile::tempdir().expect("temp root");
+            let (mention_event_tx, _mention_event_rx) = mpsc::unbounded();
+            let mention_search =
+                MentionSearchManager::new(root.path().to_path_buf(), mention_event_tx);
+            let owner = RendererRuntimeEventOwner::new(mention_search, prompt.map(str::to_string));
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = AppState::new(
+                action_tx.clone(),
+                "test".to_string(),
+                "mock".to_string(),
+                root.path().display().to_string(),
+            );
+            state.startup_history_pending = true;
+            let theme = Theme::named(ThemeName::Dark);
+            let vim_state = VimState::new(false);
+            let textarea = make_textarea_with_text("", &vim_state, &theme);
+            Self {
+                _root: root,
+                owner,
+                state,
+                config: crate::test_support::test_run_config(),
+                action_tx,
+                action_rx,
+                pending: bridge::PendingWorkflowNotifications::new(),
+                theme,
+                vim_state,
+                textarea,
+                presentation: presentation(),
+            }
+        }
+
+        /// The user types `text` in the composer and presses Enter, which
+        /// sends it while the conversation is idle.
+        fn type_and_press_enter(&mut self, text: &str) {
+            self.textarea = make_textarea_with_text(text, &self.vim_state, &self.theme);
+            let shared = Arc::new(Mutex::new(self.config.clone()));
+            assert!(handle_idle_submit(
+                &mut self.textarea,
+                &mut self.vim_state,
+                &self.theme,
+                &mut self.state,
+                &mut self.config,
+                &shared,
+                &self.action_tx,
+                None,
+            ));
+            assert_eq!(textarea_text(&self.textarea), "", "the composer is cleared");
+        }
+
+        /// The user types `text` in the composer and presses Enter, or Ctrl+Enter,
+        /// while a turn runs, which queues it behind that turn or sends it now.
+        fn type_and_press_while_running(&mut self, text: &str, modifiers: KeyModifiers) {
+            self.textarea = make_textarea_with_text(text, &self.vim_state, &self.theme);
+            let shared = Arc::new(Mutex::new(self.config.clone()));
+            let key = KeyEvent::new(KeyCode::Enter, modifiers);
+            assert!(handle_running_key(
+                &Event::Key(key),
+                &key,
+                &mut self.state,
+                &mut self.config,
+                &shared,
+                &self.action_tx,
+                &mut self.textarea,
+                &mut self.vim_state,
+                &self.theme,
+            ));
+            assert_eq!(textarea_text(&self.textarea), "", "the composer is cleared");
+        }
+
+        fn receive(&mut self, event: TuiEvent) {
+            self.owner.handle(
+                event,
+                &mut self.state,
+                &mut self.config,
+                &self.action_tx,
+                &self.pending,
+                &mut self.textarea,
+                &mut self.vim_state,
+                &self.theme,
+                &mut self.presentation,
+            );
+        }
+
+        /// What was sent to the runtime since the last call.
+        fn sent(&self) -> Vec<UserAction> {
+            self.action_rx.try_iter().collect()
+        }
+
+        /// What the conversation shows of the messages the user sent.
+        fn user_messages(&self) -> Vec<&str> {
+            self.state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    ChatMessage::User(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// What is held back, shown above the composer.
+        fn held(&self) -> Vec<&str> {
+            self.state
+                .held_submissions
+                .iter()
+                .map(HeldSubmission::visible_text)
+                .collect()
+        }
+    }
+
+    impl Drop for ResumingTui {
+        fn drop(&mut self) {
+            self.owner.shutdown();
+        }
+    }
+
+    fn history_loaded(history: Option<&str>, label: &str) -> TuiEvent {
+        TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: history
+                .map(|text| ChatMessage::Assistant(text.to_string()))
+                .into_iter()
+                .collect(),
+            plan: None,
+            label: label.to_string(),
+        }
+    }
+
+    /// What the controller says of a message it refused: the rejection, and
+    /// that no turn started, with the token the message carried, if any.
+    fn refused(prompt: &str, token: Option<SubmitToken>) -> [TuiEvent; 2] {
+        [
+            TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token,
+                reset_turn: true,
+                queued_id: None,
+                prompt: prompt.to_string(),
+                bindings: Default::default(),
+                images: Vec::new(),
+                message: "could not start".to_string(),
+            },
+            TuiEvent::TurnNotStarted { token },
+        ]
+    }
+
+    /// The token of the message `action` submits.
+    fn token_of(action: &UserAction) -> SubmitToken {
+        match action {
+            UserAction::SubmitWithMentions {
+                token: Some(token), ..
+            } => *token,
+            other => panic!("expected a submit with a token, got {other:?}"),
+        }
+    }
+
+    /// The operation of the submit named `token` is active.
+    fn active(token: SubmitToken) -> TuiEvent {
+        TuiEvent::OperationActive { token: Some(token) }
+    }
+
+    /// An operation that is not the turn of a message the renderer named: a
+    /// command that was ahead of it in the controller's line.
+    fn active_without_a_token() -> TuiEvent {
+        TuiEvent::OperationActive { token: None }
+    }
+
+    /// The queue the runtime keeps once it has what `action` queued, and the
+    /// id of the turn it will start for it.
+    fn queue_after(action: &UserAction) -> (PromptQueueSnapshot, String) {
+        let UserAction::QueuePrompt {
+            prompt,
+            bindings,
+            images,
+            ..
+        } = action
+        else {
+            panic!("expected a queued prompt, got {action:?}");
+        };
+        let item = QueuedSubmission {
+            id: QueuedSubmissionId::new(),
+            client_user_message_id: ClientUserMessageId::new(),
+            input: PromptQueueInput {
+                text: prompt.clone(),
+                mention_bindings: bindings.clone(),
+                images: ComposerImageState::image_inputs(images),
+            },
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        };
+        let turn_id = item.client_user_message_id.turn_id().to_string();
+        (
+            PromptQueueSnapshot {
+                items: vec![item],
+                ..Default::default()
+            },
+            turn_id,
+        )
+    }
+
+    /// What the prompt given on the command line was sent as, once the
+    /// history had loaded: a submit with a token.
+    fn prompt_sent(sent: &[UserAction], prompt: &str) -> SubmitToken {
+        let [action] = sent else {
+            panic!("expected the prompt alone, got {sent:?}");
+        };
+        let UserAction::SubmitWithMentions {
+            prompt: sent_prompt,
+            token: Some(token),
+            ..
+        } = action
+        else {
+            panic!("expected a submit with a token, got {action:?}");
+        };
+        assert_eq!(sent_prompt, prompt);
+        *token
+    }
+
+    #[test]
+    fn held_submissions_follow_the_prompt_once_the_resumed_history_loads() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+
+        tui.type_and_press_enter("typed");
+        assert!(
+            tui.sent().is_empty(),
+            "a message sent before the history is held"
+        );
+        assert_eq!(tui.held(), ["typed"], "the held message stays on screen");
+        assert!(
+            tui.user_messages().is_empty(),
+            "the history is about to replace the conversation"
+        );
+        assert_eq!(
+            tui.state.status,
+            AppStatus::Idle,
+            "a held message starts no turn, so the next one is held as well"
+        );
+
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+
+        // The prompt starts its turn alone. A message queued now would wait in
+        // the controller's own line, behind that whole turn, where nothing
+        // shows it, so the message waits for the turn's operation to be active.
+        let sent = tui.sent();
+        let token = prompt_sent(&sent, "cli");
+        assert!(matches!(
+            tui.state.transcript.messages.as_slice(),
+            [
+                ChatMessage::Assistant(history),
+                ChatMessage::System { text: label, .. },
+                ChatMessage::User(prompt),
+            ] if history == "history" && label == "Resumed saved conversation." && prompt == "cli"
+        ));
+        assert_eq!(tui.state.status, AppStatus::Running);
+        assert!(!tui.state.startup_history_pending);
+        assert_eq!(tui.state.awaited_turn, Some(token));
+        assert_eq!(tui.held(), ["typed"], "still on screen, and only once");
+
+        // The operation is active: the message queues behind it, in the
+        // runtime's queue, which shows it.
+        tui.receive(active(token));
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::QueuePrompt { prompt, .. }] if prompt == "typed"
+            ),
+            "{sent:?}"
+        );
+        assert!(tui.state.held_submissions.is_empty());
+        assert_eq!(tui.state.awaited_turn, None);
+
+        let (queue, turn_id) = queue_after(&sent[0]);
+        tui.receive(TuiEvent::PromptQueueUpdated(queue));
+        assert!(tui.state.queued_follow_up_pending_or_in_flight());
+        assert_eq!(
+            tui.state
+                .queued_submission_view()
+                .map(|view| view.preview.first),
+            Some("typed".to_string())
+        );
+
+        // The prompt's turn ends and the runtime starts the queued message's:
+        // it reads after the prompt, once.
+        tui.receive(TuiEvent::RuntimeTurnStarted {
+            turn_id,
+            wake: None,
+        });
+        assert!(matches!(
+            tui.state.transcript.messages.as_slice(),
+            [
+                ChatMessage::Assistant(history),
+                ChatMessage::System { .. },
+                ChatMessage::User(prompt),
+                ChatMessage::User(typed),
+            ] if history == "history" && prompt == "cli" && typed == "typed"
+        ));
+    }
+
+    #[test]
+    fn held_submissions_follow_the_prompt_when_the_resume_fails() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+
+        tui.type_and_press_enter("typed");
+        assert!(tui.sent().is_empty());
+
+        // The conversation could not be opened: what comes is an empty
+        // history, and the prompt and the held message go to a new one.
+        tui.receive(history_loaded(
+            None,
+            "Unable to restore saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        assert!(matches!(
+            tui.state.transcript.messages.as_slice(),
+            [
+                ChatMessage::System { text: label, .. },
+                ChatMessage::User(prompt),
+            ] if label == "Unable to restore saved conversation." && prompt == "cli"
+        ));
+        assert_eq!(tui.held(), ["typed"]);
+
+        tui.receive(active(token));
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::QueuePrompt { prompt, .. }] if prompt == "typed"
+            ),
+            "{sent:?}"
+        );
+        assert!(!tui.state.holds_submissions());
+
+        let (queue, turn_id) = queue_after(&sent[0]);
+        tui.receive(TuiEvent::PromptQueueUpdated(queue));
+        tui.receive(TuiEvent::RuntimeTurnStarted {
+            turn_id,
+            wake: None,
+        });
+        assert_eq!(tui.user_messages(), ["cli", "typed"]);
+    }
+
+    #[test]
+    fn a_message_sent_once_the_history_has_loaded_is_not_held() {
+        let mut tui = ResumingTui::waiting_for_history(None);
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        assert!(!tui.state.holds_submissions(), "no turn waits to start");
+
+        tui.type_and_press_enter("later");
+
+        // Sent at once, under a token: what comes after it waits for its turn.
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "later"
+        ));
+        assert_eq!(tui.user_messages(), ["later"]);
+        assert!(tui.state.held_submissions.is_empty());
+    }
+
+    #[test]
+    fn without_a_prompt_the_first_held_message_starts_its_turn_and_the_next_queues_behind_it() {
+        let mut tui = ResumingTui::waiting_for_history(None);
+        tui.type_and_press_enter("first");
+        tui.type_and_press_enter("second");
+        assert!(tui.sent().is_empty(), "the second one is held as well");
+        assert_eq!(tui.held(), ["first", "second"]);
+
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+
+        // No prompt: the first message starts the turn, as a message sent
+        // between turns does, and the second waits for it to be active.
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "first"
+            ),
+            "{sent:?}"
+        );
+        let token = token_of(&sent[0]);
+        assert_eq!(tui.user_messages(), ["first"]);
+        assert_eq!(tui.held(), ["second"]);
+        assert_eq!(tui.state.status, AppStatus::Running);
+
+        tui.receive(active(token));
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::QueuePrompt { prompt, .. }] if prompt == "second"
+            ),
+            "{sent:?}"
+        );
+        assert!(!tui.state.holds_submissions());
+    }
+
+    #[test]
+    fn a_stale_history_releases_nothing_and_a_later_one_does_not_release_again() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        let stale = SessionAttachmentId::new(1);
+        let active_attachment = stale.next();
+        tui.receive(attached(
+            active_attachment,
+            TuiEvent::SessionAttachmentActivated,
+        ));
+        tui.type_and_press_enter("typed");
+
+        // The history of a conversation the TUI has left is not the one that
+        // is waited for.
+        tui.receive(attached(
+            stale,
+            history_loaded(Some("stale"), "stale history"),
+        ));
+        assert!(tui.sent().is_empty());
+        assert!(tui.state.startup_history_pending);
+        assert_eq!(tui.held(), ["typed"]);
+
+        tui.receive(attached(
+            active_attachment,
+            history_loaded(Some("hydrated"), "loaded history"),
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        tui.receive(attached(active_attachment, active(token)));
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "typed"
+        ));
+        assert!(!tui.state.holds_submissions());
+
+        // A conversation the user switches to later has its history too: the
+        // messages are not sent into it again.
+        tui.receive(attached(
+            active_attachment,
+            history_loaded(Some("another"), "loaded another"),
+        ));
+        assert!(tui.sent().is_empty());
+        assert!(!tui.state.holds_submissions());
+        assert!(matches!(
+            tui.state.transcript.messages.as_slice(),
+            [ChatMessage::Assistant(history), ChatMessage::System { .. }] if history == "another"
+        ));
+    }
+
+    fn a_new_conversation_projection() -> TuiEvent {
+        // `/new` starts the session with a projection of its own, which
+        // clears the screen.
+        TuiEvent::SessionProjectionReset(Box::new(
+            crate::surface_projection::SurfaceProjectionState {
+                cursor: crate::surface_projection::test_surface_cursor(1),
+                session_id: Some("session-2".to_string()),
+                title: "New conversation".to_string(),
+                usage_revision: 0,
+                usage: Default::default(),
+                context_revision: 0,
+                context_used_tokens: 0,
+                context_limit_tokens: 0,
+                workflow_tasks: Vec::new(),
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            },
+        ))
+    }
+
+    #[test]
+    fn a_new_conversation_that_takes_the_place_of_the_resume_starts_the_held_messages() {
+        let mut tui = ResumingTui::waiting_for_history(None);
+        tui.type_and_press_enter("typed");
+        tui.type_and_press_enter("then");
+
+        tui.receive(a_new_conversation_projection());
+        assert!(tui.sent().is_empty());
+        tui.receive(TuiEvent::NewSessionStarted);
+
+        // No history will come for it: the first message starts its turn,
+        // the next waits for that turn's operation to be active.
+        assert!(!tui.state.startup_history_pending);
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "typed"
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(tui.held(), ["then"]);
+        tui.receive(active(token_of(&sent[0])));
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "then"
+        ));
+        assert!(!tui.state.holds_submissions());
+    }
+
+    #[test]
+    fn a_new_conversation_that_takes_the_place_of_the_resume_gets_the_prompt_first_and_leaves_none_pending()
+     {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("typed");
+
+        // `/new` before the history: the conversation the prompt was given
+        // for is not the one that will be shown, and the prompt is not left
+        // for whatever history comes next.
+        tui.receive(a_new_conversation_projection());
+        tui.receive(TuiEvent::NewSessionStarted);
+
+        // The prompt goes first, the held message after its turn is active.
+        let token = prompt_sent(&tui.sent(), "cli");
+        assert!(tui.owner.pending_initial_prompt.is_none());
+        assert_eq!(tui.user_messages(), ["cli"]);
+        assert_eq!(tui.held(), ["typed"]);
+        assert!(tui.state.holds_submissions());
+        tui.receive(active(token));
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "typed"
+        ));
+        assert!(!tui.state.holds_submissions());
+
+        // A history that comes later, another conversation's, is just that:
+        // the prompt is not sent into it.
+        tui.receive(history_loaded(
+            Some("another"),
+            "Resumed saved conversation.",
+        ));
+        assert!(tui.sent().is_empty());
+        assert!(matches!(
+            tui.state.transcript.messages.as_slice(),
+            [ChatMessage::Assistant(history), ChatMessage::System { .. }] if history == "another"
+        ));
+    }
+
+    #[test]
+    fn a_new_conversation_after_the_history_does_not_send_the_prompt_again() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        tui.receive(active(token));
+
+        tui.receive(a_new_conversation_projection());
+        tui.receive(TuiEvent::NewSessionStarted);
+
+        assert!(tui.sent().is_empty());
+        assert!(!tui.state.holds_submissions());
+    }
+
+    #[test]
+    fn what_is_sent_while_the_prompts_turn_starts_is_held_too() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("before");
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        assert_eq!(tui.state.status, AppStatus::Running);
+
+        // The turn runs as far as the TUI knows, so Enter queues. Queued now,
+        // it would sit in the controller's line behind the whole turn, out of
+        // the queue's sight and behind whatever is sent once the turn is
+        // under way, so it is held with the one before it.
+        tui.type_and_press_while_running("A", KeyModifiers::NONE);
+        tui.type_and_press_while_running("B", KeyModifiers::CONTROL);
+        assert!(tui.sent().is_empty());
+        assert_eq!(tui.held(), ["before", "A", "B"]);
+
+        tui.receive(active(token));
+        let sent = tui.sent();
+        let queued: Vec<&str> = sent
+            .iter()
+            .map(|action| match action {
+                UserAction::QueuePrompt { prompt, .. } => prompt.as_str(),
+                other => panic!("expected queued prompts, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(queued, ["before", "A", "B"], "in the order they were sent");
+
+        // From then on a message queues at once, as always.
+        tui.type_and_press_while_running("C", KeyModifiers::NONE);
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "C"
+        ));
+    }
+
+    #[test]
+    fn a_command_typed_before_the_history_does_not_stand_in_for_the_prompts_turn() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        // `/compact`, `$skill` or `/goal`, typed before the history: it is
+        // ahead of the prompt in the controller's line, which runs the
+        // conversation's startup first, and the TUI is "running" for it.
+        tui.state.enter_running();
+        tui.type_and_press_while_running("A", KeyModifiers::NONE);
+        tui.type_and_press_while_running("B", KeyModifiers::NONE);
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        // Everything sent to the controller, in order.
+        let mut sent = tui.sent();
+        let token = prompt_sent(&sent, "cli");
+
+        // The command's own operation is active before the prompt's, and says
+        // so without a token: the messages are not for it.
+        tui.receive(active_without_a_token());
+        assert!(
+            tui.sent().is_empty(),
+            "the command's operation released the held messages"
+        );
+        assert_eq!(tui.held(), ["A", "B"]);
+        assert!(tui.state.holds_submissions());
+        // What it does after that changes nothing either: the conversation is
+        // idle again, and what is typed now is held behind them.
+        tui.receive(TuiEvent::SessionCompleted {
+            status: "success".to_string(),
+        });
+        assert!(tui.sent().is_empty());
+        assert_eq!(tui.held(), ["A", "B"]);
+        tui.type_and_press_enter("C");
+        assert!(tui.sent().is_empty());
+        assert_eq!(tui.held(), ["A", "B", "C"]);
+
+        // The prompt's own operation is active: the messages queue behind it,
+        // in the order they were sent.
+        tui.receive(active(token));
+        sent.extend(tui.sent());
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    UserAction::SubmitWithMentions { prompt: cli, token: Some(_), .. },
+                    UserAction::QueuePrompt { prompt: a, .. },
+                    UserAction::QueuePrompt { prompt: b, .. },
+                    UserAction::QueuePrompt { prompt: c, .. },
+                ] if cli == "cli" && a == "A" && b == "B" && c == "C"
+            ),
+            "{sent:?}"
+        );
+        assert!(!tui.state.holds_submissions());
+    }
+
+    #[test]
+    fn a_refused_command_typed_before_the_history_starts_none_of_the_held_messages() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("A");
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+
+        // A `$skill` typed before the history is refused: a plain submit that
+        // did not start a turn, ahead of the prompt in the controller's line.
+        for event in refused("$skill", None) {
+            tui.receive(event);
+        }
+        assert!(tui.sent().is_empty(), "{:?}", tui.sent());
+        assert_eq!(tui.held(), ["A"]);
+        assert_eq!(tui.state.awaited_turn, Some(token));
+
+        // The prompt is what the held messages wait for, and it starts.
+        tui.receive(active(token));
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "A"
+        ));
+        assert!(!tui.state.holds_submissions());
+    }
+
+    #[test]
+    fn the_events_of_another_submit_change_nothing() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("A");
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        let other = SubmitToken::new(4_000);
+
+        tui.receive(TuiEvent::OperationActive { token: Some(other) });
+        tui.receive(TuiEvent::TurnNotStarted { token: Some(other) });
+
+        assert!(tui.sent().is_empty());
+        assert_eq!(tui.held(), ["A"]);
+        assert_eq!(tui.state.awaited_turn, Some(token));
+    }
+
+    #[test]
+    fn a_start_that_does_not_happen_does_not_hold_the_rest_for_good() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("A");
+        tui.type_and_press_enter("B");
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let cli = prompt_sent(&tui.sent(), "cli");
+
+        // The prompt is refused before its operation is active: the first
+        // message held starts its turn instead, under a token of its own, and
+        // the other waits for that.
+        for event in refused("cli", Some(cli)) {
+            tui.receive(event);
+        }
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "A"
+            ),
+            "{sent:?}"
+        );
+        let a = token_of(&sent[0]);
+        assert_ne!(a, cli);
+        assert_eq!(tui.held(), ["B"]);
+        assert_eq!(tui.state.awaited_turn, Some(a));
+
+        // What the refused prompt says late is not about A.
+        tui.receive(TuiEvent::TurnNotStarted { token: Some(cli) });
+        tui.receive(active(cli));
+        assert!(tui.sent().is_empty());
+        assert_eq!(tui.held(), ["B"]);
+
+        // So is that one refused: the next message held starts its turn.
+        for event in refused("A", Some(a)) {
+            tui.receive(event);
+        }
+        let sent = tui.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "B"
+            ),
+            "{sent:?}"
+        );
+        let b = token_of(&sent[0]);
+        assert!(tui.held().is_empty());
+        assert_eq!(tui.state.awaited_turn, Some(b));
+
+        // Nothing is left to wait for, and what comes next is not held.
+        for event in refused("B", Some(b)) {
+            tui.receive(event);
+        }
+        assert!(!tui.state.holds_submissions());
+        assert!(tui.sent().is_empty());
+        tui.type_and_press_enter("C");
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::SubmitWithMentions { prompt, token: Some(_), .. }] if prompt == "C"
+        ));
+    }
+
+    #[test]
+    fn a_start_that_does_not_happen_and_one_that_does_release_the_rest_behind_the_latter() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.type_and_press_enter("A");
+        tui.type_and_press_enter("B");
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let cli = prompt_sent(&tui.sent(), "cli");
+
+        for event in refused("cli", Some(cli)) {
+            tui.receive(event);
+        }
+        let sent = tui.sent();
+        assert!(matches!(
+            sent.as_slice(),
+            [UserAction::SubmitWithMentions { prompt, .. }] if prompt == "A"
+        ));
+        let a = token_of(&sent[0]);
+
+        // A's turn is under way: B queues behind it.
+        tui.receive(active(a));
+        assert!(matches!(
+            tui.sent().as_slice(),
+            [UserAction::QueuePrompt { prompt, .. }] if prompt == "B"
+        ));
+        assert!(!tui.state.holds_submissions());
+        // The turn's own events change nothing.
+        tui.receive(TuiEvent::TurnNotStarted { token: Some(a) });
+        assert!(tui.sent().is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_does_not_start_ends_the_hold_when_nothing_is_held() {
+        let mut tui = ResumingTui::waiting_for_history(Some("cli"));
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        let token = prompt_sent(&tui.sent(), "cli");
+        assert!(tui.state.holds_submissions());
+
+        // The runtime had the prompt queued behind a turn it was running.
+        tui.receive(TuiEvent::TurnNotStarted { token: Some(token) });
+
+        assert!(!tui.state.holds_submissions());
+        assert!(tui.sent().is_empty());
+    }
+
+    #[test]
+    fn what_says_no_turn_waits_to_start_or_become_active_changes_nothing() {
+        let mut tui = ResumingTui::waiting_for_history(None);
+        tui.receive(history_loaded(
+            Some("history"),
+            "Resumed saved conversation.",
+        ));
+        assert!(!tui.state.holds_submissions());
+
+        tui.receive(active_without_a_token());
+        tui.receive(TuiEvent::TurnNotStarted { token: None });
+        tui.receive(active(SubmitToken::new(1)));
+        tui.receive(TuiEvent::TurnNotStarted {
+            token: Some(SubmitToken::new(1)),
+        });
+
+        assert!(tui.sent().is_empty());
+        assert!(!tui.state.holds_submissions());
+        assert!(tui.state.held_submissions.is_empty());
+    }
+}
