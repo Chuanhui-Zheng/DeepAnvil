@@ -2174,3 +2174,728 @@ impl AppState {
     fn apply_surface_projection_state(&mut self, projection: SurfaceProjectionState) -> bool {
         let mut projection = projection;
         let mut surface_session = self.surface_session.clone();
+        let session_apply = surface_session.apply_projection(&projection);
+        let mut surface_operation = self.surface_operation.clone();
+        let operation_apply = surface_operation.apply_projection(&projection);
+        let mut surface_workflow_tasks = self.surface_workflow_tasks.clone();
+        let workflow_tasks_accepted = surface_workflow_tasks.apply_projection(&projection);
+        if matches!(session_apply, SurfaceSessionProjectionApply::Rejected)
+            || matches!(operation_apply, SurfaceOperationProjectionApply::Rejected)
+            || !workflow_tasks_accepted
+            || self
+                .surface_metrics
+                .rejects_usage_revision(projection.usage_revision)
+        {
+            return false;
+        }
+        if self.conversation_target().task_id().is_some() {
+            self.child_mcp_catalog.clone_from(&projection.mcp_catalog);
+            self.focused_workflow_tasks
+                .clone_from(&projection.workflow_tasks);
+            projection.workflow_tasks = merge_background_task_snapshots(
+                &self.background_workflow_tasks,
+                &self.focused_workflow_tasks,
+            );
+        } else {
+            self.focused_workflow_tasks.clear();
+            if let Some(configs) = projection.mcp_catalog.attachment_configs.take() {
+                self.mcp_server_configs = configs.0;
+            }
+            self.mcp_catalog.clone_from(&projection.mcp_catalog);
+            self.surface_mcp_catalog_applied = true;
+        }
+        self.surface_session = surface_session;
+        self.surface_operation = surface_operation;
+        self.surface_workflow_tasks = surface_workflow_tasks;
+        self.surface_metrics.apply_projection(&projection);
+        let goal_effect = self.surface_goal.apply_projection(&projection);
+        self.update_workflow_panel(projection.workflow_tasks.clone());
+        match operation_apply {
+            SurfaceOperationProjectionApply::Rejected => unreachable!("projection was rejected"),
+            SurfaceOperationProjectionApply::Accepted(operation_effect) => match operation_effect {
+                Some(SurfaceOperationProjectionEffect::RecoveryPromptShown) => {
+                    self.clear_command_surface();
+                    self.recovery_prompt_visible = true;
+                    self.recovery_prompt_selected = 0;
+                    self.push_message(ChatMessage::System {
+                        text: "A recoverable operation is suspended. Use the recovery controls to continue it or /cancel-operation to close it."
+                            .to_string(),
+                        expanded: false,
+                    });
+                }
+                Some(SurfaceOperationProjectionEffect::RecoveryPromptCleared) => {
+                    self.recovery_prompt_visible = false;
+                    self.recovery_prompt_selected = 0;
+                }
+                None => {}
+            },
+        }
+        match goal_effect {
+            Some(SurfaceGoalProjectionEffect::Updated(goal)) => {
+                let should_keep_running =
+                    self.status == AppStatus::Running && goal.status.should_continue();
+                let notice = format_goal_notice(&goal);
+                self.push_goal_notice(notice);
+                if !should_keep_running {
+                    self.set_status(AppStatus::Idle);
+                }
+            }
+            Some(SurfaceGoalProjectionEffect::Cleared) => {
+                self.finish_assistant_stream();
+                self.push_message(ChatMessage::System {
+                    text: "Goal cleared.".to_string(),
+                    expanded: false,
+                });
+                self.set_status(AppStatus::Idle);
+            }
+            None => {}
+        }
+        match session_apply {
+            SurfaceSessionProjectionApply::Accepted(Some(
+                SurfaceSessionProjectionEffect::Renamed { title },
+            )) => {
+                crate::console::catalog_loading::refresh(self);
+                self.push_action_receipt(&format!("Renamed conversation to {title}."));
+                self.set_status(AppStatus::Idle);
+            }
+            SurfaceSessionProjectionApply::Accepted(Some(
+                SurfaceSessionProjectionEffect::Forked { title },
+            )) => {
+                self.push_action_receipt(&format!("Forked conversation as {title}."));
+                self.set_status(AppStatus::Idle);
+            }
+            SurfaceSessionProjectionApply::Accepted(None)
+            | SurfaceSessionProjectionApply::Rejected => {}
+        }
+        true
+    }
+
+    pub(crate) fn promote_trailing_reasoning(&mut self) {
+        let index = self.transcript.messages.len().saturating_sub(1);
+        if !self.transcript.is_background_reply_row(index)
+            && let Some(ChatMessage::Reasoning { text, .. }) = self.transcript.messages.get(index)
+        {
+            let text = text.clone();
+            self.replace_message(index, ChatMessage::Assistant(text));
+        }
+    }
+
+    pub(crate) fn reconcile_assistant_response(
+        &mut self,
+        message: Option<&str>,
+        reasoning: Option<&str>,
+    ) {
+        // Rows of the tool calls this response was still sending follow its
+        // streamed text. Set them aside, so that text is what trails the
+        // transcript and is replaced, and put them back after the completed
+        // text; left in place they would keep the streamed reasoning above
+        // them and gain a second copy below.
+        let restored = self.transcript.assistant_stream.is_restored_reply();
+        let receiving = self.take_trailing_receiving_tool_calls();
+        // The response's own streamed text is what trails the transcript:
+        // the text before the last tool row, notice, or message belongs to
+        // an earlier round or reply and stays.
+        let boundary = self.current_call_boundary();
+        let mut index = 0;
+        self.retain_messages(|_| {
+            let keep = boundary.is_some_and(|boundary| index <= boundary);
+            index += 1;
+            keep
+        });
+        self.transcript.proposed_plan_parser = ProposedPlanStreamParser::default();
+        // Streaming markdown may still hold an unfinished partial line from the
+        // content being replaced; drop it so the completed response renders alone.
+        self.reset_assistant_stream();
+        if restored {
+            self.transcript.assistant_stream.restore_open_reply();
+        }
+        if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+            self.push_message(ChatMessage::Reasoning {
+                text: reasoning.to_string(),
+                expanded: false,
+            });
+        }
+        if let Some(message) = message.filter(|text| !text.is_empty()) {
+            self.handle_message_delta(message);
+        }
+        if !receiving.is_empty() {
+            self.finish_assistant_markdown();
+            for row in receiving {
+                self.push_message(row);
+            }
+        }
+    }
+
+    /// Removes and returns the rows at the end of the transcript that are
+    /// tool calls whose arguments are still arriving.
+    fn take_trailing_receiving_tool_calls(&mut self) -> Vec<ChatMessage> {
+        let receiving = self
+            .transcript
+            .messages
+            .iter()
+            .rev()
+            .take_while(|message| {
+                matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving")
+            })
+            .count();
+        if receiving == 0 {
+            return Vec::new();
+        }
+        let kept = self.transcript.messages.len() - receiving;
+        let rows = self.transcript.messages[kept..].to_vec();
+        let mut index = 0;
+        self.retain_messages(|_| {
+            let keep = index < kept;
+            index += 1;
+            keep
+        });
+        rows
+    }
+
+    /// The last message before the current model call's streamed output:
+    /// the last row that is not reasoning or a reply, or the end of an
+    /// earlier call that left no row.
+    fn current_call_boundary(&self) -> Option<usize> {
+        let last_row = self
+            .transcript
+            .messages
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .rposition(|(message, revision)| {
+                self.transcript
+                    .background_reply_revisions
+                    .contains_key(revision)
+                    || !matches!(
+                        message,
+                        ChatMessage::Reasoning { .. }
+                            | ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            });
+        let earlier_call = self
+            .transcript
+            .call_start
+            .min(self.transcript.messages.len())
+            .checked_sub(1);
+        last_row.max(earlier_call)
+    }
+
+    pub(crate) fn discard_current_assistant_attempt(&mut self) {
+        let boundary = self.current_call_boundary();
+        let mut index = 0_usize;
+        self.retain_messages(|message| {
+            let keep = boundary.is_some_and(|boundary| index <= boundary)
+                || !matches!(
+                    message,
+                    ChatMessage::Reasoning { .. }
+                        | ChatMessage::Assistant(_)
+                        | ChatMessage::AssistantChunk { .. }
+                        | ChatMessage::ProposedPlan(_)
+                );
+            index += 1;
+            keep
+        });
+        self.transcript.proposed_plan_parser = ProposedPlanStreamParser::default();
+        self.reset_assistant_stream();
+        self.flush_pending_deliveries();
+    }
+
+    pub(crate) fn handle_message_delta(&mut self, text: &str) {
+        self.transcript.assistant_reply_open |= !text.is_empty();
+        for segment in self.transcript.proposed_plan_parser.push(text) {
+            self.push_proposed_plan_segment(segment);
+        }
+    }
+
+    pub(crate) fn flush_proposed_plan_parser(&mut self) {
+        for segment in self.transcript.proposed_plan_parser.finish() {
+            self.push_proposed_plan_segment(segment);
+        }
+    }
+
+    pub(crate) fn push_proposed_plan_segment(&mut self, segment: ProposedPlanSegment) {
+        match segment {
+            ProposedPlanSegment::Agent(text) => {
+                self.transcript.assistant_reply_open |= !text.is_empty();
+                let actions = self.transcript.assistant_stream.push(&text);
+                self.apply_streaming_markdown_actions(actions);
+            }
+            ProposedPlanSegment::Plan(text) => {
+                self.transcript.assistant_reply_open |= !text.is_empty();
+                self.finish_assistant_markdown();
+                self.push_proposed_plan_delta(text);
+            }
+        }
+    }
+
+    pub(crate) fn apply_streaming_markdown_actions(
+        &mut self,
+        actions: Vec<StreamingMarkdownAction>,
+    ) {
+        for action in actions {
+            match action {
+                StreamingMarkdownAction::UpdateTail(text) => self.write_assistant_tail(text, false),
+                StreamingMarkdownAction::ExtendTail(text) => self.write_assistant_tail(text, true),
+                StreamingMarkdownAction::FreezeTail {
+                    text,
+                    trailing_blank,
+                } => {
+                    if let Some(index) = self.transcript.assistant_stream_tail {
+                        self.replace_message(
+                            index,
+                            ChatMessage::AssistantChunk {
+                                text,
+                                trailing_blank,
+                            },
+                        );
+                    } else {
+                        self.push_message(ChatMessage::AssistantChunk {
+                            text,
+                            trailing_blank,
+                        });
+                    }
+                }
+                StreamingMarkdownAction::AppendFrozen {
+                    text,
+                    trailing_blank,
+                } => self.push_message(ChatMessage::AssistantChunk {
+                    text,
+                    trailing_blank,
+                }),
+                StreamingMarkdownAction::ClearTail => {
+                    self.transcript.assistant_stream_tail = None;
+                }
+                StreamingMarkdownAction::FinishTail(suffix) => {
+                    if let Some(index) = self.transcript.assistant_stream_tail {
+                        if !suffix.is_empty() {
+                            self.mutate_message(index, |message| {
+                                let ChatMessage::Assistant(existing) = message else {
+                                    unreachable!();
+                                };
+                                existing.push_str(&suffix);
+                            });
+                        }
+                    } else if !suffix.is_empty() {
+                        self.push_message(ChatMessage::Assistant(suffix));
+                    }
+                    self.transcript.assistant_stream_tail = None;
+                }
+            }
+        }
+    }
+
+    fn write_assistant_tail(&mut self, text: String, append: bool) {
+        if let Some(index) = self.transcript.assistant_stream_tail {
+            self.mutate_message(index, |message| {
+                let ChatMessage::Assistant(existing) = message else {
+                    unreachable!()
+                };
+                if append {
+                    existing.push_str(&text);
+                } else {
+                    *existing = text;
+                }
+            });
+        } else {
+            let index = self.transcript.messages.len();
+            self.push_message(ChatMessage::Assistant(text));
+            self.transcript.assistant_stream_tail = Some(index);
+        }
+    }
+
+    pub(crate) fn delivery_already_visible(&self, id: &str) -> bool {
+        self.transcript
+            .pending_deliveries
+            .iter()
+            .any(|delivery| delivery.id == id)
+            || self
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::Delivery(delivery) if delivery.id == id))
+    }
+
+    fn append_delivery_row(&mut self, delivery: PresentedDelivery) {
+        let row = ChatMessage::Delivery(delivery);
+        if row.is_alarm_delivery()
+            && self
+                .transcript
+                .messages
+                .last()
+                .is_some_and(ChatMessage::is_alarm_wake_note)
+        {
+            self.replace_message(self.transcript.messages.len() - 1, row);
+        } else {
+            self.push_message(row);
+        }
+    }
+
+    fn flush_pending_deliveries(&mut self) {
+        self.transcript.assistant_reply_open = false;
+        for delivery in std::mem::take(&mut self.transcript.pending_deliveries) {
+            self.append_delivery_row(delivery);
+        }
+    }
+
+    pub(crate) fn finish_assistant_stream(&mut self) {
+        self.finish_assistant_markdown();
+        self.flush_pending_deliveries();
+    }
+
+    fn finish_assistant_markdown(&mut self) {
+        let actions = self.transcript.assistant_stream.finish();
+        self.apply_streaming_markdown_actions(actions);
+        self.transcript.assistant_stream = StreamingMarkdownAssembler::default();
+        self.transcript.assistant_stream_tail = None;
+        let Some(index) = self.transcript.messages.len().checked_sub(1) else {
+            return;
+        };
+        let needs_separator = matches!(
+            self.transcript.messages.get(index),
+            Some(ChatMessage::AssistantChunk {
+                trailing_blank: false,
+                ..
+            })
+        );
+        if needs_separator {
+            self.mutate_message(index, |message| {
+                let ChatMessage::AssistantChunk { trailing_blank, .. } = message else {
+                    unreachable!();
+                };
+                *trailing_blank = true;
+            });
+        }
+    }
+
+    pub(crate) fn reset_assistant_stream(&mut self) {
+        self.transcript.assistant_reply_open = false;
+        self.transcript.assistant_stream = StreamingMarkdownAssembler::default();
+        self.transcript.assistant_stream_tail = None;
+    }
+
+    pub(crate) fn push_proposed_plan_delta(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let last = self.transcript.messages.len().saturating_sub(1);
+        if last >= self.transcript.call_start
+            && !self.transcript.is_background_reply_row(last)
+            && matches!(
+                self.transcript.messages.last(),
+                Some(ChatMessage::ProposedPlan(_))
+            )
+        {
+            self.mutate_message(last, |message| {
+                let ChatMessage::ProposedPlan(existing) = message else {
+                    unreachable!();
+                };
+                existing.push_str(&text);
+            });
+        } else {
+            self.push_message(ChatMessage::ProposedPlan(text));
+        }
+    }
+
+    pub(crate) fn current_turn_proposed_plan(&self) -> Option<String> {
+        self.transcript
+            .messages
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .skip(self.transcript.finalized_count)
+            .rev()
+            .find_map(|(message, revision)| match message {
+                ChatMessage::ProposedPlan(plan)
+                    if !plan.trim().is_empty()
+                        && !self
+                            .transcript
+                            .background_reply_revisions
+                            .contains_key(revision) =>
+                {
+                    Some(plan.clone())
+                }
+                _ => None,
+            })
+    }
+
+    fn background_reply_precedes_snapshot(&self, position: u64) -> bool {
+        self.transcript
+            .background_reply_snapshot
+            .as_ref()
+            .is_some_and(|cursor| position < cursor.next_seq.get())
+    }
+
+    fn apply_background_reply(&mut self, reply: crate::surface_projection::BackgroundReply) {
+        if self.background_reply_precedes_snapshot(reply.position)
+            || !self.transcript.shown_background_replies.insert(reply.id)
+        {
+            return;
+        }
+        self.present_background_rows(
+            &reply.operation,
+            reply.position,
+            reply.label,
+            reply.rows,
+            false,
+        );
+    }
+
+    fn present_background_rows(
+        &mut self,
+        operation: &deepanvil_runtime::surface::SurfaceOperationId,
+        position: u64,
+        label: Option<String>,
+        mut rows: Vec<ChatMessage>,
+        after_reply: bool,
+    ) {
+        self.anchor_background_reply_view();
+        let partial_line = self.remove_handed_off_reply(operation);
+        let has_label = label.is_some();
+        if let Some(text) = label {
+            rows.insert(0, crate::surface_projection::background_reply_rule(text));
+        }
+        let reply_end = after_reply
+            .then(|| {
+                self.transcript
+                    .message_revisions
+                    .iter()
+                    .rposition(|revision| {
+                        self.transcript.background_reply_revisions.get(revision) == Some(&position)
+                    })
+            })
+            .flatten();
+        let at = reply_end.map_or_else(
+            || self.background_reply_insertion_point(position),
+            |index| index + 1,
+        );
+        let count = rows.len();
+        self.splice_background_reply_rows(at, position, rows);
+        if let Some((line, text)) = partial_line {
+            let message = at + usize::from(has_label);
+            let previous = message
+                .checked_sub(1)
+                .and_then(|index| self.transcript.messages.get(index));
+            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line: line + usize::from(separator),
+                messages: count - usize::from(has_label),
+                text,
+            });
+        }
+    }
+
+    fn background_reply_insertion_point(&mut self, position: u64) -> usize {
+        let reply_open = self.transcript.assistant_reply_open;
+        if !reply_open {
+            self.flush_proposed_plan_parser();
+            self.finish_assistant_stream();
+        }
+        // The surface records a tool row at its result and a streamed
+        // response at completion. Insert before rows still awaiting either.
+        let tail = self
+            .transcript
+            .messages
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .skip(self.transcript.call_start)
+            .rev()
+            .take_while(|(row, revision)| {
+                if let Some(row_position) = self.transcript.background_reply_revisions.get(revision)
+                {
+                    // Independent observers can deliver replies in either order.
+                    *row_position > position
+                } else {
+                    match row {
+                        ChatMessage::ToolCall { status, .. } => {
+                            matches!(status.as_str(), "receiving" | "running")
+                        }
+                        ChatMessage::Assistant(_)
+                        | ChatMessage::AssistantChunk { .. }
+                        | ChatMessage::Reasoning { .. }
+                        | ChatMessage::ProposedPlan(_) => reply_open,
+                        _ => false,
+                    }
+                }
+            })
+            .count();
+        self.transcript.messages.len() - tail
+    }
+
+    fn remove_handed_off_reply(
+        &mut self,
+        operation: &deepanvil_runtime::surface::SurfaceOperationId,
+    ) -> Option<(usize, Option<String>)> {
+        let mut partial_line = None;
+        if let Some(handed_off) = self.transcript.handed_off_reply_revisions.remove(operation) {
+            self.anchor_background_reply_view();
+            let removed = |row: &ChatMessage, revision: &u64| {
+                handed_off.contains(revision)
+                    && matches!(
+                        row,
+                        ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::Reasoning { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            };
+            if let Some(anchor) = self.viewport.background_reply_anchor.as_ref()
+                && self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .nth(anchor.message)
+                    .is_some_and(|(row, revision)| removed(row, revision))
+            {
+                let cache = &self.transcript.render_cache;
+                let first = self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .position(|(row, revision)| removed(row, revision))
+                    .expect("anchored handoff row");
+                if let (Some(first_rows), Some(anchor_rows)) = (
+                    cache.message_row_range(first),
+                    cache.message_row_range(anchor.message),
+                ) {
+                    let previous = first
+                        .checked_sub(1)
+                        .and_then(|index| self.transcript.messages.get(index));
+                    let separator =
+                        crate::ui::leading_blank(previous, &self.transcript.messages[first]);
+                    let text = cache
+                        .row_text_at(anchor_rows.start + anchor.line)
+                        .map(|text| text.trim_start_matches(['●', ' ']).to_owned())
+                        .filter(|text| !text.trim().is_empty());
+                    partial_line = Some((
+                        (anchor_rows.start - first_rows.start + anchor.line)
+                            .saturating_sub(usize::from(separator)),
+                        text,
+                    ));
+                }
+            }
+            let revisions = self.transcript.message_revisions.clone();
+            let mut revisions = revisions.iter();
+            self.retain_messages(|row| {
+                !revisions
+                    .next()
+                    .is_some_and(|revision| removed(row, revision))
+            });
+        }
+        partial_line
+    }
+
+    /// Move the live plan out of the bottom panel and into the scrollback as an archived
+    /// checklist when a turn ends, so the panel stops occluding content once work is done.
+    pub(crate) fn archive_current_plan(&mut self) {
+        if let Some((explanation, plan)) = self.take_plan_for_archive() {
+            self.push_message(ChatMessage::PlanUpdate { explanation, plan });
+        }
+    }
+
+    /// Freeze the current turn: everything in `messages` becomes the immutable,
+    /// finalized prefix. Called once a turn ends, after trailing reasoning is promoted
+    /// and the live plan is archived, so the frozen transcript is in its final shape.
+    pub(crate) fn finalize_turn(&mut self) {
+        self.transcript.finalized_count = self.transcript.messages.len();
+    }
+
+    pub(crate) fn clear_receiving_tool_progress(&mut self) {
+        let original_finalized_count = self.transcript.finalized_count;
+        let has_receiving_progress = self.transcript.messages[original_finalized_count.min(self.transcript.messages.len())..]
+            .iter()
+            .any(|message| {
+                matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving")
+            });
+        if !has_receiving_progress {
+            return;
+        }
+        let mut index = 0;
+        self.retain_messages(|message| {
+            let remove = index >= original_finalized_count
+                && matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving");
+            index += 1;
+            !remove
+        });
+    }
+}
+
+pub(crate) fn merge_background_task_snapshots(
+    background: &[deepanvil_core::task_types::BackgroundTaskSummary],
+    focused: &[deepanvil_core::task_types::BackgroundTaskSummary],
+) -> Vec<deepanvil_core::task_types::BackgroundTaskSummary> {
+    let mut merged = background.to_vec();
+    for child_task in focused {
+        if let Some(existing) = merged.iter_mut().find(|task| task.id == child_task.id) {
+            *existing = child_task.clone();
+        } else {
+            merged.push(child_task.clone());
+        }
+    }
+    merged
+}
+
+fn format_argument_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn is_panel_owned_tool_progress_name(name: &str) -> bool {
+    matches!(
+        name,
+        "subagent" | "task_list" | "task_wait" | "task_read_output" | "update_plan"
+    )
+}
+
+fn format_compaction_notice(
+    reason: &str,
+    strategy: &str,
+    before_messages: usize,
+    after_messages: usize,
+    collapsed_messages: usize,
+    status_text: &str,
+) -> String {
+    // The runtime reports a compaction whose result did not shrink the
+    // history with strategy "none": the history is unchanged.
+    if strategy == "none" {
+        if before_messages == 0 {
+            return "There is nothing to compact.".into();
+        }
+        return format!(
+            "Context compaction could not shrink the conversation ({before_messages} messages unchanged)."
+        );
+    }
+    let label = compaction_notice_label(reason, status_text);
+    let detail = if collapsed_messages > 0 && !strategy.trim().is_empty() {
+        format!(" (collapsed {collapsed_messages}, {strategy})")
+    } else if collapsed_messages > 0 {
+        format!(" (collapsed {collapsed_messages})")
+    } else if !strategy.trim().is_empty() {
+        format!(" ({strategy})")
+    } else {
+        String::new()
+    };
+    format!(
+        "Compacted conversation context {label}: {before_messages} -> {after_messages} messages{detail}."
+    )
+}
+
+fn compaction_notice_label(reason: &str, status_text: &str) -> String {
+    let status = status_text.trim();
+    if let Some(rest) = status.strip_prefix("compacted context ") {
+        return rest.to_string();
+    }
+    match reason {
+        "prompt_too_long_recovery" => "after prompt-too-long".to_string(),
+        "exceeded_context_limit" => "at token limit".to_string(),
+        "approaching_context_limit" => "near token limit".to_string(),
+        "manual" => "manually".to_string(),
+        value if !value.trim().is_empty() => value.replace('_', " "),
+        _ => "completed".to_string(),
+    }
+}
