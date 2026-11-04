@@ -3861,3 +3861,775 @@ mod tests {
                 terminal: tool.result.as_ref().unwrap().terminal.clone(),
                 pinned: false,
             });
+            snapshot.tools.push(tool);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(3);
+            sync(&mut live, &snapshot);
+            live.update(TuiEvent::AssistantResponseCompleted(
+                Some(reply.into()),
+                None,
+            ));
+            live.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+            let reply_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", reply_id.as_str()), positions(3));
+            snapshot.items.push(SurfaceItem::AssistantMessage {
+                id: reply_id,
+                turn_id,
+                text: DisplayText::new(reply),
+                pinned: false,
+                cut_short: None,
+            });
+            snapshot.transcript_positions = transcript_positions.into();
+            snapshot.cursor.next_seq = positions(4);
+
+            let expected = [launch, end, reply];
+            assert_eq!(
+                notes(&live.transcript.messages),
+                expected,
+                "live after result"
+            );
+            assert_eq!(
+                notes(&history_messages_from_surface_snapshot(&snapshot)),
+                expected,
+                "rebuilt transcript"
+            );
+        });
+    }
+
+    fn goal_projection_goal() -> SurfaceGoal {
+        SurfaceGoal {
+            goal_id: SurfaceGoalId::try_new("tui-goal-projection").unwrap(),
+            thread_id: SurfaceThreadId::try_from_bytes(uuid_v7_bytes(1)).unwrap(),
+            goal_revision: GoalRevision::try_new(1).unwrap(),
+            goal_owner_epoch: GoalOwnerEpoch::try_new(1).unwrap(),
+            catalog_revision: GoalCatalogRevision::try_new(1).unwrap(),
+            receipt_digest: Sha256Digest::new([2; 32]),
+            objective: NonEmptyText::try_new("project the committed Goal").unwrap(),
+            objective_revision: deepanvil_runtime::surface::GoalObjectiveRevision::new(1),
+            state: SurfaceGoalState::Active,
+            token_budget: Some(10_000),
+            usage: GoalUsage {
+                charged_input_tokens: 0,
+                output_tokens: 0,
+                cache_tokens: 0,
+                verifier_tokens: 0,
+                cost_micros: 0,
+                elapsed_seconds: 0,
+            },
+            current_run: None,
+            last_transition: None,
+        }
+    }
+
+    fn goal_projection_batch(
+        projection: &TuiSurfaceProjection,
+        seed: u8,
+        receipt: SurfaceGoalStoreReceipt,
+        patch: GoalPatch,
+    ) -> SurfaceCommitBatch {
+        let before = projection.cursor().clone();
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(u64::from(seed)).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed.wrapping_add(1))).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Goal {
+                goal_id: receipt.goal_id.clone(),
+                causative_generation: None,
+            },
+            event: SurfaceEvent::Goal(GoalPatchEnvelope { receipt, patch }),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(before.next_seq.get() + 1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(u64::from(seed)).unwrap(),
+                },
+                ..before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        batch.batch_digest = canonical_batch_digest(&batch);
+        batch
+    }
+
+    fn task_projection_batch(
+        projection: &TuiSurfaceProjection,
+        seed: u8,
+        task: SurfaceTask,
+    ) -> SurfaceCommitBatch {
+        let before = projection.cursor().clone();
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(u64::from(seed)).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed.wrapping_add(1))).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Task(TaskPatch::Upserted {
+                expected_revision: None,
+                task,
+            }),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(before.next_seq.get() + 1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(u64::from(seed)).unwrap(),
+                },
+                ..before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        batch.batch_digest = canonical_batch_digest(&batch);
+        batch
+    }
+
+    fn assert_single_goal_projection(
+        projection: &TuiSurfaceProjection,
+        batch: &SurfaceCommitBatch,
+        events: &[TuiEvent],
+        presentation: GoalProjectionPresentation,
+    ) {
+        let [TuiEvent::SurfaceProjectionSynced(state)] = events else {
+            panic!("Goal batch must end in exactly one projection: {events:?}");
+        };
+        let reducer_snapshot = projection
+            .reducer_state
+            .as_ref()
+            .expect("Goal projection reducer state")
+            .snapshot();
+        assert_eq!(state.cursor, batch.cursor_after);
+        assert_eq!(
+            state.current_goal,
+            SurfaceProjectionState::from_surface_snapshot(reducer_snapshot).current_goal
+        );
+        assert_eq!(state.goal_presentation, Some(presentation));
+    }
+
+    #[test]
+    fn task_patch_projects_one_authoritative_snapshot() {
+        let snapshot = goal_projection_snapshot();
+        let mut projection = TuiSurfaceProjection::from_surface_snapshot(&snapshot);
+        let task = SurfaceTask {
+            task_id: SurfaceTaskId::try_new("task-projection-1").unwrap(),
+            revision: TaskRevision::try_new(1).unwrap(),
+            task_type: SurfaceTaskType::Workflow,
+            status: SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: DisplayText::new("project one task snapshot"),
+            created_at: UnixMillis::new(1_000),
+            started_at: Some(UnixMillis::new(1_000)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        let batch = task_projection_batch(&projection, 31, task.clone());
+
+        let events = projection.project_typed_batch(&batch).unwrap();
+
+        let [TuiEvent::SurfaceProjectionSynced(state)] = events.as_slice() else {
+            panic!("task batch must end in one projection: {events:?}");
+        };
+        assert_eq!(state.cursor, batch.cursor_after);
+        assert!(
+            state
+                .workflow_tasks
+                .iter()
+                .any(|item| item.id == task.task_id.as_str())
+        );
+    }
+
+    #[test]
+    fn a_settled_shell_task_tells_the_row_of_its_command_how_it_ended() {
+        let snapshot = goal_projection_snapshot();
+        let mut projection = TuiSurfaceProjection::from_surface_snapshot(&snapshot);
+        let task_id = SurfaceTaskId::try_new("task-shell-1").unwrap();
+        // How the runtime publishes the end of a command that outlived its
+        // call: its task created running and settled, in one batch.
+        let mut batch = task_projection_batch(
+            &projection,
+            41,
+            SurfaceTask {
+                task_id: task_id.clone(),
+                revision: TaskRevision::try_new(1).unwrap(),
+                task_type: SurfaceTaskType::Shell,
+                status: SurfaceTaskStatus::Running,
+                backgrounded: false,
+                description: DisplayText::new("sleep 1; exit 3"),
+                created_at: UnixMillis::new(1_000),
+                started_at: Some(UnixMillis::new(1_000)),
+                completed_at: None,
+                parent_operation: None,
+                parent_task_id: None,
+                background_fence: None,
+                workflow_run_id: None,
+                subagent_id: None,
+                pending_interaction_id: None,
+                usage: None,
+                result: None,
+                error: None,
+                retry_count: 0,
+                output_truncated: false,
+            },
+        );
+        let mut events = batch.events.as_slice().to_vec();
+        events.push(SurfaceEventEnvelope {
+            ordinal: 1,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(43)).unwrap(),
+            commit_class: batch.commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Task(TaskPatch::StatusChanged {
+                task_id,
+                expected_revision: TaskRevision::try_new(1).unwrap(),
+                next_revision: TaskRevision::try_new(2).unwrap(),
+                status: SurfaceTaskStatus::Failed,
+                completed_at: Some(UnixMillis::new(2_000)),
+                result: None,
+                error: Some(DisplayText::new("exit code 3")),
+            }),
+        });
+        batch.event_count = 2;
+        batch.cursor_after.next_seq = SequenceNumber::new(batch.cursor_before.next_seq.get() + 2);
+        batch.events = NonEmptyVec::try_new(events).unwrap();
+        batch.batch_digest = canonical_batch_digest(&batch);
+
+        let events = projection.project_typed_batch(&batch).unwrap();
+        let [TuiEvent::SurfaceProjectionSynced(synced)] = events.as_slice() else {
+            panic!("the batch must end in one projection: {events:?}");
+        };
+        let summary = synced
+            .workflow_tasks
+            .iter()
+            .find(|summary| summary.id == "task-shell-1")
+            .expect("the shell task");
+        assert_eq!(summary.task_type, TaskType::Shell);
+        assert_eq!(summary.status, TaskStatus::Failed);
+        assert_eq!(summary.error.as_deref(), Some("exit code 3"));
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = crate::types::AppState::new(
+            tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.update(TuiEvent::ToolRequested {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            target: None,
+        });
+        state.update(TuiEvent::ToolCompleted {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            status: "completed".to_string(),
+            output: serde_json::json!({
+                "task_id": "task-shell-1",
+                "state": "running",
+                "return_reason": "yield_elapsed",
+                "output": "",
+            })
+            .to_string(),
+            diff: None,
+            kind: None,
+        });
+        state.update(events.into_iter().next().unwrap());
+        let row = state
+            .transcript
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                crate::transcript_state::ChatMessage::ToolCall { id, output, .. }
+                    if id == "call-1" =>
+                {
+                    output.clone()
+                }
+                _ => None,
+            })
+            .expect("the row");
+        assert_eq!(
+            crate::terminal_output::terminal_output_display(&row)
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("exit 3")
+        );
+        assert!(
+            state
+                .workflow_tasks()
+                .iter()
+                .all(|task| task.id != "task-shell-1"),
+            "the task panel does not list it"
+        );
+    }
+
+    /// The rows the panel lists from a surface snapshot carry no sequence,
+    /// so they are in creation order, then task id order, whatever order
+    /// the snapshot holds the tasks in.
+    #[test]
+    fn rows_from_a_surface_snapshot_are_listed_in_creation_order() {
+        let mut snapshot = goal_projection_snapshot();
+        let task = |id: &str, created_at: i64| SurfaceTask {
+            task_id: SurfaceTaskId::try_new(id).unwrap(),
+            revision: TaskRevision::try_new(1).unwrap(),
+            task_type: SurfaceTaskType::Subagent,
+            status: deepanvil_runtime::surface::SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: DisplayText::new(id),
+            created_at: UnixMillis::new(created_at),
+            started_at: Some(UnixMillis::new(created_at)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        snapshot.tasks = vec![
+            task("task-c", 3_000),
+            task("task-b", 1_000),
+            task("task-e", 2_000),
+            task("task-a", 2_000),
+        ];
+
+        let rows = crate::workflow_panel::sort_workflow_tasks_for_panel(workflow_task_summaries(
+            &snapshot,
+        ));
+
+        assert!(rows.iter().all(|row| row.sequence == 0));
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["task-b", "task-a", "task-e", "task-c"]
+        );
+    }
+
+    /// A turn of the conversation in the background, `task_id`, whose call
+    /// waits for a person.
+    fn parked_turn(task_id: &str) -> SurfaceTask {
+        SurfaceTask {
+            task_id: SurfaceTaskId::try_new(task_id).unwrap(),
+            revision: TaskRevision::try_new(2).unwrap(),
+            task_type: SurfaceTaskType::MainSession,
+            status: deepanvil_runtime::surface::SurfaceTaskStatus::ApprovalRequired,
+            backgrounded: true,
+            description: DisplayText::new(task_id),
+            created_at: UnixMillis::new(1_000),
+            started_at: Some(UnixMillis::new(1_000)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        }
+    }
+
+    /// The request runtime raises when the call `call_id` of task `task_id`
+    /// parks, in `lifecycle`.
+    fn parked_call_request(
+        task_id: &str,
+        call_id: &str,
+        seed: u8,
+        lifecycle: deepanvil_runtime::surface::SurfaceInteractionLifecycle,
+    ) -> deepanvil_runtime::surface::SurfaceInteractionView {
+        use deepanvil_runtime::surface::{
+            AuthorityFingerprint, InteractionRevision, InteractionUnavailableDisposition,
+            PolicyEpoch, ResponseRouteEpoch, SurfaceInteractionId, SurfaceInteractionKind,
+            SurfaceInteractionRequest, SurfaceInteractionRoute, SurfaceTaskFence,
+            SurfaceToolAction, SurfaceToolCallId, SurfaceToolRequest,
+        };
+
+        let fence = operation_fence(seed);
+        let digest = Sha256Digest::new([seed; 32]);
+        let authority: AuthorityFingerprint = serde_json::from_value(serde_json::json!({
+            "operation_id": fence.operation_id,
+            "request_digest": digest,
+            "tool_digest": digest,
+            "cwd": CanonicalPath::try_new(std::env::temp_dir().join("parked-call")).unwrap(),
+            "workspace_roots_digest": digest,
+            "policy_epoch": PolicyEpoch::try_new(1).unwrap(),
+            "executable_generation": digest,
+            "artifact_generation": digest,
+            "capability_digest": digest,
+        }))
+        .unwrap();
+        deepanvil_runtime::surface::SurfaceInteractionView {
+            interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            revision: InteractionRevision::try_new(1).unwrap(),
+            fence,
+            kind: SurfaceInteractionKind::BackgroundApproval,
+            request: SurfaceInteractionRequest::BackgroundApproval {
+                task: SurfaceTaskFence {
+                    task_id: SurfaceTaskId::try_new(task_id).unwrap(),
+                    task_revision: TaskRevision::try_new(2).unwrap(),
+                    background_owner: None,
+                },
+                tool: SurfaceToolRequest {
+                    tool_call_id: SurfaceToolCallId::try_new(call_id).unwrap(),
+                    source_response_id: None,
+                    turn_id: SurfaceTurnId::new(),
+                    name: NonEmptyText::try_new("bash").unwrap(),
+                    action: SurfaceToolAction::Shell,
+                    target: None,
+                    raw_arguments: DisplayText::new(r#"{"command":"make"}"#),
+                    arguments_digest: Sha256Digest::digest(r#"{"command":"make"}"#),
+                },
+                authority,
+                mcp_definition_changed: false,
+                mcp_definition_digest: None,
+                mcp_definition_change: None,
+            },
+            route: SurfaceInteractionRoute::Unassigned {
+                epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            },
+            lifecycle,
+            recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+        }
+    }
+
+    /// The call each task in `snapshot` shows on its card, by task.
+    fn parked_calls(snapshot: &SurfaceSnapshot) -> Vec<(String, Option<String>)> {
+        workflow_task_summaries(snapshot)
+            .into_iter()
+            .map(|task| (task.id, task.pending_tool_call.map(|call| call.id)))
+            .collect()
+    }
+
+    #[test]
+    fn each_parked_turn_shows_the_call_its_own_request_names() {
+        use deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested;
+
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.tasks = vec![parked_turn("task-a"), parked_turn("task-b")];
+        snapshot.interactions = vec![
+            parked_call_request("task-a", "call-a", 71, Requested),
+            parked_call_request("task-b", "call-b", 72, Requested),
+        ];
+
+        assert_eq!(
+            parked_calls(&snapshot),
+            [
+                ("task-a".to_string(), Some("call-a".to_string())),
+                ("task-b".to_string(), Some("call-b".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_parked_again_shows_its_open_request_not_the_answered_one() {
+        use deepanvil_runtime::surface::{
+            SurfaceInteractionKind, SurfaceInteractionLifecycle,
+            SurfaceInteractionResolutionReceipt, SurfaceInteractionSafeProjection,
+            SurfaceResponseId, SurfaceResponseReceiptId,
+        };
+
+        let answered = SurfaceInteractionLifecycle::Resolved {
+            receipt: SurfaceInteractionResolutionReceipt {
+                response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(81)).unwrap(),
+                receipt_id: SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(82)).unwrap(),
+                kind: SurfaceInteractionKind::BackgroundApproval,
+                safe_projection: SurfaceInteractionSafeProjection::BackgroundApproval {
+                    allowed: true,
+                },
+            },
+        };
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.tasks = vec![parked_turn("task-a")];
+        snapshot.interactions = vec![
+            parked_call_request("task-a", "call-1", 73, answered.clone()),
+            parked_call_request(
+                "task-a",
+                "call-2",
+                74,
+                SurfaceInteractionLifecycle::Requested,
+            ),
+        ];
+
+        assert_eq!(
+            parked_calls(&snapshot),
+            [("task-a".to_string(), Some("call-2".to_string()))]
+        );
+
+        // Once the second is answered too, the turn runs and shows no call.
+        snapshot.interactions[1].lifecycle = answered;
+        snapshot.tasks[0].status = deepanvil_runtime::surface::SurfaceTaskStatus::Running;
+        assert_eq!(parked_calls(&snapshot), [("task-a".to_string(), None)]);
+    }
+
+    #[test]
+    fn workflow_task_projection_preserves_parent_identity_and_revision() {
+        let mut snapshot = goal_projection_snapshot();
+        let parent_id = SurfaceTaskId::try_new("task-parent").unwrap();
+        let parent = SurfaceTask {
+            task_id: parent_id.clone(),
+            revision: TaskRevision::try_new(3).unwrap(),
+            task_type: SurfaceTaskType::Workflow,
+            status: deepanvil_runtime::surface::SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: DisplayText::new("parent task"),
+            created_at: UnixMillis::new(1_000),
+            started_at: Some(UnixMillis::new(1_000)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        let child = SurfaceTask {
+            task_id: SurfaceTaskId::try_new("task-child").unwrap(),
+            revision: TaskRevision::try_new(7).unwrap(),
+            task_type: SurfaceTaskType::Subagent,
+            status: deepanvil_runtime::surface::SurfaceTaskStatus::Running,
+            backgrounded: true,
+            description: DisplayText::new("child task"),
+            created_at: UnixMillis::new(1_001),
+            started_at: Some(UnixMillis::new(1_001)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: Some(parent_id),
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        snapshot.tasks = vec![parent, child];
+
+        let task = workflow_task_summaries(&snapshot)
+            .into_iter()
+            .find(|task| task.id == "task-child")
+            .expect("child task projection");
+
+        assert_eq!(task.parent_task_id.as_deref(), Some("task-parent"));
+        assert_eq!(task.publication_revision, Some(7));
+    }
+
+    #[test]
+    fn subagent_task_projection_uses_the_latest_source_activity_time() {
+        let mut snapshot = goal_projection_snapshot();
+        let task_id = SurfaceTaskId::try_new("task-live-child").unwrap();
+        let subagent_id = SurfaceSubagentId::try_new("agent-live-child").unwrap();
+        snapshot.tasks.push(SurfaceTask {
+            task_id: task_id.clone(),
+            revision: TaskRevision::try_new(2).unwrap(),
+            task_type: SurfaceTaskType::Subagent,
+            status: SurfaceTaskStatus::Running,
+            backgrounded: true,
+            description: DisplayText::new("live child"),
+            created_at: UnixMillis::new(1_000),
+            started_at: Some(UnixMillis::new(1_000)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: Some(subagent_id.clone()),
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        });
+        snapshot.subagents.push(SurfaceSubagent {
+            subagent_id,
+            task_id,
+            revision: deepanvil_runtime::surface::SubagentRevision::try_new(2).unwrap(),
+            description: DisplayText::new("live child"),
+            child_thread_id: None,
+            batch_id: NonEmptyText::try_new("batch-live").unwrap(),
+            batch_size: 1,
+            status: SurfaceSubagentStatus::Running,
+            activity: Some(DisplayText::new("bash: cargo test")),
+            subagent_activity_history: Vec::new(),
+            turn: Some(2),
+            usage: None,
+            output: None,
+            error: None,
+            continuation: None,
+            owner: SurfaceSubagentOwner::Generation {
+                fence: operation_fence(44),
+            },
+            source: SurfaceSubagentSource::new(
+                SurfaceTaskAttemptId::try_new("attempt-live-child").unwrap(),
+                SurfaceTurnId::new(),
+                2,
+                UnixMillis::new(2_500),
+                SurfaceCommitId::try_from_bytes(uuid_v7_bytes(45)).unwrap(),
+                Sha256Digest::new([45; 32]),
+            ),
+        });
+
+        let task = workflow_task_summaries(&snapshot)
+            .into_iter()
+            .find(|task| task.id == "task-live-child")
+            .unwrap();
+
+        assert_eq!(task.last_activity_at_ms, Some(2_500));
+    }
+
+    #[test]
+    fn the_catalog_from_the_projection_reaches_app_state() {
+        use deepanvil_runtime::surface::{
+            SurfaceCatalogEntryId, SurfaceMcpPrompt, SurfaceMcpPromptArgument, SurfaceMcpServer,
+            SurfaceMcpTool, SurfaceSchema,
+        };
+        let text = |value: &str| NonEmptyText::try_new(value).unwrap();
+        let tool = |server: &str, name: &str, read_only| SurfaceMcpTool {
+            id: SurfaceCatalogEntryId::try_new(format!("mcp-tool:mcp__{server}__{name}")).unwrap(),
+            server: text(server),
+            name: text(name),
+            schema_name: text(&format!("mcp__{server}__{name}")),
+            description: None,
+            input_schema: SurfaceSchema::Boolean {
+                title: None,
+                description: None,
+            },
+            read_only,
+            definition_change: None,
+            definition_digest: None,
+        };
+        let listed = |name: &str, status| SurfaceMcpServer {
+            name: text(name),
+            status,
+            prompts_error: None,
+        };
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.mcp_catalog.servers = vec![
+            listed("docs", SurfaceMcpServerStatus::Ready),
+            listed(
+                "github",
+                SurfaceMcpServerStatus::Failed {
+                    message: DisplayText::new("connection refused"),
+                },
+            ),
+            listed("linear", SurfaceMcpServerStatus::NeedsLogin),
+            listed("archive", SurfaceMcpServerStatus::Disabled),
+            listed("slow", SurfaceMcpServerStatus::Starting),
+            SurfaceMcpServer {
+                prompts_error: Some(DisplayText::new("MCP error -32603: index rebuilding")),
+                ..listed("wiki", SurfaceMcpServerStatus::Ready)
+            },
+        ];
+        snapshot.mcp_catalog.tools = vec![
+            SurfaceMcpTool {
+                definition_change: Some(DisplayText::new("Changed since 2026-12-21: description.")),
+                definition_digest: Some(text("digest-of-the-change")),
+                ..tool("docs", "search", true)
+            },
+            tool("docs", "write_page", false),
+        ];
+        snapshot.mcp_catalog.prompts = vec![SurfaceMcpPrompt {
+            server: text("docs"),
+            name: text("summarize"),
+            description: Some(DisplayText::new("Summarize a page")),
+            arguments: vec![
+                SurfaceMcpPromptArgument {
+                    name: text("page"),
+                    description: None,
+                    required: true,
+                },
+                SurfaceMcpPromptArgument {
+                    name: text("style"),
+                    description: Some(DisplayText::new("How to write it")),
+                    required: false,
+                },
+            ],
+        }];
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            event_tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+
+        state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+            SurfaceProjectionState::from_surface_snapshot(&snapshot),
+        )));
+
+        let server = |name: &str, status| McpServerView {
+            name: name.to_string(),
+            status,
+            prompts_error: None,
+        };
+        assert_eq!(
+            state.mcp_catalog,
+            McpCatalogView {
+                attachment_configs: None,
+                servers: vec![
+                    server("docs", McpServerStatusView::Connected),
+                    server(
+                        "github",
+                        McpServerStatusView::Failed("connection refused".to_string()),
+                    ),
+                    server("linear", McpServerStatusView::NeedsLogin),
+                    server("archive", McpServerStatusView::Disabled),
+                    server("slow", McpServerStatusView::Starting),
+                    McpServerView {
+                        prompts_error: Some("MCP error -32603: index rebuilding".to_string()),
+                        ..server("wiki", McpServerStatusView::Connected)
+                    },
+                ],
+                tools: vec![
+                    McpToolView {
+                        server: "docs".to_string(),
+                        name: "search".to_string(),
+                        rule_name: "mcp__docs__search".to_string(),
+                        read_only: true,
+                        definition_change: Some(
+                            "Changed since 2026-12-21: description.".to_string()
+                        ),
+                        definition_digest: Some("digest-of-the-change".to_string()),
+                    },
+                    McpToolView {
+                        server: "docs".to_string(),
