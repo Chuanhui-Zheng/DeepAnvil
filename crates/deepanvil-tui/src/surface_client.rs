@@ -1556,3 +1556,782 @@ fn the_answer_fails(call_id: &str) -> bool {
 #[cfg(test)]
 static BEFORE_THE_TASK_COMES_BACK: std::sync::Mutex<BeforeTheAnswerIsSent> =
     std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the TUI found the task `task_id` to bring back to the
+/// foreground, before it does.
+#[cfg(test)]
+pub(crate) fn before_the_task_comes_back_for_test(
+    task_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_TASK_COMES_BACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((task_id.to_string(), Box::new(then)));
+}
+
+fn before_the_task_comes_back(task_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_TASK_COMES_BACK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == task_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = task_id;
+}
+
+fn before_the_answer_is_sent(call_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_ANSWER_IS_SENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == call_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = call_id;
+}
+
+pub(crate) fn resolve_background_approval(
+    thread: &RuntimeSurfaceThreadHandle,
+    approval_id: &str,
+    approved: bool,
+    confirmed_mcp_definition_digest: Option<&str>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> Result<(BackgroundApprovalAnswer, SurfaceProjectionState), String> {
+    if the_answer_fails(approval_id) {
+        return Err(format!(
+            "the answer to '{approval_id}' failed, as a test asked"
+        ));
+    }
+    let surface = thread.surface();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (attachment, interaction) = loop {
+        let attachment = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::ManageTask,
+                SurfaceCapability::ControlBoundOperation,
+                SurfaceCapability::RespondGrantedInteraction,
+            ]),
+            interaction_capabilities: BTreeSet::from([
+                SurfaceInteractionKind::ToolApproval,
+                SurfaceInteractionKind::PermissionRequest,
+                SurfaceInteractionKind::UserInput,
+                SurfaceInteractionKind::McpElicitation,
+                SurfaceInteractionKind::BackgroundApproval,
+            ]),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            _ => return Err("background approval responder attachment unavailable".to_string()),
+        };
+        let snapshot = &attachment.baseline.snapshot;
+        let for_the_call = |interaction: &&deepanvil_runtime::surface::SurfaceInteractionView| {
+            matches!(
+                &interaction.request,
+                deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    tool,
+                    ..
+                } if tool.tool_call_id.as_str() == approval_id
+            )
+        };
+        let open = snapshot
+            .interactions
+            .iter()
+            .filter(for_the_call)
+            .find(|interaction| {
+                matches!(
+                    interaction.lifecycle,
+                    deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested
+                )
+            })
+            .cloned();
+        if let Some(interaction) = open {
+            break (attachment, interaction);
+        }
+        // A card shown before the call was answered, here or in another
+        // terminal: the answer is not sent, and the task stays where it is.
+        if let Some(answered) = snapshot.interactions.iter().find(for_the_call) {
+            let why = why_the_call_no_longer_waits(&answered.lifecycle);
+            let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
+            detach(&surface, &attachment.client);
+            return Ok((BackgroundApprovalAnswer::NotUsed(why), projection));
+        }
+        let last_observed = format!(
+            "tasks={} interactions={} background={} history={}",
+            attachment.baseline.snapshot.tasks.len(),
+            attachment.baseline.snapshot.interactions.len(),
+            attachment.baseline.snapshot.background_operations.len(),
+            attachment.baseline.snapshot.operation_history.len(),
+        );
+        detach(&surface, &attachment.client);
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "pending background approval '{approval_id}' did not become durable; {}",
+                last_observed
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| "background approval subscription unavailable".to_string())?;
+    let task_fence = match &interaction.request {
+        deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { task, .. } => {
+            task.clone()
+        }
+        _ => return Err("background approval request kind is invalid".to_string()),
+    };
+    let task_id = task_fence.task_id.as_str().to_string();
+    let task = attachment
+        .baseline
+        .snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_fence.task_id)
+        .cloned()
+        .ok_or_else(|| "background approval task disappeared".to_string())?;
+    let operation_id = task
+        .parent_operation
+        .clone()
+        .ok_or_else(|| "background approval task has no owning operation".to_string())?;
+    let mut foreground_run = if approved {
+        let mut activation =
+            SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
+        controller.retire_surface_presentation(&operation_id);
+        let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+        guard.bind_operation(operation_id.clone());
+        guard.preserve_operation();
+        if task.backgrounded {
+            before_the_task_comes_back(&task_id);
+            match attachment.client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::Foreground {
+                    fence: SurfaceTaskFence {
+                        task_id: task.task_id.clone(),
+                        task_revision: task.revision,
+                        background_owner: task.background_fence.clone(),
+                    },
+                },
+            ) {
+                Ok(MutationReply::Committed { .. }) => {}
+                Ok(MutationReply::Deferred { mutation, .. }) => {
+                    return Err(format!(
+                        "background approval task foreground deferred: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    ));
+                }
+                Ok(MutationReply::Uncommitted { mutation }) => {
+                    // Another answer landed after the look and moved the
+                    // turn on: this answer is not used, and the turn stays
+                    // where the other answer left it.
+                    if let Some(answered) =
+                        answered_since_the_look(thread, &interaction.interaction_id)
+                    {
+                        return Ok(answered);
+                    }
+                    return Err(format!(
+                        "background approval task foreground did not commit: {mutation:?}"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "background approval task foreground failed: {error:?}"
+                    ));
+                }
+            }
+        }
+        let mut projection =
+            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        projection.focus_operation(operation_id.clone());
+        let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
+        let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
+            task_id: task_id.clone(),
+        });
+        // The calls of the reply were requested before this attached: their
+        // rows show what they do before they run.
+        for event in projection
+            .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
+            .map_err(|error| format!("typed TUI approval hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(projection.requests_of_unfinished_calls(&operation_id))
+        {
+            let _ = event_tx.send(event);
+        }
+        controller
+            .install_surface(attachment.client.clone(), operation_id.clone())
+            .map_err(|error| error.to_string())?;
+        activation.disarm();
+        guard.controller_installed();
+        Some((guard, projection))
+    } else {
+        None
+    };
+    let decision = if approved {
+        SurfaceAllowDeny::Allow
+    } else {
+        SurfaceAllowDeny::Deny
+    };
+    before_the_answer_is_sent(approval_id);
+    // Whether an earlier try may have reached the runtime unanswered.
+    let mut tried_before = false;
+    let result = loop {
+        match attachment.client.respond_interaction_by_id(
+            SurfaceRequestId::new(),
+            interaction.interaction_id.clone(),
+            SurfaceClientInteractionAnswer::BackgroundApproval {
+                decision,
+                confirmed_mcp_definition_digest: confirmed_mcp_definition_digest
+                    .filter(|_| approved)
+                    .and_then(|digest| NonEmptyText::try_new(digest.to_string()).ok()),
+            },
+        ) {
+            Err(deepanvil_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
+                if Instant::now() < deadline =>
+            {
+                tried_before = true;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    }
+    .map_err(|error| format!("background approval response failed: {error:?}"));
+    // Another terminal may answer between the look above and this answer:
+    // the runtime then keeps the first, and says so. The same answer, kept
+    // from a try that reached the runtime but heard nothing back, is this
+    // one.
+    let answered_before = match result? {
+        MutationReply::Committed { value, .. } => match value.disposition {
+            deepanvil_runtime::surface::RespondInteractionDisposition::Resolved { .. } => None,
+            deepanvil_runtime::surface::RespondInteractionDisposition::AlreadyResolved {
+                winning_receipt,
+            } => {
+                let allowed = allowed_by(&winning_receipt);
+                (!tried_before || allowed != Some(approved)).then_some(allowed)
+            }
+        },
+        MutationReply::Deferred { .. } => {
+            return Err("background approval response was deferred".to_string());
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(format!(
+                "background approval response was not committed: {mutation:?}"
+            ));
+        }
+    };
+    if let Some((mut guard, mut projection)) = foreground_run.take() {
+        projection.focus_operation(operation_id.clone());
+        let outcome = drain_operation(
+            &surface,
+            &attachment.client,
+            &operation_id,
+            &mut subscription,
+            &mut projection,
+            controller,
+            event_tx,
+        )
+        .map_err(|error| error.to_string())?;
+        if !matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
+        ) {
+            guard.terminal_observed();
+        }
+    } else {
+        detach(&surface, &attachment.client);
+    }
+    let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+    Ok((
+        match answered_before {
+            Some(allowed) => {
+                BackgroundApprovalAnswer::NotUsed(CallNoLongerWaits::AnsweredBefore { allowed })
+            }
+            None => BackgroundApprovalAnswer::Answered(task_id),
+        },
+        SurfaceProjectionState::from_surface_snapshot(&snapshot),
+    ))
+}
+
+pub(crate) fn read_goal(
+    thread: &RuntimeSurfaceThreadHandle,
+) -> io::Result<Option<deepanvil_core::goal_types::ThreadGoal>> {
+    let snapshot = read_snapshot(thread)?;
+    Ok(snapshot.goal.as_ref().map(|goal| {
+        crate::surface_projection::thread_goal_from_surface(
+            goal,
+            snapshot.thread.created_at,
+            snapshot.thread.updated_at,
+        )
+    }))
+}
+
+pub(crate) fn edit_goal_with_committed(
+    thread: &RuntimeSurfaceThreadHandle,
+    objective: String,
+    committed: impl FnOnce(),
+) -> io::Result<SurfaceProjectionState> {
+    mutate_idle_goal_with_committed(thread, committed, |goal| {
+        Ok(GoalMutationAction::Edit {
+            fence: goal_fence(goal),
+            objective: NonEmptyText::try_new(objective)
+                .map_err(|error| io::Error::other(error.to_string()))?,
+            token_budget: GoalTokenBudgetUpdate::Keep,
+        })
+    })
+}
+
+pub(crate) fn clear_goal(
+    thread: &RuntimeSurfaceThreadHandle,
+) -> io::Result<SurfaceProjectionState> {
+    mutate_idle_goal(thread, |goal| {
+        Ok(GoalMutationAction::Clear {
+            fence: goal_fence(goal),
+        })
+    })
+}
+
+pub(crate) fn pause_goal(
+    thread: &RuntimeSurfaceThreadHandle,
+) -> io::Result<SurfaceProjectionState> {
+    let surface = thread.surface();
+    let attachment = attach_goal(&surface, false)?;
+    let snapshot = &attachment.baseline.snapshot;
+    let current = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| io::Error::other("no goal is currently set"))?;
+    let result = attachment
+        .client
+        .pause_goal_operation(SurfaceRequestId::new(), goal_fence(current));
+    detach(&surface, &attachment.client);
+    let output = match result
+        .map_err(|error| io::Error::other(format!("typed TUI Goal pause failed: {error:?}")))?
+    {
+        MutationReply::Committed { value, .. } => value,
+        MutationReply::Deferred { mutation, .. } => {
+            return Err(io::Error::other(format!(
+                "typed TUI Goal pause deferred: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(io::Error::other(format!(
+                "typed TUI Goal pause did not commit: {mutation:?}"
+            )));
+        }
+    };
+    committed_goal_projection(thread, &output.goal_cursor)
+}
+
+fn mutate_idle_goal(
+    thread: &RuntimeSurfaceThreadHandle,
+    action: impl FnOnce(&SurfaceGoal) -> io::Result<GoalMutationAction>,
+) -> io::Result<SurfaceProjectionState> {
+    mutate_idle_goal_with_committed(thread, || {}, action)
+}
+
+fn mutate_idle_goal_with_committed(
+    thread: &RuntimeSurfaceThreadHandle,
+    committed: impl FnOnce(),
+    action: impl FnOnce(&SurfaceGoal) -> io::Result<GoalMutationAction>,
+) -> io::Result<SurfaceProjectionState> {
+    let surface = thread.surface();
+    let attachment = attach_goal(&surface, false)?;
+    let snapshot = &attachment.baseline.snapshot;
+    let current = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| io::Error::other("no goal is currently set"))?;
+    let result = attachment
+        .client
+        .goal_mutation(SurfaceRequestId::new(), action(current)?);
+    detach(&surface, &attachment.client);
+    let output = committed_goal_output(
+        result.map_err(|error| io::Error::other(format!("typed TUI Goal failed: {error:?}")))?,
+    )?;
+    committed();
+    committed_goal_projection(thread, &output.change_cursor)
+}
+
+fn committed_goal_projection(
+    thread: &RuntimeSurfaceThreadHandle,
+    change_cursor: &deepanvil_runtime::surface::SurfaceCursor,
+) -> io::Result<SurfaceProjectionState> {
+    let snapshot = read_snapshot(thread).map_err(|error| {
+        io::Error::other(format!(
+            "Goal mutation committed but TUI projection failed: {error}"
+        ))
+    })?;
+    if !goal_projection_cursor_covers_commit(&snapshot.cursor, change_cursor) {
+        return Err(io::Error::other(
+            "Goal mutation committed but TUI projection failed: fresh snapshot did not include the committed cursor",
+        ));
+    }
+    let projection = SurfaceProjectionState::from_surface_snapshot(&snapshot);
+    let presentation = if projection.current_goal.is_some() {
+        GoalProjectionPresentation::Updated
+    } else {
+        GoalProjectionPresentation::Cleared
+    };
+    Ok(projection.with_goal_presentation(presentation))
+}
+
+fn goal_projection_cursor_covers_commit(
+    snapshot_cursor: &deepanvil_runtime::surface::SurfaceCursor,
+    committed_cursor: &deepanvil_runtime::surface::SurfaceCursor,
+) -> bool {
+    snapshot_cursor.thread_id == committed_cursor.thread_id
+        && snapshot_cursor.incarnation == committed_cursor.incarnation
+        && snapshot_cursor.next_seq >= committed_cursor.next_seq
+}
+
+pub(crate) fn set_goal_and_run_with_committed(
+    thread: &RuntimeSurfaceThreadHandle,
+    objective: String,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    committed: impl FnOnce(),
+) -> io::Result<TuiHostedOperationOutcome> {
+    run_goal_mutation(
+        thread,
+        controller,
+        event_tx,
+        committed,
+        || {},
+        move |snapshot| {
+            let objective = NonEmptyText::try_new(objective)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(GoalMutationAction::SetAndRun {
+                expected_goal: snapshot
+                    .goal
+                    .as_ref()
+                    .map(|goal| ExpectedGoal::Exact(goal_fence(goal)))
+                    .unwrap_or(ExpectedGoal::None),
+                token_budget: snapshot.goal.as_ref().and_then(|goal| goal.token_budget),
+                input: supplied_goal_input(objective.as_str(), None, &[])?,
+                objective,
+            })
+        },
+    )
+}
+
+pub(crate) fn resume_goal_and_run(
+    thread: &RuntimeSurfaceThreadHandle,
+    prompt: String,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    run_goal_mutation(
+        thread,
+        controller,
+        event_tx,
+        || {},
+        || {},
+        move |snapshot| {
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .ok_or_else(|| io::Error::other("no goal is currently set"))?;
+            Ok(GoalMutationAction::ResumeAndRun {
+                fence: goal_fence(goal),
+                input: supplied_goal_input(&prompt, None, &[])?,
+            })
+        },
+    )
+}
+
+pub(crate) fn resume_goal_and_run_multimodal(
+    thread: &RuntimeSurfaceThreadHandle,
+    prompt: String,
+    typed: Option<deepanvil_core::conversation::TypedParts>,
+    images: Vec<ImageInput>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    run_goal_mutation(
+        thread,
+        controller,
+        event_tx,
+        || {},
+        || {},
+        move |snapshot| {
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .ok_or_else(|| io::Error::other("no goal is currently set"))?;
+            Ok(GoalMutationAction::ResumeAndRun {
+                fence: goal_fence(goal),
+                input: supplied_goal_input(&prompt, typed.as_ref(), &images)?,
+            })
+        },
+    )
+}
+
+pub(crate) fn resume_goal_and_run_with_started(
+    thread: &RuntimeSurfaceThreadHandle,
+    prompt: String,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    started: impl FnOnce(),
+) -> io::Result<TuiHostedOperationOutcome> {
+    run_goal_mutation(
+        thread,
+        controller,
+        event_tx,
+        || {},
+        started,
+        move |snapshot| {
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .ok_or_else(|| io::Error::other("no goal is currently set"))?;
+            Ok(GoalMutationAction::ResumeAndRun {
+                fence: goal_fence(goal),
+                input: supplied_goal_input(&prompt, None, &[])?,
+            })
+        },
+    )
+}
+
+fn run_goal_mutation(
+    thread: &RuntimeSurfaceThreadHandle,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    committed: impl FnOnce(),
+    started: impl FnOnce(),
+    action: impl FnOnce(&SurfaceSnapshot) -> io::Result<GoalMutationAction>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    let mut activation = SurfaceActivationGuard::begin(controller)?;
+    let surface = thread.surface();
+    let attachment = attach_goal(&surface, true)?;
+    let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| io::Error::other("typed TUI Goal subscription unavailable"))?;
+    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+    let output = committed_goal_output(
+        attachment
+            .client
+            .goal_mutation(
+                SurfaceRequestId::new(),
+                action(&attachment.baseline.snapshot)?,
+            )
+            .map_err(|error| io::Error::other(format!("typed TUI Goal failed: {error:?}")))?,
+    )?;
+    committed();
+    let goal = output
+        .goal
+        .as_ref()
+        .ok_or_else(|| io::Error::other("typed TUI Goal mutation removed the goal"))?;
+    let operation_id = output
+        .operation_id
+        .ok_or_else(|| io::Error::other("typed TUI Goal mutation did not start an operation"))?;
+    guard.bind_operation(operation_id.clone());
+    projection.focus_operation(operation_id.clone());
+    controller.install_surface_goal(
+        attachment.client.clone(),
+        operation_id.clone(),
+        goal_fence(goal),
+    )?;
+    started();
+    activation.disarm();
+    guard.controller_installed();
+    let result = drain_operation(
+        &surface,
+        &attachment.client,
+        &operation_id,
+        &mut subscription,
+        &mut projection,
+        controller,
+        event_tx,
+    );
+    if result.is_ok() {
+        guard.terminal_observed();
+    }
+    result
+}
+
+fn attach_goal(
+    surface: &RuntimeSurfaceHandle,
+    running: bool,
+) -> io::Result<deepanvil_runtime::surface::FreshSurfaceAttachment> {
+    let mut capabilities = BTreeSet::from([
+        SurfaceCapability::ReadSnapshot,
+        SurfaceCapability::ManageGoal,
+    ]);
+    let mut interaction_capabilities = BTreeSet::new();
+    if running {
+        capabilities.extend([
+            SurfaceCapability::SubmitOperation,
+            SurfaceCapability::ControlBoundOperation,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]);
+        interaction_capabilities.extend([
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionKind::McpElicitation,
+        ]);
+    }
+    match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: capabilities,
+        interaction_capabilities,
+    }) {
+        AttachResult::FreshAttached { attachment } => Ok(attachment),
+        _ => Err(io::Error::other("typed TUI Goal attachment unavailable")),
+    }
+}
+
+fn committed_goal_output(
+    reply: MutationReply<deepanvil_runtime::surface::GoalMutationOutput>,
+) -> io::Result<deepanvil_runtime::surface::GoalMutationOutput> {
+    match reply {
+        MutationReply::Committed { value, .. } => Ok(value),
+        MutationReply::Deferred { mutation, .. } => Err(io::Error::other(format!(
+            "typed TUI Goal mutation deferred: request={:?} commit={:?}",
+            mutation.request_id, mutation.commit_id
+        ))),
+        MutationReply::Uncommitted { mutation } => Err(io::Error::other(format!(
+            "typed TUI Goal mutation did not commit: {mutation:?}"
+        ))),
+    }
+}
+
+fn supplied_goal_input(
+    prompt: &str,
+    typed: Option<&deepanvil_core::conversation::TypedParts>,
+    images: &[ImageInput],
+) -> io::Result<GoalRunInput> {
+    Ok(GoalRunInput::Supplied {
+        request: SurfaceInputRequest::prompt(prompt, typed, images.iter().map(surface_image_block)),
+    })
+}
+
+fn surface_image_block(image: &ImageInput) -> SurfaceInputRequestBlock {
+    let detail = match image.detail {
+        deepanvil_core::conversation::ImageDetail::Low => SurfaceImageDetail::Low,
+        deepanvil_core::conversation::ImageDetail::High => SurfaceImageDetail::High,
+        deepanvil_core::conversation::ImageDetail::Original => SurfaceImageDetail::Original,
+        deepanvil_core::conversation::ImageDetail::Auto => SurfaceImageDetail::Auto,
+    };
+    let source = match &image.source {
+        ImageSource::Base64 { media_type, data } => SurfaceImageSource::Base64 {
+            media_type: deepanvil_runtime::surface::CanonicalMime::try_new(media_type.clone())
+                .expect("validated image MIME"),
+            data: data.clone(),
+            digest: Sha256Digest::digest(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data.as_bytes(),
+                )
+                .expect("validated image base64"),
+            ),
+        },
+        ImageSource::Url { url } => SurfaceImageSource::Url {
+            url: deepanvil_runtime::surface::CanonicalUri::try_new(url.clone())
+                .expect("validated image URL"),
+        },
+        ImageSource::File { file_id } => SurfaceImageSource::File {
+            file_id: NonEmptyText::try_new(file_id.clone()).expect("validated image file id"),
+        },
+    };
+    SurfaceInputRequestBlock::Image { source, detail }
+}
+
+fn goal_fence(goal: &SurfaceGoal) -> SurfaceGoalFence {
+    SurfaceGoalFence {
+        goal_id: goal.goal_id.clone(),
+        goal_revision: goal.goal_revision,
+        goal_owner_epoch: goal.goal_owner_epoch,
+    }
+}
+
+pub(crate) fn launch_workflow(
+    thread: &RuntimeSurfaceThreadHandle,
+    name: &str,
+    raw_args: Option<&str>,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<()> {
+    if thread.session_id().is_none() {
+        return Err(io::Error::other(
+            "typed workflow launch requires recorded conversation history",
+        ));
+    }
+    let surface = thread.surface();
+    let attach_deadline = Instant::now() + Duration::from_secs(5);
+    let attachment = loop {
+        match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::ControlBoundOperation,
+                SurfaceCapability::ManageWorkflow,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => break attachment,
+            AttachResult::Unavailable {
+                reason: SurfaceUnavailableReason::RuntimeUnavailable,
+            } if Instant::now() < attach_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            AttachResult::Denied { reason } => {
+                return Err(io::Error::other(format!(
+                    "typed TUI workflow attachment denied: {reason:?}"
+                )));
+            }
+            AttachResult::Unavailable { reason } => {
+                return Err(io::Error::other(format!(
+                    "typed TUI workflow attachment unavailable: {reason:?}"
+                )));
+            }
+            AttachResult::ThreadClosed { .. } => {
+                return Err(io::Error::other(
+                    "typed TUI workflow attachment found a closed thread",
+                ));
+            }
+            AttachResult::CursorAttached { .. }
+            | AttachResult::SnapshotRequired { .. }
+            | AttachResult::InvalidCursor { .. } => {
+                return Err(io::Error::other(
+                    "typed TUI workflow fresh attachment returned an invalid result",
+                ));
+            }
+        }
+    };
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| io::Error::other("typed TUI workflow subscription unavailable"))?;
+    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+    let result = attachment.client.workflow_control(
+        SurfaceRequestId::new(),
+        WorkflowControlAction::Launch {
+            catalog_entry_id: SurfaceCatalogEntryId::try_new(name)
