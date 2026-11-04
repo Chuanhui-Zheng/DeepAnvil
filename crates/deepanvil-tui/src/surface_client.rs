@@ -3893,3 +3893,782 @@ fn monitor_background_presentation(
                         matches!(
                             &envelope.event,
                             SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                if &record.operation_id == operation_id
+                        )
+                    });
+                    let projection_events =
+                        projection.project_typed_batch(&batch).map_err(|error| {
+                            io::Error::other(format!(
+                                "background presentation projection failed: {error:?}"
+                            ))
+                        })?;
+                    let projection_sync = projection_events
+                        .into_iter()
+                        .find(|event| matches!(event, TuiEvent::SurfaceProjectionSynced(_)));
+                    let current_task =
+                        projection.background_task_summary_for_operation(operation_id);
+                    if !publish_background_replies(
+                        &projection,
+                        operation_id,
+                        &mut shown_replies,
+                        controller,
+                        event_tx,
+                        cancellation,
+                    ) {
+                        break false;
+                    }
+                    if let Some(event) = projection_sync
+                        && !send_background_presentation_event(
+                            event_tx,
+                            controller,
+                            cancellation,
+                            event,
+                        )
+                    {
+                        break false;
+                    }
+                    if last_task.as_ref() != Some(&current_task) {
+                        if !publish_background_approval_notice(
+                            current_task.clone(),
+                            controller,
+                            cancellation,
+                            event_tx,
+                            &mut approval_notice_sent,
+                        ) {
+                            break false;
+                        }
+                        last_task = Some(current_task);
+                    }
+                    if let Some(terminal) = terminal {
+                        publish_background_ending(
+                            &projection,
+                            operation_id,
+                            batch.cursor_before.next_seq.get() + u64::from(terminal.ordinal),
+                            &shown_replies,
+                            controller,
+                            event_tx,
+                            cancellation,
+                        );
+                        // The calls of a reply that waited end with it: the
+                        // runtime commits no end for them.
+                        if let Some(ended) = projection.calls_ended_with(operation_id) {
+                            let _ = send_background_presentation_event(
+                                event_tx,
+                                controller,
+                                cancellation,
+                                ended,
+                            );
+                        }
+                        break false;
+                    }
+                }
+                SurfaceSubscriptionItem::ProviderRetry { .. } => {}
+                SurfaceSubscriptionItem::Gap { .. } => break true,
+                SurfaceSubscriptionItem::Sealed { .. } => break false,
+            }
+        };
+        detach(surface, &attachment.client);
+        if !reattach {
+            return Ok(());
+        }
+    }
+}
+
+fn publish_background_ending(
+    projection: &TuiSurfaceProjection,
+    operation: &SurfaceOperationId,
+    position: u64,
+    shown_replies: &BTreeMap<deepanvil_runtime::surface::SurfaceItemId, u64>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) {
+    let kept_reply_position = shown_replies.values().copied().max();
+    let event = if let Some(ending) =
+        projection.background_turn_diagnostic(operation, position, kept_reply_position)
+    {
+        if controller.surface_terminal_was_delivered(operation) {
+            return;
+        }
+        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
+    } else if shown_replies.is_empty() {
+        TuiEvent::BackgroundReplyDiscarded(operation.clone())
+    } else {
+        return;
+    };
+    let diagnostic = matches!(event, TuiEvent::BackgroundTurnDiagnostic(_));
+    if send_background_presentation_event(
+        event_tx,
+        controller,
+        cancellation,
+        event.at_surface_cursor(controller.view().is_some(), projection.cursor()),
+    ) && diagnostic
+    {
+        controller.remember_surface_terminal_delivery(operation.clone());
+    }
+}
+
+fn publish_background_replies(
+    projection: &TuiSurfaceProjection,
+    operation_id: &SurfaceOperationId,
+    shown: &mut BTreeMap<deepanvil_runtime::surface::SurfaceItemId, u64>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) -> bool {
+    for reply in projection.background_replies_for(operation_id) {
+        if shown.insert(reply.id.clone(), reply.position).is_none()
+            && !send_background_presentation_event(
+                event_tx,
+                controller,
+                cancellation,
+                TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                    .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn publish_background_approval_notice(
+    task: Option<BackgroundTaskSummary>,
+    controller: &TuiSurfaceTaskControl,
+    cancellation: &SurfacePresentationCancellation,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    approval_notice_sent: &mut bool,
+) -> bool {
+    if *approval_notice_sent {
+        return true;
+    }
+    let Some(task) = task.filter(|task| {
+        task.task_type == TaskType::MainSession
+            && task.is_backgrounded
+            && task.status == TaskStatus::ApprovalRequired
+    }) else {
+        return true;
+    };
+    *approval_notice_sent = true;
+    send_background_presentation_event(
+        event_tx,
+        controller,
+        cancellation,
+        TuiEvent::BackgroundApprovalNeeded {
+            call_id: task.pending_tool_call.map(|call| call.id),
+            tool: task.tool,
+        },
+    )
+}
+
+fn send_background_presentation_event(
+    event_tx: &mpsc::Sender<TuiEvent>,
+    controller: &TuiSurfaceTaskControl,
+    cancellation: &SurfacePresentationCancellation,
+    mut event: TuiEvent,
+) -> bool {
+    loop {
+        if background_presentation_stopped(controller, cancellation) {
+            return false;
+        }
+        match event_tx.send_timeout(event, Duration::from_millis(25)) {
+            Ok(()) => return true,
+            Err(mpsc::SendTimeoutError::Timeout(returned)) => event = returned,
+            Err(mpsc::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn background_presentation_stopped(
+    controller: &TuiSurfaceTaskControl,
+    cancellation: &SurfacePresentationCancellation,
+) -> bool {
+    cancellation.is_cancelled() || controller.is_shutdown()
+}
+
+pub(crate) fn snapshot_operation_is_terminal(
+    snapshot: &SurfaceSnapshot,
+    operation_id: &SurfaceOperationId,
+) -> bool {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .any(|operation| {
+            &operation.operation_id == operation_id
+                && (operation.terminal.is_some()
+                    || matches!(
+                        operation.phase,
+                        deepanvil_runtime::surface::OperationPhase::Terminal
+                    ))
+        })
+}
+
+fn terminal_wait_failure_message(result: &WaitOperationTerminalResult) -> &'static str {
+    match result {
+        WaitOperationTerminalResult::Terminal { .. } => {
+            "typed TUI terminal waiter returned terminal"
+        }
+        WaitOperationTerminalResult::TerminalCommitFailure { .. } => {
+            "typed TUI terminal commit requires recovery"
+        }
+        WaitOperationTerminalResult::TerminalProjectionFailure { .. } => {
+            "typed TUI terminal projection requires recovery"
+        }
+        WaitOperationTerminalResult::UnknownOperation { .. } => {
+            "typed TUI terminal waiter lost operation"
+        }
+        WaitOperationTerminalResult::WrongThread { .. } => {
+            "typed TUI terminal waiter used wrong thread"
+        }
+        WaitOperationTerminalResult::WaitCancelled { .. } => {
+            "typed TUI terminal waiter was cancelled"
+        }
+    }
+}
+
+fn terminal_status(terminal: OperationTerminal) -> &'static str {
+    match terminal {
+        OperationTerminal::Succeeded { .. } => "success",
+        OperationTerminal::Cancelled { .. } | OperationTerminal::Shutdown { .. } => "cancelled",
+        OperationTerminal::BudgetExhausted { .. } => "budget_exhausted",
+        OperationTerminal::NotAdmitted { .. } => "not_admitted",
+        OperationTerminal::Failed { .. }
+        | OperationTerminal::Panicked { .. }
+        | OperationTerminal::JoinFailed { .. }
+        | OperationTerminal::AbortedByRuntimeRestart { .. } => "failed",
+        OperationTerminal::Blocked { .. } => "blocked",
+    }
+}
+
+fn detach(surface: &RuntimeSurfaceHandle, client: &RuntimeSurfaceClientHandle) {
+    let _ = surface.detach(
+        client,
+        deepanvil_runtime::surface::DetachRequest {
+            request_id: SurfaceRequestId::new(),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_SURFACE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
+    const TEST_SURFACE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A parked call whose request was cancelled, as its turn ended without
+    /// an answer, no longer waits for that reason, not for an earlier answer.
+    #[test]
+    fn a_call_whose_request_was_cancelled_no_longer_waits_for_that() {
+        use deepanvil_runtime::surface::{InteractionCancelReason, SurfaceInteractionLifecycle};
+        for reason in [
+            InteractionCancelReason::HostShutdown,
+            InteractionCancelReason::ThreadClose,
+            InteractionCancelReason::CapabilityUnavailable,
+        ] {
+            assert_eq!(
+                why_the_call_no_longer_waits(&SurfaceInteractionLifecycle::Cancelled { reason }),
+                CallNoLongerWaits::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn fix5_reader_releases_only_an_unclosed_owned_delivery_at_its_last_cursor() {
+        let operation =
+            SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let start = crate::surface_projection::test_surface_cursor(2);
+        let last = crate::surface_projection::test_surface_cursor(3);
+        for (owned, closed, releases) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+            let (sender, events) = mpsc::unbounded();
+            let mut delivery = OperationDeliveryGuard::new(&sender, &operation, true);
+            if owned {
+                assert!(delivery.send(
+                    TuiEvent::RuntimeTurnStarted {
+                        turn_id: "p".into(),
+                        wake: None,
+                    },
+                    &start
+                ));
+            }
+            assert!(delivery.send(TuiEvent::MessageDelta("text".into()), &last));
+            if closed {
+                assert!(delivery.send(
+                    TuiEvent::SessionCompleted {
+                        status: "success".into()
+                    },
+                    &last
+                ));
+            }
+            drop(delivery);
+            let mut seen = 0;
+            for event in events.try_iter() {
+                if let TuiEvent::SurfaceDelivery(item) = event
+                    && matches!(item.1, TuiEvent::OperationReleased)
+                {
+                    assert_eq!(item.0, last);
+                    assert_eq!(item.2.as_ref(), Some(&operation));
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, releases);
+        }
+    }
+
+    fn assert_surface_active(controller: &TuiSurfaceTaskControl, context: &str) {
+        assert!(
+            controller.wait_for_surface_active(TEST_SURFACE_ACTIVATION_TIMEOUT),
+            "{context}"
+        );
+    }
+
+    fn assert_surface_inactive(controller: &TuiSurfaceTaskControl, context: &str) {
+        assert!(
+            controller.wait_for_surface_inactive(TEST_SURFACE_TERMINAL_TIMEOUT),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn task_transcript_surface_errors_remain_typed_and_path_free() {
+        let result =
+            TaskTranscriptResult::from_surface(deepanvil_runtime::surface::SurfaceReadResult::Stale {
+                request_id: SurfaceRequestId::new(),
+                error: deepanvil_runtime::surface::SurfaceReadError {
+                    class: deepanvil_runtime::surface::SurfaceReadErrorClass::Stale,
+                    code: deepanvil_runtime::surface::SurfaceReadErrorCode::StaleRevision,
+                    message: DisplayText::new("task transcript revision is stale"),
+                    current_revision: None,
+                },
+            });
+        assert!(matches!(
+            result,
+            TaskTranscriptResult::Stale(error)
+                if error.code == deepanvil_runtime::surface::SurfaceReadErrorCode::StaleRevision
+                    && error.message == "task transcript revision is stale"
+                    && error.current_revision.is_none()
+        ));
+    }
+
+    #[test]
+    fn invalid_task_transcript_input_does_not_fall_back_to_filesystem() {
+        let result = TaskTranscriptResult::invalid("invalid task transcript task id");
+        assert!(matches!(
+            result,
+            TaskTranscriptResult::Invalid(error)
+                if error.code == deepanvil_runtime::surface::SurfaceReadErrorCode::InvalidRequest
+        ));
+    }
+
+    #[test]
+    fn goal_projection_cursor_requires_committed_identity_and_sequence() {
+        let committed = crate::surface_projection::test_surface_cursor(2);
+        let equal = committed.clone();
+        let newer = crate::surface_projection::test_surface_cursor(3);
+        let older = crate::surface_projection::test_surface_cursor(1);
+        assert!(goal_projection_cursor_covers_commit(&equal, &committed));
+        assert!(goal_projection_cursor_covers_commit(&newer, &committed));
+        assert!(!goal_projection_cursor_covers_commit(&older, &committed));
+
+        let mut different_thread = newer.clone();
+        let mut thread_bytes = [3; 16];
+        thread_bytes[6] = 0x73;
+        thread_bytes[8] = 0x83;
+        different_thread.thread_id =
+            deepanvil_runtime::surface::SurfaceThreadId::try_from_bytes(thread_bytes)
+                .expect("different test thread id");
+        assert!(!goal_projection_cursor_covers_commit(
+            &different_thread,
+            &committed
+        ));
+
+        let mut different_incarnation = newer;
+        let mut incarnation_bytes = [4; 16];
+        incarnation_bytes[6] = 0x74;
+        incarnation_bytes[8] = 0x84;
+        different_incarnation.incarnation =
+            deepanvil_runtime::surface::SurfaceIncarnation::try_from_bytes(incarnation_bytes)
+                .expect("different test surface incarnation");
+        assert!(!goal_projection_cursor_covers_commit(
+            &different_incarnation,
+            &committed
+        ));
+    }
+
+    #[test]
+    fn background_presentation_shutdown_does_not_deadlock_on_a_full_tui_mailbox() {
+        let controller = TuiSurfaceTaskControl::new();
+        let monitor_controller = controller.clone();
+        let (event_tx, _event_rx) = mpsc::bounded(1);
+        event_tx
+            .send(TuiEvent::Notice("fill TUI mailbox".to_string()))
+            .expect("fill TUI mailbox");
+        let mut operation_bytes = [31; 16];
+        operation_bytes[6] = 0x7f;
+        operation_bytes[8] = 0x9f;
+        let operation_id =
+            SurfaceOperationId::try_from_bytes(operation_bytes).expect("operation id");
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let monitor_exited = std::sync::Arc::clone(&exited);
+        controller
+            .spawn_surface_presentation(
+                operation_id,
+                "full-mailbox-presentation",
+                move |cancellation| {
+                    started_tx.send(()).expect("monitor started");
+                    assert!(!send_background_presentation_event(
+                        &event_tx,
+                        &monitor_controller,
+                        &cancellation,
+                        TuiEvent::Notice("blocked presentation".to_string()),
+                    ));
+                    monitor_exited.store(true, std::sync::atomic::Ordering::Release);
+                },
+            )
+            .expect("spawn monitor");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("monitor entered send loop");
+
+        controller.shutdown();
+
+        assert!(exited.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn workflow_args_preserve_json_scalar_types() {
+        let args = parse_workflow_args(Some(
+            r#"{"label":"alpha","count":2,"enabled":true,"empty":null}"#,
+        ))
+        .expect("typed workflow args");
+        let decoded = args
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    serde_json::from_str::<serde_json::Value>(value.as_str())
+                        .expect("canonical JSON value"),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+
+        assert_eq!(decoded["label"], serde_json::json!("alpha"));
+        assert_eq!(decoded["count"], serde_json::json!(2));
+        assert_eq!(decoded["enabled"], serde_json::json!(true));
+        assert_eq!(decoded["empty"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn workflow_key_value_args_keep_strings_and_parse_json_literals() {
+        let args = parse_workflow_args(Some("label=alpha count=2 enabled=true empty=null"))
+            .expect("key value workflow args");
+        let encoded = args
+            .into_iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+
+        assert_eq!(encoded["label"], r#""alpha""#);
+        assert_eq!(encoded["count"], "2");
+        assert_eq!(encoded["enabled"], "true");
+        assert_eq!(encoded["empty"], "null");
+    }
+
+    #[test]
+    fn manual_compaction_failed_terminal_is_not_reported_as_success() {
+        let error = match manual_compaction_terminal_outcome(TuiHostedOperationOutcome::Turn {
+            status: "failed".to_string(),
+        }) {
+            Ok(_) => panic!("failed manual compaction must surface to the TUI action"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("status failed"));
+        assert!(matches!(
+            manual_compaction_terminal_outcome(TuiHostedOperationOutcome::Turn {
+                status: "cancelled".to_string(),
+            })
+            .expect("cancelled manual compaction remains a settled user outcome"),
+            TuiHostedOperationOutcome::ManualCompaction
+        ));
+    }
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::config::HistoryMode;
+    use deepanvil_core::event_schema::{EventFactory, RunStatus};
+    use deepanvil_mcp::{McpElicitationMode, McpElicitationRequest, McpElicitationResponse};
+    use deepanvil_runtime::runtime_host::{
+        GenerationContext, RuntimeHost, RuntimeThreadHandle, ThreadOperationExecutor,
+        ThreadOperationOutcome,
+    };
+    use deepanvil_runtime::thread::RuntimeThread;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use crate::protocol::TuiTaskLifecycle;
+
+    fn run_through_dispatch(
+        thread: &RuntimeThreadHandle,
+        request: HostedTurnRequest,
+        config: RunConfig,
+        controller: &TuiSurfaceTaskControl,
+        event_tx: &mpsc::Sender<TuiEvent>,
+    ) -> io::Result<TuiHostedOperationOutcome> {
+        let typed_thread = thread.typed_surface();
+        run(&typed_thread, request, config, controller, event_tx)
+    }
+
+    struct TuiMcpInteractionExecutor {
+        response_tx: std::sync::mpsc::SyncSender<McpElicitationResponse>,
+    }
+
+    impl ThreadOperationExecutor for TuiMcpInteractionExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            _cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let response = generation
+                .mcp_elicitation_handler()
+                .expect("runtime installs a typed MCP elicitation broker")
+                .handle_elicitation(McpElicitationRequest {
+                    server_name: "docs".to_string(),
+                    id: "tui-matrix-mcp".to_string(),
+                    mode: McpElicitationMode::Url,
+                    message: "Authorize TUI matrix?".to_string(),
+                    url: Some("https://example.test/tui-matrix".to_string()),
+                    requested_schema: None,
+                })
+                .map_err(io::Error::other)?;
+            self.response_tx
+                .send(response)
+                .expect("report typed TUI MCP response");
+            thread.lifecycle_mut().finish_task(RunStatus::Success);
+            Ok(RunStatus::Success.into())
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_projects_terminal_and_assistant_output() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI turn")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        let outcome = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new("hello from typed TUI"),
+            config,
+            &controller,
+            &event_tx,
+        )
+        .expect("typed operation");
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TuiEvent::MessageDelta(_) | TuiEvent::AssistantResponseCompleted(_, _)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TuiEvent::TurnStarted {
+                task: Some(TuiTaskLifecycle { status, .. }),
+                ..
+            } if status == "running"
+        )));
+        assert!(events.iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+        let projection = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                TuiEvent::SurfaceProjectionSynced(projection) => Some(projection.as_ref()),
+                _ => None,
+            })
+            .expect("typed projection must finish each batch with a reducer snapshot");
+        assert_eq!(projection.title, "typed TUI turn");
+        assert!(projection.usage_revision > 0);
+        assert!(projection.foreground_operation_id.is_none());
+        assert!(controller.current_id().is_none());
+        assert!(!controller.has_surface_active());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_tui_four_interaction_matrix_projects_and_commits_typed_responses() {
+        for kind in [
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionKind::McpElicitation,
+        ] {
+            let _guard = crate::test_support::lock_process_env();
+            let home = tempfile::tempdir().unwrap();
+            let previous = std::env::var_os("DEEPANVIL_HOME");
+            unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+            let mut config = crate::test_support::test_run_config();
+            config.cwd = Some(home.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let (host, mcp_response_rx) = if kind == SurfaceInteractionKind::McpElicitation {
+                let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+                (
+                    RuntimeHost::start_with_executor(Arc::new(TuiMcpInteractionExecutor {
+                        response_tx,
+                    }))
+                    .expect("runtime host"),
+                    Some(response_rx),
+                )
+            } else {
+                (RuntimeHost::start().expect("runtime host"), None)
+            };
+            let thread = host
+                .start_thread(config.clone(), &format!("typed TUI matrix {kind:?}"))
+                .expect("runtime thread");
+            let controller = TuiSurfaceTaskControl::isolated_for_test();
+            let (event_tx, event_rx) = mpsc::unbounded();
+            let worker_controller = controller.clone();
+            let worker_thread = thread.clone();
+            let worker_config = config.clone();
+            let worker_event_tx = event_tx.clone();
+            let (worker_result_tx, worker_result_rx) = std::sync::mpsc::sync_channel(1);
+            let prompt = match kind {
+                SurfaceInteractionKind::ToolApproval => "bash printf tui-matrix-approval",
+                SurfaceInteractionKind::PermissionRequest => {
+                    "request_network_permissions_then_done example.com"
+                }
+                SurfaceInteractionKind::UserInput => "ask continue?",
+                SurfaceInteractionKind::McpElicitation => "elicit through TUI matrix",
+                SurfaceInteractionKind::BackgroundApproval => unreachable!(),
+            };
+            let worker = std::thread::spawn(move || {
+                let result = run_through_dispatch(
+                    &worker_thread,
+                    HostedTurnRequest::new(prompt),
+                    worker_config,
+                    &worker_controller,
+                    &worker_event_tx,
+                );
+                worker_result_tx
+                    .send(result)
+                    .expect("report bounded TUI matrix worker result");
+            });
+            let (key, response) = loop {
+                let event = event_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| {
+                        panic!("missing TUI matrix event for {kind:?}: {error}")
+                    });
+                match (kind, event) {
+                    (
+                        SurfaceInteractionKind::ToolApproval,
+                        TuiEvent::ApprovalNeeded { key, .. },
+                    ) => break (key, crate::protocol::TuiInteractionResponse::Approval(true)),
+                    (
+                        SurfaceInteractionKind::PermissionRequest,
+                        TuiEvent::PermissionApprovalNeeded { key, .. },
+                    ) => {
+                        break (
+                            key,
+                            crate::protocol::TuiInteractionResponse::Permission(
+                                crate::protocol::TuiPermissionDecision::AllowOnce,
+                            ),
+                        );
+                    }
+                    (
+                        SurfaceInteractionKind::UserInput,
+                        TuiEvent::UserInputRequested { key, .. },
+                    ) => {
+                        break (
+                            key,
+                            crate::protocol::TuiInteractionResponse::UserInput("yes".to_string()),
+                        );
+                    }
+                    (
+                        SurfaceInteractionKind::McpElicitation,
+                        TuiEvent::McpElicitationRequested { key, mode, .. },
+                    ) => {
+                        assert_eq!(mode, crate::protocol::TuiMcpElicitationMode::Url);
+                        break (
+                            key,
+                            crate::protocol::TuiInteractionResponse::McpElicitation {
+                                accepted: false,
+                                content_json: None,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(response.kind(), key.kind);
+            assert!(
+                controller
+                    .respond_surface_interaction(&key, &response)
+                    .unwrap_or_else(|error| panic!(
+                        "TUI matrix response failed for {kind:?}: {error}"
+                    ))
+            );
+            if let Some(response_rx) = mcp_response_rx {
+                assert_eq!(
+                    response_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                    McpElicitationResponse::Decline
+                );
+            }
+            match host.shutdown() {
+                Ok(()) | Err(deepanvil_runtime::runtime_host::RuntimeHostError::ThreadUnavailable) => {}
+                Err(error) => panic!("TUI matrix shutdown failed for {kind:?}: {error}"),
+            }
+            let worker_result = worker_result_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|error| {
+                    panic!("TUI matrix worker did not settle for {kind:?}: {error}")
+                })
+                .unwrap_or_else(|error| panic!("TUI matrix worker failed for {kind:?}: {error}"));
+            let status = match worker_result {
+                TuiHostedOperationOutcome::Turn { status } => status,
+                TuiHostedOperationOutcome::ManualCompaction => {
+                    panic!("TUI matrix worker returned manual compaction for {kind:?}")
+                }
+            };
+            assert!(
+                matches!(
+                    status.as_str(),
+                    "success" | "cancelled" | "budget_exhausted" | "not_admitted" | "failed"
+                ),
+                "unexpected TUI matrix worker status for {kind:?}: {status}"
+            );
+            worker
+                .join()
+                .unwrap_or_else(|_| panic!("TUI matrix worker panicked for {kind:?}"));
+            match previous {
+                Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+                None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+            }
+        }
+    }
+
+    #[test]
+    fn typed_manual_compaction_projects_durable_lifecycle() {
