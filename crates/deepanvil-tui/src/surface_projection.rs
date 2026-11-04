@@ -2317,3 +2317,775 @@ impl TuiSurfaceProjection {
                             id: result.tool_call_id.as_str().to_owned(),
                             name: result.name.as_str().to_owned(),
                             target: tool_row_target(&tool.request),
+                            heading,
+                        });
+                    }
+                    let (diff, kind) = file_change_diff(result.file_change.as_ref());
+                    projected.push(TuiEvent::ToolCompleted {
+                        id: result.tool_call_id.as_str().to_string(),
+                        name: result.name.as_str().to_string(),
+                        status: tool_result_status(result.terminal.kind).to_string(),
+                        output: result
+                            .output
+                            .as_ref()
+                            .or(result.error.as_ref())
+                            .map(|text| text.as_str().to_string())
+                            .unwrap_or_default(),
+                        diff,
+                        kind,
+                    });
+                }
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: item @ SurfaceItem::UserMessage { .. },
+                }) if self.project_user_messages => {
+                    if let Some(message) = history_message_from_surface_item(item, &[]) {
+                        projected.push(TuiEvent::CommittedChildUserMessage(message));
+                    }
+                }
+                SurfaceEvent::Plan(plan) => projected.push(TuiEvent::PlanUpdated {
+                    explanation: plan
+                        .explanation
+                        .as_ref()
+                        .map(|value| value.as_str().to_string()),
+                    plan: plan
+                        .items
+                        .iter()
+                        .map(|item| PlanItem {
+                            step: item.step.as_str().to_string(),
+                            status: match item.status {
+                                deepanvil_runtime::surface::SurfacePlanStatus::Pending => {
+                                    PlanStatus::Pending
+                                }
+                                deepanvil_runtime::surface::SurfacePlanStatus::InProgress => {
+                                    PlanStatus::InProgress
+                                }
+                                deepanvil_runtime::surface::SurfacePlanStatus::Completed => {
+                                    PlanStatus::Completed
+                                }
+                            },
+                        })
+                        .collect(),
+                }),
+                SurfaceEvent::Usage(_) => {}
+                SurfaceEvent::Context(context) => match &context.compaction {
+                    deepanvil_runtime::surface::CompactionState::Running { .. } => {
+                        projected.push(TuiEvent::CompactionStarted);
+                    }
+                    deepanvil_runtime::surface::CompactionState::Completed {
+                        reason,
+                        strategy,
+                        before_messages,
+                        after_messages,
+                        collapsed_messages,
+                        status_text,
+                        ..
+                    } => {
+                        projected.push(TuiEvent::Compacted {
+                            before_messages: usize::try_from(*before_messages)
+                                .unwrap_or(usize::MAX),
+                            after_messages: usize::try_from(*after_messages).unwrap_or(usize::MAX),
+                            reason: match reason {
+                                deepanvil_runtime::surface::CompactionReason::Manual => {
+                                    "manual".to_string()
+                                }
+                                deepanvil_runtime::surface::CompactionReason::Automatic => {
+                                    "automatic".to_string()
+                                }
+                            },
+                            strategy: strategy.as_str().to_string(),
+                            collapsed_messages: usize::try_from(*collapsed_messages)
+                                .unwrap_or(usize::MAX),
+                            status_text: status_text.as_str().to_string(),
+                        });
+                    }
+                    deepanvil_runtime::surface::CompactionState::Idle => {}
+                },
+                SurfaceEvent::Operation(OperationPatch::AgentLoopTurnStarted { turn })
+                    if focused_operation.as_ref() == Some(&turn.fence.operation_id) =>
+                {
+                    projected.push(TuiEvent::TurnStarted {
+                        started_at_ms: None,
+                        turn: turn.ordinal,
+                        task: Some(TuiTaskLifecycle {
+                            id: turn.task_id.as_str().to_string(),
+                            kind: "agent".to_string(),
+                            status: "running".to_string(),
+                            turn: turn.ordinal,
+                        }),
+                    });
+                }
+                SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                    if focused_operation.as_ref() == Some(&record.operation_id) =>
+                {
+                    if operation_terminal_status(&record.terminal).is_some() {
+                        projected.push(operation_usage_event(&record.usage));
+                    }
+                    projected.extend(operation_terminal_events(&record.terminal));
+                    focused_operation = None;
+                }
+                SurfaceEvent::Goal(goal_patch) => {
+                    let previous_state = goal.as_ref().map(|goal| goal.state.clone());
+                    match &goal_patch.patch {
+                        deepanvil_runtime::surface::GoalPatch::Created { goal: created }
+                        | deepanvil_runtime::surface::GoalPatch::Edited { goal: created, .. } => {
+                            goal = Some(created.clone());
+                        }
+                        deepanvil_runtime::surface::GoalPatch::Removed { .. } => {
+                            goal = None;
+                            continue;
+                        }
+                        patch => {
+                            let Some(current) = goal.as_mut() else {
+                                continue;
+                            };
+                            current.goal_revision = goal_patch.receipt.goal_revision;
+                            current.objective_revision = goal_patch.receipt.objective_revision;
+                            current.catalog_revision = goal_patch.receipt.catalog_revision;
+                            current.goal_owner_epoch = goal_patch.receipt.goal_owner_epoch;
+                            match &goal_patch.receipt.row_state {
+                                SurfaceGoalReceiptState::Present { state, current_run } => {
+                                    current.state = state.clone();
+                                    current.current_run = current_run.clone();
+                                }
+                                SurfaceGoalReceiptState::Removed { .. } => {
+                                    goal = None;
+                                    continue;
+                                }
+                            }
+                            match patch {
+                                deepanvil_runtime::surface::GoalPatch::OuterTurnFinished {
+                                    usage,
+                                    ..
+                                }
+                                | deepanvil_runtime::surface::GoalPatch::Completed { usage, .. } => {
+                                    current.usage = usage.clone()
+                                }
+                                deepanvil_runtime::surface::GoalPatch::Transitioned {
+                                    transition,
+                                    ..
+                                } => current.last_transition = Some(transition.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(current) = goal.as_ref() {
+                        if !matches!(
+                            previous_state,
+                            Some(SurfaceGoalState::Paused {
+                                reason: SurfaceGoalPauseReason::NoProgress,
+                                ..
+                            })
+                        ) && matches!(
+                            current.state,
+                            SurfaceGoalState::Paused {
+                                reason: SurfaceGoalPauseReason::NoProgress,
+                                ..
+                            }
+                        ) {
+                            projected.push(TuiEvent::Notice(
+                                "Goal paused because the last turns made no measurable progress. Use /goal resume to continue."
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.assistant_streams = assistant_streams;
+        self.assistant_stream_order = assistant_stream_order;
+        self.focused_operation = focused_operation;
+        self.goal = goal;
+        self.reducer_state = next_reducer_state;
+        self.cursor = batch.cursor_after.clone();
+        Ok(projected)
+    }
+
+    /// Projects one committed batch and appends the canonical reducer snapshot
+    /// used to reconcile TUI-owned derived state at the batch boundary.
+    pub(crate) fn project_typed_batch(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<Vec<TuiEvent>, SurfaceProjectionError> {
+        if self.reducer_state.is_none() {
+            return Err(SurfaceProjectionError::MissingReducerSnapshot);
+        }
+        let has_goal_patch = batch
+            .events
+            .as_slice()
+            .iter()
+            .any(|event| matches!(&event.event, SurfaceEvent::Goal(_)));
+        let needs_projection_snapshot = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(_)
+                    | SurfaceEvent::Usage(_)
+                    | SurfaceEvent::Context(_)
+                    | SurfaceEvent::Task(_)
+                    | SurfaceEvent::Workflow(_)
+                    | SurfaceEvent::Subagent(_)
+                    | SurfaceEvent::Goal(_)
+                    | SurfaceEvent::Session(_)
+            )
+        });
+        let mut projected = self.reduce_typed_batch(batch)?;
+        if !needs_projection_snapshot {
+            return Ok(projected);
+        }
+        let Some(mut state) = self
+            .reducer_state
+            .as_ref()
+            .map(|state| SurfaceProjectionState::from_surface_snapshot(state.snapshot()))
+        else {
+            return Err(SurfaceProjectionError::MissingReducerSnapshot);
+        };
+        if has_goal_patch {
+            let presentation = if state.current_goal.is_some() {
+                GoalProjectionPresentation::Updated
+            } else {
+                GoalProjectionPresentation::Cleared
+            };
+            state = state.with_goal_presentation(presentation);
+        }
+        projected.push(TuiEvent::SurfaceProjectionSynced(Box::new(state)));
+        Ok(projected)
+    }
+
+    pub(crate) fn terminal_workflow_notification(
+        &self,
+        workflow_run_id: &deepanvil_runtime::surface::SurfaceWorkflowRunId,
+    ) -> Option<TuiEvent> {
+        let workflow = self
+            .reducer_state
+            .as_ref()?
+            .snapshot()
+            .workflows
+            .iter()
+            .find(|workflow| &workflow.workflow_run_id == workflow_run_id)?;
+        workflow_terminal_notification(workflow)
+    }
+
+    pub(crate) fn active_generation_fence(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Option<SurfaceOperationFence> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| &operation.operation_id == operation_id)
+            .and_then(|operation| operation.generations.last())
+            .map(|generation| generation.fence.clone())
+            .or_else(|| {
+                snapshot
+                    .background_operations
+                    .iter()
+                    .find(|operation| &operation.operation_id == operation_id)
+                    .map(|operation| operation.fence.operation_fence.clone())
+            })
+    }
+
+    pub(crate) fn operation_is_runtime_backgrounded(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> bool {
+        self.reducer_state.as_ref().is_some_and(|state| {
+            state
+                .snapshot()
+                .background_operations
+                .iter()
+                .any(|operation| &operation.operation_id == operation_id)
+        })
+    }
+
+    pub(crate) fn terminal_status_for_operation(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Option<&'static str> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| &operation.operation_id == operation_id)
+            .and_then(|operation| operation.terminal.as_ref())
+            .and_then(|record| operation_terminal_status(&record.terminal))
+    }
+
+    pub(crate) fn terminal_diagnostic_for_operation(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Option<crate::diagnostics::TuiDiagnostic> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| &operation.operation_id == operation_id)
+            .and_then(|operation| operation.terminal.as_ref())
+            .and_then(|record| {
+                crate::diagnostics::TuiDiagnostic::from_surface_terminal(&record.terminal)
+            })
+    }
+
+    pub(crate) fn background_task_summary_for_operation(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Option<BackgroundTaskSummary> {
+        background_task_summary_for_operation(self.reducer_state.as_ref()?.snapshot(), operation_id)
+    }
+}
+
+pub(crate) fn task_name<'a>(
+    snapshot: &'a deepanvil_runtime::surface::SurfaceSnapshot,
+    task: &deepanvil_runtime::surface::SurfaceTask,
+) -> Option<&'a str> {
+    let run_id = task.workflow_run_id.as_ref()?;
+    snapshot
+        .workflows
+        .iter()
+        .find(|run| &run.workflow_run_id == run_id)
+        .map(|run| run.name.as_str())
+}
+
+pub(crate) fn scheduled_run_label(run: &deepanvil_runtime::schedules::LiveRun) -> String {
+    format!("{} · scheduled", run.task_name)
+}
+
+pub(crate) fn scheduled_run_summary(
+    run: &deepanvil_runtime::schedules::LiveRun,
+) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        id: run.agent_task_id.clone(),
+        parent_task_id: None,
+        task_type: TaskType::Subagent,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: scheduled_run_label(run),
+        created_at_ms: run.started_at_ms,
+        sequence: 0,
+        started_at_ms: Some(run.started_at_ms),
+        completed_at_ms: None,
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: None,
+        workflow_run_id: None,
+        phase_count: None,
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: run.thread_id.clone(),
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: Some(0),
+    }
+}
+
+pub(crate) fn workflow_task_summaries(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+) -> Vec<BackgroundTaskSummary> {
+    snapshot
+        .tasks
+        .iter()
+        .map(|task| {
+            let subagent = snapshot
+                .subagents
+                .iter()
+                .find(|subagent| subagent.task_id == task.task_id);
+            let workflow = task.workflow_run_id.as_ref().and_then(|run_id| {
+                snapshot
+                    .workflows
+                    .iter()
+                    .find(|workflow| &workflow.workflow_run_id == run_id)
+            });
+            let pending_tool_call = pending_tool_call_for_task(snapshot, task);
+            BackgroundTaskSummary {
+                id: task.task_id.as_str().to_string(),
+                parent_task_id: task
+                    .parent_task_id
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_string()),
+                task_type: task_type(task.task_type),
+                status: task_status(task.status),
+                is_backgrounded: task.backgrounded,
+                lifetime: TaskLifetime::Task,
+                description: task.description.as_str().to_string(),
+                created_at_ms: task.created_at.get(),
+                sequence: 0,
+                started_at_ms: task.started_at.map(UnixMillis::get),
+                completed_at_ms: task.completed_at.map(UnixMillis::get),
+                command: None,
+                agent_type: None,
+                server: None,
+                tool: pending_tool_call
+                    .as_ref()
+                    .map(|tool| tool.name.clone())
+                    .or_else(|| workflow.map(|_| "workflow".to_string())),
+                pending_tool_call,
+                name: workflow.map(|workflow| workflow.name.as_str().to_string()),
+                workflow_run_id: task
+                    .workflow_run_id
+                    .as_ref()
+                    .map(|run_id| run_id.as_str().to_string()),
+                phase_count: workflow.map(|workflow| workflow.phases.len()),
+                workflow_progress: workflow.map(workflow_progress),
+                workflow_phases: workflow
+                    .map(|workflow| {
+                        workflow
+                            .phases
+                            .iter()
+                            .map(|phase| WorkflowPhaseTaskSummary {
+                                name: phase.name.as_str().to_string(),
+                                status: workflow_status(phase.status),
+                                agent_count: phase.agent_count,
+                                error: phase.error.as_ref().map(|error| error.as_str().to_string()),
+                                fallback: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                workflow_agents: workflow
+                    .map(|workflow| {
+                        workflow
+                            .agents
+                            .iter()
+                            .map(|agent| WorkflowAgentTaskSummary {
+                                call_id: agent.agent_id.as_str().to_string(),
+                                call_path: agent.agent_id.as_str().to_string(),
+                                team: None,
+                                status: workflow_agent_status(agent.status),
+                                attempt: agent.attempt,
+                                max_attempts: agent.attempt.max(1),
+                                previous_errors: Vec::new(),
+                                error: agent.error.as_ref().map(|error| error.as_str().to_string()),
+                                transcript_path: None,
+                                started_at_ms: None,
+                                completed_at_ms: None,
+                                usage: agent.usage.as_ref().map(core_usage_totals),
+                                continuation: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                workflow_script_path: None,
+                workflow_launch_input: None,
+                workflow_final_summary: workflow.and_then(|workflow| {
+                    workflow
+                        .result
+                        .as_ref()
+                        .map(|result| result.content.as_str().to_string())
+                }),
+                workflow_failure_count: workflow
+                    .map(|workflow| {
+                        workflow
+                            .agents
+                            .iter()
+                            .filter(|agent| agent.status == SurfaceWorkflowAgentStatus::Failed)
+                            .count() as u32
+                    })
+                    .unwrap_or_default(),
+                usage: task.usage.as_ref().map(core_usage_totals),
+                subagent_current_activity: subagent
+                    .and_then(|subagent| subagent.activity.as_ref())
+                    .map(|activity| activity.as_str().to_string()),
+                subagent_activity_history: subagent
+                    .map(|subagent| subagent.subagent_activity_history.clone())
+                    .unwrap_or_default(),
+                subagent_child_thread_id: subagent.and_then(|subagent| {
+                    subagent
+                        .child_thread_id
+                        .as_ref()
+                        .map(|thread_id| uuid::Uuid::from_bytes(*thread_id.as_bytes()).to_string())
+                }),
+                subagent_batch_id: subagent
+                    .map(|subagent| crate::subagent_lines::batch_identity(task, subagent)),
+                subagent_batch_size: subagent.map(|subagent| subagent.batch_size),
+                subagent_turn: subagent.and_then(|subagent| subagent.turn),
+                last_activity_at_ms: subagent
+                    .map(|subagent| subagent.source.occurred_at.get())
+                    .or_else(|| task.completed_at.or(task.started_at).map(UnixMillis::get)),
+                continuation: subagent.and_then(|subagent| {
+                    subagent.continuation.as_ref().map(|continuation| {
+                        deepanvil_core::task_types::TaskContinuationSummary {
+                            continuation_id: continuation.continuation_id.as_str().to_string(),
+                            attempt_id: continuation.attempt_id.as_str().to_string(),
+                            checkpoint_id: continuation
+                                .checkpoint_id
+                                .as_ref()
+                                .map(|checkpoint_id| checkpoint_id.as_str().to_string()),
+                            revision: continuation.revision,
+                            resumable: continuation.resumable,
+                            indeterminate: continuation.indeterminate,
+                        }
+                    })
+                }),
+                result: task.result.as_ref().map(|value| value.as_str().to_string()),
+                error: task.error.as_ref().map(|value| value.as_str().to_string()),
+                retry_count: task.retry_count,
+                output_truncated: task.output_truncated,
+                publication_revision: Some(task.revision.get()),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn background_task_summary_for_operation(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    operation_id: &SurfaceOperationId,
+) -> Option<BackgroundTaskSummary> {
+    let task_id = snapshot
+        .tasks
+        .iter()
+        .find(|task| {
+            task.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession
+                && task.parent_operation.as_ref() == Some(operation_id)
+        })?
+        .task_id
+        .as_str();
+    workflow_task_summaries(snapshot)
+        .into_iter()
+        .find(|task| task.id == task_id)
+}
+
+fn workflow_progress(workflow: &SurfaceWorkflow) -> WorkflowTaskProgress {
+    WorkflowTaskProgress {
+        total_agents: workflow.agents.len() as u32,
+        running_agents: workflow
+            .agents
+            .iter()
+            .filter(|agent| agent.status == SurfaceWorkflowAgentStatus::Running)
+            .count() as u32,
+        completed_agents: workflow
+            .agents
+            .iter()
+            .filter(|agent| {
+                matches!(
+                    agent.status,
+                    SurfaceWorkflowAgentStatus::Completed | SurfaceWorkflowAgentStatus::Cached
+                )
+            })
+            .count() as u32,
+        failed_agents: workflow
+            .agents
+            .iter()
+            .filter(|agent| agent.status == SurfaceWorkflowAgentStatus::Failed)
+            .count() as u32,
+        completed_phases: workflow
+            .phases
+            .iter()
+            .filter(|phase| phase.status == SurfaceWorkflowStatus::Completed)
+            .count(),
+        running_phases: workflow
+            .phases
+            .iter()
+            .filter(|phase| phase.status == SurfaceWorkflowStatus::Running)
+            .count(),
+        failed_phases: workflow
+            .phases
+            .iter()
+            .filter(|phase| phase.status == SurfaceWorkflowStatus::Failed)
+            .count(),
+    }
+}
+
+fn workflow_terminal_notification(workflow: &SurfaceWorkflow) -> Option<TuiEvent> {
+    let status = match workflow.status {
+        SurfaceWorkflowStatus::Completed => "completed",
+        SurfaceWorkflowStatus::Failed => "failed",
+        SurfaceWorkflowStatus::Stopped => "stopped",
+        SurfaceWorkflowStatus::Cancelled => "cancelled",
+        _ => return None,
+    };
+    let summary = workflow
+        .result
+        .as_ref()
+        .map(|result| result.content.as_str())
+        .or_else(|| workflow.error.as_ref().map(|error| error.as_str()))
+        .unwrap_or(status);
+    let tool_use_id = workflow
+        .result
+        .as_ref()
+        .and_then(|result| result.tool_use_id.as_ref())
+        .map(|tool_use_id| tool_use_id.as_str())
+        .unwrap_or("");
+    let id = format!(
+        "{}:{}:{}",
+        workflow.workflow_run_id.as_str(),
+        workflow.task_id.as_str(),
+        tool_use_id
+    );
+    let notice = deepanvil_runtime::workflow_notice::WorkflowResultNotice {
+        task_id: workflow.task_id.as_str().to_owned(),
+        tool_use_id: tool_use_id.to_owned(),
+        run_id: workflow.workflow_run_id.as_str().to_owned(),
+        name: workflow.name.as_str().to_owned(),
+        status: status.to_owned(),
+        summary: summary.to_owned(),
+    };
+    Some(TuiEvent::WorkflowNotification {
+        id,
+        status: status.to_string(),
+        summary: crate::state_reducer::workflow_result_summary(&notice),
+        notice,
+    })
+}
+
+fn task_type(task_type: deepanvil_runtime::surface::SurfaceTaskType) -> TaskType {
+    match task_type {
+        deepanvil_runtime::surface::SurfaceTaskType::MainSession => TaskType::MainSession,
+        deepanvil_runtime::surface::SurfaceTaskType::Workflow => TaskType::Workflow,
+        deepanvil_runtime::surface::SurfaceTaskType::Subagent => TaskType::Subagent,
+        deepanvil_runtime::surface::SurfaceTaskType::Shell => TaskType::Shell,
+        deepanvil_runtime::surface::SurfaceTaskType::Monitor => TaskType::Monitor,
+    }
+}
+
+pub(crate) fn task_status(status: SurfaceTaskStatus) -> TaskStatus {
+    match status {
+        SurfaceTaskStatus::Queued => TaskStatus::Queued,
+        SurfaceTaskStatus::Running => TaskStatus::Running,
+        SurfaceTaskStatus::Paused => TaskStatus::Paused,
+        SurfaceTaskStatus::Stopping => TaskStatus::Stopping,
+        SurfaceTaskStatus::Stopped => TaskStatus::Stopped,
+        SurfaceTaskStatus::Completed => TaskStatus::Completed,
+        SurfaceTaskStatus::Failed => TaskStatus::Failed,
+        SurfaceTaskStatus::Blocked => TaskStatus::Blocked,
+        SurfaceTaskStatus::ApprovalRequired => TaskStatus::ApprovalRequired,
+        SurfaceTaskStatus::Cancelled => TaskStatus::Cancelled,
+    }
+}
+
+fn tool_action(action: deepanvil_runtime::surface::SurfaceToolAction) -> ActionKind {
+    match action {
+        deepanvil_runtime::surface::SurfaceToolAction::Read => ActionKind::Read,
+        deepanvil_runtime::surface::SurfaceToolAction::Write => ActionKind::Write,
+        deepanvil_runtime::surface::SurfaceToolAction::Network => ActionKind::Network,
+        deepanvil_runtime::surface::SurfaceToolAction::Agent => ActionKind::Agent,
+        deepanvil_runtime::surface::SurfaceToolAction::Shell => ActionKind::Shell,
+        deepanvil_runtime::surface::SurfaceToolAction::Computer => ActionKind::Computer,
+    }
+}
+
+fn pending_tool_call_for_task(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    task: &deepanvil_runtime::surface::SurfaceTask,
+) -> Option<PendingToolCallSummary> {
+    // Runtime parks a backgrounded turn's call with a `BackgroundApproval`
+    // that names the task, and sets no `pending_interaction_id` on it: so
+    // the card is the one asked for the task, while the task waits.
+    let parked = snapshot.interactions.iter().find_map(|interaction| {
+        let deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+            task: fence,
+            tool,
+            mcp_definition_changed,
+            mcp_definition_digest,
+            mcp_definition_change,
+            ..
+        } = &interaction.request
+        else {
+            return None;
+        };
+        let waiting = fence.task_id == task.task_id
+            && task.status == SurfaceTaskStatus::ApprovalRequired
+            && matches!(
+                interaction.lifecycle,
+                deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested
+            );
+        let named = task.pending_interaction_id.as_ref() == Some(&interaction.interaction_id);
+        (waiting || named).then(|| PendingToolCallSummary {
+            mcp_definition_changed: *mcp_definition_changed,
+            mcp_definition_change: mcp_definition_change
+                .as_ref()
+                .map(|note| note.as_str().to_string()),
+            mcp_definition_digest: mcp_definition_digest
+                .as_ref()
+                .map(|digest| digest.as_str().to_string()),
+            ..pending_tool_call(tool)
+        })
+    });
+    if parked.is_some() {
+        return parked;
+    }
+    if task.status != SurfaceTaskStatus::ApprovalRequired {
+        return None;
+    }
+    let operation = task.parent_operation.as_ref().and_then(|operation_id| {
+        snapshot
+            .operation_history
+            .iter()
+            .chain(snapshot.foreground_operation.iter())
+            .chain(snapshot.queued_operations.iter())
+            .find(|operation| &operation.operation_id == operation_id)
+    })?;
+    snapshot
+        .tools
+        .iter()
+        .find(|tool| {
+            tool.result.is_none()
+                && operation
+                    .agent_loop_turns
+                    .iter()
+                    .any(|turn| turn.turn_id == tool.request.turn_id)
+        })
+        .map(|tool| pending_tool_call(&tool.request))
+}
+
+fn pending_tool_call(tool: &deepanvil_runtime::surface::SurfaceToolRequest) -> PendingToolCallSummary {
+    PendingToolCallSummary {
+        id: tool.tool_call_id.as_str().to_string(),
+        name: tool.name.as_str().to_string(),
+        action: tool_action(tool.action),
+        target: tool
+            .target
+            .as_ref()
+            .map(|target| target.as_str().to_string()),
+        arguments: tool.raw_arguments.as_str().to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    }
+}
+
+fn workflow_status(status: SurfaceWorkflowStatus) -> WorkflowRunStatus {
+    match status {
+        SurfaceWorkflowStatus::Queued => WorkflowRunStatus::Queued,
+        SurfaceWorkflowStatus::Running => WorkflowRunStatus::Running,
+        SurfaceWorkflowStatus::Paused => WorkflowRunStatus::Paused,
+        SurfaceWorkflowStatus::Stopping => WorkflowRunStatus::Stopping,
+        SurfaceWorkflowStatus::Stopped => WorkflowRunStatus::Stopped,
+        SurfaceWorkflowStatus::Completed => WorkflowRunStatus::Completed,
+        SurfaceWorkflowStatus::Failed => WorkflowRunStatus::Failed,
+        SurfaceWorkflowStatus::Cancelled => WorkflowRunStatus::Cancelled,
+        SurfaceWorkflowStatus::AsyncLaunched => WorkflowRunStatus::AsyncLaunched,
+    }
+}
+
+fn workflow_agent_status(status: SurfaceWorkflowAgentStatus) -> WorkflowAgentStatus {
+    match status {
+        SurfaceWorkflowAgentStatus::Pending => WorkflowAgentStatus::Pending,
+        SurfaceWorkflowAgentStatus::Running => WorkflowAgentStatus::Running,
+        SurfaceWorkflowAgentStatus::Cached => WorkflowAgentStatus::Cached,
+        SurfaceWorkflowAgentStatus::Completed => WorkflowAgentStatus::Completed,
+        SurfaceWorkflowAgentStatus::Failed => WorkflowAgentStatus::Failed,
+        SurfaceWorkflowAgentStatus::Cancelled => WorkflowAgentStatus::Cancelled,
+    }
