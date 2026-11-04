@@ -4633,3 +4633,775 @@ mod tests {
                     },
                     McpToolView {
                         server: "docs".to_string(),
+                        name: "write_page".to_string(),
+                        rule_name: "mcp__docs__write_page".to_string(),
+                        read_only: false,
+                        definition_change: None,
+                        definition_digest: None,
+                    },
+                ],
+                prompts: vec![McpPromptView {
+                    server: "docs".to_string(),
+                    name: "summarize".to_string(),
+                    description: Some("Summarize a page".to_string()),
+                    arguments: vec![("page".to_string(), true), ("style".to_string(), false)],
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn surface_session_projection_does_not_invent_ephemeral_session_id() {
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.thread.persistence = ThreadPersistence::EphemeralNonCataloguedOneShot {
+            close_after: deepanvil_runtime::surface::FirstOperationCompletionPolicy::Terminal,
+        };
+        snapshot.thread.title = DisplayText::new("Ephemeral investigation");
+        let projection = SurfaceProjectionState::from_surface_snapshot(&snapshot);
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            event_tx,
+            "0.0.0-test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+
+        state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+
+        assert_eq!(
+            state.current_session_title(),
+            Some("Ephemeral investigation")
+        );
+        assert!(
+            state.current_session_id().is_none(),
+            "ephemeral runtime threads are not resumable sessions"
+        );
+    }
+
+    #[test]
+    fn typed_goal_projection_creation_update_and_removal_end_in_one_snapshot() {
+        let snapshot = goal_projection_snapshot();
+        let mut projection = TuiSurfaceProjection::from_surface_snapshot(&snapshot);
+        let goal = goal_projection_goal();
+        let created_receipt = SurfaceGoalStoreReceipt {
+            goal_id: goal.goal_id.clone(),
+            goal_revision: goal.goal_revision,
+            objective_revision: goal.objective_revision,
+            catalog_revision: goal.catalog_revision,
+            goal_owner_epoch: goal.goal_owner_epoch,
+            row_state: SurfaceGoalReceiptState::Present {
+                state: goal.state.clone(),
+                current_run: None,
+            },
+            store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(20)).unwrap(),
+            receipt_digest: Sha256Digest::new([20; 32]),
+        };
+        let created_batch = goal_projection_batch(
+            &projection,
+            21,
+            created_receipt,
+            GoalPatch::Created { goal: goal.clone() },
+        );
+        let created_events = projection
+            .project_typed_batch(&created_batch)
+            .expect("project Goal creation");
+        assert_single_goal_projection(
+            &projection,
+            &created_batch,
+            &created_events,
+            GoalProjectionPresentation::Updated,
+        );
+
+        let mut edited_goal = goal.clone();
+        edited_goal.goal_revision = GoalRevision::try_new(2).unwrap();
+        edited_goal.objective = NonEmptyText::try_new("project the edited Goal").unwrap();
+        edited_goal.objective_revision = deepanvil_runtime::surface::GoalObjectiveRevision::new(2);
+        let edited_receipt = SurfaceGoalStoreReceipt {
+            goal_id: edited_goal.goal_id.clone(),
+            goal_revision: edited_goal.goal_revision,
+            objective_revision: edited_goal.objective_revision,
+            catalog_revision: edited_goal.catalog_revision,
+            goal_owner_epoch: edited_goal.goal_owner_epoch,
+            row_state: SurfaceGoalReceiptState::Present {
+                state: edited_goal.state.clone(),
+                current_run: None,
+            },
+            store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(22)).unwrap(),
+            receipt_digest: Sha256Digest::new([22; 32]),
+        };
+        let edited_batch = goal_projection_batch(
+            &projection,
+            23,
+            edited_receipt,
+            GoalPatch::Edited {
+                goal_id: edited_goal.goal_id.clone(),
+                previous_revision: GoalRevision::try_new(1).unwrap(),
+                goal: edited_goal.clone(),
+            },
+        );
+        let edited_events = projection
+            .project_typed_batch(&edited_batch)
+            .expect("project Goal edit");
+        assert_single_goal_projection(
+            &projection,
+            &edited_batch,
+            &edited_events,
+            GoalProjectionPresentation::Updated,
+        );
+
+        let tombstone_revision = GoalRevision::try_new(3).unwrap();
+        let removed_receipt = SurfaceGoalStoreReceipt {
+            goal_id: edited_goal.goal_id.clone(),
+            goal_revision: tombstone_revision,
+            objective_revision: edited_goal.objective_revision,
+            catalog_revision: GoalCatalogRevision::try_new(2).unwrap(),
+            goal_owner_epoch: edited_goal.goal_owner_epoch,
+            row_state: SurfaceGoalReceiptState::Removed { tombstone_revision },
+            store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(24)).unwrap(),
+            receipt_digest: Sha256Digest::new([24; 32]),
+        };
+        let removed_batch = goal_projection_batch(
+            &projection,
+            25,
+            removed_receipt,
+            GoalPatch::Removed {
+                goal_id: edited_goal.goal_id,
+                previous_revision: GoalRevision::try_new(2).unwrap(),
+                tombstone_revision,
+            },
+        );
+        let removed_events = projection
+            .project_typed_batch(&removed_batch)
+            .expect("project Goal removal");
+        assert_single_goal_projection(
+            &projection,
+            &removed_batch,
+            &removed_events,
+            GoalProjectionPresentation::Cleared,
+        );
+        assert!(
+            projection
+                .reducer_state
+                .as_ref()
+                .expect("Goal projection reducer state")
+                .snapshot()
+                .goal
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn typed_goal_projection_without_reducer_rejects_before_goal_mutation() {
+        let before = cursor(0, 1);
+        let mut projection = TuiSurfaceProjection::from_snapshot(before.clone(), &[]);
+        let goal = goal_projection_goal();
+        let receipt = SurfaceGoalStoreReceipt {
+            goal_id: goal.goal_id.clone(),
+            goal_revision: goal.goal_revision,
+            objective_revision: goal.objective_revision,
+            catalog_revision: goal.catalog_revision,
+            goal_owner_epoch: goal.goal_owner_epoch,
+            row_state: SurfaceGoalReceiptState::Present {
+                state: goal.state.clone(),
+                current_run: None,
+            },
+            store_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(30)).unwrap(),
+            receipt_digest: Sha256Digest::new([30; 32]),
+        };
+        let batch = goal_projection_batch(&projection, 31, receipt, GoalPatch::Created { goal });
+
+        assert!(matches!(
+            projection.project_typed_batch(&batch),
+            Err(SurfaceProjectionError::MissingReducerSnapshot)
+        ));
+        assert_eq!(projection.cursor(), &before);
+        assert!(projection.goal.is_none());
+    }
+
+    fn completed_tool_view(
+        id: &str,
+        name: &str,
+        target: &str,
+        file_change: Option<deepanvil_runtime::surface::SurfaceFileChange>,
+    ) -> deepanvil_runtime::surface::SurfaceToolView {
+        let terminal = deepanvil_runtime::surface::SurfaceToolTerminal {
+            kind: SurfaceToolResultKind::Success,
+            source: deepanvil_runtime::surface::ToolTerminalSource::Observed,
+            invocation_started: deepanvil_runtime::surface::ToolInvocationStarted::Yes,
+        };
+        deepanvil_runtime::surface::SurfaceToolView {
+            request: deepanvil_runtime::surface::SurfaceToolRequest {
+                tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new(id).unwrap(),
+                source_response_id: None,
+                turn_id: SurfaceTurnId::new(),
+                name: NonEmptyText::try_new(name).unwrap(),
+                action: deepanvil_runtime::surface::SurfaceToolAction::Write,
+                target: Some(DisplayText::new(target)),
+                raw_arguments: DisplayText::new("{}"),
+                arguments_digest: Sha256Digest::digest("{}"),
+            },
+            state: deepanvil_runtime::surface::SurfaceToolViewState::Completed,
+            invocation_started: None,
+            arguments_bytes: deepanvil_runtime::surface::ByteCount::new(2),
+            output_bytes: deepanvil_runtime::surface::ByteCount::new(0),
+            streamed_output: DisplayText::new(""),
+            streamed_output_truncated: false,
+            result: Some(deepanvil_runtime::surface::SurfaceToolResult {
+                tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new(id).unwrap(),
+                name: NonEmptyText::try_new(name).unwrap(),
+                terminal,
+                output: Some(DisplayText::new("done")),
+                error: None,
+                exit_code: None,
+                truncated: false,
+                file_change,
+            }),
+            capability_calls: Vec::new(),
+            terminal_leases: Vec::new(),
+        }
+    }
+
+    fn tool_request_events(name: &str, raw_arguments: &str) -> Vec<TuiEvent> {
+        tool_request_with_target_events(name, raw_arguments, None)
+    }
+
+    fn tool_request_with_target_events(
+        name: &str,
+        raw_arguments: &str,
+        target: Option<&str>,
+    ) -> Vec<TuiEvent> {
+        tool_patch_events(ToolPatch::Requested {
+            request: deepanvil_runtime::surface::SurfaceToolRequest {
+                tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new("call-1").unwrap(),
+                source_response_id: None,
+                turn_id: SurfaceTurnId::new(),
+                name: NonEmptyText::try_new(name).unwrap(),
+                action: deepanvil_runtime::surface::SurfaceToolAction::Read,
+                target: target.map(DisplayText::new),
+                raw_arguments: DisplayText::new(raw_arguments),
+                arguments_digest: Sha256Digest::digest(raw_arguments),
+            },
+        })
+    }
+
+    /// What one recorded tool patch is projected as.
+    fn tool_patch_events(patch: ToolPatch) -> Vec<TuiEvent> {
+        let before = cursor(0, 1);
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(61)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(62)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Generation {
+                fence: operation_fence(63),
+            },
+            event: SurfaceEvent::Tool(patch),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(2).unwrap(),
+                },
+                ..before.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        TuiSurfaceProjection::from_snapshot(before, &[])
+            .reduce_typed_batch(&batch)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_run_script_request_projects_its_script_after_the_request() {
+        let events = tool_request_events("run_script", r#"{"script":"return 1;"}"#);
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    TuiEvent::ToolRequested { id, name, .. },
+                    TuiEvent::ToolScript { id: script_id, script },
+                ] if id == "call-1" && name == "run_script" && script_id == "call-1"
+                    && script == "return 1;"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_for_another_tool_projects_no_script() {
+        let events = tool_request_events("read_file", r#"{"script":"return 1;"}"#);
+
+        assert!(
+            matches!(events.as_slice(), [TuiEvent::ToolRequested { .. }]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_script_request_whose_arguments_are_not_json_projects_no_script() {
+        let events = tool_request_events("run_script", "not json");
+
+        assert!(
+            matches!(events.as_slice(), [TuiEvent::ToolRequested { .. }]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_tool_row_keeps_its_name_target_and_diff() {
+        let diff = "--- a/billing/pages.py\n+++ b/billing/pages.py\n-a\n+b\n";
+        let tools = vec![completed_tool_view(
+            "call-edit",
+            "edit",
+            "billing/pages.py",
+            Some(deepanvil_runtime::surface::SurfaceFileChange::UnifiedDiff {
+                path: CanonicalPath::try_new(std::env::temp_dir().join("billing").join("pages.py"))
+                    .unwrap(),
+                text: DisplayText::new(diff),
+                digest: Sha256Digest::digest(diff),
+            }),
+        )];
+        let items = vec![SurfaceItem::ToolResultMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new("call-edit").unwrap(),
+            content: DisplayText::new("edited billing/pages.py"),
+            terminal: tools[0].result.as_ref().unwrap().terminal.clone(),
+            pinned: false,
+        }];
+
+        let messages = history_messages_from_surface_items(&items, &tools);
+
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [crate::transcript_state::ChatMessage::ToolCall { name, target, diff: Some(shown), .. }]
+                    if name == "edit"
+                        && target.as_deref() == Some("billing/pages.py")
+                        && shown == diff
+            ),
+            "got {messages:?}"
+        );
+    }
+
+    /// The row a snapshot holding one finished call of `name` is rebuilt as.
+    fn rebuilt_tool_row(
+        name: &str,
+        target: Option<&str>,
+        raw_arguments: &str,
+        kind: SurfaceToolResultKind,
+        content: &str,
+    ) -> crate::transcript_state::ChatMessage {
+        rebuilt_tool_row_that_wrote(name, target, raw_arguments, kind, content, "")
+    }
+
+    #[test]
+    fn alarm_and_schedule_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
+        use crate::transcript_state::ChatMessage;
+
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
+            let expected = expected.or(Some(tool));
+            let events = tool_request_with_target_events(tool, arguments, Some(tool));
+            assert!(
+                matches!(&events[0], TuiEvent::ToolRequested { name, target, .. }
+                if name == tool && target.as_deref() == expected),
+                "live: {arguments} {events:?}"
+            );
+            let rebuilt = rebuilt_tool_row(
+                tool,
+                Some(tool),
+                arguments,
+                SurfaceToolResultKind::Success,
+                "ok",
+            );
+            assert!(
+                matches!(&rebuilt, ChatMessage::ToolCall { name, target, .. }
+                if name == tool && target.as_deref() == expected),
+                "replay: {arguments} {rebuilt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_rows_match_live_and_reopened_with_the_recorded_result() {
+        let create = r#"{"action":"create","name":"release","description":"Check CI"}"#;
+        let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+        for (name, args, kind, output, header) in [
+            (
+                "memory_write",
+                create,
+                SurfaceToolResultKind::Failed,
+                "Already exists",
+                "✗ memory_write  original · failed",
+            ),
+            (
+                "memory_write",
+                create,
+                SurfaceToolResultKind::Success,
+                "Remembered release.\nLater conversations see this line: Check CI\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time.",
+                "✓ Remembered release · Check CI",
+            ),
+            (
+                "memory_read",
+                r#"{"query":"release"}"#,
+                SurfaceToolResultKind::Success,
+                "search results",
+                r#"✓ Searched memory "release""#,
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state =
+                crate::types::AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            let mut result = completed_tool_view("call-1", name, "original", None)
+                .result
+                .unwrap();
+            result.terminal.kind = kind;
+            result.output =
+                (kind == SurfaceToolResultKind::Success).then(|| DisplayText::new(output));
+            result.error =
+                (kind == SurfaceToolResultKind::Failed).then(|| DisplayText::new(output));
+            for event in tool_request_with_target_events(name, args, Some("original")) {
+                state.update(event);
+            }
+            let lines = |row: &crate::transcript_state::ChatMessage| {
+                crate::ui::build_lines_for_message(row, &theme, 120, 0, false, None)
+                    .into_iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+            };
+            let pending = lines(state.transcript.messages.last().unwrap());
+            assert!(!pending[0].contains("Remembered"), "{pending:?}");
+            for event in tool_patch_events(ToolPatch::Completed { result }) {
+                state.update(event);
+            }
+            let live = lines(state.transcript.messages.last().unwrap());
+            let reopened = lines(&rebuilt_tool_row(
+                name,
+                Some("original"),
+                args,
+                kind,
+                output,
+            ));
+            assert_eq!(live, reopened);
+            assert_eq!(live[0].trim(), header);
+            if name == "memory_write" && kind == SurfaceToolResultKind::Success {
+                assert_eq!(live.len(), 1, "{live:?}");
+            } else {
+                assert!(
+                    live.iter().skip(1).any(|line| line.contains(output)),
+                    "{live:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alarm_keeps_its_name_and_refusal_in_live_and_rebuilt_rows() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"list"}"#;
+        let refusal = "Alarms are available only in the main conversation of the terminal UI.";
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+        let mut result = completed_tool_view("call-1", "alarm", "", None)
+            .result
+            .unwrap();
+        result.terminal.kind = SurfaceToolResultKind::Failed;
+        result.output = None;
+        result.error = Some(DisplayText::new(refusal));
+        for event in tool_request_events("alarm", args)
+            .into_iter()
+            .chain(tool_patch_events(ToolPatch::Completed { result }))
+        {
+            state.update(event);
+        }
+        let live = state.transcript.messages.last().expect("live tool row");
+        let rebuilt = rebuilt_tool_row("alarm", None, args, SurfaceToolResultKind::Failed, refusal);
+        let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+        for row in [live, &rebuilt] {
+            assert!(
+                matches!(row, ChatMessage::ToolCall { name, status, output, .. }
+                if name == "alarm" && status == "failed" && output.as_deref() == Some(refusal))
+            );
+            let lines = crate::ui::build_lines_for_message(row, &theme, 100, 0, true, None);
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("alarm"), "{text}");
+            assert!(text.contains(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn schedule_confirmed_and_refused_rows_read_the_same_live_and_reopened() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"create","name":"Daily commit summary","prompt":"Read commits","at":{"time":"09:00"}}"#;
+        for (kind, status, text) in [
+            (
+                SurfaceToolResultKind::Success,
+                "completed",
+                "Recurring task s1 \"Daily commit summary\" created. Next run: 2026-12-05 09:00.",
+            ),
+            (
+                SurfaceToolResultKind::Failed,
+                "failed",
+                "The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.",
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            let mut result = completed_tool_view("call-1", "schedule", "", None)
+                .result
+                .unwrap();
+            result.output =
+                (kind == SurfaceToolResultKind::Success).then(|| DisplayText::new(text));
+            result.error = (kind == SurfaceToolResultKind::Failed).then(|| DisplayText::new(text));
+            result.terminal.kind = kind;
+            for event in tool_request_events("schedule", args)
+                .into_iter()
+                .chain(tool_patch_events(ToolPatch::Completed { result }))
+            {
+                state.update(event);
+            }
+            let live = state.transcript.messages.last().expect("live tool row");
+            let rebuilt = rebuilt_tool_row("schedule", None, args, kind, text);
+            let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+            for row in [live, &rebuilt] {
+                assert!(
+                    matches!(row, ChatMessage::ToolCall { name, status: shown, output, target, .. }
+                    if name == "schedule" && target.as_deref() == Some("create · Daily commit summary") && shown == status && output.as_deref() == Some(text)),
+                    "{row:?}"
+                );
+                let frame = crate::ui::build_lines_for_message(row, &theme, 150, 0, true, None)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(frame.contains("create · Daily commit summary"), "{frame}");
+                assert!(frame.contains(text), "{frame}");
+            }
+        }
+    }
+
+    /// A row rebuilt for a tool whose record holds `streamed`, what it wrote
+    /// while it ran.
+    fn rebuilt_tool_row_that_wrote(
+        name: &str,
+        target: Option<&str>,
+        raw_arguments: &str,
+        kind: SurfaceToolResultKind,
+        content: &str,
+        streamed: &str,
+    ) -> crate::transcript_state::ChatMessage {
+        let mut tool = completed_tool_view("call-1", name, target.unwrap_or(""), None);
+        tool.streamed_output = DisplayText::new(streamed);
+        tool.request.target = target.map(DisplayText::new);
+        tool.request.raw_arguments = DisplayText::new(raw_arguments);
+        tool.request.arguments_digest = Sha256Digest::digest(raw_arguments);
+        let result = tool.result.as_mut().unwrap();
+        result.terminal.kind = kind;
+        if kind == SurfaceToolResultKind::Success {
+            result.output = Some(DisplayText::new(content));
+        } else {
+            result.output = None;
+            result.error = Some(DisplayText::new(content));
+        }
+        let items = vec![SurfaceItem::ToolResultMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new("call-1").unwrap(),
+            content: DisplayText::new(content),
+            terminal: result.terminal.clone(),
+            pinned: false,
+        }];
+
+        let mut messages = history_messages_from_surface_items(&items, &[tool]);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages.remove(0)
+    }
+
+    #[test]
+    fn a_script_row_rebuilt_from_a_snapshot_shows_its_script_and_result() {
+        let row = rebuilt_tool_row(
+            "run_script",
+            None,
+            r#"{"script":"return 1;"}"#,
+            SurfaceToolResultKind::Success,
+            "1",
+        );
+
+        let crate::transcript_state::ChatMessage::ToolCall {
+            name,
+            target,
+            status,
+            output,
+            ..
+        } = row
+        else {
+            panic!("a tool row: {row:?}");
+        };
+        assert_eq!(name, "run_script");
+        assert_eq!(target, None);
+        assert_eq!(status, "completed");
+        assert_eq!(
+            output.as_deref(),
+            Some(concat!(
+                "Script\n 1 │ return 1;\n",
+                "Calls were not recorded for this run\n",
+                "Returned to the model · 1 B\n 1",
+            ))
+        );
+    }
+
+    #[test]
+    fn a_script_row_rebuilt_from_a_snapshot_that_holds_its_calls_shows_them() {
+        let row = rebuilt_tool_row_that_wrote(
+            "run_script",
+            None,
+            r#"{"script":"return 1;"}"#,
+            SurfaceToolResultKind::Success,
+            "1",
+            concat!(
+                "  1   grep {\"pattern\":\"TODO\"} · ok · 12ms · 2.1 KiB\n",
+                "          src/a.rs:3: // TODO remove\n",
+                "1 tool call · 40ms\n",
+            ),
+        );
+
+        let crate::transcript_state::ChatMessage::ToolCall { target, output, .. } = row else {
+            panic!("a tool row: {row:?}");
+        };
+        assert_eq!(target.as_deref(), Some("1 tool call · 40ms"));
+        assert_eq!(
+            output.as_deref(),
+            Some(concat!(
+                "Script\n 1 │ return 1;\n",
+                "Calls\n",
+                "  1   grep {\"pattern\":\"TODO\"} · ok · 12ms · 2.1 KiB\n",
+                "          src/a.rs:3: // TODO remove\n",
+                "Returned to the model · 1 B\n 1",
+            ))
+        );
+    }
+
+    #[test]
+    fn output_a_tools_record_holds_is_projected_with_where_it_starts() {
+        let events = tool_patch_events(ToolPatch::OutputDelta {
+            tool_call_id: deepanvil_runtime::surface::SurfaceToolCallId::try_new("call-1").unwrap(),
+            offset: deepanvil_runtime::surface::ByteOffset::new(7),
+            chunk: DisplayText::new("1 tool call · 40ms\n"),
+        });
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [TuiEvent::ToolOutputAt { id, offset: 7, chunk }]
+                    if id == "call-1" && chunk == "1 tool call · 40ms\n"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_script_row_rebuilt_from_a_snapshot_says_failed_and_why() {
+        let row = rebuilt_tool_row(
+            "run_script",
+            None,
+            r#"{"script":"throw new Error('boom');"}"#,
+            SurfaceToolResultKind::Failed,
+            "Error: boom (script.js:1:7)",
+        );
+
+        let crate::transcript_state::ChatMessage::ToolCall {
+            target,
+            status,
+            output,
+            ..
+        } = row
+        else {
+            panic!("a tool row: {row:?}");
+        };
+        assert_eq!(target, None);
+        assert_eq!(status, "failed");
+        let output = output.expect("a body");
+        assert!(output.starts_with("Script\n"), "{output}");
+        assert!(
+            output.ends_with("Failed\n Error: boom (script.js:1:7)"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn another_tools_row_rebuilt_from_a_snapshot_is_built_as_before() {
+        let row = rebuilt_tool_row(
+            "read_file",
+            Some("src/a.rs"),
+            r#"{"path":"src/a.rs","script":"return 1;"}"#,
+            SurfaceToolResultKind::Success,
+            "fn main() {}",
+        );
+
+        let crate::transcript_state::ChatMessage::ToolCall {
+            id,
+            name,
+            target,
+            status,
+            output,
+            diff,
+            kind,
+            memory_heading: None,
+            expanded,
+        } = row
+        else {
+            panic!("a tool row: {row:?}");
+        };
+        assert_eq!(
+            (
+                id.as_str(),
+                name.as_str(),
+                target.as_deref(),
+                status.as_str()
+            ),
+            ("call-1", "read_file", Some("src/a.rs"), "completed")
+        );
+        assert_eq!(output.as_deref(), Some("fn main() {}"));
+        assert_eq!((diff, kind, expanded), (None, None, false));
+    }
+
+    #[test]
+    fn a_resumed_plan_sits_where_it_was_in_its_reply() {
+        use crate::transcript_state::ChatMessage;
+        let turn_id = SurfaceTurnId::new();
+        let message = |text: &str| SurfaceItem::AssistantMessage {
+            cut_short: None,
+            id: SurfaceItemId::new(),
+            turn_id: turn_id.clone(),
+            text: DisplayText::new(text),
+            pinned: false,
+        };
+        let plan = |offset: Option<u64>| SurfaceItem::AssistantPlan {
+            id: SurfaceItemId::new(),
+            turn_id: turn_id.clone(),
+            text: DisplayText::new("# Plan\n- inspect\n"),
+            message_offset: offset.map(deepanvil_runtime::surface::ByteOffset::new),
+            cut_short: None,
