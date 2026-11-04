@@ -5451,3 +5451,782 @@ mod tests {
             )
         );
         assert!(
+            matches!(
+                error.into_event(),
+                TuiEvent::Notice(line)
+                    if line == "Could not stop \"alpha writes essay\". Press s again."
+            ),
+            "a plain line, not the runtime's error"
+        );
+    }
+
+    #[test]
+    fn a_stop_refused_as_stale_of_an_agent_that_has_since_ended_is_done() {
+        let (result, tries) = stop_with_replies(vec![
+            Ok(SubagentStopTry::Stale),
+            Ok(SubagentStopTry::AlreadyEnded),
+        ]);
+        assert_eq!(result, Ok(TaskStopDisposition::AlreadyEnded));
+        assert_eq!(tries, 2, "and nothing is sent once it has");
+    }
+
+    #[test]
+    fn a_stop_refused_for_another_reason_is_shown_as_it_is() {
+        let refusal = "typed TUI subagent stop did not commit: Invalid".to_string();
+        let (result, tries) = stop_with_replies(vec![Err(refusal.clone())]);
+        assert_eq!(tries, 1, "only a stale refusal is sent again");
+        let error = result.expect_err("the refusal stands");
+        assert_eq!(error, TaskStopError::Failed(refusal.clone()));
+        assert!(matches!(error.into_event(), TuiEvent::Error(message) if message == refusal));
+
+        let (result, tries) =
+            stop_with_replies(vec![Ok(SubagentStopTry::Stale), Err(refusal.clone())]);
+        assert_eq!(tries, 2);
+        assert_eq!(result, Err(TaskStopError::Failed(refusal)));
+    }
+
+    #[test]
+    fn launched_workflow_monitor_receives_provider_retry_and_clear() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert!(deepanvil_runtime::workflow::host::WorkflowHost::node_available());
+        let home = crate::test_support::isolate_deepanvil_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let workflows = cwd.path().join(".deepanvil/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("tui-retry.js"),
+            "export const meta = { name: 'tui-retry', description: 'tui retry', phases: ['main'] };\nexport default await phase('main', async () => agent('respond with hello'));",
+        ).unwrap();
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            cwd.path(),
+            home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            for (status, headers, body) in [
+                (
+                    "429 Too Many Requests",
+                    "Retry-After: 1\r\nX-Request-Id: workflow-wait\r\n",
+                    "",
+                ),
+                ("200 OK", "Content-Type: text/event-stream\r\n", body),
+            ] {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "workflow request never arrived");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let count = socket.read(&mut chunk).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = String::from_utf8_lossy(&request[..end])
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|v| v.parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                write!(socket, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.provider = deepanvil_core::config::ProviderKind::DeepSeek;
+        config.api_key = Some("workflow-fixture-key".into());
+        config.base_url = Some(base_url);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config, "typed TUI workflow retry")
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        launch_workflow(&thread.typed_surface(), "tui-retry", None, &event_tx).unwrap();
+        server.join().unwrap();
+        let mut retry_events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Ok(event) = event_rx.recv_deadline(deadline) {
+            if let TuiEvent::WorkflowProviderRetry {
+                operation_id,
+                retry,
+            } = event
+            {
+                let cleared = retry.is_none();
+                retry_events.push((operation_id, retry));
+                if cleared {
+                    break;
+                }
+            }
+        }
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+        let [(started, Some(retry)), (cleared, None)] = retry_events.as_slice() else {
+            panic!("expected a workflow retry and clear, got {retry_events:?}");
+        };
+        assert_eq!(started, cleared);
+        assert_eq!(retry.attempt, 1);
+        assert!(retry.delay_ms > 0);
+        assert!(
+            retry
+                .reason
+                .contains("(HTTP 429, request id workflow-wait)")
+        );
+    }
+
+    #[test]
+    fn typed_workflow_stop_routes_through_operation_cancel() {
+        if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+            return;
+        }
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).expect("workflow directory");
+        std::fs::write(
+            workflow_dir.join("tui-stop.js"),
+            "export const meta = { name: 'tui-stop', description: 'tui stop', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 30000'));",
+        )
+        .expect("workflow source");
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            cwd.path(),
+            home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trusted workflow workspace");
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config, "typed TUI workflow stop")
+            .expect("runtime thread");
+        let actions = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface());
+        let (event_tx, _event_rx) = mpsc::unbounded();
+
+        actions
+            .launch_workflow("tui-stop", None, &event_tx)
+            .expect("typed workflow launch");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (task_id, operation_id, workflow_run_id) = loop {
+            let snapshot = actions.read_snapshot().expect("workflow snapshot");
+            if let Some(task) = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.workflow_run_id.is_some() && task.background_fence.is_some())
+            {
+                break (
+                    task.task_id.as_str().to_string(),
+                    task.background_fence
+                        .as_ref()
+                        .expect("background fence")
+                        .operation_fence
+                        .operation_id
+                        .clone(),
+                    task.workflow_run_id.clone().expect("workflow run"),
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "typed workflow never became background-owned"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (projection, disposition) = stop_task(
+            &thread.typed_surface(),
+            &task_id,
+            deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            &controller,
+            &event_tx,
+        )
+        .expect("typed workflow stop");
+        assert_eq!(disposition, TaskStopDisposition::Stopping);
+        assert!(
+            projection.workflow_tasks.iter().any(|task| {
+                task.id == task_id
+                    && matches!(
+                        task.status,
+                        deepanvil_core::task_types::TaskStatus::Stopping
+                            | deepanvil_core::task_types::TaskStatus::Stopped
+                            | deepanvil_core::task_types::TaskStatus::Cancelled
+                    )
+            }),
+            "TUI stop result must come from the typed task projection"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = actions.read_snapshot().expect("terminal workflow snapshot");
+            let cancelled = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == operation_id
+                    && operation.terminal.as_ref().is_some_and(|record| {
+                        matches!(record.terminal, OperationTerminal::Cancelled { .. })
+                    })
+            });
+            let workflow_stopped = snapshot.workflows.iter().any(|workflow| {
+                workflow.workflow_run_id == workflow_run_id
+                    && matches!(
+                        workflow.status,
+                        deepanvil_runtime::surface::SurfaceWorkflowStatus::Stopped
+                            | deepanvil_runtime::surface::SurfaceWorkflowStatus::Cancelled
+                    )
+            });
+            if cancelled && workflow_stopped {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "typed workflow stop never reached cancelled terminal"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_late_interrupt_does_not_cancel_next_turn() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed late interrupt")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (first_event_tx, _first_event_rx) = mpsc::unbounded();
+        let first = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new("first completed turn"),
+            config.clone(),
+            &controller,
+            &first_event_tx,
+        )
+        .expect("first typed turn");
+        assert!(matches!(
+            first,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+
+        let _ = controller.interrupt_current();
+
+        let (second_event_tx, second_event_rx) = mpsc::unbounded();
+        let second = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new("second turn after late interrupt"),
+            config,
+            &controller,
+            &second_event_tx,
+        )
+        .expect("second typed turn");
+        assert!(matches!(
+            second,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(second_event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_failed_prearmed_activation_does_not_cancel_next_turn() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed prearmed activation failure")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        assert!(controller.begin_surface_activation().expect("prearm"));
+
+        let mut mismatched = config.clone();
+        mismatched.approval_mode = deepanvil_core::approval_types::ApprovalMode::AutoEdit;
+        let (failed_event_tx, _failed_event_rx) = mpsc::unbounded();
+        let typed_thread = thread.typed_surface();
+        let error = match run_typed_thread(
+            &typed_thread,
+            HostedTurnRequest::new("must fail before reservation"),
+            mismatched,
+            &controller,
+            &failed_event_tx,
+        ) {
+            Ok(_) => panic!("mismatched settings must reject the activation"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("config differs"));
+
+        let _ = controller.interrupt_current();
+
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let typed_thread = thread.typed_surface();
+        let outcome = run_typed_thread(
+            &typed_thread,
+            HostedTurnRequest::new("turn after failed activation"),
+            config,
+            &controller,
+            &event_tx,
+        )
+        .expect("next typed turn");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_routes_tool_approval_through_runtime_surface() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        std::fs::write(home.path().join("approval.txt"), "old").expect("approval fixture");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI approval")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let worker_controller = controller.clone();
+        let worker_thread = thread.clone();
+        let worker_config = config.clone();
+        let worker_event_tx = event_tx.clone();
+        let (worker_result_tx, worker_result_rx) = mpsc::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &worker_thread,
+                HostedTurnRequest::new("edit approval.txt :: old => new"),
+                worker_config,
+                &worker_controller,
+                &worker_event_tx,
+            );
+            let _ = worker_result_tx.send(result);
+        });
+        let key = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("approval event")
+            {
+                TuiEvent::ApprovalNeeded { key, .. } => break key,
+                _ => {}
+            }
+        };
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Approval(true)
+                )
+                .expect("typed approval response")
+        );
+        let outcome = worker_result_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| {
+                let pending_events = event_rx.try_iter().collect::<Vec<_>>();
+                panic!("typed approval worker timed out: {error}; events={pending_events:?}")
+            })
+            .expect("typed approval");
+        worker.join().expect("typed approval worker");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("approval.txt")).unwrap(),
+            "new"
+        );
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        // The mock sends the edit as DeepSeek does, a read with no target;
+        // its row still shows what it changed.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TuiEvent::ToolCompleted { name, diff: Some(diff), .. }
+                if name == "edit" && diff.contains("-old") && diff.contains("+new")
+        )));
+        assert!(events.iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    /// A turn the user ended by denying its approval reads the same when its
+    /// conversation is rebuilt from the snapshot, back from a side
+    /// conversation or an agent's view, as it did live: the notice, not
+    /// "Approval could not be requested". The runtime still ends the turn as
+    /// failed for want of an approval.
+    #[test]
+    fn a_turn_ended_by_a_denied_approval_is_rebuilt_with_the_notice() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI denial")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let worker_controller = controller.clone();
+        let worker_thread = thread.clone();
+        let worker_event_tx = event_tx.clone();
+        let (worker_result_tx, worker_result_rx) = mpsc::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &worker_thread,
+                HostedTurnRequest::new("bash pwd"),
+                config,
+                &worker_controller,
+                &worker_event_tx,
+            );
+            let _ = worker_result_tx.send(result);
+        });
+        let key = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("approval event")
+            {
+                TuiEvent::ApprovalNeeded { key, .. } => break key,
+                _ => {}
+            }
+        };
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Approval(false)
+                )
+                .expect("typed denial")
+        );
+        let outcome = worker_result_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| {
+                let pending_events = event_rx.try_iter().collect::<Vec<_>>();
+                panic!("typed denial worker timed out: {error}; events={pending_events:?}")
+            })
+            .expect("typed denial");
+        worker.join().expect("typed denial worker");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "failed"
+        ));
+
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
+            .read_snapshot()
+            .expect("snapshot after the denial");
+        let (_, conversation) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+            &thread,
+            &snapshot,
+            crate::hosted_session::HistoryTarget::Conversation,
+        );
+        let messages = conversation.messages;
+        assert!(
+            matches!(
+                messages.last(),
+                Some(crate::transcript_state::ChatMessage::System { text, .. })
+                    if text == "Denied. Tell DeepAnvil what to do instead."
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                crate::transcript_state::ChatMessage::Diagnostic(_)
+            )),
+            "{messages:?}"
+        );
+        // A rule refused a call after they said no to one: the rule is what
+        // stopped the turn.
+        let mut refused_after = messages.clone();
+        refused_after.push(crate::transcript_state::ChatMessage::ToolCall {
+            id: "refused-after".to_string(),
+            name: "bash".to_string(),
+            target: Some("pwd".to_string()),
+            status: "denied".to_string(),
+            output: Some("permission deny rule matches bash pwd".to_string()),
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        });
+        assert!(matches!(
+            crate::surface_projection::latest_terminal_message(&snapshot, &refused_after),
+            Some(crate::transcript_state::ChatMessage::System { text, .. })
+                if text.starts_with("Stopped: a deny rule refused a call.")
+        ));
+        // Nobody asked, or a headless run answered no for nobody: the turn
+        // still ends with its diagnostic.
+        let shows_approval_unavailable = |snapshot: &deepanvil_runtime::surface::SurfaceSnapshot| {
+            matches!(
+                crate::surface_projection::latest_terminal_message(snapshot, &messages),
+                Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic))
+                    if diagnostic.code() == "permission.approval_unavailable"
+            )
+        };
+        let mut nobody_asked = snapshot.clone();
+        nobody_asked.interactions.clear();
+        assert!(shows_approval_unavailable(&nobody_asked));
+        let mut headless = snapshot.clone();
+        for operation in headless
+            .foreground_operation
+            .iter_mut()
+            .chain(headless.operation_history.iter_mut())
+        {
+            operation.intent.origin = deepanvil_runtime::surface::OperationOrigin::Headless;
+        }
+        assert!(shows_approval_unavailable(&headless));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    /// The last lines of a turn of `prompt` that a refusal of `config`'s own
+    /// ended, nobody asked: as the live conversation shows them, and as it
+    /// is rebuilt from the snapshot.
+    fn closing_lines_of_a_refused_turn(
+        prompt: &str,
+        set: impl FnOnce(&mut RunConfig),
+    ) -> [Vec<crate::transcript_state::ChatMessage>; 2] {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        set(&mut config);
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "refused call")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let outcome = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new(prompt),
+            config,
+            &TuiSurfaceTaskControl::isolated_for_test(),
+            &event_tx,
+        )
+        .expect("the turn ends");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "failed"
+        ));
+        let mut live = crate::test_support::test_state();
+        live.enter_running();
+        for event in event_rx.try_iter() {
+            assert!(!matches!(event, TuiEvent::ApprovalNeeded { .. }));
+            live.update(event);
+        }
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
+            .read_snapshot()
+            .expect("snapshot after the refusal");
+        let (_, rebuilt) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+            &thread,
+            &snapshot,
+            crate::hosted_session::HistoryTarget::Conversation,
+        );
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+        [live.transcript.messages, rebuilt.messages]
+    }
+
+    /// A call a deny rule or the mode refused ends the turn with what a
+    /// person can do about it. Nobody was to be asked, so it does not read
+    /// "Approval could not be requested".
+    #[test]
+    fn a_turn_a_rule_or_the_mode_stopped_says_so() {
+        use crate::transcript_state::ChatMessage;
+        let by_rule = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.permission_rules.rules =
+                vec![deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                    "bash",
+                    deepanvil_core::approval_types::Decision::Deny,
+                )];
+        });
+        let by_mode = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.approval_mode = deepanvil_core::approval_types::ApprovalMode::Plan;
+        });
+        for (shown, notice) in [
+            (
+                by_rule,
+                "Stopped: a deny rule refused a call. Change the rule in the config, or tell DeepAnvil what to do instead.",
+            ),
+            (
+                by_mode,
+                "Stopped: plan mode refused a call. Change the mode with Shift+Tab, or tell DeepAnvil what to do instead.",
+            ),
+        ] {
+            for messages in shown {
+                assert!(
+                    matches!(
+                        messages.last(),
+                        Some(ChatMessage::System { text, .. }) if text == notice
+                    ),
+                    "{messages:?}"
+                );
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+                    "{messages:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_routes_permission_through_runtime_surface() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI permission")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let worker_controller = controller.clone();
+        let worker_thread = thread.clone();
+        let worker_config = config.clone();
+        let worker_event_tx = event_tx.clone();
+        let worker = std::thread::spawn(move || {
+            run_through_dispatch(
+                &worker_thread,
+                HostedTurnRequest::new("request_network_permissions_then_done example.com"),
+                worker_config,
+                &worker_controller,
+                &worker_event_tx,
+            )
+        });
+        let key = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("permission event")
+            {
+                TuiEvent::PermissionApprovalNeeded { key, .. } => break key,
+                _ => {}
+            }
+        };
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Permission(
+                        crate::protocol::TuiPermissionDecision::AllowOnce,
+                    )
+                )
+                .expect("typed permission response")
+        );
+        let outcome = worker
+            .join()
+            .expect("typed permission worker")
+            .expect("typed permission");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    /// A trusted git repository under a private DEEPANVIL_HOME, for bash runs that
+    /// need the real workspace sandbox. `None` when this host has no enforced
+    /// sandbox or no git.
+    #[cfg(unix)]
+    fn git_sandbox_fixture(
+        approval_mode: deepanvil_core::approval_types::ApprovalMode,
+    ) -> Option<(tempfile::TempDir, std::path::PathBuf, RunConfig)> {
+        if deepanvil_tools::sandbox::enforcement_state()
