@@ -5405,3 +5405,775 @@ mod tests {
             text: DisplayText::new("# Plan\n- inspect\n"),
             message_offset: offset.map(deepanvil_runtime::surface::ByteOffset::new),
             cut_short: None,
+            pinned: false,
+        };
+
+        let middle = history_messages_from_surface_items(
+            &[message("Preface\n\nPostscript"), plan(Some(8))],
+            &[],
+        );
+        assert!(
+            matches!(
+                middle.as_slice(),
+                [ChatMessage::Assistant(before), ChatMessage::ProposedPlan(_), ChatMessage::Assistant(after)]
+                    if before == "Preface\n" && after == "\nPostscript"
+            ),
+            "{middle:?}"
+        );
+
+        let first =
+            history_messages_from_surface_items(&[message("Postscript"), plan(Some(0))], &[]);
+        assert!(
+            matches!(
+                first.as_slice(),
+                [ChatMessage::ProposedPlan(_), ChatMessage::Assistant(after)] if after == "Postscript"
+            ),
+            "{first:?}"
+        );
+
+        // An offset the message cannot hold leaves the plan after the message.
+        let unfit = history_messages_from_surface_items(&[message("Short"), plan(Some(99))], &[]);
+        assert!(
+            matches!(
+                unfit.as_slice(),
+                [ChatMessage::Assistant(text), ChatMessage::ProposedPlan(_)] if text == "Short"
+            ),
+            "{unfit:?}"
+        );
+    }
+
+    /// The thread started this turn because background agents finished:
+    /// nobody typed its prompt, so the conversation read back shows the note
+    /// the turn was announced with while it ran.
+    #[test]
+    fn a_recorded_wake_turn_is_shown_as_its_note_not_as_a_typed_message() {
+        let user = |text: &str, bytes: u8| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(bytes))
+                    .unwrap(),
+            },
+            pinned: true,
+            origin: deepanvil_runtime::surface::SurfaceItemOrigin::UserInput,
+        };
+        let items = [
+            user("typed by the user", 8),
+            user(deepanvil_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT, 9),
+        ];
+
+        let messages = history_messages_from_surface_items(&items, &[]);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [crate::transcript_state::ChatMessage::User(typed), crate::transcript_state::ChatMessage::System { text, expanded: false }]
+                    if typed == "typed by the user"
+                        && text == "Background agents finished; continuing with their results."
+            ),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn a_rebuilt_alarm_wake_shows_the_same_row_as_the_live_one() {
+        use deepanvil_runtime::runtime_host::{ALARM_WAKE_PROMPT, RuntimeWake};
+
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(ALARM_WAKE_PROMPT),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(9))
+                    .unwrap(),
+            },
+            pinned: true,
+            origin: deepanvil_runtime::surface::SurfaceItemOrigin::UserInput,
+        }];
+        let mut rebuilt = kept_reply_test_state();
+        for message in history_messages_from_surface_snapshot(&snapshot) {
+            rebuilt.push_message(message);
+        }
+        let mut live = kept_reply_test_state();
+        live.update(TuiEvent::RuntimeTurnStarted {
+            turn_id: "wake".into(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        let alarm_rows = |state: &mut crate::types::AppState| {
+            crate::test_support::frame_string(state, 120, 40)
+                .lines()
+                .filter(|line| {
+                    line.contains("Alarm due")
+                        || line.contains("Background agents finished")
+                        || line.contains(ALARM_WAKE_PROMPT)
+                })
+                .map(|line| line.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(alarm_rows(&mut live), ["    ℹ Alarm due"]);
+        assert_eq!(alarm_rows(&mut rebuilt), alarm_rows(&mut live));
+        assert_eq!(rebuilt.transcript.messages.len(), 1);
+    }
+
+    /// The prompt of a turn the terminal UI started for a finished background
+    /// workflow is one DeepAnvil wrote: read back from the surface alone, it is
+    /// shown as a workflow's note, not as a message the person typed.
+    #[test]
+    fn a_rebuilt_workflow_turn_is_not_shown_as_the_persons_message() {
+        use crate::transcript_state::ChatMessage;
+        use deepanvil_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
+
+        let user = |text: &str, bytes: u8| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(bytes))
+                    .unwrap(),
+            },
+            pinned: false,
+            origin: deepanvil_runtime::surface::SurfaceItemOrigin::UserInput,
+        };
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![
+            user("Start the review.", 8),
+            user(WORKFLOW_RESULT_PROMPT, 9),
+        ];
+        let rebuilt = history_messages_from_surface_snapshot(&snapshot);
+        assert!(
+            matches!(
+                rebuilt.as_slice(),
+                [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
+                    if typed == "Start the review."
+                        && text == crate::state_reducer::WORKFLOW_RESULT_NOTE
+                        && note.is_deepanvil_turn_note()
+            ),
+            "{rebuilt:?}"
+        );
+    }
+
+    /// The live run shows a note when a background workflow ends; its result
+    /// then reaches the conversation as a notice, and a turn with a prompt
+    /// DeepAnvil wrote reads it. The saved conversation read back shows that
+    /// note in place of the prompt.
+    #[test]
+    fn a_resumed_workflow_turn_shows_the_note_the_live_run_showed() {
+        use crate::transcript_state::ChatMessage;
+        use deepanvil_core::conversation::Message;
+        use deepanvil_runtime::surface::{
+            SurfaceToolCallId, SurfaceWorkflow, SurfaceWorkflowResult, SurfaceWorkflowResultId,
+            SurfaceWorkflowResultStatus, SurfaceWorkflowRunId, WorkflowRevision,
+        };
+        use deepanvil_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
+
+        let workflow = SurfaceWorkflow {
+            workflow_run_id: SurfaceWorkflowRunId::try_new("run-review").unwrap(),
+            task_id: SurfaceTaskId::try_new("task-review").unwrap(),
+            revision: WorkflowRevision::try_new(3).unwrap(),
+            name: NonEmptyText::try_new("Review").unwrap(),
+            status: SurfaceWorkflowStatus::Completed,
+            phases: Vec::new(),
+            agents: Vec::new(),
+            result: Some(SurfaceWorkflowResult {
+                result_id: SurfaceWorkflowResultId::try_new("result-review").unwrap(),
+                tool_use_id: Some(SurfaceToolCallId::try_new("call-review").unwrap()),
+                status: SurfaceWorkflowResultStatus::Success,
+                content: DisplayText::new("Two findings & <no> blockers."),
+                acknowledged_by_operation: None,
+            }),
+            error: None,
+            parent: None,
+        };
+        let event = workflow_terminal_notification(&workflow).expect("a finished workflow");
+        let TuiEvent::WorkflowNotification { notice, .. } = &event else {
+            panic!("{event:?}");
+        };
+        let saved = vec![
+            Message::user("Start the review.".into()),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+        ];
+
+        let mut live = kept_reply_test_state();
+        live.update(event.clone());
+        let Some(ChatMessage::System {
+            text: live_note, ..
+        }) = live.transcript.messages.last()
+        else {
+            panic!("{:?}", live.transcript.messages);
+        };
+        assert_eq!(
+            live_note,
+            "Workflow completed. Review: Two findings & <no> blockers."
+        );
+
+        let resumed = crate::hosted_session::HistoryReplay::default().convert_all(saved);
+        assert!(
+            matches!(
+                resumed.as_slice(),
+                [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
+                    if typed == "Start the review."
+                        && text == live_note
+                        && note.is_deepanvil_turn_note()
+            ),
+            "{resumed:?}"
+        );
+    }
+
+    /// A turn that went on after a reply holds two responses with nothing
+    /// between them; each keeps its own reasoning above its own reply.
+    #[test]
+    fn a_later_responses_reasoning_stays_below_the_reply_before_it() {
+        let turn_id = SurfaceTurnId::new();
+        let reply = |text: &str| SurfaceItem::AssistantMessage {
+            cut_short: None,
+            id: SurfaceItemId::new(),
+            turn_id: turn_id.clone(),
+            text: DisplayText::new(text),
+            pinned: false,
+        };
+        let reasoning = |text: &str| SurfaceItem::AssistantReasoning {
+            id: SurfaceItemId::new(),
+            turn_id: turn_id.clone(),
+            summary: DisplayText::new(""),
+            content: DisplayText::new(text),
+            pinned: false,
+        };
+        // As recorded: a reply without reasoning, then a response whose reply
+        // is recorded before its reasoning.
+        let items = [
+            reply("LAUNCHED"),
+            reply("the agent said PONG"),
+            reasoning("the agent finished"),
+        ];
+
+        let messages = history_messages_from_surface_items(&items, &[]);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [
+                    crate::transcript_state::ChatMessage::Assistant(first),
+                    crate::transcript_state::ChatMessage::Reasoning { text, .. },
+                    crate::transcript_state::ChatMessage::Assistant(second),
+                ] if first == "LAUNCHED" && text == "the agent finished" && second == "the agent said PONG"
+            ),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn typed_history_projection_preserves_visible_items_and_redacts_secrets() {
+        let turn_id = SurfaceTurnId::new();
+        let items = vec![
+            SurfaceItem::UserMessage {
+                id: SurfaceItemId::new(),
+                turn_id: turn_id.clone(),
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new("visible prompt"),
+                    },
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(8))
+                        .unwrap(),
+                },
+                pinned: false,
+                origin: deepanvil_runtime::surface::SurfaceItemOrigin::UserInput,
+            },
+            SurfaceItem::UserMessage {
+                id: SurfaceItemId::new(),
+                turn_id: turn_id.clone(),
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Redacted,
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(9))
+                        .unwrap(),
+                },
+                pinned: false,
+                origin: deepanvil_runtime::surface::SurfaceItemOrigin::UserInput,
+            },
+            SurfaceItem::SystemMessage {
+                id: SurfaceItemId::new(),
+                content: DisplayText::new("system"),
+                pinned: false,
+                origin: deepanvil_runtime::surface::SurfaceItemOrigin::RuntimeContext,
+            },
+            SurfaceItem::AssistantMessage {
+                cut_short: None,
+                id: SurfaceItemId::new(),
+                turn_id: turn_id.clone(),
+                text: DisplayText::new("answer"),
+                pinned: false,
+            },
+            SurfaceItem::AssistantReasoning {
+                id: SurfaceItemId::new(),
+                turn_id: turn_id.clone(),
+                summary: DisplayText::new("summary"),
+                content: DisplayText::new("reasoning"),
+                pinned: false,
+            },
+            SurfaceItem::AssistantPlan {
+                id: SurfaceItemId::new(),
+                turn_id,
+                text: DisplayText::new("plan"),
+                message_offset: None,
+                cut_short: None,
+                pinned: false,
+            },
+        ];
+
+        let messages = history_messages_from_surface_items(&items, &[]);
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                crate::transcript_state::ChatMessage::User(prompt),
+                crate::transcript_state::ChatMessage::System { text: system, .. },
+                crate::transcript_state::ChatMessage::Reasoning { text: reasoning, .. },
+                crate::transcript_state::ChatMessage::Assistant(answer),
+                crate::transcript_state::ChatMessage::ProposedPlan(plan),
+            ] if prompt == "visible prompt"
+                && system == "system"
+                && answer == "answer"
+                && reasoning == "reasoning"
+                && plan == "plan"
+        ));
+    }
+
+    #[test]
+    fn typed_assistant_delta_projects_only_after_stream_identity_is_known() {
+        let before = cursor(0, 1);
+        let stream_id = SurfaceStreamId::try_from_bytes(uuid_v7_bytes(3)).unwrap();
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: deepanvil_runtime::surface::ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(4)).unwrap(),
+        };
+        let after = SurfaceCursor {
+            next_seq: SequenceNumber::new(1),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+            },
+            ..before.clone()
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(5)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Assistant(AssistantPatch::Delta {
+                stream_id: stream_id.clone(),
+                offset: ByteOffset::new(0),
+                text: DisplayText::new("hello"),
+            }),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: after,
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[]);
+
+        assert!(matches!(
+            projection.reduce_typed_batch(&batch),
+            Err(SurfaceProjectionError::UnknownAssistantStream { stream_id: observed })
+                if observed == stream_id
+        ));
+    }
+
+    #[test]
+    fn an_interrupted_reply_stays_on_screen() {
+        assert_kept_reply_frame(
+            deepanvil_core::conversation::CutShort::Interrupted,
+            "(interrupted)",
+        );
+    }
+
+    #[test]
+    fn a_reply_stopped_at_the_output_limit_stays_on_screen() {
+        assert_kept_reply_frame(
+            deepanvil_core::conversation::CutShort::OutputLimit,
+            "(stopped at the output limit)",
+        );
+    }
+
+    fn assert_kept_reply_frame(reason: deepanvil_core::conversation::CutShort, marker: &str) {
+        let before = cursor(0, 1);
+        let fence = operation_fence(12);
+        let turn_id = SurfaceTurnId::new();
+        let item_id = SurfaceItemId::new();
+        let stream = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(14)).unwrap(),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("answer"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let mut event = response_completed_event_envelope(
+            &fence,
+            &turn_id,
+            None,
+            Some((item_id, "answer")),
+            12,
+        );
+        let SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response }) = event.event
+        else {
+            unreachable!()
+        };
+        event.event = SurfaceEvent::Assistant(AssistantPatch::ResponseKept { response, reason });
+        let batch = commit_batch_with_events(before.clone(), cursor(1, 2), vec![event], 17);
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[stream]);
+        let mut state = kept_reply_test_state();
+        state.update(TuiEvent::MessageDelta("answer".to_string()));
+        for event in projection.reduce_typed_batch(&batch).unwrap() {
+            state.update(event);
+        }
+        assert_kept_lines(&mut state, marker);
+    }
+
+    #[test]
+    fn a_kept_reply_survives_resume() {
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![SurfaceItem::AssistantMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            text: DisplayText::new("answer"),
+            cut_short: Some(deepanvil_core::conversation::CutShort::Interrupted),
+            pinned: false,
+        }];
+        let recorded = serde_json::to_vec(&snapshot.items).unwrap();
+        snapshot.items = serde_json::from_slice(&recorded).unwrap();
+        let mut state = kept_reply_test_state();
+        for message in history_messages_from_surface_snapshot(&snapshot) {
+            state.push_message(message);
+        }
+        assert_kept_lines(&mut state, "(interrupted)");
+    }
+
+    #[test]
+    fn a_kept_plan_only_reply_survives_resume() {
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = serde_json::from_value(serde_json::json!([{"AssistantPlan": {
+            "id": SurfaceItemId::new(), "turn_id": SurfaceTurnId::new(), "text": "answer", "cut_short": "interrupted", "pinned": false
+        }}])).unwrap();
+        let mut state = kept_reply_test_state();
+        for message in history_messages_from_surface_snapshot(&snapshot) {
+            state.push_message(message);
+        }
+        assert_kept_lines(&mut state, "(interrupted)");
+    }
+
+    fn kept_reply_test_state() -> AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        AppState::new(
+            tx,
+            "test".into(),
+            "mock".into(),
+            std::env::temp_dir().display().to_string(),
+        )
+    }
+
+    fn assert_kept_lines(state: &mut AppState, marker: &str) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 8)).unwrap();
+        let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+        terminal
+            .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer
+            .content
+            .chunks(60)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let answer = text
+            .iter()
+            .position(|line| line.contains("answer"))
+            .expect("visible answer");
+        let cutoff = text
+            .iter()
+            .position(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("missing {marker} in {text:?}"));
+        assert!(cutoff > answer);
+        let column = text[cutoff].find(marker).unwrap();
+        assert_eq!(
+            buffer[(column as u16, cutoff as u16)].fg,
+            theme.dim_style().fg.unwrap()
+        );
+    }
+
+    #[test]
+    fn completed_response_does_not_reproject_identical_streamed_content() {
+        let before = cursor(0, 1);
+        let fence = operation_fence(12);
+        let turn_id = SurfaceTurnId::new();
+        let reasoning_item_id = SurfaceItemId::new();
+        let message_item_id = SurfaceItemId::new();
+        let reasoning_stream = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(13))
+                .expect("reasoning stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: reasoning_item_id.clone(),
+            channel: AssistantChannel::Reasoning,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("reason"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let message_stream = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(14))
+                .expect("message stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: message_item_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("answer"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(15)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(16)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Generation { fence },
+            event: SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted {
+                response: SurfaceCompletedModelResponse {
+                    response_id: UuidV7::try_from_bytes(uuid_v7_bytes(17)).unwrap(),
+                    turn_id: turn_id.clone(),
+                    message_item: Some(SurfaceAssistantMessageItem {
+                        id: message_item_id,
+                        turn_id: turn_id.clone(),
+                        text: DisplayText::new("answer"),
+                        pinned: false,
+                    }),
+                    reasoning_item: Some(SurfaceAssistantReasoningItem {
+                        id: reasoning_item_id,
+                        turn_id,
+                        summary: DisplayText::new(""),
+                        content: DisplayText::new("reason"),
+                        pinned: false,
+                    }),
+                    plan_item: None,
+                    tool_calls: Vec::new(),
+                },
+            }),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(2).unwrap(),
+                },
+                ..before.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        let mut projection =
+            TuiSurfaceProjection::from_snapshot(before, &[reasoning_stream, message_stream]);
+
+        let mut state = kept_reply_test_state();
+        state.update(TuiEvent::MessageDelta("answer".into()));
+        state.update(TuiEvent::Delivery(crate::test_support::delivery(
+            "report",
+            "Daily report",
+            None,
+        )));
+        for event in projection.reduce_typed_batch(&batch).unwrap() {
+            state.update(event);
+        }
+        assert!(matches!(
+            state.transcript.messages.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text), crate::transcript_state::ChatMessage::Delivery(delivery)]
+                if text == "answer" && delivery.id == "report"
+        ));
+        assert!(
+            projection
+                .assistant_streams
+                .values()
+                .all(|stream| stream.state == SurfaceAssistantStreamState::Completed)
+        );
+    }
+
+    #[test]
+    fn a_completed_response_that_replaces_the_streamed_one_keeps_its_plan() {
+        let before = cursor(0, 1);
+        let fence = operation_fence(52);
+        let turn_id = SurfaceTurnId::new();
+        // Nothing was streamed for this response, so the completed one is
+        // projected in full.
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(53)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(54)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Generation { fence },
+            event: SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted {
+                response: SurfaceCompletedModelResponse {
+                    response_id: UuidV7::try_from_bytes(uuid_v7_bytes(55)).unwrap(),
+                    turn_id: turn_id.clone(),
+                    message_item: Some(SurfaceAssistantMessageItem {
+                        id: SurfaceItemId::new(),
+                        turn_id: turn_id.clone(),
+                        text: DisplayText::new("Preface"),
+                        pinned: false,
+                    }),
+                    reasoning_item: None,
+                    plan_item: Some(deepanvil_runtime::surface::SurfaceAssistantPlanItem {
+                        id: SurfaceItemId::new(),
+                        turn_id,
+                        text: DisplayText::new("# Plan\n- inspect\n"),
+                        message_offset: None,
+                        pinned: false,
+                    }),
+                    tool_calls: Vec::new(),
+                },
+            }),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(2).unwrap(),
+                },
+                ..before.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[]);
+
+        assert!(matches!(
+            projection.reduce_typed_batch(&batch).unwrap().as_slice(),
+            [
+                TuiEvent::AssistantResponseCompleted(Some(message), None),
+                TuiEvent::ProposedPlanDelta(plan),
+                TuiEvent::AssistantStreamClosed,
+            ] if message == "Preface" && plan == "# Plan\n- inspect\n"
+        ));
+    }
+
+    #[test]
+    fn completed_response_ignores_streams_from_earlier_responses_of_same_turn() {
+        let fence = operation_fence(22);
+        let turn_id = SurfaceTurnId::new();
+        let earlier_reasoning_id = SurfaceItemId::new();
+        let earlier_message_id = SurfaceItemId::new();
+        let final_message_id = SurfaceItemId::new();
+        let earlier_reasoning = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(23))
+                .expect("earlier reasoning stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: earlier_reasoning_id.clone(),
+            channel: AssistantChannel::Reasoning,
+            next_offset: ByteOffset::new(7),
+            text: DisplayText::new("tool round thinking"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let earlier_message = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(24))
+                .expect("earlier message stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: earlier_message_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("checking docs"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(
+            cursor(0, 1),
+            &[earlier_reasoning, earlier_message],
+        );
+
+        // Response 1 (a tool round) completes: its streams are marked Completed
+        // and remain in the projection; nothing is reprojected because the
+        // response was streamed.
+        let first_response = response_completed_event_envelope(
+            &fence,
+            &turn_id,
+            Some((earlier_reasoning_id, "tool round thinking")),
+            Some((earlier_message_id, "checking docs")),
+            26,
+        );
+        let first_batch =
+            commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![first_response], 2);
+        assert!(matches!(
+            projection
+                .reduce_typed_batch(&first_batch)
+                .unwrap()
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
+        assert!(
+            projection
+                .assistant_streams
+                .values()
+                .all(|stream| stream.state == SurfaceAssistantStreamState::Completed)
+        );
+
+        // Response 2 (the final answer) streams a message item in the same turn
+        // and then completes. Its own stream backs the item, so the full-response
+        // event must not fire even though the earlier streams are still present.
+        let final_message = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(25))
+                .expect("final message stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: final_message_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(12),
+            text: DisplayText::new("final answer"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let opened = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(29)).unwrap(),
+            commit_class: CommitClass::Recorded {
+                thread_owner_epoch: ThreadOwnerEpoch::new(1),
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+                commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(30)).unwrap(),
+            },
+            scope: SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            event: SurfaceEvent::Assistant(AssistantPatch::StreamOpened {
+                stream: final_message,
+            }),
+        };
+        let second_response = response_completed_event_envelope(
+            &fence,
+            &turn_id,
+            None,
+            Some((final_message_id, "final answer")),
+            31,
+        );
+        let second_batch =
+            commit_batch_with_events(cursor(1, 2), cursor(2, 3), vec![opened, second_response], 3);
+        assert!(matches!(
+            projection
