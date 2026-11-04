@@ -1544,3 +1544,776 @@ fn visible_input_text(presentation: &SurfaceInputPresentation) -> Option<String>
         SurfaceInputPresentation::Visible { text } => Some(text.as_str().to_string()),
         SurfaceInputPresentation::Redacted => None,
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SurfaceProjectionError {
+    CursorGap {
+        expected: SurfaceCursor,
+        observed: SurfaceCursor,
+    },
+    UnknownAssistantStream {
+        stream_id: SurfaceStreamId,
+    },
+    ReducerRejected {
+        code: SurfaceReducerErrorCode,
+    },
+    MissingReducerSnapshot,
+    InvalidDeliveryWatermark {
+        stream_id: SurfaceStreamId,
+        offset: ByteOffset,
+    },
+}
+
+pub(crate) type TuiStreamDeliveryWatermark = BTreeMap<SurfaceStreamId, ByteOffset>;
+
+impl SurfaceProjectionState {
+    pub(crate) fn from_surface_snapshot(snapshot: &deepanvil_runtime::surface::SurfaceSnapshot) -> Self {
+        Self {
+            cursor: snapshot.cursor.clone(),
+            session_id: matches!(
+                snapshot.thread.persistence,
+                ThreadPersistence::RecordedCatalogued
+            )
+            .then(|| surface_thread_id_text(&snapshot.thread.thread_id)),
+            title: snapshot.thread.title.as_str().to_string(),
+            usage_revision: snapshot.usage.revision.get(),
+            usage: core_usage_totals(&snapshot.usage.thread_total),
+            context_revision: snapshot.context.revision.get(),
+            context_used_tokens: usize::try_from(snapshot.context.used_tokens)
+                .unwrap_or(usize::MAX),
+            context_limit_tokens: usize::try_from(snapshot.context.limit_tokens)
+                .unwrap_or(usize::MAX),
+            workflow_tasks: workflow_task_summaries(snapshot),
+            current_goal: snapshot.goal.as_ref().map(|goal| {
+                thread_goal_from_surface(
+                    goal,
+                    snapshot.thread.created_at,
+                    snapshot.thread.updated_at,
+                )
+            }),
+            foreground_operation_id: snapshot
+                .foreground_operation
+                .as_ref()
+                .map(|operation| operation.operation_id.clone()),
+            recoverable_operation_id: snapshot
+                .recoverable_user_operation()
+                .map(|operation| operation.operation_id().clone()),
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: McpCatalogView::from_surface(&snapshot.mcp_catalog),
+        }
+    }
+
+    pub(crate) fn with_local_mcp_configs(mut self, registry: &deepanvil_mcp::McpRegistry) -> Self {
+        self.mcp_catalog.attachment_configs = Some(crate::protocol::McpAttachmentConfigs(
+            registry.server_configs(),
+        ));
+        self
+    }
+
+    pub(crate) fn with_goal_presentation(
+        mut self,
+        presentation: GoalProjectionPresentation,
+    ) -> Self {
+        self.goal_presentation = Some(presentation);
+        self
+    }
+
+    pub(crate) fn with_session_presentation(
+        mut self,
+        presentation: SessionProjectionPresentation,
+    ) -> Self {
+        self.session_presentation = Some(presentation);
+        self
+    }
+}
+
+struct PendingTurnStart {
+    task: Option<TuiTaskLifecycle>,
+    started_at_ms: Option<u64>,
+}
+
+pub(crate) struct TuiSurfaceProjection {
+    cursor: SurfaceCursor,
+    assistant_streams: BTreeMap<SurfaceStreamId, SurfaceAssistantStream>,
+    assistant_stream_order: Vec<SurfaceStreamId>,
+    completed_items: Vec<SurfaceItem>,
+    project_user_messages: bool,
+    operation_turn_ids: BTreeMap<SurfaceOperationId, Vec<deepanvil_runtime::surface::SurfaceTurnId>>,
+    focused_operation: Option<SurfaceOperationId>,
+    pending_turn_started: Option<PendingTurnStart>,
+    goal: Option<SurfaceGoal>,
+    reducer_state: Option<SurfaceReducerState>,
+}
+
+impl TuiSurfaceProjection {
+    pub(crate) fn background_replies_for(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Vec<BackgroundReply> {
+        self.reducer_state.as_ref().map_or_else(Vec::new, |state| {
+            background_replies(state.snapshot(), Some(operation_id))
+        })
+    }
+
+    pub(crate) fn background_turn_diagnostic(
+        &self,
+        operation_id: &SurfaceOperationId,
+        position: u64,
+        kept_reply_position: Option<u64>,
+    ) -> Option<BackgroundTurnDiagnostic> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|op| &op.operation_id == operation_id)?;
+        let terminal = &operation.terminal.as_ref()?.terminal;
+        if matches!(
+            terminal,
+            OperationTerminal::Cancelled {
+                reason: deepanvil_runtime::surface::CancelReason::User
+            }
+        ) {
+            return None;
+        }
+        let diagnostic = crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)?;
+        let label = if kept_reply_position.is_some() {
+            None
+        } else if let Some(turn) = operation.initial_logical_turn_id.as_ref() {
+            let reply_turn = operation
+                .agent_loop_turns
+                .last()
+                .map_or(turn, |step| &step.turn_id);
+            background_reply_label_after(&snapshot.items, turn, reply_turn)
+        } else {
+            Some(background_reply_label(None))
+        };
+        Some(BackgroundTurnDiagnostic {
+            operation: operation_id.clone(),
+            position,
+            reply_position: kept_reply_position,
+            label,
+            diagnostic,
+        })
+    }
+    pub(crate) fn from_snapshot(cursor: SurfaceCursor, streams: &[SurfaceAssistantStream]) -> Self {
+        Self {
+            cursor,
+            assistant_stream_order: streams
+                .iter()
+                .map(|stream| stream.stream_id.clone())
+                .collect(),
+            assistant_streams: streams
+                .iter()
+                .map(|stream| (stream.stream_id.clone(), stream.clone()))
+                .collect(),
+            completed_items: Vec::new(),
+            project_user_messages: false,
+            operation_turn_ids: BTreeMap::new(),
+            focused_operation: None,
+            pending_turn_started: None,
+            goal: None,
+            reducer_state: None,
+        }
+    }
+
+    pub(crate) fn from_surface_snapshot(snapshot: &deepanvil_runtime::surface::SurfaceSnapshot) -> Self {
+        Self::from_surface_snapshot_with_clock(snapshot, None, false)
+    }
+
+    pub(crate) fn for_conversation(
+        snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        Self::from_surface_snapshot_with_clock(snapshot, started_at_ms, true)
+    }
+
+    pub(crate) fn for_child(
+        snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        let mut projection = Self::for_conversation(snapshot, started_at_ms);
+        projection.project_user_messages = true;
+        projection
+    }
+
+    fn from_surface_snapshot_with_clock(
+        snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+        started_at_ms: Option<u64>,
+        include_unadmitted: bool,
+    ) -> Self {
+        let mut projection = Self::from_snapshot(
+            snapshot.cursor.clone(),
+            snapshot.assistant_streams.as_slice(),
+        );
+        projection.focused_operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .map(|operation| operation.operation_id.clone());
+        projection.pending_turn_started = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.terminal.is_none())
+            .and_then(|operation| {
+                let task = operation
+                    .agent_loop_turns
+                    .last()
+                    .map(|turn| TuiTaskLifecycle {
+                        id: turn.task_id.as_str().to_string(),
+                        kind: "agent".to_string(),
+                        status: "running".to_string(),
+                        turn: turn.ordinal,
+                    });
+                (include_unadmitted || task.is_some()).then_some(PendingTurnStart {
+                    task,
+                    started_at_ms,
+                })
+            });
+        projection.goal = snapshot.goal.clone();
+        projection.completed_items = snapshot.items.clone();
+        projection.operation_turn_ids = snapshot
+            .operation_history
+            .iter()
+            .map(|operation| {
+                (
+                    operation.operation_id.clone(),
+                    operation_turn_ids(operation),
+                )
+            })
+            .collect();
+        projection.reducer_state = Some(SurfaceReducerState::new(snapshot.clone()));
+        projection
+    }
+
+    pub(crate) fn hydrate_open_streams(&mut self) -> Vec<TuiEvent> {
+        self.hydrate_streams(TuiEvent::MessageDelta)
+    }
+
+    pub(crate) fn hydrate_conversation(&mut self) -> Vec<TuiEvent> {
+        self.hydrate_streams(TuiEvent::OpenMessageRestored)
+    }
+
+    fn operation_is_presented_in_background(&self, operation: &SurfaceOperationId) -> bool {
+        self.reducer_state.as_ref().is_some_and(|state| {
+            state.snapshot().tasks.iter().any(|task| {
+                task.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession
+                    && task.backgrounded
+                    && task.parent_operation.as_ref() == Some(operation)
+            })
+        })
+    }
+
+    fn hydrate_streams(&mut self, message: fn(String) -> TuiEvent) -> Vec<TuiEvent> {
+        let mut projected = Vec::new();
+        if let Some(start) = self.pending_turn_started.take() {
+            projected.push(TuiEvent::TurnStarted {
+                turn: start.task.as_ref().map_or(0, |task| task.turn),
+                task: start.task,
+                started_at_ms: start.started_at_ms,
+            });
+        }
+        projected.extend(
+            self.assistant_stream_order
+                .iter()
+                .filter_map(|stream_id| self.assistant_streams.get(stream_id))
+                .filter(|stream| {
+                    stream.state == SurfaceAssistantStreamState::Open
+                        && !self.operation_is_presented_in_background(&stream.fence.operation_id)
+                        && self
+                            .focused_operation
+                            .as_ref()
+                            .is_none_or(|operation| &stream.fence.operation_id == operation)
+                        && !stream.text.as_str().is_empty()
+                })
+                .map(|stream| match stream.channel {
+                    AssistantChannel::Message => message(stream.text.as_str().to_string()),
+                    AssistantChannel::Reasoning => {
+                        TuiEvent::ReasoningDelta(stream.text.as_str().to_string())
+                    }
+                    AssistantChannel::Plan => {
+                        TuiEvent::ProposedPlanDelta(stream.text.as_str().to_string())
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        projected
+    }
+
+    pub(crate) fn delivery_watermark(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> TuiStreamDeliveryWatermark {
+        self.assistant_streams
+            .values()
+            .filter(|stream| {
+                &stream.fence.operation_id == operation_id
+                    && stream.state != SurfaceAssistantStreamState::Discarded
+            })
+            .map(|stream| (stream.stream_id.clone(), stream.next_offset))
+            .collect()
+    }
+
+    /// The plan stream of `message`'s reply, and where the plan sat in the
+    /// reply, when the plan's completed item recorded it. A response completes
+    /// into its message, then any reasoning and plan, so the plan belongs to
+    /// the message it follows before anything else does.
+    fn plan_inside_reply<'a>(
+        &self,
+        message: &SurfaceAssistantStream,
+        streams: &[&'a SurfaceAssistantStream],
+    ) -> Option<(&'a SurfaceAssistantStream, usize)> {
+        if message.channel != AssistantChannel::Message {
+            return None;
+        }
+        let reply = self.completed_items.iter().position(|item| {
+            matches!(
+                item,
+                SurfaceItem::AssistantMessage { id, text, .. }
+                    if *id == message.item_id && *text == message.text
+            )
+        })?;
+        let (plan_id, at) = self.completed_items[reply + 1..]
+            .iter()
+            .take_while(|item| {
+                matches!(
+                    item,
+                    SurfaceItem::AssistantReasoning { .. } | SurfaceItem::AssistantPlan { .. }
+                )
+            })
+            .find_map(|item| match item {
+                SurfaceItem::AssistantPlan {
+                    id,
+                    message_offset: Some(at),
+                    ..
+                } => Some((id, *at)),
+                _ => None,
+            })?;
+        let at = usize::try_from(at.get())
+            .ok()
+            .filter(|at| message.text.as_str().is_char_boundary(*at))?;
+        let plan = streams.iter().copied().find(|stream| {
+            stream.channel == AssistantChannel::Plan && stream.item_id == *plan_id
+        })?;
+        Some((plan, at))
+    }
+
+    /// The requests of the calls of the operation `operation_id` that have
+    /// not ended, in order. A surface that attaches after a call was
+    /// requested hears of it only as it ends: these give its row, with
+    /// what the call does, before that.
+    pub(crate) fn requests_of_unfinished_calls(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Vec<TuiEvent> {
+        let (Some(turn_ids), Some(state)) = (
+            self.operation_turn_ids.get(operation_id),
+            self.reducer_state.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        state
+            .snapshot()
+            .tools
+            .iter()
+            .filter(|tool| {
+                tool.state != deepanvil_runtime::surface::SurfaceToolViewState::Completed
+                    && turn_ids.contains(&tool.request.turn_id)
+            })
+            .flat_map(|tool| tool_request_events(&tool.request))
+            .collect()
+    }
+
+    /// How the calls of the operation `operation_id` that it left
+    /// unfinished as it ended ended with it, once it has ended (see
+    /// [`calls_ended_with_their_turn`]); none while it runs, or when each
+    /// of its calls ended by itself.
+    pub(crate) fn calls_ended_with(&self, operation_id: &SurfaceOperationId) -> Option<TuiEvent> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        let calls = calls_ended_with_their_turn(snapshot, Some(operation_id))
+            .into_iter()
+            .map(|(_, call)| call)
+            .collect::<Vec<_>>();
+        (!calls.is_empty()).then_some(TuiEvent::CallsEndedWithTheirTurn(calls))
+    }
+
+    pub(crate) fn hydrate_after_delivery_watermark(
+        &self,
+        operation_id: &SurfaceOperationId,
+        watermark: &TuiStreamDeliveryWatermark,
+    ) -> Result<Vec<TuiEvent>, SurfaceProjectionError> {
+        let streams = self
+            .assistant_stream_order
+            .iter()
+            .filter_map(|stream_id| self.assistant_streams.get(stream_id))
+            .filter(|stream| {
+                &stream.fence.operation_id == operation_id
+                    && stream.state != SurfaceAssistantStreamState::Discarded
+            })
+            .collect::<Vec<_>>();
+        // Where each stream's undelivered bytes start.
+        let delivered = |stream: &SurfaceAssistantStream| {
+            let offset = watermark
+                .get(&stream.stream_id)
+                .copied()
+                .unwrap_or_else(|| ByteOffset::new(0));
+            usize::try_from(offset.get())
+                .ok()
+                .filter(|offset| stream.text.as_str().is_char_boundary(*offset))
+                .ok_or_else(|| SurfaceProjectionError::InvalidDeliveryWatermark {
+                    stream_id: stream.stream_id.clone(),
+                    offset,
+                })
+        };
+        let mut projected = Vec::new();
+        let mut placed_plans = Vec::new();
+        for stream in &streams {
+            if placed_plans.contains(&&stream.stream_id) {
+                continue;
+            }
+            let from = delivered(stream)?;
+            let text = stream.text.as_str();
+            // A plan cut from the middle of a reply has a stream of its own,
+            // so replaying stream by stream would show it after the whole
+            // message. Its completed item says where it sat: split there.
+            if let Some((plan, at)) = self.plan_inside_reply(stream, &streams) {
+                let replay = [
+                    TuiEvent::MessageDelta(text[from.min(at)..at].to_string()),
+                    TuiEvent::ProposedPlanDelta(plan.text.as_str()[delivered(plan)?..].to_string()),
+                    TuiEvent::MessageDelta(text[from.max(at)..].to_string()),
+                ];
+                projected.extend(replay.into_iter().filter(|event| {
+                    !matches!(
+                        event,
+                        TuiEvent::MessageDelta(text) | TuiEvent::ProposedPlanDelta(text)
+                            if text.is_empty()
+                    )
+                }));
+                placed_plans.push(&plan.stream_id);
+                continue;
+            }
+            let suffix = &text[from..];
+            if suffix.is_empty() {
+                continue;
+            }
+            projected.push(match stream.channel {
+                AssistantChannel::Message => TuiEvent::MessageDelta(suffix.to_string()),
+                AssistantChannel::Reasoning => TuiEvent::ReasoningDelta(suffix.to_string()),
+                AssistantChannel::Plan => TuiEvent::ProposedPlanDelta(suffix.to_string()),
+            });
+        }
+        let Some(turn_ids) = self.operation_turn_ids.get(operation_id) else {
+            return Ok(projected);
+        };
+        let streamed_item_ids = self
+            .assistant_streams
+            .values()
+            .filter(|stream| &stream.fence.operation_id == operation_id)
+            .map(|stream| &stream.item_id)
+            .collect::<Vec<_>>();
+        projected.extend(self.completed_items.iter().filter_map(|item| match item {
+            SurfaceItem::AssistantMessage {
+                id, turn_id, text, ..
+            } if turn_ids.contains(turn_id)
+                && !streamed_item_ids.iter().any(|streamed| *streamed == id)
+                && !text.as_str().is_empty() =>
+            {
+                Some(TuiEvent::MessageDelta(text.as_str().to_string()))
+            }
+            SurfaceItem::AssistantReasoning {
+                id,
+                turn_id,
+                summary,
+                content,
+                ..
+            } if turn_ids.contains(turn_id)
+                && !streamed_item_ids.iter().any(|streamed| *streamed == id) =>
+            {
+                let text = if content.as_str().is_empty() {
+                    summary.as_str()
+                } else {
+                    content.as_str()
+                };
+                (!text.is_empty()).then(|| TuiEvent::ReasoningDelta(text.to_string()))
+            }
+            SurfaceItem::AssistantPlan {
+                id, turn_id, text, ..
+            } if turn_ids.contains(turn_id)
+                && !streamed_item_ids.iter().any(|streamed| *streamed == id)
+                && !text.as_str().is_empty() =>
+            {
+                Some(TuiEvent::ProposedPlanDelta(text.as_str().to_string()))
+            }
+            _ => None,
+        }));
+        for turn_id in turn_ids {
+            let discarded_item_ids = self
+                .assistant_streams
+                .values()
+                .filter(|stream| {
+                    &stream.fence.operation_id == operation_id
+                        && &stream.turn_id == turn_id
+                        && stream.state == SurfaceAssistantStreamState::Discarded
+                })
+                .map(|stream| &stream.item_id)
+                .collect::<Vec<_>>();
+            if discarded_item_ids.is_empty() {
+                continue;
+            }
+            let message = self.completed_items.iter().find_map(|item| match item {
+                SurfaceItem::AssistantMessage { id, text, .. }
+                    if discarded_item_ids.iter().any(|discarded| *discarded == id) =>
+                {
+                    Some(text.as_str().to_string())
+                }
+                _ => None,
+            });
+            let reasoning = self.completed_items.iter().find_map(|item| match item {
+                SurfaceItem::AssistantReasoning {
+                    id,
+                    summary,
+                    content,
+                    ..
+                } if discarded_item_ids.iter().any(|discarded| *discarded == id) => Some(
+                    if content.as_str().is_empty() {
+                        summary.as_str()
+                    } else {
+                        content.as_str()
+                    }
+                    .to_string(),
+                ),
+                _ => None,
+            });
+            if message.is_some() || reasoning.is_some() {
+                projected.push(TuiEvent::AssistantResponseCompleted(message, reasoning));
+            }
+            projected.extend(self.completed_items.iter().filter_map(|item| match item {
+                SurfaceItem::AssistantPlan { id, text, .. }
+                    if discarded_item_ids.iter().any(|discarded| *discarded == id)
+                        && !text.as_str().is_empty() =>
+                {
+                    Some(TuiEvent::ProposedPlanDelta(text.as_str().to_string()))
+                }
+                _ => None,
+            }));
+        }
+        Ok(projected)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn project_provider_retry(
+        &self,
+        operation_id: &SurfaceOperationId,
+        retry: Option<deepanvil_core::provider_types::ProviderRetry>,
+    ) -> Option<TuiEvent> {
+        (self.focused_operation.as_ref() == Some(operation_id))
+            .then_some(TuiEvent::ProviderRetry(retry))
+    }
+
+    pub(crate) fn focus_operation(&mut self, operation_id: SurfaceOperationId) {
+        self.focused_operation = Some(operation_id);
+    }
+
+    pub(crate) fn cursor(&self) -> &SurfaceCursor {
+        &self.cursor
+    }
+
+    pub(crate) fn reduce_typed_batch(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<Vec<TuiEvent>, SurfaceProjectionError> {
+        if batch.cursor_before != self.cursor {
+            return Err(SurfaceProjectionError::CursorGap {
+                expected: self.cursor.clone(),
+                observed: batch.cursor_before.clone(),
+            });
+        }
+        let next_reducer_state = match self.reducer_state.as_ref() {
+            Some(state) => {
+                match deepanvil_runtime::surface::reduce_batch(SurfaceReduceMode::Live, state, batch) {
+                    SurfaceReduceResult::Applied { state } => Some(state),
+                    SurfaceReduceResult::AlreadyApplied { .. } => Some(state.clone()),
+                    SurfaceReduceResult::Rejected { error } => {
+                        return Err(SurfaceProjectionError::ReducerRejected { code: error.code });
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut assistant_streams = self.assistant_streams.clone();
+        let mut assistant_stream_order = self.assistant_stream_order.clone();
+        let mut focused_operation = self.focused_operation.clone();
+        let mut goal = self.goal.clone();
+        let mut projected = Vec::new();
+        for envelope in batch.events.as_slice() {
+            let owner = match (&envelope.scope, &envelope.event) {
+                (deepanvil_runtime::surface::SurfaceScope::Background { fence }, _) => {
+                    Some(&fence.operation_fence.operation_id)
+                }
+                (_, SurfaceEvent::Plan(plan)) => plan
+                    .causative_generation
+                    .as_ref()
+                    .map(|fence| &fence.operation_id),
+                _ => None,
+            };
+            if let Some(owner) = owner
+                && matches!(
+                    &envelope.event,
+                    SurfaceEvent::Assistant(_) | SurfaceEvent::Tool(_) | SurfaceEvent::Plan(_)
+                )
+                && self.operation_is_presented_in_background(owner)
+            {
+                if let SurfaceEvent::Assistant(
+                    AssistantPatch::ResponseCompleted { response }
+                    | AssistantPatch::ResponseKept { response, .. },
+                ) = &envelope.event
+                    && focused_operation.is_some()
+                    && let Some(state) = &next_reducer_state
+                    && let Some(reply) = background_replies(state.snapshot(), Some(owner))
+                        .into_iter()
+                        .find(|reply| {
+                            response
+                                .message_item
+                                .as_ref()
+                                .is_some_and(|item| item.id == reply.id)
+                                || response
+                                    .reasoning_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                                || response
+                                    .plan_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                        })
+                {
+                    projected.push(TuiEvent::BackgroundReplyLanded(Box::new(reply)));
+                }
+                continue;
+            }
+            match &envelope.event {
+                SurfaceEvent::Assistant(AssistantPatch::StreamOpened { stream }) => {
+                    if !assistant_streams.contains_key(&stream.stream_id) {
+                        assistant_stream_order.push(stream.stream_id.clone());
+                    }
+                    assistant_streams
+                        .entry(stream.stream_id.clone())
+                        .and_modify(|current| *current = stream.clone())
+                        .or_insert_with(|| stream.clone());
+                }
+                SurfaceEvent::Assistant(AssistantPatch::Delta {
+                    stream_id,
+                    offset,
+                    text,
+                }) => {
+                    let stream = assistant_streams.get_mut(stream_id).ok_or_else(|| {
+                        SurfaceProjectionError::UnknownAssistantStream {
+                            stream_id: stream_id.clone(),
+                        }
+                    })?;
+                    if stream.state != SurfaceAssistantStreamState::Open
+                        || stream.next_offset != *offset
+                    {
+                        return Err(SurfaceProjectionError::UnknownAssistantStream {
+                            stream_id: stream_id.clone(),
+                        });
+                    }
+                    stream.text = deepanvil_runtime::surface::DisplayText::new(format!(
+                        "{}{}",
+                        stream.text.as_str(),
+                        text.as_str()
+                    ));
+                    stream.next_offset = deepanvil_runtime::surface::ByteOffset::new(
+                        offset.get().saturating_add(text.as_str().len() as u64),
+                    );
+                    projected.push(assistant_delta(stream.channel, text.as_str()));
+                }
+                SurfaceEvent::Assistant(AssistantPatch::StreamDiscarded { stream_id, .. }) => {
+                    if let Some(stream) = assistant_streams.get_mut(stream_id) {
+                        if stream.state == SurfaceAssistantStreamState::Open {
+                            projected.push(TuiEvent::AssistantAttemptDiscarded);
+                        }
+                        stream.state = SurfaceAssistantStreamState::Discarded;
+                    }
+                }
+                SurfaceEvent::Assistant(
+                    AssistantPatch::ResponseCompleted { response }
+                    | AssistantPatch::ResponseKept { response, .. },
+                ) => {
+                    let discarded_attempt = projected
+                        .iter()
+                        .any(|event| matches!(event, TuiEvent::AssistantAttemptDiscarded));
+                    let response_matches_streams =
+                        response_matches_streamed_items(response, assistant_streams.values());
+                    for stream in assistant_streams.values_mut().filter(|stream| {
+                        stream.turn_id == response.turn_id
+                            && stream.state == SurfaceAssistantStreamState::Open
+                    }) {
+                        stream.state = SurfaceAssistantStreamState::Completed;
+                    }
+                    if discarded_attempt || !response_matches_streams {
+                        projected.push(response_completed_event(response));
+                        // The completed response replaces the streamed one,
+                        // plan included.
+                        if let Some(plan) = response
+                            .plan_item
+                            .as_ref()
+                            .filter(|plan| !plan.text.as_str().is_empty())
+                        {
+                            projected
+                                .push(TuiEvent::ProposedPlanDelta(plan.text.as_str().to_string()));
+                        }
+                    }
+                    if let SurfaceEvent::Assistant(AssistantPatch::ResponseKept {
+                        reason, ..
+                    }) = &envelope.event
+                    {
+                        projected.push(TuiEvent::AssistantReplyKept(*reason));
+                    } else if response.message_item.is_some()
+                        || response.reasoning_item.is_some()
+                        || response.plan_item.is_some()
+                    {
+                        projected.push(TuiEvent::AssistantStreamClosed);
+                    }
+                }
+                SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
+                    projected.extend(tool_request_events(request));
+                }
+                SurfaceEvent::Tool(ToolPatch::ArgumentsProgress {
+                    tool_call_id,
+                    arguments_bytes,
+                }) => projected.push(TuiEvent::ToolCallProgress {
+                    id: tool_call_id.as_str().to_string(),
+                    name: None,
+                    arguments_bytes: usize::try_from(arguments_bytes.get()).unwrap_or(usize::MAX),
+                }),
+                SurfaceEvent::Tool(ToolPatch::OutputDelta {
+                    tool_call_id,
+                    offset,
+                    chunk,
+                }) => projected.push(TuiEvent::ToolOutputAt {
+                    id: tool_call_id.as_str().to_string(),
+                    offset: usize::try_from(offset.get()).unwrap_or(usize::MAX),
+                    chunk: chunk.as_str().to_string(),
+                }),
+                SurfaceEvent::Tool(ToolPatch::Completed { result }) => {
+                    // A conversation can attach after the request. Restore its memory
+                    // heading from the recorded request before completing the row.
+                    if matches!(result.name.as_str(), "memory_read" | "memory_write")
+                        && let Some(tool) = next_reducer_state.as_ref().and_then(|state| {
+                            state
+                                .snapshot()
+                                .tools
+                                .iter()
+                                .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+                        })
+                        && let Some(heading) = deepanvil_core::memory_display::memory_row(
+                            result.name.as_str(),
+                            tool.request.raw_arguments.as_str(),
+                            true,
+                        )
+                    {
+                        projected.push(TuiEvent::MemoryToolRequested {
+                            id: result.tool_call_id.as_str().to_owned(),
+                            name: result.name.as_str().to_owned(),
+                            target: tool_row_target(&tool.request),
