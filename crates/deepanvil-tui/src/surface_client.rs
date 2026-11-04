@@ -6230,3 +6230,782 @@ mod tests {
         approval_mode: deepanvil_core::approval_types::ApprovalMode,
     ) -> Option<(tempfile::TempDir, std::path::PathBuf, RunConfig)> {
         if deepanvil_tools::sandbox::enforcement_state()
+            != deepanvil_core::capability::EnforcementState::Enforced
+            || std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            eprintln!("skipping git sandbox test: no enforced sandbox or no git on this host");
+            return None;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "DeepAnvil Test"],
+            &["config", "user.email", "deepanvil@example.com"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        // Some git installs skip the sample hooks; the grant needs the directory.
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            &repo,
+            home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(repo.clone());
+        config.history_mode = HistoryMode::Record;
+        config.approval_mode = approval_mode;
+        Some((home, repo, config))
+    }
+
+    #[cfg(unix)]
+    fn spawn_git_turn(
+        thread: &RuntimeThreadHandle,
+        config: &RunConfig,
+        controller: &TuiSurfaceTaskControl,
+        event_tx: &mpsc::Sender<TuiEvent>,
+        prompt: &str,
+    ) -> mpsc::Receiver<io::Result<TuiHostedOperationOutcome>> {
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let thread = thread.clone();
+        let config = config.clone();
+        let controller = controller.clone();
+        let event_tx = event_tx.clone();
+        // The tests check what the command did once its turn has ended. A
+        // shell call waits for its command 10 s by default and then returns
+        // with the command still running, and the turn ends: a `git commit`
+        // slower than that on a loaded machine made no commit yet when the
+        // test counted (seen at about 11 s). So the call waits the longest a
+        // call can (30 s); `assert_git_turn_succeeded` waits longer still.
+        let prompt = match prompt.strip_prefix("bash ") {
+            Some(command) => format!("bash_wait 30000 :: {command}"),
+            None => prompt.to_string(),
+        };
+        std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &thread,
+                HostedTurnRequest::new(prompt.as_str()),
+                config,
+                &controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        result_rx
+    }
+
+    #[cfg(unix)]
+    fn wait_for_git_permission(
+        event_rx: &mpsc::Receiver<TuiEvent>,
+    ) -> (crate::protocol::TuiInteractionKey, String) {
+        loop {
+            if let TuiEvent::PermissionApprovalNeeded { key, preview, .. } = event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("git write permission event")
+            {
+                return (key, preview.unwrap_or_default());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_git_turn_succeeded(
+        result_rx: &mpsc::Receiver<io::Result<TuiHostedOperationOutcome>>,
+    ) {
+        // Longer than the 30 s its shell call may wait (see `spawn_git_turn`).
+        let outcome = result_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("git turn finished without a second prompt")
+            .expect("git turn");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+    }
+
+    #[cfg(unix)]
+    fn commit_count(repo: &std::path::Path) -> usize {
+        let output = std::process::Command::new("git")
+            .args(["rev-list", "--count", "--all"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_edit_git_write_asks_once_and_opens_git_for_that_command_only() {
+        let _guard = crate::test_support::lock_process_env();
+        let Some((home, repo, config)) =
+            git_sandbox_fixture(deepanvil_core::approval_types::ApprovalMode::AutoEdit)
+        else {
+            return;
+        };
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "git write approval")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        // The commit is approved; the hook write in the same command is not.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m first && printf x > .git/hooks/probe",
+        );
+        let (key, preview) = wait_for_git_permission(&event_rx);
+        assert!(preview.contains(".git"), "{preview}");
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Permission(
+                        crate::protocol::TuiPermissionDecision::AllowOnce
+                    )
+                )
+                .expect("permission response")
+        );
+        assert_git_turn_succeeded(&turn);
+        assert_eq!(commit_count(&repo), 1);
+        assert!(
+            !repo.join(".git/hooks/probe").exists(),
+            "hooks stay read-only"
+        );
+
+        // The next command gets no grant and no prompt.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash printf x > .git/probe",
+        );
+        assert_git_turn_succeeded(&turn);
+        assert!(
+            !repo.join(".git/probe").exists(),
+            "the grant covered one command"
+        );
+        assert!(
+            !event_rx
+                .try_iter()
+                .any(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }))
+        );
+
+        // Security regression guard: "allow once" must act as exactly that,
+        // not as "allow for the rest of the session". A second recognized
+        // git write still asks, independently of the first command's grant.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m second",
+        );
+        let (key, preview) = wait_for_git_permission(&event_rx);
+        assert!(preview.contains(".git"), "{preview}");
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Permission(
+                        crate::protocol::TuiPermissionDecision::AllowOnce
+                    )
+                )
+                .expect("permission response")
+        );
+        assert_git_turn_succeeded(&turn);
+        assert_eq!(commit_count(&repo), 2);
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_or_session_allowed_git_writes_follow_the_answer() {
+        let _guard = crate::test_support::lock_process_env();
+        let Some((home, repo, config)) =
+            git_sandbox_fixture(deepanvil_core::approval_types::ApprovalMode::AutoEdit)
+        else {
+            return;
+        };
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "git write answers")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let respond = |key: &crate::protocol::TuiInteractionKey,
+                       decision: crate::protocol::TuiPermissionDecision| {
+            assert!(
+                controller
+                    .respond_surface_interaction(
+                        key,
+                        &crate::protocol::TuiInteractionResponse::Permission(decision)
+                    )
+                    .expect("permission response")
+            );
+        };
+
+        // Denied: nothing runs.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m denied",
+        );
+        let (key, _) = wait_for_git_permission(&event_rx);
+        respond(&key, crate::protocol::TuiPermissionDecision::Deny);
+        let _ = turn
+            .recv_timeout(Duration::from_secs(20))
+            .expect("denied turn finished");
+        assert_eq!(commit_count(&repo), 0);
+
+        // Allowed for the session: the next git write does not ask.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m first",
+        );
+        let (key, _) = wait_for_git_permission(&event_rx);
+        respond(&key, crate::protocol::TuiPermissionDecision::AllowSession);
+        assert_git_turn_succeeded(&turn);
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m second",
+        );
+        assert_git_turn_succeeded(&turn);
+        assert_eq!(commit_count(&repo), 2);
+
+        // The session switch is not a directory grant.
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash printf x > .git/probe",
+        );
+        assert_git_turn_succeeded(&turn);
+        assert!(!repo.join(".git/probe").exists());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_names_git_in_its_approval_and_asks_only_once() {
+        let _guard = crate::test_support::lock_process_env();
+        let Some((home, repo, config)) =
+            git_sandbox_fixture(deepanvil_core::approval_types::ApprovalMode::Suggest)
+        else {
+            return;
+        };
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "suggest git write")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        let turn = spawn_git_turn(
+            &thread,
+            &config,
+            &controller,
+            &event_tx,
+            "bash git commit --allow-empty -m first",
+        );
+        let (key, preview) = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("approval event")
+            {
+                TuiEvent::ApprovalNeeded { key, preview, .. } => {
+                    break (key, preview.unwrap_or_default());
+                }
+                TuiEvent::PermissionApprovalNeeded { .. } => {
+                    panic!("suggest asked for .git separately from the command approval")
+                }
+                _ => {}
+            }
+        };
+        assert!(preview.contains(".git"), "{preview}");
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::Approval(true)
+                )
+                .expect("approval response")
+        );
+        assert_git_turn_succeeded(&turn);
+        assert_eq!(commit_count(&repo), 1);
+        assert!(
+            !event_rx
+                .try_iter()
+                .any(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }))
+        );
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_routes_user_input_through_runtime_surface() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI user input")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let worker_controller = controller.clone();
+        let worker_thread = thread.clone();
+        let worker_config = config.clone();
+        let worker_event_tx = event_tx.clone();
+        let worker = std::thread::spawn(move || {
+            run_through_dispatch(
+                &worker_thread,
+                HostedTurnRequest::new("ask continue?"),
+                worker_config,
+                &worker_controller,
+                &worker_event_tx,
+            )
+        });
+        let key = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("user input event")
+            {
+                TuiEvent::UserInputRequested { key, .. } => break key,
+                _ => {}
+            }
+        };
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::UserInput("yes".to_string()),
+                )
+                .expect("typed user input response")
+        );
+        let outcome = worker
+            .join()
+            .expect("typed user input worker")
+            .expect("typed user input");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_routes_mcp_elicitation_through_runtime_surface() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(TuiMcpInteractionExecutor { response_tx }))
+                .expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI MCP elicitation")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let worker_controller = controller.clone();
+        let worker_thread = thread.clone();
+        let worker_config = config.clone();
+        let worker_event_tx = event_tx.clone();
+        let worker = std::thread::spawn(move || {
+            run_through_dispatch(
+                &worker_thread,
+                HostedTurnRequest::new("elicit through TUI"),
+                worker_config,
+                &worker_controller,
+                &worker_event_tx,
+            )
+        });
+        let key = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("MCP elicitation event")
+            {
+                TuiEvent::McpElicitationRequested { key, mode, .. } => {
+                    assert_eq!(mode, crate::protocol::TuiMcpElicitationMode::Url);
+                    break key;
+                }
+                _ => {}
+            }
+        };
+        assert!(
+            controller
+                .respond_surface_interaction(
+                    &key,
+                    &crate::protocol::TuiInteractionResponse::McpElicitation {
+                        accepted: false,
+                        content_json: None,
+                    },
+                )
+                .expect("typed MCP elicitation response")
+        );
+        assert_eq!(
+            response_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            McpElicitationResponse::Decline
+        );
+        let outcome = worker
+            .join()
+            .expect("typed MCP elicitation worker")
+            .expect("typed MCP elicitation");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_reloads_and_runs_after_runtime_restart() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed restart source")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let first = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new("before runtime restart"),
+            config.clone(),
+            &controller,
+            &event_tx,
+        )
+        .expect("first typed turn");
+        assert!(matches!(
+            first,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+        let thread_id = thread.thread_id().to_string();
+        thread.shutdown().expect("first thread shutdown");
+        host.shutdown().expect("first host shutdown");
+
+        let mut resumed_config = config;
+        resumed_config.history_mode = HistoryMode::Resume(thread_id);
+        let resumed_host = RuntimeHost::start().expect("resumed runtime host");
+        let resumed_thread = resumed_host
+            .start_thread(resumed_config.clone(), "typed restart resumed")
+            .expect("resumed runtime thread");
+        let resumed_controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (resumed_event_tx, resumed_event_rx) = mpsc::unbounded();
+        let second = run_through_dispatch(
+            &resumed_thread,
+            HostedTurnRequest::new("after runtime restart"),
+            resumed_config,
+            &resumed_controller,
+            &resumed_event_tx,
+        )
+        .expect("resumed typed turn");
+        assert!(matches!(
+            second,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        let resumed_events = resumed_event_rx.try_iter().collect::<Vec<_>>();
+        assert!(resumed_events.iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+        assert!(
+            resumed_events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::MessageDelta(text) if !text.is_empty()))
+        );
+
+        resumed_thread.shutdown().expect("resumed thread shutdown");
+        resumed_host.shutdown().expect("resumed host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_background_owner_is_terminalized_before_restart_reopens_the_thread() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed background restart source")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let run_config = config.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 5000"),
+                run_config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "typed background owner must install the TUI controller",
+        );
+        assert!(controller.request_background_current());
+        let outcome = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("typed background handoff")
+            .expect("typed background outcome");
+        worker.join().expect("typed background worker");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "backgrounded"
+        ));
+        let before = read_snapshot(&thread.typed_surface()).expect("background snapshot");
+        let operation_id = before.background_operations[0].operation_id.clone();
+        let thread_id = thread.thread_id().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("background observer attached");
+            if matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.cursor.next_seq >= before.cursor.next_seq)
+            {
+                break;
+            }
+        }
+        host.shutdown()
+            .expect("host shutdown settles typed background owner");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let ending = loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("a runtime shutdown explains why the background turn stopped");
+            if let TuiEvent::BackgroundTurnDiagnostic(ending) = event {
+                break ending;
+            }
+        };
+        assert_eq!(ending.operation, operation_id);
+        assert_eq!(ending.diagnostic.code(), "runtime.host_shutdown");
+
+        let mut resumed_config = config;
+        resumed_config.history_mode = HistoryMode::Resume(thread_id);
+        let resumed_host = RuntimeHost::start().expect("resumed runtime host");
+        let resumed_thread = resumed_host
+            .start_thread(resumed_config.clone(), "typed background restart resumed")
+            .expect("resumed runtime thread");
+        let resumed_snapshot =
+            read_snapshot(&resumed_thread.typed_surface()).expect("resumed snapshot");
+        assert!(resumed_snapshot.background_operations.is_empty());
+        let recovered = resumed_snapshot
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .expect("background operation survives as terminal history");
+        assert!(matches!(
+            recovered.terminal.as_ref().map(|record| &record.terminal),
+            Some(OperationTerminal::Shutdown { .. })
+        ));
+
+        let resumed_controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (resumed_event_tx, _resumed_event_rx) = mpsc::unbounded();
+        let next = run_through_dispatch(
+            &resumed_thread,
+            HostedTurnRequest::new("after background restart"),
+            resumed_config,
+            &resumed_controller,
+            &resumed_event_tx,
+        )
+        .expect("next turn after background restart");
+        assert!(matches!(
+            next,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+
+        resumed_thread.shutdown().expect("resumed thread shutdown");
+        resumed_host.shutdown().expect("resumed host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_cancelled_turn_restarts_and_next_turn_commits() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed cancellation restart source")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let run_config = config.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 5000"),
+                run_config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "typed cancellation restart must install the TUI controller",
+        );
+        let _ = controller.interrupt_current();
+
+        assert_surface_inactive(
+            &controller,
+            "typed cancellation restart must reach a terminal controller state",
+        );
+        worker.join().expect("cancelled worker");
+        let cancelled = result_rx
+            .recv()
+            .expect("cancelled terminal")
+            .expect("cancelled typed turn");
+        assert!(matches!(
+            cancelled,
+            TuiHostedOperationOutcome::Turn { status } if status == "cancelled"
+        ));
+        let thread_id = thread.thread_id().to_string();
+        thread.shutdown().expect("source thread shutdown");
+        host.shutdown().expect("source host shutdown");
+
+        let mut resumed_config = config;
+        resumed_config.history_mode = HistoryMode::Resume(thread_id);
+        let resumed_host = RuntimeHost::start().expect("resumed runtime host");
+        let resumed_thread = resumed_host
+            .start_thread(resumed_config.clone(), "typed cancellation restart resumed")
+            .expect("resumed runtime thread");
+        let resumed_controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (resumed_event_tx, resumed_event_rx) = mpsc::unbounded();
+        let resumed = run_through_dispatch(
+            &resumed_thread,
+            HostedTurnRequest::new("after cancellation restart"),
+            resumed_config,
+            &resumed_controller,
+            &resumed_event_tx,
+        )
+        .expect("resumed typed turn");
+        assert!(matches!(
+            resumed,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        assert!(resumed_event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        resumed_thread.shutdown().expect("resumed thread shutdown");
+        resumed_host.shutdown().expect("resumed host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+}
