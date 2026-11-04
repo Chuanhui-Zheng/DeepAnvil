@@ -6177,3 +6177,775 @@ mod tests {
             commit_batch_with_events(cursor(1, 2), cursor(2, 3), vec![opened, second_response], 3);
         assert!(matches!(
             projection
+                .reduce_typed_batch(&second_batch)
+                .unwrap()
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
+        assert!(
+            projection
+                .assistant_streams
+                .values()
+                .all(|stream| stream.state == SurfaceAssistantStreamState::Completed)
+        );
+    }
+
+    #[test]
+    fn unstreamed_completed_response_still_emits_full_response_event() {
+        let fence = operation_fence(42);
+        let turn_id = SurfaceTurnId::new();
+        let message_id = SurfaceItemId::new();
+        let mut projection = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &[]);
+
+        // No stream ever backed this response's item (e.g. a resumed or cached
+        // response with no deltas), so the full-response event must fire for the
+        // TUI to render the completed content.
+        let event = response_completed_event_envelope(
+            &fence,
+            &turn_id,
+            None,
+            Some((message_id, "completed answer")),
+            43,
+        );
+        let batch = commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![event], 2);
+        assert!(matches!(
+            projection.reduce_typed_batch(&batch).unwrap().as_slice(),
+            [TuiEvent::AssistantResponseCompleted(Some(message), None), TuiEvent::AssistantStreamClosed]
+                if message == "completed answer"
+        ));
+    }
+
+    #[test]
+    fn completed_response_without_items_ignores_earlier_streams_of_same_turn() {
+        let fence = operation_fence(32);
+        let turn_id = SurfaceTurnId::new();
+        let earlier_streams = [
+            SurfaceAssistantStream {
+                stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(33))
+                    .expect("earlier reasoning stream id"),
+                fence: fence.clone(),
+                turn_id: turn_id.clone(),
+                item_id: SurfaceItemId::new(),
+                channel: AssistantChannel::Reasoning,
+                next_offset: ByteOffset::new(7),
+                text: DisplayText::new("tool round thinking"),
+                state: SurfaceAssistantStreamState::Completed,
+            },
+            SurfaceAssistantStream {
+                stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(34))
+                    .expect("earlier message stream id"),
+                fence: fence.clone(),
+                turn_id: turn_id.clone(),
+                item_id: SurfaceItemId::new(),
+                channel: AssistantChannel::Message,
+                next_offset: ByteOffset::new(6),
+                text: DisplayText::new("checking docs"),
+                state: SurfaceAssistantStreamState::Completed,
+            },
+        ];
+        let event = response_completed_event_envelope(&fence, &turn_id, None, None, 36);
+        let batch = commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![event], 3);
+        let mut projection = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &earlier_streams);
+
+        // A response with no items has nothing to reproject, so the full-response
+        // event must not fire merely because unrelated same-turn streams exist.
+        assert!(projection.reduce_typed_batch(&batch).unwrap().is_empty());
+    }
+
+    #[test]
+    fn surface_usage_keeps_its_service_fees_in_the_tui() {
+        let usage = core_usage_totals(&deepanvil_runtime::surface::UsageTotals {
+            input_tokens: 8_000,
+            output_tokens: 900,
+            cache_tokens: 450,
+            estimated_cost_usd_micros: 35_000,
+            service: deepanvil_runtime::surface::ServiceUsageTotals {
+                cost_usd_micros: 1_725,
+                deepseek_searches: 2,
+                deepseek_fetches: 0,
+                deepseek_ocr_pages: 1,
+            },
+        });
+        assert_eq!(usage.estimated_cost_usd, 0.035);
+        assert_eq!(usage.service.cost_usd, 0.001725);
+        assert_eq!(usage.service.deepseek_searches, 2);
+        assert_eq!(usage.service.deepseek_ocr_pages, 1);
+    }
+
+    #[test]
+    fn typed_usage_projection_waits_for_commit_snapshot() {
+        let before = cursor(0, 1);
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(4)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(5)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Usage(SurfaceUsageSnapshot {
+                revision: UsageRevision::try_new(17).unwrap(),
+                thread_total: deepanvil_runtime::surface::UsageTotals {
+                    input_tokens: 8_000,
+                    output_tokens: 900,
+                    cache_tokens: 450,
+                    estimated_cost_usd_micros: 35_000,
+                    service: Default::default(),
+                },
+                active_operation: None,
+                goal: None,
+                workflow: Vec::new(),
+            }),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(2).unwrap(),
+                },
+                ..before.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(before.clone(), &[]);
+
+        assert!(
+            projection
+                .reduce_typed_batch(&batch)
+                .expect("valid usage batch")
+                .is_empty()
+        );
+
+        let mut projection = TuiSurfaceProjection::from_snapshot(before.clone(), &[]);
+        assert!(matches!(
+            projection.project_typed_batch(&batch),
+            Err(SurfaceProjectionError::MissingReducerSnapshot)
+        ));
+        assert_eq!(projection.cursor(), &before);
+    }
+
+    #[test]
+    fn typed_context_projection_waits_for_commit_snapshot() {
+        let before = cursor(0, 1);
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(18)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(19)).unwrap(),
+            commit_class,
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Context(deepanvil_runtime::surface::SurfaceContextSnapshot {
+                revision: deepanvil_runtime::surface::ContextRevision::try_new(2).unwrap(),
+                window_id: deepanvil_runtime::surface::ContextWindowId::new(),
+                used_tokens: 4_096,
+                limit_tokens: 128_000,
+                compaction: deepanvil_runtime::surface::CompactionState::Idle,
+                fragments: Vec::new(),
+                provider_replay: deepanvil_runtime::surface::ProviderReplayHealth::None,
+            }),
+        };
+        let after = SurfaceCursor {
+            next_seq: SequenceNumber::new(1),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+            },
+            ..before.clone()
+        };
+        let batch = commit_batch_with_events(before.clone(), after, vec![event], 20);
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[]);
+
+        assert!(
+            projection
+                .reduce_typed_batch(&batch)
+                .expect("valid context batch")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn focused_failed_terminal_projects_diagnostic_before_completion() {
+        let before = cursor(0, 1);
+        let operation_id = operation_fence(21).operation_id;
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(22)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(23)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Operation {
+                operation_id: operation_id.clone(),
+            },
+            event: SurfaceEvent::Operation(OperationPatch::Terminal {
+                record: OperationTerminalRecord {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(24))
+                        .unwrap(),
+                    terminal: OperationTerminal::Failed {
+                        class: FailureClass::Provider,
+                        message: SafeDiagnosticText::try_new(
+                            "DeepSeek provider error: 503 Service Unavailable",
+                        )
+                        .unwrap(),
+                    },
+                    usage: SurfaceUsageTotals::default(),
+                    source_diagnostic_digest: None,
+                    settlement_receipts: Vec::new(),
+                    completion_proof: SurfaceOperationCompletionProof::unverified(
+                        "test terminal has no verifier proof",
+                    ),
+                    committed_at: UnixMillis::new(1),
+                },
+            }),
+        };
+        let after = SurfaceCursor {
+            next_seq: SequenceNumber::new(1),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+            },
+            ..before.clone()
+        };
+        let batch = commit_batch_with_events(before.clone(), after, vec![event], 25);
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[]);
+        projection.focus_operation(operation_id);
+
+        let events = projection
+            .reduce_typed_batch(&batch)
+            .expect("valid failed terminal batch");
+
+        assert!(matches!(
+            events.as_slice(),
+            [TuiEvent::OperationUsageFinalized(_), TuiEvent::Diagnostic(diagnostic), TuiEvent::SessionCompleted { status }]
+                if diagnostic.code() == "provider.failed"
+                    && diagnostic.detail() == "DeepSeek provider error: 503 Service Unavailable"
+                    && status == "failed"
+        ));
+    }
+
+    #[test]
+    fn cursor_gap_is_rejected_without_advancing_projection() {
+        let expected = cursor(3, 2);
+        let observed = cursor(4, 3);
+        let mut projection = TuiSurfaceProjection::from_snapshot(expected.clone(), &[]);
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: deepanvil_runtime::surface::ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(4).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(6)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(7)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Context(deepanvil_runtime::surface::SurfaceContextSnapshot {
+                revision: deepanvil_runtime::surface::ContextRevision::try_new(2).unwrap(),
+                window_id: deepanvil_runtime::surface::ContextWindowId::new(),
+                used_tokens: 1,
+                limit_tokens: 2,
+                compaction: deepanvil_runtime::surface::CompactionState::Idle,
+                fragments: Vec::new(),
+                provider_replay: deepanvil_runtime::surface::ProviderReplayHealth::None,
+            }),
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: observed.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(5),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(4).unwrap(),
+                },
+                ..observed.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([1; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+
+        assert!(matches!(
+            projection.reduce_typed_batch(&batch),
+            Err(SurfaceProjectionError::CursorGap {
+                expected: gap_expected,
+                observed: gap_observed,
+            }) if gap_expected == expected && gap_observed == observed
+        ));
+        assert_eq!(projection.cursor(), &expected);
+    }
+
+    #[test]
+    fn typed_tool_statuses_use_existing_tui_vocabulary() {
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::Success),
+            "completed"
+        );
+        assert_eq!(tool_result_status(SurfaceToolResultKind::Denied), "denied");
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::TimedOut),
+            "failed"
+        );
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::InvalidArguments),
+            "failed"
+        );
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::ExternalEffectAmbiguous),
+            "indeterminate"
+        );
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::ObservationUnavailable),
+            "indeterminate"
+        );
+        assert_eq!(
+            tool_result_status(SurfaceToolResultKind::CleanupAmbiguous),
+            "indeterminate"
+        );
+        assert_eq!(tool_result_status(SurfaceToolResultKind::Failed), "failed");
+    }
+
+    #[test]
+    fn snapshot_hydration_emits_running_turn_once() {
+        let mut projection = TuiSurfaceProjection {
+            cursor: cursor(0, 1),
+            assistant_streams: BTreeMap::new(),
+            assistant_stream_order: Vec::new(),
+            project_user_messages: false,
+            completed_items: Vec::new(),
+            operation_turn_ids: BTreeMap::new(),
+            focused_operation: None,
+            pending_turn_started: Some(PendingTurnStart {
+                started_at_ms: None,
+                task: Some(TuiTaskLifecycle {
+                    id: "task-1".to_string(),
+                    kind: "agent".to_string(),
+                    status: "running".to_string(),
+                    turn: 4,
+                }),
+            }),
+            goal: None,
+            reducer_state: None,
+        };
+
+        assert!(matches!(
+            projection.hydrate_open_streams().as_slice(),
+            [TuiEvent::TurnStarted {
+                started_at_ms: None,
+                turn: 4,
+                task: Some(TuiTaskLifecycle { id, status, .. }),
+            }] if id == "task-1" && status == "running"
+        ));
+        assert!(projection.hydrate_open_streams().is_empty());
+    }
+
+    #[test]
+    fn snapshot_hydration_preserves_assistant_stream_open_order() {
+        let fence = operation_fence(10);
+        let turn_id = SurfaceTurnId::new();
+        let reasoning = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(31))
+                .expect("reasoning stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Reasoning,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("reason"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let message = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(30))
+                .expect("message stream id"),
+            fence,
+            turn_id,
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("answer"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let mut projection =
+            TuiSurfaceProjection::from_snapshot(cursor(0, 1), &[reasoning, message]);
+
+        assert!(matches!(
+            projection.hydrate_open_streams().as_slice(),
+            [TuiEvent::ReasoningDelta(reasoning), TuiEvent::MessageDelta(message)]
+                if reasoning == "reason" && message == "answer"
+        ));
+    }
+
+    #[test]
+    fn an_open_plan_stream_hydrates_as_the_proposed_plan() {
+        let plan = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(41)).expect("plan stream id"),
+            fence: operation_fence(10),
+            turn_id: SurfaceTurnId::new(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Plan,
+            next_offset: ByteOffset::new(17),
+            text: DisplayText::new("# Plan\n- inspect\n"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &[plan]);
+
+        assert!(matches!(
+            projection.hydrate_open_streams().as_slice(),
+            [TuiEvent::ProposedPlanDelta(plan)] if plan == "# Plan\n- inspect\n"
+        ));
+    }
+
+    #[test]
+    fn a_live_plan_delta_projects_as_the_proposed_plan() {
+        let before = cursor(0, 1);
+        let stream_id = SurfaceStreamId::try_from_bytes(uuid_v7_bytes(42)).unwrap();
+        let plan = SurfaceAssistantStream {
+            stream_id: stream_id.clone(),
+            fence: operation_fence(10),
+            turn_id: SurfaceTurnId::new(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Plan,
+            next_offset: ByteOffset::new(0),
+            text: DisplayText::new(""),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: deepanvil_runtime::surface::ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(43)).unwrap(),
+        };
+        let after = SurfaceCursor {
+            next_seq: SequenceNumber::new(1),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(2).unwrap(),
+            },
+            ..before.clone()
+        };
+        let batch = SurfaceCommitBatch {
+            cursor_before: before.clone(),
+            cursor_after: after,
+            commit_class: commit_class.clone(),
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![SurfaceEventEnvelope {
+                ordinal: 0,
+                event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(44)).unwrap(),
+                commit_class,
+                scope: SurfaceScope::Thread,
+                event: SurfaceEvent::Assistant(AssistantPatch::Delta {
+                    stream_id,
+                    offset: ByteOffset::new(0),
+                    text: DisplayText::new("# Plan\n"),
+                }),
+            }])
+            .unwrap(),
+        };
+        let mut projection = TuiSurfaceProjection::from_snapshot(before, &[plan]);
+
+        assert!(matches!(
+            projection.reduce_typed_batch(&batch).as_deref(),
+            Ok([TuiEvent::ProposedPlanDelta(plan)]) if plan == "# Plan\n"
+        ));
+    }
+
+    #[test]
+    fn foreground_hydration_emits_only_undelivered_bytes_for_the_selected_operation() {
+        let fence = operation_fence(10);
+        let other_fence = operation_fence(20);
+        let message_stream_id =
+            SurfaceStreamId::try_from_bytes(uuid_v7_bytes(30)).expect("message stream id");
+        let reasoning_stream_id =
+            SurfaceStreamId::try_from_bytes(uuid_v7_bytes(31)).expect("reasoning stream id");
+        let other_stream_id =
+            SurfaceStreamId::try_from_bytes(uuid_v7_bytes(32)).expect("other stream id");
+        let streams = vec![
+            SurfaceAssistantStream {
+                stream_id: message_stream_id.clone(),
+                fence: fence.clone(),
+                turn_id: SurfaceTurnId::new(),
+                item_id: SurfaceItemId::new(),
+                channel: AssistantChannel::Message,
+                next_offset: ByteOffset::new(12),
+                text: DisplayText::new("hello world!"),
+                state: SurfaceAssistantStreamState::Completed,
+            },
+            SurfaceAssistantStream {
+                stream_id: reasoning_stream_id.clone(),
+                fence: fence.clone(),
+                turn_id: SurfaceTurnId::new(),
+                item_id: SurfaceItemId::new(),
+                channel: AssistantChannel::Reasoning,
+                next_offset: ByteOffset::new(6),
+                text: DisplayText::new("reason"),
+                state: SurfaceAssistantStreamState::Open,
+            },
+            SurfaceAssistantStream {
+                stream_id: other_stream_id,
+                fence: other_fence,
+                turn_id: SurfaceTurnId::new(),
+                item_id: SurfaceItemId::new(),
+                channel: AssistantChannel::Message,
+                next_offset: ByteOffset::new(5),
+                text: DisplayText::new("other"),
+                state: SurfaceAssistantStreamState::Open,
+            },
+        ];
+        let initial_stream = SurfaceAssistantStream {
+            stream_id: message_stream_id.clone(),
+            fence: fence.clone(),
+            turn_id: streams[0].turn_id.clone(),
+            item_id: streams[0].item_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(5),
+            text: DisplayText::new("hello"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let initial = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &[initial_stream]);
+        let watermark = initial.delivery_watermark(&fence.operation_id);
+        let projection = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &streams);
+
+        let hydrated = projection
+            .hydrate_after_delivery_watermark(&fence.operation_id, &watermark)
+            .expect("valid delivery watermark");
+        assert!(matches!(
+            hydrated.as_slice(),
+            [TuiEvent::MessageDelta(message), TuiEvent::ReasoningDelta(reasoning)]
+                if message == " world!" && reasoning == "reason"
+        ));
+        assert_eq!(
+            projection
+                .delivery_watermark(&fence.operation_id)
+                .get(&message_stream_id),
+            Some(&ByteOffset::new(12))
+        );
+        assert_eq!(
+            projection
+                .delivery_watermark(&fence.operation_id)
+                .get(&reasoning_stream_id),
+            Some(&ByteOffset::new(6))
+        );
+    }
+
+    #[test]
+    fn foreground_hydration_preserves_assistant_stream_open_order() {
+        let fence = operation_fence(33);
+        let turn_id = SurfaceTurnId::new();
+        let reasoning = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(35))
+                .expect("reasoning stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Reasoning,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("reason"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let message = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(34))
+                .expect("message stream id"),
+            fence: fence.clone(),
+            turn_id,
+            item_id: SurfaceItemId::new(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(6),
+            text: DisplayText::new("answer"),
+            state: SurfaceAssistantStreamState::Open,
+        };
+        let projection = TuiSurfaceProjection::from_snapshot(cursor(0, 1), &[reasoning, message]);
+
+        assert!(matches!(
+            projection
+                .hydrate_after_delivery_watermark(
+                    &fence.operation_id,
+                    &TuiStreamDeliveryWatermark::new(),
+                )
+                .expect("valid delivery watermark")
+                .as_slice(),
+            [TuiEvent::ReasoningDelta(reasoning), TuiEvent::MessageDelta(message)]
+                if reasoning == "reason" && message == "answer"
+        ));
+    }
+
+    #[test]
+    fn foreground_hydration_puts_a_plan_back_inside_its_reply() {
+        let fence = operation_fence(50);
+        let turn_id = SurfaceTurnId::new();
+        let message_id = SurfaceItemId::new();
+        let plan_id = SurfaceItemId::new();
+        let reply = "Preface\n\nPostscript";
+        let plan_text = "# Plan\n- inspect\n";
+        let stream = |seed: u8, item_id: &SurfaceItemId, channel, text: &str, delivered: usize| {
+            SurfaceAssistantStream {
+                stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(seed)).expect("stream id"),
+                fence: fence.clone(),
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
+                channel,
+                next_offset: ByteOffset::new(delivered as u64),
+                text: DisplayText::new(&text[..delivered]),
+                state: SurfaceAssistantStreamState::Completed,
+            }
+        };
+        let message = stream(
+            51,
+            &message_id,
+            AssistantChannel::Message,
+            reply,
+            reply.len(),
+        );
+        let plan = stream(
+            52,
+            &plan_id,
+            AssistantChannel::Plan,
+            plan_text,
+            plan_text.len(),
+        );
+        let projection = TuiSurfaceProjection {
+            cursor: cursor(0, 1),
+            assistant_streams: BTreeMap::from([
+                (message.stream_id.clone(), message.clone()),
+                (plan.stream_id.clone(), plan.clone()),
+            ]),
+            assistant_stream_order: vec![message.stream_id.clone(), plan.stream_id.clone()],
+            project_user_messages: false,
+            completed_items: vec![
+                SurfaceItem::AssistantMessage {
+                    cut_short: None,
+                    id: message_id.clone(),
+                    turn_id: turn_id.clone(),
+                    text: DisplayText::new(reply),
+                    pinned: false,
+                },
+                SurfaceItem::AssistantPlan {
+                    id: plan_id.clone(),
+                    turn_id: turn_id.clone(),
+                    text: DisplayText::new(plan_text),
+                    message_offset: Some(ByteOffset::new("Preface\n".len() as u64)),
+                    cut_short: None,
+                    pinned: false,
+                },
+            ],
+            operation_turn_ids: BTreeMap::from([(
+                fence.operation_id.clone(),
+                vec![turn_id.clone()],
+            )]),
+            focused_operation: None,
+            pending_turn_started: None,
+            goal: None,
+            reducer_state: None,
+        };
+        // What the TUI had shown before the turn went to the background.
+        let shown = |message_bytes: usize, plan_bytes: usize| {
+            TuiSurfaceProjection::from_snapshot(
+                cursor(0, 1),
+                &[
+                    stream(
+                        51,
+                        &message_id,
+                        AssistantChannel::Message,
+                        reply,
+                        message_bytes,
+                    ),
+                    stream(52, &plan_id, AssistantChannel::Plan, plan_text, plan_bytes),
+                ],
+            )
+            .delivery_watermark(&fence.operation_id)
+        };
+        let replay = |watermark| {
+            projection
+                .hydrate_after_delivery_watermark(&fence.operation_id, &watermark)
+                .expect("valid delivery watermark")
+        };
+
+        let nothing_shown = replay(TuiStreamDeliveryWatermark::new());
+        assert!(
+            matches!(
+                nothing_shown.as_slice(),
+                [TuiEvent::MessageDelta(before), TuiEvent::ProposedPlanDelta(plan), TuiEvent::MessageDelta(after)]
+                    if before == "Preface\n" && plan == plan_text && after == "\nPostscript"
+            ),
+            "{nothing_shown:?}"
+        );
+
+        let preface_shown = replay(shown("Preface\n".len(), 0));
+        assert!(
+            matches!(
+                preface_shown.as_slice(),
+                [TuiEvent::ProposedPlanDelta(plan), TuiEvent::MessageDelta(after)]
+                    if plan == plan_text && after == "\nPostscript"
+            ),
+            "{preface_shown:?}"
+        );
+
+        let plan_shown = replay(shown("Preface\n\nPost".len(), plan_text.len()));
+        assert!(
+            matches!(
+                plan_shown.as_slice(),
+                [TuiEvent::MessageDelta(rest)] if rest == "script"
+            ),
+            "{plan_shown:?}"
+        );
+    }
+
+    #[test]
+    fn foreground_hydration_reconciles_completed_item_for_discarded_stream() {
+        let fence = operation_fence(40);
+        let turn_id = SurfaceTurnId::new();
+        let item_id = SurfaceItemId::new();
+        let stream = SurfaceAssistantStream {
+            stream_id: SurfaceStreamId::try_from_bytes(uuid_v7_bytes(41))
+                .expect("discarded stream id"),
+            fence: fence.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            channel: AssistantChannel::Message,
+            next_offset: ByteOffset::new(7),
+            text: DisplayText::new("partial"),
+            state: SurfaceAssistantStreamState::Discarded,
+        };
+        let stream_id = stream.stream_id.clone();
+        let projection = TuiSurfaceProjection {
+            cursor: cursor(0, 1),
+            assistant_streams: BTreeMap::from([(stream_id.clone(), stream)]),
+            assistant_stream_order: vec![stream_id],
+            project_user_messages: false,
+            completed_items: vec![SurfaceItem::AssistantMessage {
+                cut_short: None,
+                id: item_id,
+                turn_id: turn_id.clone(),
+                text: DisplayText::new("corrected full response"),
+                pinned: false,
+            }],
+            operation_turn_ids: BTreeMap::from([(fence.operation_id.clone(), vec![turn_id])]),
+            focused_operation: None,
+            pending_turn_started: None,
+            goal: None,
+            reducer_state: None,
+        };
+
+        assert!(matches!(
+            projection
+                .hydrate_after_delivery_watermark(
+                    &fence.operation_id,
+                    &TuiStreamDeliveryWatermark::new(),
+                )
+                .expect("discarded stream hydration")
+                .as_slice(),
+            [TuiEvent::AssistantResponseCompleted(Some(message), None)]
+                if message == "corrected full response"
+        ));
+    }
+}
