@@ -4672,3 +4672,782 @@ mod tests {
 
     #[test]
     fn typed_manual_compaction_projects_durable_lifecycle() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config, "typed TUI manual compaction")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        let outcome = manual_compact(&thread.typed_surface(), &controller, &event_tx)
+            .expect("typed manual compaction");
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        let started = events
+            .iter()
+            .position(|event| matches!(event, TuiEvent::CompactionStarted))
+            .expect("compaction started");
+        let completed = events
+            .iter()
+            .position(|event| matches!(event, TuiEvent::Compacted { .. }))
+            .expect("compaction completed");
+        let projection = events
+            .iter()
+            .rposition(|event| matches!(event, TuiEvent::SurfaceProjectionSynced(_)))
+            .expect("compaction projection snapshot");
+        let terminal = events
+            .iter()
+            .position(
+                |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+            )
+            .expect("compaction terminal");
+
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::ManualCompaction
+        ));
+        assert!(started < projection);
+        assert!(projection < completed);
+        assert!(completed < terminal);
+        assert!(controller.current_id().is_none());
+        assert!(!controller.has_surface_active());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_interrupt_uses_surface_cancel() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI cancellation")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let run_config = config;
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 5000"),
+                run_config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "typed cancellation must install the TUI controller",
+        );
+
+        let _ = controller.interrupt_current();
+        assert_surface_inactive(
+            &controller,
+            "typed cancellation must reach a terminal controller state",
+        );
+        worker.join().expect("typed TUI worker");
+        let outcome = result_rx
+            .recv()
+            .expect("typed cancellation terminal")
+            .expect("typed cancellation outcome");
+
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "cancelled"
+        ));
+        assert!(!controller.has_surface_active());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_ordinary_turn_backgrounds_only_after_durable_surface_handoff() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed TUI background handoff")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let next_config = config.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 1000")
+                    .with_task_description("typed background turn"),
+                config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "typed background turn must install the TUI controller",
+        );
+        let first_delta_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if event_rx.try_iter().any(|event| {
+                matches!(
+                    event,
+                    TuiEvent::MessageDelta(ref text) if text == "Mock slow stream started."
+                )
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < first_delta_deadline,
+                "first provider delta must be displayed before backgrounding"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(controller.request_background_current());
+
+        let outcome = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("typed background handoff")
+            .expect("typed background outcome");
+        worker.join().expect("typed TUI worker");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "backgrounded"
+        ));
+        assert!(!controller.has_surface_active());
+
+        let snapshot = read_snapshot(&thread.typed_surface()).expect("typed snapshot");
+        assert_eq!(snapshot.background_operations.len(), 1);
+        let background = &snapshot.background_operations[0];
+        let background_operation_id = background.operation_id.clone();
+        assert!(
+            !controller
+                .surface_delivery_watermark(&background_operation_id)
+                .is_empty(),
+            "background detach must retain the exact displayed stream offsets"
+        );
+        let task_id = background
+            .task_id
+            .as_ref()
+            .expect("background handoff owns a task")
+            .clone();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .expect("background task is durable");
+        assert_eq!(
+            task.task_type,
+            deepanvil_runtime::surface::SurfaceTaskType::MainSession
+        );
+        assert!(task.backgrounded);
+        assert!(
+            task.background_fence.as_ref() == Some(&background.fence),
+            "task and operation must share the exact background owner"
+        );
+
+        let (next_event_tx, _next_event_rx) = mpsc::unbounded();
+        let next_outcome = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new("mock_stream_delay_ms 1500"),
+            next_config,
+            &controller,
+            &next_event_tx,
+        )
+        .expect("next typed foreground turn");
+        assert!(matches!(
+            next_outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "success"
+        ));
+        let background_monitor_events = event_rx.try_iter().collect::<Vec<_>>();
+        let replies: Vec<_> = background_monitor_events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::BackgroundReplyLanded(reply) => Some(reply),
+                _ => None,
+            })
+            .collect();
+        let [reply] = replies.as_slice() else {
+            panic!("expected one completed reply, got {}", replies.len());
+        };
+        assert_eq!(reply.operation, background_operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
+        assert!(
+            background_monitor_events.iter().all(|event| matches!(
+                event,
+                TuiEvent::Notice(_)
+                    | TuiEvent::BackgroundApprovalNeeded { .. }
+                    | TuiEvent::SurfaceProjectionSynced(_)
+                    | TuiEvent::BackgroundReplyHandoff(_)
+                    | TuiEvent::BackgroundReplyLanded(_)
+            )),
+            "background observer must not project a later foreground operation: \
+             {background_monitor_events:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = read_snapshot(&thread.typed_surface()).expect("terminal snapshot");
+            let task_completed = snapshot.tasks.iter().any(|task| {
+                task.task_id == task_id
+                    && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::Completed
+            });
+            let operation_terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == background_operation_id && operation.terminal.is_some()
+            });
+            if task_completed && operation_terminal {
+                assert!(
+                    snapshot
+                        .background_operations
+                        .iter()
+                        .all(|operation| operation.operation_id != background_operation_id)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background provider must durably terminalize"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn sessionless_foreground_requires_runtime_surface() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Disabled;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config, "sessionless foreground")
+            .expect("runtime thread");
+        let registry = thread.task_registry();
+        let task = registry.create_main_session("legacy background task".to_string());
+        registry.mark_running(&task.id).expect("task running");
+        registry
+            .mark_backgrounded(&task.id)
+            .expect("task backgrounded");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = mpsc::unbounded();
+
+        let error = foreground_task(&thread.typed_surface(), &task.id, &controller, &event_tx)
+            .expect_err("sessionless task must not bypass the typed surface");
+        assert!(error.contains("attachment unavailable"), "{error}");
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    }
+
+    #[test]
+    fn foreground_after_background_uses_the_completed_reply_item_once() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "foreground completed background output")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 250")
+                    .with_task_description("completed background output"),
+                config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        let turn_started_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if event_rx
+                .try_iter()
+                .any(|event| matches!(event, TuiEvent::TurnStarted { .. }))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < turn_started_deadline,
+                "turn must start before backgrounding"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(controller.request_background_current());
+        let backgrounded = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background handoff")
+            .expect("background outcome");
+        worker.join().expect("background worker");
+        assert!(matches!(
+            backgrounded,
+            TuiHostedOperationOutcome::Turn { status } if status == "backgrounded"
+        ));
+        let background_snapshot =
+            read_snapshot(&thread.typed_surface()).expect("background snapshot");
+        let background = background_snapshot
+            .background_operations
+            .first()
+            .expect("background operation");
+        let operation_id = background.operation_id.clone();
+        let task_id = background
+            .task_id
+            .as_ref()
+            .expect("background task")
+            .as_str()
+            .to_string();
+
+        let terminal_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = read_snapshot(&thread.typed_surface()).expect("terminal snapshot");
+            if snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == operation_id && operation.terminal.is_some()
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < terminal_deadline,
+                "background provider must terminalize before foreground attach"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (foreground_tx, foreground_rx) = mpsc::unbounded();
+        foreground_task(
+            &thread.typed_surface(),
+            &task_id,
+            &controller,
+            &foreground_tx,
+        )
+        .expect("terminal foreground attach");
+        let foreground_events = foreground_rx.try_iter().collect::<Vec<_>>();
+        let [TuiEvent::BackgroundReplyLanded(reply)] = foreground_events.as_slice() else {
+            panic!("expected one completed background reply, got {foreground_events:?}");
+        };
+        assert_eq!(reply.operation, operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
+        let restarted_controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (restart_tx, restart_rx) = mpsc::unbounded();
+        foreground_task(
+            &thread.typed_surface(),
+            &task_id,
+            &restarted_controller,
+            &restart_tx,
+        )
+        .expect("restart-local terminal attach hydrates typed output");
+        let restart_events = restart_rx.try_iter().collect::<Vec<_>>();
+        let [TuiEvent::BackgroundReplyLanded(restarted_reply)] = restart_events.as_slice() else {
+            panic!("expected one completed background reply, got {restart_events:?}");
+        };
+        assert_eq!(restarted_reply.id, reply.id);
+
+        let (duplicate_tx, duplicate_rx) = mpsc::unbounded();
+        let duplicate = foreground_task(
+            &thread.typed_surface(),
+            &task_id,
+            &restarted_controller,
+            &duplicate_tx,
+        )
+        .expect_err("same controller rejects a duplicate terminal delivery");
+        assert!(duplicate.contains("already delivered"));
+        assert!(duplicate_rx.try_recv().is_err());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn foregrounded_provider_can_be_backgrounded_again_without_changing_execution_owner() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "foreground and re-background")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new("mock_stream_delay_ms 3000")
+                    .with_task_description("re-background provider"),
+                config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        let first_delta_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if event_rx.try_iter().any(|event| {
+                matches!(
+                    event,
+                    TuiEvent::MessageDelta(ref text) if text == "Mock slow stream started."
+                )
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < first_delta_deadline,
+                "first delta must be displayed before backgrounding"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(controller.request_background_current());
+        let backgrounded = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first background handoff")
+            .expect("first background outcome");
+        worker.join().expect("first background worker");
+        assert!(matches!(
+            backgrounded,
+            TuiHostedOperationOutcome::Turn { status } if status == "backgrounded"
+        ));
+        let snapshot = read_snapshot(&thread.typed_surface()).expect("background snapshot");
+        let task_id = snapshot.background_operations[0]
+            .task_id
+            .as_ref()
+            .expect("provider task")
+            .as_str()
+            .to_string();
+        let surface = thread.typed_surface().surface();
+        let direct_foreground = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::ManageTask,
+                SurfaceCapability::ControlBoundOperation,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("direct foreground attachment failed"),
+        };
+        let task = direct_foreground
+            .baseline
+            .snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id.as_str() == task_id)
+            .expect("direct foreground task");
+        assert!(matches!(
+            direct_foreground.client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::Foreground {
+                    fence: SurfaceTaskFence {
+                        task_id: task.task_id.clone(),
+                        task_revision: task.revision,
+                        background_owner: task.background_fence.clone(),
+                    },
+                },
+            ),
+            Ok(MutationReply::Committed { .. })
+        ));
+        detach(&surface, &direct_foreground.client);
+
+        let (foreground_tx, foreground_rx) = mpsc::bounded(1);
+        let foreground_thread = thread.typed_surface();
+        let foreground_controller = controller.clone();
+        let foreground_task_id = task_id.clone();
+        let (foreground_event_tx, _foreground_event_rx) = mpsc::unbounded();
+        let foreground_worker = std::thread::spawn(move || {
+            let result = foreground_task(
+                &foreground_thread,
+                &foreground_task_id,
+                &foreground_controller,
+                &foreground_event_tx,
+            );
+            let _ = foreground_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "foreground attach must install the TUI controller",
+        );
+        assert!(controller.request_background_current());
+        let projection = match foreground_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => result.expect("second background handoff"),
+            Err(error) => {
+                let _ = controller.interrupt_current();
+                let _ = foreground_rx.recv_timeout(Duration::from_secs(3));
+                foreground_worker
+                    .join()
+                    .expect("foreground worker after cancellation");
+                panic!("foregrounded provider did not re-background: {error}");
+            }
+        };
+        foreground_worker
+            .join()
+            .expect("foreground re-background worker");
+        assert!(
+            projection
+                .workflow_tasks
+                .iter()
+                .any(|task| task.id == task_id && task.is_backgrounded)
+        );
+        let rebackgrounded =
+            read_snapshot(&thread.typed_surface()).expect("re-backgrounded snapshot");
+        assert_eq!(rebackgrounded.background_operations.len(), 1);
+        assert!(
+            rebackgrounded
+                .tasks
+                .iter()
+                .any(|task| task.task_id.as_str() == task_id && task.backgrounded)
+        );
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    #[test]
+    fn typed_background_approval_suspends_original_operation_and_requests_bound_interaction() {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("DEEPANVIL_HOME");
+        unsafe { std::env::set_var("DEEPANVIL_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "typed background approval")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        let release_marker = home.path().join("release-background-tool-call");
+        let prompt = format!(
+            "mock_stream_tool_release_marker {}",
+            serde_json::json!({
+                "marker": release_marker.display().to_string(),
+                "toolPrompt": "task_list",
+            })
+        );
+        let run_thread = thread.clone();
+        let run_controller = controller.clone();
+        let worker = std::thread::spawn(move || {
+            let result = run_through_dispatch(
+                &run_thread,
+                HostedTurnRequest::new(prompt).with_task_description("typed approval background"),
+                config,
+                &run_controller,
+                &event_tx,
+            );
+            let _ = result_tx.send(result);
+        });
+        assert_surface_active(
+            &controller,
+            "typed approval background must install the TUI controller",
+        );
+        assert!(controller.request_background_current());
+        let outcome = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("typed background handoff")
+            .expect("typed background outcome");
+        worker.join().expect("typed TUI worker");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "backgrounded"
+        ));
+        std::fs::write(&release_marker, "release").expect("release backgrounded tool stream");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = read_snapshot(&thread.typed_surface()).expect("typed snapshot");
+            let observed = snapshot
+                .tasks
+                .iter()
+                .map(|task| {
+                    format!(
+                        "{}:{:?}:{}",
+                        task.task_id.as_str(),
+                        task.status,
+                        task.description.as_str()
+                    )
+                })
+                .collect::<Vec<_>>();
+            let task = snapshot.tasks.iter().find(|task| {
+                task.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession
+                    && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::ApprovalRequired
+            });
+            if let Some(task) = task {
+                let operation_id = task
+                    .parent_operation
+                    .as_ref()
+                    .expect("approval task keeps its operation identity");
+                let background = snapshot
+                    .background_operations
+                    .iter()
+                    .find(|operation| &operation.operation_id == operation_id)
+                    .expect("approval operation remains durably suspended in background");
+                let pending_tool = snapshot
+                    .tools
+                    .iter()
+                    .find(|tool| tool.request.tool_call_id.as_str() == "mock-tool-1")
+                    .expect("approval task keeps its typed provider tool request");
+                assert_eq!(pending_tool.request.name.as_str(), "task_list");
+                assert_eq!(
+                    pending_tool.request.action,
+                    deepanvil_runtime::surface::SurfaceToolAction::Read
+                );
+                assert_eq!(pending_tool.request.raw_arguments.as_str(), "{}");
+                assert!(pending_tool.result.is_none());
+                let operation = snapshot
+                    .operation_history
+                    .iter()
+                    .find(|operation| &operation.operation_id == operation_id)
+                    .expect("background operation keeps its durable operation record");
+                assert!(operation.finalization.is_none());
+                assert!(operation.terminal.is_none());
+                let interaction = snapshot
+                    .interactions
+                    .iter()
+                    .find(|interaction| {
+                        interaction.fence.operation_id == *operation_id
+                            && interaction.kind
+                                == deepanvil_runtime::surface::SurfaceInteractionKind::BackgroundApproval
+                    })
+                    .expect("approval task exposes a typed background approval");
+                let deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    task: task_fence,
+                    tool,
+                    ..
+                } = &interaction.request
+                else {
+                    panic!("background approval uses the exact typed request");
+                };
+                assert_eq!(task_fence.task_id, task.task_id);
+                assert!(task_fence.background_owner.as_ref() == Some(&background.fence));
+                assert_eq!(background.fence.operation_fence, interaction.fence);
+                assert_eq!(tool, &pending_tool.request);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "approval-required task and suspended interaction must converge; observed {observed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("DEEPANVIL_HOME", previous) },
+            None => unsafe { std::env::remove_var("DEEPANVIL_HOME") },
+        }
+    }
+
+    /// Runs the tries of one stop against scripted replies, one reply per
+    /// try; a try past the script is a failure of the test.
+    fn stop_with_replies(
+        replies: Vec<Result<SubagentStopTry, String>>,
+    ) -> (Result<TaskStopDisposition, TaskStopError>, usize) {
+        let mut replies = replies.into_iter();
+        let mut tries = 0;
+        let result = stop_subagent_until_not_stale(
+            deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            || "\"alpha writes essay\"".to_string(),
+            || {
+                tries += 1;
+                replies.next().expect("no try past the scripted replies")
+            },
+        );
+        (result, tries)
+    }
+
+    #[test]
+    fn a_stop_refused_because_the_row_moved_is_sent_again_and_taken() {
+        // Seen in a terminal: `s` pressed as the agent's row was first
+        // listed carried the row's first revision, and the runtime, which
+        // had already bound the agent's thread, refused it as stale.
+        let (result, tries) =
+            stop_with_replies(vec![Ok(SubagentStopTry::Stale), Ok(SubagentStopTry::Taken)]);
+        assert_eq!(result, Ok(TaskStopDisposition::Stopping));
+        assert_eq!(tries, 2, "the stop is sent once more, and taken");
+    }
+
+    #[test]
+    fn a_stop_refused_as_stale_four_times_says_to_press_s_again() {
+        let (result, tries) = stop_with_replies(vec![Ok(SubagentStopTry::Stale); 4]);
+        assert_eq!(tries, 4, "no more than four tries for one press");
+        let error = result.expect_err("four stale refusals are not a stop");
+        assert_eq!(
+            error,
+            TaskStopError::RowKeptChanging(
+                "Could not stop \"alpha writes essay\". Press s again.".to_string()
+            )
+        );
+        assert!(
