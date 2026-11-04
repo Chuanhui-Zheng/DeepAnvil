@@ -2335,3 +2335,782 @@ pub(crate) fn launch_workflow(
         SurfaceRequestId::new(),
         WorkflowControlAction::Launch {
             catalog_entry_id: SurfaceCatalogEntryId::try_new(name)
+                .map_err(|error| io::Error::other(error.to_string()))?,
+            observed_catalog_revision: WorkflowCatalogRevision::try_new(1)
+                .expect("initial workflow catalog revision is positive"),
+            args: parse_workflow_args(raw_args)?,
+            parent: None,
+        },
+    );
+    use crate::diagnostics::WORKFLOW_NOT_STARTED_PREFIX;
+    let output = match result.map_err(|error| {
+        let cause = match error {
+            SurfaceClientCommandError::RuntimeUnavailable => "the runtime is unavailable",
+            SurfaceClientCommandError::Unauthorized => {
+                "the TUI may not manage workflows in this conversation"
+            }
+        };
+        io::Error::other(format!("{WORKFLOW_NOT_STARTED_PREFIX}{cause}"))
+    })? {
+        MutationReply::Committed { value, .. } => value,
+        MutationReply::Deferred { mutation, .. } => {
+            detach(&surface, &attachment.client);
+            return Err(io::Error::other(format!(
+                "typed TUI workflow launch deferred: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            detach(&surface, &attachment.client);
+            let cause = match &mutation {
+                UncommittedMutation::Invalid { error, .. } => error.error().message.as_str(),
+                UncommittedMutation::Stale { error, .. } => error.error().message.as_str(),
+                UncommittedMutation::Unavailable { error, .. } => error.error().message.as_str(),
+                UncommittedMutation::CommitFailed { error, .. } => error.error().message.as_str(),
+            };
+            return Err(io::Error::other(format!(
+                "{WORKFLOW_NOT_STARTED_PREFIX}{cause}"
+            )));
+        }
+    };
+    let operation_id = output
+        .operation_id
+        .ok_or_else(|| io::Error::other("typed TUI workflow launch has no operation"))?;
+    let monitor_client = attachment.client.clone();
+    let monitor_surface = surface.clone();
+    let monitor_events = event_tx.clone();
+    let monitor_operation_id = operation_id.clone();
+    let monitor_workflow_run_id = output.workflow.workflow_run_id.clone();
+    std::thread::Builder::new()
+        .name(format!("tui-workflow-{}", output.workflow.task_id.as_str()))
+        .spawn(move || {
+            let mut notification_sent = false;
+            let mut retry_visible = false;
+            loop {
+                let Some(item) = subscription.recv_timeout(Duration::from_millis(100)) else {
+                    continue;
+                };
+                match item {
+                    SurfaceSubscriptionItem::Batch { batch } => {
+                        let terminal = batch.events.as_slice().iter().any(|envelope| {
+                            matches!(
+                                &envelope.event,
+                                SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                    if record.operation_id == monitor_operation_id
+                            )
+                        });
+                        let workflow_terminal =
+                            batch_contains_workflow_terminal(&batch, &monitor_workflow_run_id);
+                        match projection.project_typed_batch(&batch) {
+                            Ok(events) => {
+                                // The projection follows the whole
+                                // conversation. The text, tool rows and notes
+                                // of its turns come from their own
+                                // subscriptions; from here they would show
+                                // twice.
+                                for event in events.into_iter().filter(|event| {
+                                    matches!(event, TuiEvent::SurfaceProjectionSynced(_))
+                                }) {
+                                    let _ = monitor_events.send(event);
+                                }
+                                if workflow_terminal && !notification_sent {
+                                    if let Some(event) = projection
+                                        .terminal_workflow_notification(&monitor_workflow_run_id)
+                                    {
+                                        let _ = monitor_events.send(event);
+                                        notification_sent = true;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let _ = monitor_events.send(TuiEvent::Error(format!(
+                                    "typed TUI workflow projection failed: {error:?}"
+                                )));
+                                let _ = monitor_client.cancel_operation(
+                                    SurfaceRequestId::new(),
+                                    monitor_operation_id.clone(),
+                                );
+                                break;
+                            }
+                        }
+                        if terminal {
+                            break;
+                        }
+                    }
+                    SurfaceSubscriptionItem::ProviderRetry {
+                        operation_id,
+                        retry,
+                    } => {
+                        if operation_id == monitor_operation_id {
+                            retry_visible = retry.is_some();
+                            let _ = monitor_events.send(TuiEvent::WorkflowProviderRetry {
+                                operation_id,
+                                retry,
+                            });
+                        }
+                    }
+                    SurfaceSubscriptionItem::Gap { required } => {
+                        let _ = monitor_events.send(TuiEvent::Error(format!(
+                            "typed TUI workflow subscription gap requires {:?}",
+                            required.reason
+                        )));
+                        let _ = monitor_client.cancel_operation(
+                            SurfaceRequestId::new(),
+                            monitor_operation_id.clone(),
+                        );
+                        break;
+                    }
+                    SurfaceSubscriptionItem::Sealed { .. } => break,
+                }
+            }
+            if retry_visible {
+                let _ = monitor_events.send(TuiEvent::WorkflowProviderRetry {
+                    operation_id: monitor_operation_id,
+                    retry: None,
+                });
+            }
+            detach(&monitor_surface, &monitor_client);
+        })
+        .map_err(|error| {
+            let _ = attachment
+                .client
+                .cancel_operation(SurfaceRequestId::new(), operation_id);
+            detach(&surface, &attachment.client);
+            io::Error::other(format!(
+                "failed to start typed TUI workflow monitor: {error}"
+            ))
+        })?;
+    Ok(())
+}
+
+fn batch_contains_workflow_terminal(
+    batch: &deepanvil_runtime::surface::SurfaceCommitBatch,
+    workflow_run_id: &SurfaceWorkflowRunId,
+) -> bool {
+    batch.events.as_slice().iter().any(|event| {
+        matches!(
+            &event.event,
+            SurfaceEvent::Workflow(
+                WorkflowPatch::Completed { fence, .. }
+                    | WorkflowPatch::Failed { fence, .. }
+                    | WorkflowPatch::Stopped { fence, .. }
+                    | WorkflowPatch::Cancelled { fence, .. }
+            ) if &fence.workflow_run_id == workflow_run_id
+        )
+    })
+}
+
+fn parse_workflow_args(raw_args: Option<&str>) -> io::Result<Vec<(NonEmptyText, DisplayText)>> {
+    let Some(raw) = raw_args.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut args = std::collections::BTreeMap::<String, serde_json::Value>::new();
+    if raw.starts_with('{') {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|error| io::Error::other(error.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| io::Error::other("workflow args JSON must be an object"))?;
+        for (name, value) in object {
+            args.insert(name.clone(), value.clone());
+        }
+    } else {
+        for part in raw.split_whitespace() {
+            let (name, value) = part.split_once('=').ok_or_else(|| {
+                io::Error::other(format!("workflow arg `{part}` must use key=value"))
+            })?;
+            if name.trim().is_empty() {
+                return Err(io::Error::other("workflow arg key cannot be empty"));
+            }
+            let value = serde_json::from_str(value)
+                .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+            if args.insert(name.to_string(), value).is_some() {
+                return Err(io::Error::other(format!(
+                    "workflow arg `{name}` was provided more than once"
+                )));
+            }
+        }
+    }
+    args.into_iter()
+        .map(|(name, value)| {
+            Ok((
+                NonEmptyText::try_new(name).map_err(|error| io::Error::other(error.to_string()))?,
+                DisplayText::new(value.to_string()),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn add_pinned_context(
+    thread: &RuntimeSurfaceThreadHandle,
+    note: &str,
+) -> io::Result<()> {
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManagePinnedContext,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        _ => {
+            return Err(io::Error::other(
+                "typed TUI pinned context attachment unavailable",
+            ));
+        }
+    };
+    let revision = attachment.baseline.snapshot.pinned_context.revision;
+    let entry = SurfacePinnedContextEntry {
+        id: SurfaceCatalogEntryId::try_new(format!(
+            "tui-note-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+        .map_err(|error| io::Error::other(error.to_string()))?,
+        kind: SurfacePinnedContextKind::User,
+        label: deepanvil_runtime::surface::NonEmptyText::try_new("remembered note")
+            .map_err(|error| io::Error::other(error.to_string()))?,
+        content: DisplayText::new(note),
+        content_digest: Sha256Digest::digest(note.as_bytes()),
+        source_revision: PinnedContextSourceRevision::User(
+            PinnedUserRevision::try_new(1).expect("user pinned revision is positive"),
+        ),
+    };
+    let result = attachment.client.pinned_context_mutation(
+        SurfaceRequestId::new(),
+        PinnedContextAction::Add {
+            expected_revision: revision,
+            entry,
+            memory_receipt: None,
+        },
+    );
+    detach(&surface, &attachment.client);
+    match result
+        .map_err(|error| io::Error::other(format!("typed TUI pinned context failed: {error:?}")))?
+    {
+        MutationReply::Committed { .. } => Ok(()),
+        MutationReply::Uncommitted { mutation } => Err(io::Error::other(format!(
+            "typed TUI pinned context did not commit: {mutation:?}"
+        ))),
+        MutationReply::Deferred { .. } => {
+            Err(io::Error::other("typed TUI pinned context deferred"))
+        }
+    }
+}
+
+fn run_typed_thread(
+    thread: &RuntimeSurfaceThreadHandle,
+    request: HostedTurnRequest,
+    config: RunConfig,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    let surface = thread.surface();
+    run_typed_surface(&surface, request, config, controller, event_tx)
+}
+
+fn run_typed_surface(
+    surface: &RuntimeSurfaceHandle,
+    request: HostedTurnRequest,
+    config: RunConfig,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    let mut activation = SurfaceActivationGuard::begin(controller)?;
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::SubmitOperation,
+            SurfaceCapability::ControlBoundOperation,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]),
+        interaction_capabilities: BTreeSet::from([
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionKind::McpElicitation,
+        ]),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. } => {
+            return Err(io::Error::other("typed TUI surface attachment denied"));
+        }
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. }
+        | AttachResult::ThreadClosed { .. }
+        | AttachResult::Unavailable { .. } => {
+            return Err(io::Error::other("typed TUI surface unavailable"));
+        }
+    };
+    let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| io::Error::other("typed TUI surface subscription unavailable"))?;
+    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+    if !typed_config_matches_surface(&config, &attachment.baseline.snapshot) {
+        return Err(io::Error::other(
+            "typed TUI config differs from runtime surface settings; update settings before submitting",
+        ));
+    }
+    for event in projection.hydrate_open_streams() {
+        let _ = event_tx
+            .send(event.at_surface_cursor(controller.view().is_some(), projection.cursor()));
+    }
+    let intent = OperationRequestIntent {
+        correlation: OperationIngressCorrelation::TuiUser,
+        kind: OperationKind::UserTurn,
+        input: Some(SurfaceInputRequest::prompt(
+            request.prompt(),
+            request.typed_parts(),
+            request.images().iter().map(surface_image_block),
+        )),
+        replayability: ReplayabilityRequest::CaptureReplayableCapsule,
+        settings_preparation: OperationSettingsPreparation::UseCurrent {
+            expected_settings_revision: attachment.baseline.snapshot.settings.thread_revision,
+            expected_policy_epoch: attachment.baseline.snapshot.settings.effective.policy_epoch,
+        },
+    };
+    let reserved = match attachment
+        .client
+        .reserve_operation(SurfaceRequestId::new(), intent)
+        .map_err(|error| io::Error::other(format!("typed TUI reserve failed: {error:?}")))?
+    {
+        MutationReply::Committed { value, .. } => value,
+        MutationReply::Deferred {
+            mutation,
+            partial: deepanvil_runtime::surface::DeferredCommandValue::Provisional { value },
+        } => {
+            guard.bind_operation(value.operation_id.clone());
+            return Err(io::Error::other(format!(
+                "typed TUI reserve deferred and requires runtime reconciliation: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )));
+        }
+        MutationReply::Deferred {
+            mutation,
+            partial: deepanvil_runtime::surface::DeferredCommandValue::NoValue,
+        } => {
+            return Err(io::Error::other(format!(
+                "typed TUI reserve deferred without provisional operation: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(io::Error::other(format!(
+                "typed TUI reserve did not commit: {mutation:?}"
+            )));
+        }
+    };
+    let operation_id = reserved.operation_id.clone();
+    guard.bind_operation(operation_id.clone());
+    projection.focus_operation(operation_id.clone());
+    match attachment
+        .client
+        .admit_reserved(
+            SurfaceRequestId::new(),
+            operation_id.clone(),
+            reserved.lease.lease_id,
+        )
+        .map_err(|error| io::Error::other(format!("typed TUI admission failed: {error:?}")))?
+    {
+        MutationReply::Committed { .. } => {}
+        MutationReply::Deferred { mutation, .. } => {
+            return Err(io::Error::other(format!(
+                "typed TUI admission deferred and requires runtime reconciliation: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(io::Error::other(format!(
+                "typed TUI admission did not commit: {mutation:?}"
+            )));
+        }
+    }
+    controller.install_surface(attachment.client.clone(), operation_id.clone())?;
+    activation.disarm();
+    guard.controller_installed();
+
+    let result = drain_operation(
+        &surface,
+        &attachment.client,
+        &operation_id,
+        &mut subscription,
+        &mut projection,
+        controller,
+        event_tx,
+    );
+    if result.is_ok() {
+        guard.terminal_observed();
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryControl {
+    Resume,
+    Cancel,
+}
+
+fn control_recovered_operation(
+    thread: &RuntimeSurfaceThreadHandle,
+    expected_operation_id: &SurfaceOperationId,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    control: RecoveryControl,
+) -> io::Result<TuiHostedOperationOutcome> {
+    let mut activation = SurfaceActivationGuard::begin(controller)?;
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ControlBoundOperation,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]),
+        interaction_capabilities: BTreeSet::from([
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionKind::McpElicitation,
+        ]),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. } => {
+            return Err(io::Error::other("typed TUI recovery attachment denied"));
+        }
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. }
+        | AttachResult::ThreadClosed { .. }
+        | AttachResult::Unavailable { .. } => {
+            return Err(io::Error::other(
+                "typed TUI recovery attachment unavailable",
+            ));
+        }
+    };
+    let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+    guard.preserve_operation();
+    let recovery = attachment
+        .baseline
+        .snapshot
+        .recoverable_user_operation()
+        .ok_or_else(|| io::Error::other("no recoverable operation is available"))?;
+    let operation_id = recovery.operation_id().clone();
+    if &operation_id != expected_operation_id {
+        return Err(io::Error::other(
+            "recoverable operation changed before the command was admitted",
+        ));
+    }
+    guard.bind_operation(operation_id.clone());
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| io::Error::other("typed TUI recovery subscription unavailable"))?;
+    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+    projection.focus_operation(operation_id.clone());
+    for event in projection.hydrate_open_streams() {
+        let _ = event_tx
+            .send(event.at_surface_cursor(controller.view().is_some(), projection.cursor()));
+    }
+
+    match control {
+        RecoveryControl::Resume => {
+            match attachment
+                .client
+                .resume_recoverable(SurfaceRequestId::new(), recovery)
+                .map_err(|error| io::Error::other(format!("typed TUI resume failed: {error:?}")))?
+            {
+                MutationReply::Committed { .. } => guard.operation_started(),
+                MutationReply::Deferred { mutation, .. } => {
+                    return Err(io::Error::other(format!(
+                        "typed TUI resume deferred and requires runtime reconciliation: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    )));
+                }
+                MutationReply::Uncommitted { mutation } => {
+                    return Err(io::Error::other(format!(
+                        "typed TUI resume did not commit: {mutation:?}"
+                    )));
+                }
+            }
+        }
+        RecoveryControl::Cancel => {
+            match attachment
+                .client
+                .cancel_operation(SurfaceRequestId::new(), operation_id.clone())
+                .map_err(|error| {
+                    io::Error::other(format!("typed TUI recovery cancel failed: {error:?}"))
+                })? {
+                MutationReply::Committed { .. } => {}
+                MutationReply::Deferred { mutation, .. } => {
+                    return Err(io::Error::other(format!(
+                        "typed TUI recovery cancel deferred and requires runtime reconciliation: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    )));
+                }
+                MutationReply::Uncommitted { mutation } => {
+                    return Err(io::Error::other(format!(
+                        "typed TUI recovery cancel did not commit: {mutation:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    controller.install_surface(attachment.client.clone(), operation_id.clone())?;
+    activation.disarm();
+    guard.controller_installed();
+    let result = drain_operation(
+        &surface,
+        &attachment.client,
+        &operation_id,
+        &mut subscription,
+        &mut projection,
+        controller,
+        event_tx,
+    );
+    if result.is_ok() {
+        guard.terminal_observed();
+    }
+    result
+}
+
+fn typed_config_matches_surface(
+    config: &RunConfig,
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+) -> bool {
+    let expected_cwd = config.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+    });
+    let Ok(expected_cwd) = deepanvil_runtime::surface::CanonicalPath::try_new(expected_cwd) else {
+        return false;
+    };
+    let expected_roots = config
+        .runtime_workspace_roots
+        .clone()
+        .unwrap_or_else(|| vec![expected_cwd.as_path().to_path_buf()]);
+    let expected_roots = expected_roots
+        .into_iter()
+        .map(deepanvil_runtime::surface::CanonicalPath::try_new)
+        .collect::<Result<Vec<_>, _>>();
+    let Ok(expected_roots) = expected_roots else {
+        return false;
+    };
+    let expected_approval_mode = match config.approval_mode {
+        deepanvil_core::approval_types::ApprovalMode::Suggest => {
+            deepanvil_runtime::surface::SurfaceApprovalMode::Suggest
+        }
+        deepanvil_core::approval_types::ApprovalMode::AutoEdit => {
+            deepanvil_runtime::surface::SurfaceApprovalMode::AutoEdit
+        }
+        deepanvil_core::approval_types::ApprovalMode::FullAuto => {
+            deepanvil_runtime::surface::SurfaceApprovalMode::FullAuto
+        }
+        deepanvil_core::approval_types::ApprovalMode::Plan => {
+            deepanvil_runtime::surface::SurfaceApprovalMode::Plan
+        }
+    };
+    let expected_reasoning = match config.reasoning_effort {
+        deepanvil_core::config::ReasoningEffort::Low => {
+            deepanvil_runtime::surface::SurfaceReasoningEffort::Low
+        }
+        deepanvil_core::config::ReasoningEffort::High => {
+            deepanvil_runtime::surface::SurfaceReasoningEffort::High
+        }
+        deepanvil_core::config::ReasoningEffort::Max => {
+            deepanvil_runtime::surface::SurfaceReasoningEffort::Max
+        }
+    };
+    snapshot.settings.effective.model.as_str() == config.model.display_name()
+        && snapshot.settings.effective.cwd == expected_cwd
+        && snapshot.settings.effective.workspace_roots == expected_roots
+        && snapshot.settings.effective.approval_mode == expected_approval_mode
+        && snapshot.settings.effective.reasoning_effort == expected_reasoning
+}
+
+fn drain_operation(
+    surface: &RuntimeSurfaceHandle,
+    client: &RuntimeSurfaceClientHandle,
+    operation_id: &SurfaceOperationId,
+    subscription: &mut deepanvil_runtime::surface::SurfaceSubscriptionReceiver,
+    projection: &mut TuiSurfaceProjection,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> io::Result<TuiHostedOperationOutcome> {
+    drain_operation_with_boundary(
+        surface,
+        client,
+        operation_id,
+        subscription,
+        projection,
+        controller,
+        event_tx,
+        false,
+    )
+}
+
+struct TerminalWaiterGuard {
+    cancellation: OptionalProcessLocalCancel,
+    waiter: Option<std::thread::JoinHandle<()>>,
+}
+
+type TerminalWaitReceiver =
+    mpsc::Receiver<Result<WaitOperationTerminalResult, SurfaceClientCommandError>>;
+
+impl TerminalWaiterGuard {
+    fn start(
+        client: &RuntimeSurfaceClientHandle,
+        operation: &SurfaceOperationId,
+    ) -> (Self, TerminalWaitReceiver) {
+        let (sender, receiver) = mpsc::bounded(1);
+        let cancellation = OptionalProcessLocalCancel::new();
+        let caller = cancellation.clone();
+        let client = client.clone();
+        let operation = operation.clone();
+        let waiter = std::thread::spawn(move || {
+            let result = client.wait_operation_terminal_with_cancel(
+                SurfaceRequestId::new(),
+                operation,
+                caller,
+            );
+            let _ = sender.send(result);
+        });
+        (
+            Self {
+                cancellation,
+                waiter: Some(waiter),
+            },
+            receiver,
+        )
+    }
+
+    fn cancel_and_join(&mut self) {
+        self.cancellation.cancel();
+        self.join();
+    }
+
+    fn join(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
+        }
+    }
+}
+
+impl Drop for TerminalWaiterGuard {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
+struct OperationDeliveryGuard<'sender> {
+    sender: &'sender mpsc::Sender<TuiEvent>,
+    operation: SurfaceOperationId,
+    routed: bool,
+    release_at: Option<deepanvil_runtime::surface::SurfaceCursor>,
+    reader: Option<crate::operation_controller::MainReader>,
+}
+
+impl<'sender> OperationDeliveryGuard<'sender> {
+    fn new(
+        sender: &'sender mpsc::Sender<TuiEvent>,
+        operation: &SurfaceOperationId,
+        routed: bool,
+    ) -> Self {
+        Self {
+            sender,
+            operation: operation.clone(),
+            routed,
+            release_at: None,
+            reader: None,
+        }
+    }
+
+    fn for_reader(
+        sender: &'sender mpsc::Sender<TuiEvent>,
+        operation: &SurfaceOperationId,
+        controller: &TuiSurfaceTaskControl,
+    ) -> Self {
+        let mut guard = Self::new(sender, operation, controller.view().is_some());
+        guard.reader = controller.main_reader(operation);
+        if let Some(reader) = &guard.reader {
+            reader.begin();
+        }
+        guard
+    }
+
+    fn send(&mut self, event: TuiEvent, cursor: &deepanvil_runtime::surface::SurfaceCursor) -> bool {
+        let terminal = matches!(
+            event,
+            TuiEvent::SessionCompleted { .. } | TuiEvent::TerminalRecoveryNeeded(_)
+        );
+        let event = event.at_operation_cursor(self.routed, cursor, &self.operation);
+        let owned = matches!(&event, TuiEvent::SurfaceDelivery(delivery) if delivery.2.is_some());
+        if terminal && let Some(reader) = self.reader.take() {
+            reader.close();
+        }
+        if self.sender.send(event).is_err() {
+            return false;
+        }
+        if terminal {
+            self.release_at = None;
+        } else if owned || self.release_at.is_some() {
+            self.release_at = Some(cursor.clone());
+        }
+        true
+    }
+
+    fn failed(&mut self, cursor: &deepanvil_runtime::surface::SurfaceCursor) {
+        self.send(
+            TuiEvent::SessionCompleted {
+                status: "failed".into(),
+            },
+            cursor,
+        );
+    }
+
+    fn error(&mut self, message: String, cursor: &deepanvil_runtime::surface::SurfaceCursor) {
+        let event = if self.routed {
+            TuiEvent::Diagnostic(crate::diagnostics::TuiDiagnostic::from_message(
+                crate::diagnostics::DiagnosticContext::Runtime,
+                message,
+            ))
+        } else {
+            TuiEvent::Error(message)
+        };
+        self.send(event, cursor);
+    }
+}
+
+impl Drop for OperationDeliveryGuard<'_> {
+    fn drop(&mut self) {
+        let seeded = self.reader.take().and_then(|reader| reader.close());
+        if let Some(cursor) = self.release_at.take().or(seeded) {
+            let _ = self
+                .sender
+                .send(TuiEvent::OperationReleased.at_operation_cursor(
+                    true,
+                    &cursor,
+                    &self.operation,
+                ));
+        }
+    }
+}
+
+fn drain_operation_with_boundary(
+    surface: &RuntimeSurfaceHandle,
+    client: &RuntimeSurfaceClientHandle,
+    operation_id: &SurfaceOperationId,
+    subscription: &mut deepanvil_runtime::surface::SurfaceSubscriptionReceiver,
+    projection: &mut TuiSurfaceProjection,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    defer_compacted_until_terminal: bool,
+) -> io::Result<TuiHostedOperationOutcome> {
