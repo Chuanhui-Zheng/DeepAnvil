@@ -777,3 +777,782 @@ fn stop_subagent_until_not_stale(
             SubagentStopTry::Stale => {}
         }
     }
+    let retry = match origin {
+        deepanvil_runtime::surface::StopOrigin::AgentsPanel => "Press s again.",
+        deepanvil_runtime::surface::StopOrigin::AgentConversation => "Run /stop again.",
+    };
+    Err(TaskStopError::RowKeptChanging(format!(
+        "Could not stop {}. {retry}",
+        label()
+    )))
+}
+
+/// The fence a stop of `task` is sent with: the task as it was read.
+fn task_stop_fence(task: &deepanvil_runtime::surface::SurfaceTask) -> SurfaceTaskFence {
+    SurfaceTaskFence {
+        task_id: task.task_id.clone(),
+        task_revision: task.revision,
+        background_owner: task.background_fence.clone(),
+    }
+}
+
+/// The call a turn in the background waits on, when its card is open.
+fn parked_call(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    task: &deepanvil_runtime::surface::SurfaceTask,
+) -> Option<String> {
+    if task.status != deepanvil_runtime::surface::SurfaceTaskStatus::ApprovalRequired {
+        return None;
+    }
+    snapshot.interactions.iter().find_map(|interaction| {
+        match (&interaction.lifecycle, &interaction.request) {
+            (
+                deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested,
+                deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    task: fence,
+                    tool,
+                    ..
+                },
+            ) if fence.task_id == task.task_id => Some(tool.tool_call_id.as_str().to_string()),
+            _ => None,
+        }
+    })
+}
+
+fn attach_for_task_stop(
+    surface: &RuntimeSurfaceHandle,
+) -> Result<deepanvil_runtime::surface::FreshSurfaceAttachment, String> {
+    match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManageTask,
+            SurfaceCapability::ManageWorkflow,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => Ok(attachment),
+        AttachResult::Denied { reason } => {
+            Err(format!("typed TUI task-stop attachment denied: {reason:?}"))
+        }
+        AttachResult::Unavailable { reason } => Err(format!(
+            "typed TUI task-stop attachment unavailable: {reason:?}"
+        )),
+        AttachResult::ThreadClosed { .. } => {
+            Err("typed TUI task-stop thread is closed".to_string())
+        }
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. } => Err(
+            "typed TUI task-stop attachment returned an invalid fresh-attach result".to_string(),
+        ),
+    }
+}
+
+pub(crate) fn stop_task(
+    thread: &RuntimeSurfaceThreadHandle,
+    task_id: &str,
+    origin: deepanvil_runtime::surface::StopOrigin,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> Result<TaskStopResult, TaskStopError> {
+    let surface = thread.surface();
+    let attachment = attach_for_task_stop(&surface)?;
+    let Some(task) = attachment
+        .baseline
+        .snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id.as_str() == task_id)
+    else {
+        detach(&surface, &attachment.client);
+        return Err(format!("surface task '{task_id}' not found").into());
+    };
+    if origin == deepanvil_runtime::surface::StopOrigin::AgentConversation
+        && task.task_type != deepanvil_runtime::surface::SurfaceTaskType::Subagent
+    {
+        detach(&surface, &attachment.client);
+        return Err(TaskStopError::ConversationRefused(
+            "the conversation is unavailable".to_owned(),
+        ));
+    }
+    if task.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession
+        && let Some(call_id) = parked_call(&attachment.baseline.snapshot, task)
+    {
+        // A turn that waits on a card runs nothing the stop could end: it
+        // ends as when the person denies the call.
+        detach(&surface, &attachment.client);
+        let (answer, projection) =
+            resolve_background_approval(thread, &call_id, false, None, controller, event_tx)?;
+        return match answer {
+            BackgroundApprovalAnswer::Answered(_) => {
+                Ok((projection, TaskStopDisposition::Stopping))
+            }
+            BackgroundApprovalAnswer::NotUsed(_) => Err(
+                "its waiting call was answered meanwhile; stop it again if it still runs"
+                    .to_string()
+                    .into(),
+            ),
+        };
+    }
+    if task.task_type == deepanvil_runtime::surface::SurfaceTaskType::MainSession {
+        let Some(operation_id) = task.parent_operation.clone() else {
+            detach(&surface, &attachment.client);
+            return Err(format!("surface task '{task_id}' has no owning operation").into());
+        };
+        let result = attachment.client.task_control(
+            SurfaceRequestId::new(),
+            TaskControlAction::Stop {
+                fence: task_stop_fence(task),
+            },
+        );
+        detach(&surface, &attachment.client);
+        match result.map_err(|error| format!("typed TUI task stop failed: {error:?}"))? {
+            MutationReply::Committed { .. } => {}
+            MutationReply::Deferred { mutation, .. } => {
+                return Err(format!(
+                    "typed TUI task stop deferred: request={:?} commit={:?}",
+                    mutation.request_id, mutation.commit_id
+                )
+                .into());
+            }
+            MutationReply::Uncommitted { mutation } => {
+                return Err(format!("typed TUI task stop did not commit: {mutation:?}").into());
+            }
+        }
+        // A stop can keep part of the reply. Observe it through the same
+        // presentation path as a completed background reply.
+        spawn_background_presentation(&surface, operation_id, controller, event_tx.clone())
+            .map_err(|error| error.to_string())?;
+        let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+        return Ok((
+            SurfaceProjectionState::from_surface_snapshot(&snapshot),
+            TaskStopDisposition::Stopping,
+        ));
+    }
+    if task.task_type == deepanvil_runtime::surface::SurfaceTaskType::Subagent {
+        if task_has_ended(task.status) {
+            detach(&surface, &attachment.client);
+            return Ok((
+                SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot),
+                TaskStopDisposition::AlreadyEnded,
+            ));
+        }
+        // An agent's row moves on with every step the agent takes, so a stop
+        // sent with the row as it was read can be refused as stale: each try
+        // after the first reads the task again, from a fresh attachment.
+        let mut first = Some((attachment.client.clone(), task_stop_fence(task)));
+        let label = || {
+            let projection =
+                SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot);
+            crate::background_tasks::task_notice_label(&projection.workflow_tasks, task_id)
+        };
+        let disposition = stop_subagent_until_not_stale(origin, label, || {
+            let again;
+            let (client, fence) = match first.take() {
+                Some(first) => first,
+                None => {
+                    again = attach_for_task_stop(&surface)?;
+                    let Some(task) = again
+                        .baseline
+                        .snapshot
+                        .tasks
+                        .iter()
+                        .find(|task| task.task_id.as_str() == task_id)
+                    else {
+                        detach(&surface, &again.client);
+                        return Err(format!("surface task '{task_id}' not found"));
+                    };
+                    if task_has_ended(task.status) {
+                        detach(&surface, &again.client);
+                        return Ok(SubagentStopTry::AlreadyEnded);
+                    }
+                    (again.client.clone(), task_stop_fence(task))
+                }
+            };
+            let result = client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::StopWithOrigin { fence, origin },
+            );
+            detach(&surface, &client);
+            match result.map_err(|error| format!("typed TUI subagent stop failed: {error:?}"))? {
+                MutationReply::Committed { .. } => Ok(SubagentStopTry::Taken),
+                MutationReply::Deferred { mutation, .. } => Err(format!(
+                    "typed TUI subagent stop deferred: request={:?} commit={:?}",
+                    mutation.request_id, mutation.commit_id
+                )),
+                MutationReply::Uncommitted {
+                    mutation: UncommittedMutation::Stale { .. },
+                } => Ok(SubagentStopTry::Stale),
+                MutationReply::Uncommitted {
+                    mutation: UncommittedMutation::Invalid { error, .. },
+                } if origin == deepanvil_runtime::surface::StopOrigin::AgentConversation
+                    && error.error().code
+                        == deepanvil_runtime::surface::SurfaceMutationErrorCode::IllegalState =>
+                {
+                    Ok(SubagentStopTry::Stale)
+                }
+                MutationReply::Uncommitted { mutation } => Err(format!(
+                    "typed TUI subagent stop did not commit: {mutation:?}"
+                )),
+            }
+        })?;
+        let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+        return Ok((
+            SurfaceProjectionState::from_surface_snapshot(&snapshot),
+            disposition,
+        ));
+    }
+    if task.task_type != deepanvil_runtime::surface::SurfaceTaskType::Workflow
+        && task.workflow_run_id.is_none()
+    {
+        detach(&surface, &attachment.client);
+        return Err(format!("surface task '{task_id}' has no runtime-owned control").into());
+    }
+    let workflow = task
+        .workflow_run_id
+        .as_ref()
+        .and_then(|run_id| {
+            attachment
+                .baseline
+                .snapshot
+                .workflows
+                .iter()
+                .find(|workflow| &workflow.workflow_run_id == run_id)
+        })
+        .cloned();
+    let result = match workflow {
+        Some(workflow) => attachment.client.workflow_control(
+            SurfaceRequestId::new(),
+            WorkflowControlAction::stop(&workflow),
+        ),
+        None => {
+            detach(&surface, &attachment.client);
+            return Err(format!("surface task '{task_id}' has no runtime-owned workflow").into());
+        }
+    };
+    detach(&surface, &attachment.client);
+    let result = result.map_err(|error| format!("typed TUI task stop failed: {error:?}"))?;
+    match result {
+        MutationReply::Committed { .. } => {}
+        MutationReply::Deferred { mutation, .. } => {
+            return Err(format!(
+                "typed TUI task stop deferred: request={:?} commit={:?}",
+                mutation.request_id, mutation.commit_id
+            )
+            .into());
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(format!("typed TUI task stop did not commit: {mutation:?}").into());
+        }
+    }
+
+    let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+    Ok((
+        SurfaceProjectionState::from_surface_snapshot(&snapshot),
+        TaskStopDisposition::Stopping,
+    ))
+}
+
+/// Whether a task in this status is over: a stop of it has nothing left to
+/// stop. The statuses the runtime answers "already terminal" for.
+fn task_has_ended(status: deepanvil_runtime::surface::SurfaceTaskStatus) -> bool {
+    use deepanvil_runtime::surface::SurfaceTaskStatus;
+    matches!(
+        status,
+        SurfaceTaskStatus::Stopped
+            | SurfaceTaskStatus::Completed
+            | SurfaceTaskStatus::Failed
+            | SurfaceTaskStatus::Blocked
+            | SurfaceTaskStatus::Cancelled
+    )
+}
+
+pub(crate) fn continue_subagent(
+    thread: &RuntimeSurfaceThreadHandle,
+    task_id: &str,
+    mode: &str,
+    prompt: Option<&str>,
+) -> Result<SurfaceProjectionState, String> {
+    let surface = thread.surface();
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::ManageTask,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. } => {
+            return Err("typed child continuation attachment denied".to_string());
+        }
+        AttachResult::Unavailable { .. } => {
+            return Err("typed child continuation runtime unavailable".to_string());
+        }
+        AttachResult::ThreadClosed { .. } => {
+            return Err("typed child continuation thread is closed".to_string());
+        }
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. } => {
+            return Err("typed child continuation attachment was not fresh".to_string());
+        }
+    };
+    let task = match attachment
+        .baseline
+        .snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id.as_str() == task_id)
+    {
+        Some(task) => task,
+        None => {
+            detach(&surface, &attachment.client);
+            return Err(format!("surface task '{task_id}' not found"));
+        }
+    };
+    let fence = SurfaceTaskFence {
+        task_id: task.task_id.clone(),
+        task_revision: task.revision,
+        background_owner: task.background_fence.clone(),
+    };
+    let action = match (mode, prompt) {
+        ("resume", _) => TaskControlAction::Resume { fence },
+        ("retry", _) => TaskControlAction::Retry { fence },
+        ("follow-up", Some(prompt)) => TaskControlAction::FollowUp {
+            fence,
+            prompt: NonEmptyText::try_new(prompt.trim().to_string())
+                .map_err(|_| "child follow-up cannot be empty".to_string())?,
+        },
+        _ => {
+            detach(&surface, &attachment.client);
+            return Err("invalid child continuation control".to_string());
+        }
+    };
+    let result = attachment
+        .client
+        .task_control(SurfaceRequestId::new(), action);
+    detach(&surface, &attachment.client);
+    match result.map_err(|error| format!("typed child continuation failed: {error:?}"))? {
+        MutationReply::Committed { .. } => {}
+        MutationReply::Deferred { mutation, .. } => {
+            return Err(format!(
+                "typed child continuation deferred: {:?}",
+                mutation.request_id
+            ));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            return Err(format!(
+                "typed child continuation did not commit: {mutation:?}"
+            ));
+        }
+    }
+    let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+    Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot))
+}
+
+pub(crate) fn foreground_task(
+    thread: &RuntimeSurfaceThreadHandle,
+    task_id: &str,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+) -> Result<SurfaceProjectionState, String> {
+    let mut activation =
+        SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
+    let surface = thread.surface();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    // A turn that moved on between the look and the commit, as one that
+    // parked, is looked at again: until the deadline, and once in any case.
+    let mut looked_again = false;
+    'look: loop {
+        let (attachment, task) = loop {
+            let attachment = match surface.attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([
+                    SurfaceCapability::ReadSnapshot,
+                    SurfaceCapability::ManageTask,
+                    SurfaceCapability::ControlBoundOperation,
+                    SurfaceCapability::RespondGrantedInteraction,
+                ]),
+                interaction_capabilities: BTreeSet::from([
+                    SurfaceInteractionKind::ToolApproval,
+                    SurfaceInteractionKind::PermissionRequest,
+                    SurfaceInteractionKind::UserInput,
+                    SurfaceInteractionKind::McpElicitation,
+                ]),
+            }) {
+                AttachResult::FreshAttached { attachment } => attachment,
+                AttachResult::Denied { reason } => {
+                    return Err(format!(
+                        "typed TUI task-foreground attachment denied: {reason:?}"
+                    ));
+                }
+                AttachResult::Unavailable { reason } => {
+                    return Err(format!(
+                        "typed TUI task-foreground attachment unavailable: {reason:?}"
+                    ));
+                }
+                AttachResult::ThreadClosed { .. } => {
+                    return Err("typed TUI task-foreground thread is closed".to_string());
+                }
+                AttachResult::CursorAttached { .. }
+                | AttachResult::SnapshotRequired { .. }
+                | AttachResult::InvalidCursor { .. } => {
+                    return Err(
+                    "typed TUI task-foreground attachment returned an invalid fresh-attach result"
+                        .to_string(),
+                );
+                }
+            };
+            if let Some(task) = attachment
+                .baseline
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == task_id)
+                .cloned()
+            {
+                break (attachment, task);
+            }
+            detach(&surface, &attachment.client);
+            if Instant::now() >= deadline {
+                return Err(format!("surface task '{task_id}' not found"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let operation_id = task
+            .parent_operation
+            .clone()
+            .ok_or_else(|| format!("surface task '{task_id}' has no owning operation"))?;
+        controller.retire_surface_presentation(&operation_id);
+        let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+        guard.bind_operation(operation_id.clone());
+        guard.preserve_operation();
+        let mut subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .ok_or_else(|| "typed TUI task-foreground subscription unavailable".to_string())?;
+        let mut projection =
+            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        projection.focus_operation(operation_id.clone());
+        let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
+        let terminal_status = projection.terminal_status_for_operation(&operation_id);
+        let terminal_diagnostic = projection.terminal_diagnostic_for_operation(&operation_id);
+        if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
+            return Err(format!(
+                "surface task '{task_id}' terminal output was already delivered"
+            ));
+        }
+        if terminal_status.is_some() {
+            let replies = projection.background_replies_for(&operation_id);
+            if let Some(last) = replies.last() {
+                let ending = projection.background_turn_diagnostic(
+                    &operation_id,
+                    projection.cursor().next_seq.get().saturating_sub(1),
+                    Some(last.position),
+                );
+                for reply in replies {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                if let Some(ending) = ending {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                controller.remember_surface_terminal_delivery(operation_id);
+                return Ok(SurfaceProjectionState::from_surface_snapshot(
+                    &attachment.baseline.snapshot,
+                ));
+            }
+        }
+        if terminal_status.is_none() && task.backgrounded {
+            before_the_task_comes_back(task_id);
+            let result = attachment.client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::Foreground {
+                    fence: SurfaceTaskFence {
+                        task_id: task.task_id,
+                        task_revision: task.revision,
+                        background_owner: task.background_fence,
+                    },
+                },
+            );
+            let result =
+                result.map_err(|error| format!("typed TUI task foreground failed: {error:?}"))?;
+            match result {
+                MutationReply::Committed { .. } => {}
+                MutationReply::Deferred { mutation, .. } => {
+                    return Err(format!(
+                        "typed TUI task foreground deferred: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    ));
+                }
+                MutationReply::Uncommitted {
+                    mutation: UncommittedMutation::Stale { .. },
+                } if Instant::now() < deadline || !looked_again => {
+                    looked_again = true;
+                    continue 'look;
+                }
+                MutationReply::Uncommitted { mutation } => {
+                    return Err(format!(
+                        "typed TUI task foreground did not commit: {mutation:?}"
+                    ));
+                }
+            }
+        } else if terminal_status.is_none()
+            && !task.backgrounded
+            && !projection.operation_is_runtime_backgrounded(&operation_id)
+            && attachment
+                .baseline
+                .snapshot
+                .foreground_operation
+                .as_ref()
+                .is_none_or(|operation| operation.operation_id != operation_id)
+        {
+            return Err(format!(
+                "surface task '{task_id}' is neither backgrounded nor attached to a runtime background owner"
+            ));
+        }
+        let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
+            task_id: task_id.to_string(),
+        });
+        // The calls requested while the turn was in the background, which
+        // a turn that ended no longer has.
+        let unfinished = if terminal_status.is_none() {
+            projection.requests_of_unfinished_calls(&operation_id)
+        } else {
+            Vec::new()
+        };
+        for event in projection
+            .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
+            .map_err(|error| format!("typed TUI foreground hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(unfinished)
+        {
+            let _ = event_tx.send(event);
+        }
+        if let Some(status) = terminal_status {
+            controller.remember_surface_delivery_watermark(
+                operation_id.clone(),
+                projection.delivery_watermark(&operation_id),
+            );
+            controller.remember_surface_terminal_delivery(operation_id);
+            if let Some(diagnostic) = terminal_diagnostic {
+                let _ = event_tx.send(TuiEvent::Diagnostic(diagnostic));
+            }
+            let _ = event_tx.send(TuiEvent::SessionCompleted {
+                status: status.to_string(),
+            });
+            return Ok(SurfaceProjectionState::from_surface_snapshot(
+                &attachment.baseline.snapshot,
+            ));
+        }
+        // A turn that parked before this looked at it waits for the answer to
+        // its call: no event comes until then, so nothing is drained. Its card
+        // opens in the conversation, as for a turn that parks in the
+        // foreground, and the answer, a release by the mode or a stop reaches
+        // it as they do there.
+        if parked_before_the_look(&attachment.baseline.snapshot, &operation_id) {
+            controller.remember_surface_delivery_watermark(
+                operation_id.clone(),
+                projection.delivery_watermark(&operation_id),
+            );
+            if let Err(error) =
+                spawn_background_presentation(&surface, operation_id, controller, event_tx.clone())
+            {
+                let _ = event_tx.send(TuiEvent::Error(format!(
+                    "typed TUI could not supervise background presentation: {error}"
+                )));
+            }
+            let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+            return Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot));
+        }
+        controller
+            .install_surface(attachment.client.clone(), operation_id.clone())
+            .map_err(|error| error.to_string())?;
+        activation.disarm();
+        guard.controller_installed();
+        let outcome = drain_operation(
+            &surface,
+            &attachment.client,
+            &operation_id,
+            &mut subscription,
+            &mut projection,
+            controller,
+            event_tx,
+        )
+        .map_err(|error| error.to_string())?;
+        if !matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
+        ) {
+            guard.terminal_observed();
+        }
+        let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+        return Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot));
+    }
+}
+
+/// Whether the operation `operation_id` waits, in `snapshot`, for the
+/// answer to a call it parked on.
+fn parked_before_the_look(snapshot: &SurfaceSnapshot, operation_id: &SurfaceOperationId) -> bool {
+    snapshot.interactions.iter().any(|interaction| {
+        &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+            && matches!(
+                interaction.lifecycle,
+                deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested
+            )
+    })
+}
+
+/// What became of a person's answer to a parked call.
+#[derive(Debug)]
+pub(crate) enum BackgroundApprovalAnswer {
+    /// The answer reached the call of the task with this id.
+    Answered(String),
+    /// The answer was not used: the call no longer waited for one.
+    NotUsed(CallNoLongerWaits),
+}
+
+/// Why a parked call no longer waited for the answer a person gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallNoLongerWaits {
+    /// It was answered before, here or in another terminal, and the runtime
+    /// kept that answer. `allowed` is that answer, when known.
+    AnsweredBefore { allowed: Option<bool> },
+    /// Its request was cancelled, as its turn ended without an answer.
+    Cancelled,
+    /// Its request expired.
+    Expired,
+}
+
+/// The interaction `interaction_id` of a parked call, if a fresh snapshot of
+/// `thread` has it answered, cancelled or expired: why it no longer waits,
+/// with the snapshot.
+fn answered_since_the_look(
+    thread: &RuntimeSurfaceThreadHandle,
+    interaction_id: &deepanvil_runtime::surface::SurfaceInteractionId,
+) -> Option<(BackgroundApprovalAnswer, SurfaceProjectionState)> {
+    let snapshot = read_snapshot(thread).ok()?;
+    let interaction = snapshot
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)?;
+    if matches!(
+        interaction.lifecycle,
+        deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested
+    ) {
+        return None;
+    }
+    let why = why_the_call_no_longer_waits(&interaction.lifecycle);
+    Some((
+        BackgroundApprovalAnswer::NotUsed(why),
+        SurfaceProjectionState::from_surface_snapshot(&snapshot),
+    ))
+}
+
+/// Why the parked call whose request is now `lifecycle` no longer waits for
+/// an answer.
+fn why_the_call_no_longer_waits(
+    lifecycle: &deepanvil_runtime::surface::SurfaceInteractionLifecycle,
+) -> CallNoLongerWaits {
+    use deepanvil_runtime::surface::SurfaceInteractionLifecycle;
+    match lifecycle {
+        SurfaceInteractionLifecycle::Resolved { receipt } => CallNoLongerWaits::AnsweredBefore {
+            allowed: allowed_by(receipt),
+        },
+        SurfaceInteractionLifecycle::Cancelled { .. } => CallNoLongerWaits::Cancelled,
+        SurfaceInteractionLifecycle::Expired { .. } => CallNoLongerWaits::Expired,
+        SurfaceInteractionLifecycle::Requested
+        | SurfaceInteractionLifecycle::Transferred { .. } => {
+            CallNoLongerWaits::AnsweredBefore { allowed: None }
+        }
+    }
+}
+
+/// The answer `receipt` records to a parked call, if it is one: whether it
+/// allowed the call.
+fn allowed_by(
+    receipt: &deepanvil_runtime::surface::SurfaceInteractionResolutionReceipt,
+) -> Option<bool> {
+    match receipt.safe_projection {
+        deepanvil_runtime::surface::SurfaceInteractionSafeProjection::BackgroundApproval { allowed } => {
+            Some(allowed)
+        }
+        _ => None,
+    }
+}
+
+/// What tests run once the answer to a parked call is ready to go and
+/// before it is sent, by the call's id: what another terminal may do in
+/// that window.
+#[cfg(test)]
+type BeforeTheAnswerIsSent = Vec<(String, Box<dyn FnOnce() + Send>)>;
+#[cfg(test)]
+static BEFORE_THE_ANSWER_IS_SENT: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the answer to the parked call `call_id` is ready to go,
+/// before it is sent.
+#[cfg(test)]
+pub(crate) fn before_the_answer_is_sent_for_test(
+    call_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_ANSWER_IS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((call_id.to_string(), Box::new(then)));
+}
+
+/// The parked calls whose next answer fails, for tests of what the TUI does
+/// then.
+#[cfg(test)]
+static ANSWERS_THAT_FAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The next answer to the parked call `call_id` fails before it is sent.
+#[cfg(test)]
+pub(crate) fn the_next_answer_fails_for_test(call_id: &str) {
+    ANSWERS_THAT_FAIL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(call_id.to_string());
+}
+
+/// Whether a test made this answer to the parked call `call_id` fail.
+fn the_answer_fails(call_id: &str) -> bool {
+    #[cfg(test)]
+    {
+        let mut failing = ANSWERS_THAT_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failing
+            .iter()
+            .position(|id| id == call_id)
+            .map(|index| failing.remove(index))
+            .is_some()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = call_id;
+        false
+    }
+}
+
+/// What tests run once the TUI found the task it brings back to the
+/// foreground and before it does, by the task's id: what its turn may do
+/// in that window.
+#[cfg(test)]
+static BEFORE_THE_TASK_COMES_BACK: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
