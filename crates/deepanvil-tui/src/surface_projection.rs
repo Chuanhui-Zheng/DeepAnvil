@@ -3089,3 +3089,775 @@ fn workflow_agent_status(status: SurfaceWorkflowAgentStatus) -> WorkflowAgentSta
         SurfaceWorkflowAgentStatus::Failed => WorkflowAgentStatus::Failed,
         SurfaceWorkflowAgentStatus::Cancelled => WorkflowAgentStatus::Cancelled,
     }
+}
+
+fn core_usage_totals(usage: &deepanvil_runtime::surface::UsageTotals) -> UsageTotals {
+    usage.to_core()
+}
+
+pub(crate) fn thread_goal_from_surface(
+    goal: &SurfaceGoal,
+    created_at: UnixMillis,
+    updated_at: UnixMillis,
+) -> deepanvil_core::goal_types::ThreadGoal {
+    let status = match &goal.state {
+        SurfaceGoalState::Active => deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        SurfaceGoalState::Paused {
+            reason: SurfaceGoalPauseReason::NoProgress,
+            ..
+        } => deepanvil_core::goal_types::ThreadGoalStatus::Stalled,
+        SurfaceGoalState::Paused {
+            reason: SurfaceGoalPauseReason::UsageLimit,
+            ..
+        } => deepanvil_core::goal_types::ThreadGoalStatus::UsageLimited,
+        SurfaceGoalState::Paused { .. } => deepanvil_core::goal_types::ThreadGoalStatus::Paused,
+        SurfaceGoalState::Blocked { .. } => deepanvil_core::goal_types::ThreadGoalStatus::Blocked,
+        SurfaceGoalState::BudgetLimited => deepanvil_core::goal_types::ThreadGoalStatus::BudgetLimited,
+        SurfaceGoalState::Complete { .. } => deepanvil_core::goal_types::ThreadGoalStatus::Complete,
+    };
+    deepanvil_core::goal_types::ThreadGoal {
+        session_id: surface_thread_id_text(&goal.thread_id),
+        objective: goal.objective.as_str().to_string(),
+        status,
+        token_budget: goal.token_budget,
+        tokens_used: goal
+            .usage
+            .charged_input_tokens
+            .saturating_add(goal.usage.output_tokens)
+            .saturating_add(goal.usage.verifier_tokens),
+        time_used_seconds: goal.usage.elapsed_seconds,
+        created_at: created_at.get(),
+        updated_at: updated_at.get(),
+    }
+}
+
+fn surface_thread_id_text(thread_id: &deepanvil_runtime::surface::SurfaceThreadId) -> String {
+    let bytes = thread_id.as_bytes();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+/// A tool row's diff and kind from the file change its result recorded.
+fn file_change_diff(file_change: Option<&SurfaceFileChange>) -> (Option<String>, Option<String>) {
+    match file_change {
+        Some(
+            SurfaceFileChange::UnifiedDiff { text, .. } | SurfaceFileChange::Patch { text, .. },
+        ) => (
+            Some(text.as_str().to_string()),
+            Some("file_change".to_string()),
+        ),
+        Some(SurfaceFileChange::PreviewOmitted { .. }) => (None, Some("file_change".to_string())),
+        None => (None, None),
+    }
+}
+
+fn tool_result_status(kind: SurfaceToolResultKind) -> &'static str {
+    match kind {
+        SurfaceToolResultKind::Success => "completed",
+        SurfaceToolResultKind::Denied => "denied",
+        SurfaceToolResultKind::Cancelled => "cancelled",
+        SurfaceToolResultKind::TimedOut | SurfaceToolResultKind::InvalidArguments => "failed",
+        SurfaceToolResultKind::ExternalEffectAmbiguous
+        | SurfaceToolResultKind::ObservationUnavailable
+        | SurfaceToolResultKind::CleanupAmbiguous => "indeterminate",
+        SurfaceToolResultKind::Failed => "failed",
+    }
+}
+
+pub(crate) fn operation_usage_event(usage: &deepanvil_runtime::surface::UsageTotals) -> TuiEvent {
+    TuiEvent::OperationUsageFinalized(core_usage_totals(usage))
+}
+
+pub(crate) fn operation_terminal_events(terminal: &OperationTerminal) -> Vec<TuiEvent> {
+    let mut events = Vec::with_capacity(2);
+    if let Some(diagnostic) = crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal) {
+        events.push(TuiEvent::Diagnostic(diagnostic));
+    }
+    if let Some(status) = operation_terminal_status(terminal) {
+        events.push(TuiEvent::SessionCompleted {
+            status: status.to_string(),
+        });
+    }
+    events
+}
+
+/// How the latest finished turn of `snapshot` ended, for a conversation
+/// rebuilt from it with `rows`: the line the live turn ended with
+/// ([`crate::approval_actions::closing_line`]).
+pub(crate) fn latest_terminal_message(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    rows: &[crate::transcript_state::ChatMessage],
+) -> Option<crate::transcript_state::ChatMessage> {
+    if snapshot
+        .foreground_operation
+        .as_ref()
+        .is_some_and(|operation| operation.terminal.is_none())
+    {
+        return None;
+    }
+    let operation = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.operation_history.iter().rev())
+        .find(|operation| operation.terminal.is_some())?;
+    let terminal = &operation.terminal.as_ref()?.terminal;
+    let answered_no = stopped_by_a_denied_approval(snapshot, operation, terminal);
+    crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)
+        .map(|ending| crate::approval_actions::closing_line(ending, rows, answered_no))
+}
+
+/// The operation ended for want of an approval after the user answered one of
+/// its approvals no. Only an operation the TUI started counts: a headless run
+/// that fails closed answers no for nobody.
+fn stopped_by_a_denied_approval(
+    snapshot: &deepanvil_runtime::surface::SurfaceSnapshot,
+    operation: &deepanvil_runtime::surface::OperationRecord,
+    terminal: &OperationTerminal,
+) -> bool {
+    use deepanvil_runtime::surface::{
+        FailureClass, OperationOrigin, SurfaceAllowDeny, SurfaceInteractionLifecycle,
+        SurfaceInteractionSafeProjection,
+    };
+    matches!(
+        terminal,
+        OperationTerminal::Failed {
+            class: FailureClass::LegacyApprovalRequired,
+            ..
+        }
+    ) && matches!(
+        operation.intent.origin,
+        OperationOrigin::TuiUser | OperationOrigin::TuiWorkflowNotification { .. }
+    ) && snapshot.interactions.iter().any(|interaction| {
+        interaction.fence.operation_id == operation.operation_id
+            && matches!(
+                &interaction.lifecycle,
+                SurfaceInteractionLifecycle::Resolved { receipt }
+                    if matches!(
+                        receipt.safe_projection,
+                        SurfaceInteractionSafeProjection::ToolApproval { allowed: false }
+                            | SurfaceInteractionSafeProjection::PermissionRequest {
+                                decision: SurfaceAllowDeny::Deny,
+                                ..
+                            }
+                    )
+            )
+    })
+}
+
+pub(crate) fn operation_terminal_status(terminal: &OperationTerminal) -> Option<&'static str> {
+    match terminal {
+        OperationTerminal::Succeeded { .. } => Some("success"),
+        OperationTerminal::Cancelled { .. } => Some("cancelled"),
+        OperationTerminal::BudgetExhausted { .. } => Some("budget_exhausted"),
+        OperationTerminal::NotAdmitted { .. } => Some("not_admitted"),
+        OperationTerminal::Failed { class, .. } => match class {
+            deepanvil_runtime::surface::FailureClass::Verification => Some("verification_failed"),
+            _ => Some("failed"),
+        },
+        OperationTerminal::Panicked { .. }
+        | OperationTerminal::JoinFailed { .. }
+        | OperationTerminal::AbortedByRuntimeRestart { .. } => Some("failed"),
+        OperationTerminal::Blocked { .. } => Some("blocked"),
+        OperationTerminal::Shutdown { .. } => Some("cancelled"),
+    }
+}
+
+fn assistant_delta(channel: AssistantChannel, text: &str) -> TuiEvent {
+    match channel {
+        AssistantChannel::Message => TuiEvent::MessageDelta(text.to_owned()),
+        AssistantChannel::Reasoning => TuiEvent::ReasoningDelta(text.to_owned()),
+        AssistantChannel::Plan => TuiEvent::ProposedPlanDelta(text.to_owned()),
+    }
+}
+
+fn response_completed_event(response: &SurfaceCompletedModelResponse) -> TuiEvent {
+    TuiEvent::AssistantResponseCompleted(
+        response
+            .message_item
+            .as_ref()
+            .map(|item| item.text.as_str().to_string()),
+        response
+            .reasoning_item
+            .as_ref()
+            .map(|item| item.content.as_str().to_string()),
+    )
+}
+
+fn response_matches_streamed_items<'a>(
+    response: &SurfaceCompletedModelResponse,
+    streams: impl Iterator<Item = &'a SurfaceAssistantStream>,
+) -> bool {
+    let expected = [
+        response
+            .message_item
+            .as_ref()
+            .map(|item| (&item.id, AssistantChannel::Message, item.text.as_str())),
+        response
+            .reasoning_item
+            .as_ref()
+            .map(|item| (&item.id, AssistantChannel::Reasoning, item.content.as_str())),
+        response
+            .plan_item
+            .as_ref()
+            .map(|item| (&item.id, AssistantChannel::Plan, item.text.as_str())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    // Only streams that back this response's own items count. A logical turn can
+    // span several provider responses (tool rounds plus the final answer) that
+    // share one turn_id, so matching by turn_id alone would mix in streams from
+    // earlier responses and misjudge a streamed response as unstreamed.
+    let streams = streams
+        .filter(|stream| {
+            stream.turn_id == response.turn_id
+                && stream.state != SurfaceAssistantStreamState::Discarded
+                && expected.iter().any(|(item_id, channel, _)| {
+                    &stream.item_id == *item_id && stream.channel == *channel
+                })
+        })
+        .collect::<Vec<_>>();
+
+    streams.len() == expected.len()
+        && expected.iter().all(|(item_id, channel, text)| {
+            streams.iter().any(|stream| {
+                &stream.item_id == *item_id
+                    && stream.channel == *channel
+                    && stream.text.as_str() == *text
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_runtime::surface::{
+        ByteOffset, CanonicalPath, CommitClass, CompactionState, ContextRevision,
+        CursorSourceRevision, DisplayText, DurableRevision, FailureClass, GoalCatalogRevision,
+        GoalOwnerEpoch, GoalPatch, GoalPatchEnvelope, GoalRevision, GoalUsage, McpCatalogRevision,
+        NonEmptyText, NonEmptyVec, OperationTerminalRecord, PinnedContextRevision, PlanRevision,
+        PolicyEpoch, ProviderReplayHealth, SafeDiagnosticText, SequenceNumber,
+        SessionHealthRevision, SessionMetadataRevision, SettingsRevision, Sha256Digest,
+        SurfaceApprovalMode, SurfaceAssistantMessageItem, SurfaceAssistantReasoningItem,
+        SurfaceCommitId, SurfaceContextSnapshot, SurfaceEventEnvelope, SurfaceEventId,
+        SurfaceFinalizeIntentId, SurfaceGoalId, SurfaceGoalStoreReceipt, SurfaceIncarnation,
+        SurfaceInputCorrelationId, SurfaceItemId, SurfaceMcpCatalogSnapshot,
+        SurfaceNetworkPermissions, SurfaceOperationCompletionProof, SurfacePermissionRuleSet,
+        SurfacePinnedContextSnapshot, SurfacePlanSnapshot, SurfaceReasoningEffort,
+        SurfaceRuntimeSettings, SurfaceScope, SurfaceSessionHealth, SurfaceSettingsSnapshot,
+        SurfaceSnapshot, SurfaceSubagent, SurfaceSubagentId, SurfaceSubagentOwner,
+        SurfaceSubagentSource, SurfaceSubagentStatus, SurfaceTask, SurfaceTaskAttemptId,
+        SurfaceTaskId, SurfaceTaskType, SurfaceThreadId, SurfaceThreadSnapshot, SurfaceTurnId,
+        TaskPatch, TaskRevision, ThreadOwnerEpoch, ThreadPersistence,
+        UsageTotals as SurfaceUsageTotals, UuidV7, canonical_batch_digest,
+    };
+    use deepanvil_runtime::surface::{SurfaceGenerationId, SurfaceUsageSnapshot, UsageRevision};
+
+    fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        bytes
+    }
+
+    fn cursor(next_seq: u64, revision: u64) -> SurfaceCursor {
+        SurfaceCursor {
+            thread_id: SurfaceThreadId::try_from_bytes(uuid_v7_bytes(1)).unwrap(),
+            incarnation: SurfaceIncarnation::try_from_bytes(uuid_v7_bytes(2)).unwrap(),
+            next_seq: SequenceNumber::new(next_seq),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(revision).unwrap(),
+            },
+        }
+    }
+
+    fn operation_fence(seed: u8) -> SurfaceOperationFence {
+        SurfaceOperationFence {
+            thread_id: SurfaceThreadId::try_from_bytes(uuid_v7_bytes(1)).unwrap(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            generation_id: SurfaceGenerationId::new(u64::from(seed)),
+        }
+    }
+
+    /// Wrap a completed response as a `ResponseCompleted` envelope with a
+    /// deterministic identity derived from `seed`.
+    fn response_completed_event_envelope(
+        fence: &SurfaceOperationFence,
+        turn_id: &SurfaceTurnId,
+        reasoning: Option<(SurfaceItemId, &str)>,
+        message: Option<(SurfaceItemId, &str)>,
+        seed: u8,
+    ) -> SurfaceEventEnvelope {
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(seed + 2)).unwrap(),
+        };
+        SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            commit_class,
+            scope: SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            event: SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted {
+                response: SurfaceCompletedModelResponse {
+                    response_id: UuidV7::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap(),
+                    turn_id: turn_id.clone(),
+                    message_item: message.map(|(id, text)| SurfaceAssistantMessageItem {
+                        id,
+                        turn_id: turn_id.clone(),
+                        text: DisplayText::new(text),
+                        pinned: false,
+                    }),
+                    reasoning_item: reasoning.map(|(id, text)| SurfaceAssistantReasoningItem {
+                        id,
+                        turn_id: turn_id.clone(),
+                        summary: DisplayText::new(""),
+                        content: DisplayText::new(text),
+                        pinned: false,
+                    }),
+                    plan_item: None,
+                    tool_calls: Vec::new(),
+                },
+            }),
+        }
+    }
+
+    /// Build a commit batch carrying `events` (sharing the first event's commit
+    /// class) and advancing the cursor from `before` to `after`.
+    fn commit_batch_with_events(
+        before: SurfaceCursor,
+        after: SurfaceCursor,
+        events: Vec<SurfaceEventEnvelope>,
+        digest_seed: u8,
+    ) -> SurfaceCommitBatch {
+        let event_count = events.len();
+        let commit_class = events
+            .first()
+            .expect("commit batch needs at least one event")
+            .commit_class
+            .clone();
+        SurfaceCommitBatch {
+            cursor_before: before,
+            cursor_after: after,
+            commit_class,
+            event_count: u32::try_from(event_count).unwrap(),
+            batch_digest: Sha256Digest::new([digest_seed; 32]),
+            events: NonEmptyVec::try_new(events).unwrap(),
+        }
+    }
+
+    fn goal_projection_snapshot() -> SurfaceSnapshot {
+        let path =
+            CanonicalPath::try_new(std::env::temp_dir().join("deepanvil-tui-goal-projection-owner"))
+                .expect("canonical test path");
+        SurfaceSnapshot {
+            cursor: cursor(0, 1),
+            thread: SurfaceThreadSnapshot {
+                thread_id: SurfaceThreadId::try_from_bytes(uuid_v7_bytes(1)).unwrap(),
+                owner_epoch: ThreadOwnerEpoch::new(1),
+                persistence: ThreadPersistence::RecordedCatalogued,
+                title: DisplayText::new("Goal projection test"),
+                metadata_revision: SessionMetadataRevision::try_new(1).unwrap(),
+                created_at: UnixMillis::new(1),
+                updated_at: UnixMillis::new(1),
+                cwd: path.clone(),
+                workspace_roots: vec![path.clone()],
+                closed: false,
+            },
+            foreground_operation: None,
+            queued_operations: Vec::new(),
+            background_operations: Vec::new(),
+            operation_history: Vec::new(),
+            items: Vec::new(),
+            transcript_positions: Default::default(),
+            background_reply_items: Default::default(),
+            assistant_streams: Vec::new(),
+            tools: Vec::new(),
+            plan: SurfacePlanSnapshot {
+                revision: PlanRevision::try_new(1).unwrap(),
+                explanation: None,
+                items: Vec::new(),
+                causative_generation: None,
+            },
+            usage: SurfaceUsageSnapshot {
+                revision: UsageRevision::try_new(1).unwrap(),
+                thread_total: SurfaceUsageTotals::default(),
+                active_operation: None,
+                goal: None,
+                workflow: Vec::new(),
+            },
+            context: SurfaceContextSnapshot {
+                revision: ContextRevision::try_new(1).unwrap(),
+                window_id: deepanvil_runtime::surface::ContextWindowId::new(),
+                used_tokens: 0,
+                limit_tokens: 128_000,
+                compaction: CompactionState::Idle,
+                fragments: Vec::new(),
+                provider_replay: ProviderReplayHealth::None,
+            },
+            interactions: Vec::new(),
+            tasks: Vec::new(),
+            workflows: Vec::new(),
+            subagents: Vec::new(),
+            goal: None,
+            settings: SurfaceSettingsSnapshot {
+                host_revision: SettingsRevision::try_new(1).unwrap(),
+                thread_revision: SettingsRevision::try_new(1).unwrap(),
+                effective: SurfaceRuntimeSettings {
+                    model: NonEmptyText::try_new("deepseek-v4").unwrap(),
+                    reasoning_effort: SurfaceReasoningEffort::High,
+                    approval_mode: SurfaceApprovalMode::AutoEdit,
+                    cwd: path.clone(),
+                    workspace_roots: vec![path],
+                    active_permission_profile: None,
+                    permission_rules: SurfacePermissionRuleSet {
+                        ordered_rules: Vec::new(),
+                        digest: Sha256Digest::new([1; 32]),
+                    },
+                    additional_working_directories: Vec::new(),
+                    network_permissions: SurfaceNetworkPermissions {
+                        enabled: Some(true),
+                        domains: Vec::new(),
+                    },
+                    policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                },
+                pending: None,
+                frozen_generation_revision: None,
+            },
+            mcp_catalog: SurfaceMcpCatalogSnapshot {
+                revision: McpCatalogRevision::try_new(1).unwrap(),
+                servers: Vec::new(),
+                tools: Vec::new(),
+                prompts: Vec::new(),
+                resources: Vec::new(),
+                resource_templates: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            pinned_context: SurfacePinnedContextSnapshot {
+                revision: PinnedContextRevision::try_new(1).unwrap(),
+                entries: Vec::new(),
+            },
+            session_health: SurfaceSessionHealth {
+                revision: SessionHealthRevision::try_new(1).unwrap(),
+                accepting_admission: true,
+                issues: Vec::new(),
+                closing: false,
+                closed: false,
+            },
+        }
+    }
+
+    #[test]
+    fn a_batch_of_two_has_one_launch_and_two_positioned_ends() {
+        use crate::transcript_state::ChatMessage;
+        use deepanvil_runtime::surface::{
+            SurfaceItemId, SurfaceSubagentId, SurfaceTaskId, SurfaceTaskType, SurfaceTurnId,
+        };
+        crate::hosted_child::tests::with_streaming_main(|_, mut snapshot| {
+            let first = snapshot.foreground_operation.take().unwrap();
+            let mut second = first.clone();
+            second.operation_id = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(43)).unwrap();
+            let turn_one = first.agent_loop_turns[0].turn_id.clone();
+            let turn_two = SurfaceTurnId::new();
+            let root_one = first.agent_loop_turns[0]
+                .admitted_main_task_id
+                .clone()
+                .unwrap();
+            let root_two = SurfaceTaskId::try_new("admitted-second").unwrap();
+            second.initial_logical_turn_id = Some(turn_two.clone());
+            second.generations[0].logical_turn_id = turn_two.clone();
+            second.agent_loop_turns[0].turn_id = turn_two.clone();
+            second.agent_loop_turns[0].fence.operation_id = second.operation_id.clone();
+            second.agent_loop_turns[0].admitted_main_task_id = Some(root_two.clone());
+            assert_ne!(root_one, first.agent_loop_turns[0].task_id);
+            assert_ne!(root_two, second.agent_loop_turns[0].task_id);
+            snapshot.items = [(turn_one, "first"), (turn_two, "second")]
+                .into_iter()
+                .map(|(turn_id, text)| SurfaceItem::AssistantMessage {
+                    id: SurfaceItemId::new(),
+                    turn_id,
+                    text: DisplayText::new(text),
+                    pinned: false,
+                    cut_short: None,
+                })
+                .collect();
+            let template = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks = [(root_one, 10), (root_two, 20)]
+                .map(|(id, time)| {
+                    let mut task = template.tasks[0].clone();
+                    task.task_id = id;
+                    task.task_type = SurfaceTaskType::MainSession;
+                    task.subagent_id = None;
+                    task.started_at = Some(UnixMillis::new(time));
+                    task
+                })
+                .into();
+            for (name, status, ended) in [
+                ("scout", SurfaceTaskStatus::Completed, 15),
+                ("writer", SurfaceTaskStatus::Stopped, 25),
+            ] {
+                let mut task = template.tasks[0].clone();
+                task.task_id = SurfaceTaskId::try_new(name).unwrap();
+                task.subagent_id = Some(SurfaceSubagentId::try_new(name).unwrap());
+                task.description = DisplayText::new(name);
+                task.started_at = Some(UnixMillis::new(12));
+                task.completed_at = Some(UnixMillis::new(ended));
+                task.status = status;
+                task.parent_operation = Some(first.operation_id.clone());
+                let mut agent = template.subagents[0].clone();
+                agent.subagent_id = task.subagent_id.clone().unwrap();
+                agent.task_id = task.task_id.clone();
+                agent.batch_size = 2;
+                snapshot.tasks.push(task);
+                snapshot.subagents.push(agent);
+            }
+            snapshot.operation_history = vec![first, second];
+            let lines = |messages: Vec<ChatMessage>| {
+                messages
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        ChatMessage::Assistant(text) | ChatMessage::System { text, .. } => {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let launch = "Delegating to 2 agents in parallel";
+            let completed = "Agent completed: scout";
+            let stopped = "Agent stopped: writer";
+            assert_eq!(
+                lines(history_messages_from_surface_snapshot(&snapshot)),
+                ["first", launch, completed, "second", stopped]
+            );
+            let (sender, _) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(sender, "test".into(), "mock".into(), "/tmp".into());
+            state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                SurfaceProjectionState::from_surface_snapshot(&snapshot),
+            )));
+            assert_eq!(
+                lines(state.transcript.messages.clone()),
+                [launch, completed, stopped]
+            );
+            snapshot
+                .tasks
+                .retain(|task| task.task_type != SurfaceTaskType::MainSession);
+            assert_eq!(
+                lines(history_messages_from_surface_snapshot(&snapshot)),
+                ["first", launch, completed, stopped, "second"]
+            );
+        });
+    }
+
+    #[test]
+    fn an_async_acceptance_precedes_launch_but_not_the_end_of_an_undated_turn() {
+        use crate::transcript_state::ChatMessage;
+        crate::hosted_child::tests::with_streaming_main(|thread, mut snapshot| {
+            let current = snapshot.foreground_operation.as_ref().unwrap().clone();
+            let turn = current.agent_loop_turns[0].turn_id.clone();
+            let template = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks.clear();
+            snapshot.items.clear();
+            let reply = |turn_id, text| SurfaceItem::AssistantMessage {
+                id: SurfaceItemId::new(),
+                turn_id,
+                text: DisplayText::new(text),
+                pinned: false,
+                cut_short: None,
+            };
+            let root = |task_id, start| {
+                let mut task = template.tasks[0].clone();
+                task.task_id = task_id;
+                task.task_type = SurfaceTaskType::MainSession;
+                task.subagent_id = None;
+                task.started_at = Some(UnixMillis::new(start));
+                task
+            };
+            for ordinal in 1..=3 {
+                let mut older = current.clone();
+                older.operation_id =
+                    SurfaceOperationId::try_from_bytes(uuid_v7_bytes(ordinal)).unwrap();
+                let logical = SurfaceTurnId::new();
+                let admitted = SurfaceTaskId::try_new(format!("admitted-{ordinal}")).unwrap();
+                older.initial_logical_turn_id = Some(logical.clone());
+                older.generations[0].logical_turn_id = logical.clone();
+                older.generations[0].fence.operation_id = older.operation_id.clone();
+                older.agent_loop_turns[0].turn_id = logical.clone();
+                older.agent_loop_turns[0].fence.operation_id = older.operation_id.clone();
+                older.agent_loop_turns[0].admitted_main_task_id = Some(admitted.clone());
+                snapshot.operation_history.push(older);
+                snapshot.tasks.push(root(admitted, i64::from(ordinal)));
+                snapshot.items.push(reply(logical, "older"));
+            }
+            let mut tool = completed_tool_view("async-accept", "subagent", "child", None);
+            tool.request.turn_id = turn.clone();
+            snapshot.items.push(SurfaceItem::ToolResultMessage {
+                id: SurfaceItemId::new(),
+                turn_id: turn.clone(),
+                tool_call_id: tool.request.tool_call_id.clone(),
+                content: DisplayText::new("accepted"),
+                terminal: tool.result.as_ref().unwrap().terminal.clone(),
+                pinned: false,
+            });
+            snapshot.tools.push(tool);
+            let mut agent = template.subagents[0].clone();
+            agent.batch_id = NonEmptyText::try_new("async-accept").unwrap();
+            agent.owner = SurfaceSubagentOwner::Generation {
+                fence: current.generations[0].fence.clone(),
+            };
+            snapshot.subagents.push(agent);
+            let mut task = template.tasks[0].clone();
+            task.parent_operation = Some(current.operation_id.clone());
+            snapshot.tasks.push(task);
+            let (sender, _) = crossbeam_channel::unbounded();
+            let mut live = AppState::new(sender, "test".into(), "mock".into(), "/tmp".into());
+            let sync = |state: &mut AppState, snapshot: &SurfaceSnapshot| {
+                state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                    SurfaceProjectionState::from_surface_snapshot(snapshot),
+                )))
+            };
+            sync(&mut live, &snapshot);
+            live.update(TuiEvent::AssistantResponseCompleted(
+                Some("later work".into()),
+                None,
+            ));
+            snapshot.items.push(reply(turn, "later work"));
+            let task = snapshot.tasks.last_mut().unwrap();
+            task.status = SurfaceTaskStatus::Completed;
+            task.completed_at = Some(UnixMillis::new(8));
+            snapshot.cursor.next_seq = SequenceNumber::new(snapshot.cursor.next_seq.get() + 1);
+            sync(&mut live, &snapshot);
+            let notes = |messages: &[ChatMessage]| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        ChatMessage::System { text, .. }
+                            if text.starts_with("Agent ") || text.starts_with("Delegating") =>
+                        {
+                            Some(text.clone())
+                        }
+                        ChatMessage::Assistant(text) if text == "later work" => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = [
+                "Delegating to 1 agent",
+                "later work",
+                "Agent completed: child",
+            ];
+            assert_eq!(notes(&live.transcript.messages), expected, "live");
+            let (_, returned) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+                thread,
+                &snapshot,
+                crate::hosted_session::HistoryTarget::Conversation,
+            );
+            assert_eq!(notes(&returned.messages), expected, "undated return");
+            snapshot.tasks.push(root(
+                current.agent_loop_turns[0]
+                    .admitted_main_task_id
+                    .clone()
+                    .unwrap(),
+                4,
+            ));
+            assert_eq!(
+                notes(&history_messages_from_surface_snapshot(&snapshot)),
+                expected,
+                "dated resume"
+            );
+            assert_eq!(
+                crate::subagent_lines::positioned_lines(&snapshot)[0].0,
+                4,
+                "immediately after acceptance"
+            );
+        });
+    }
+
+    #[test]
+    fn an_agent_that_ends_before_its_launch_result_still_appears_after_its_launch() {
+        use crate::transcript_state::ChatMessage;
+
+        crate::hosted_child::tests::with_streaming_main(|_, mut snapshot| {
+            let operation = snapshot.foreground_operation.as_ref().unwrap();
+            let turn_id = operation.agent_loop_turns[0].turn_id.clone();
+            let fence = operation.generations[0].fence.clone();
+            let template = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks = template.tasks;
+            snapshot.tasks[0].parent_operation = Some(operation.operation_id.clone());
+            snapshot.subagents = template.subagents;
+            snapshot.subagents[0].batch_id = NonEmptyText::try_new("async-accept").unwrap();
+            snapshot.subagents[0].owner = SurfaceSubagentOwner::Generation { fence };
+            snapshot.items.clear();
+            snapshot.tools.clear();
+
+            let (sender, _) = crossbeam_channel::unbounded();
+            let mut live = AppState::new(sender, "test".into(), "mock".into(), "/tmp".into());
+            let sync = |state: &mut AppState, snapshot: &SurfaceSnapshot| {
+                state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                    SurfaceProjectionState::from_surface_snapshot(snapshot),
+                )));
+            };
+            let notes = |messages: &[ChatMessage]| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        ChatMessage::System { text, .. } | ChatMessage::Assistant(text) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let launch = "Delegating to 1 agent";
+            let end = "Agent failed: child";
+            let reply = "later reply";
+            let start_position = snapshot.cursor.next_seq.get();
+            let positions = |offset| SequenceNumber::new(start_position + offset);
+            let mut transcript_positions =
+                std::collections::BTreeMap::from([("start:agent-child".into(), positions(0))]);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(1);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch], "live start");
+
+            snapshot.tasks[0].status = SurfaceTaskStatus::Failed;
+            snapshot.tasks[0].completed_at = Some(UnixMillis::new(2));
+            snapshot.subagents[0].status = SurfaceSubagentStatus::Failed;
+            transcript_positions.insert("end:agent-child".into(), positions(1));
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(2);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch, end], "live end");
+
+            let mut tool = completed_tool_view("async-accept", "subagent", "child", None);
+            tool.request.turn_id = turn_id.clone();
+            let result_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", result_id.as_str()), positions(2));
+            snapshot.items.push(SurfaceItem::ToolResultMessage {
+                id: result_id,
+                turn_id: turn_id.clone(),
+                tool_call_id: tool.request.tool_call_id.clone(),
+                content: DisplayText::new("running"),
+                terminal: tool.result.as_ref().unwrap().terminal.clone(),
+                pinned: false,
+            });
