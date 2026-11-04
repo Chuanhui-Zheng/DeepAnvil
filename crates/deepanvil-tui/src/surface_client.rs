@@ -3114,3 +3114,782 @@ fn drain_operation_with_boundary(
     event_tx: &mpsc::Sender<TuiEvent>,
     defer_compacted_until_terminal: bool,
 ) -> io::Result<TuiHostedOperationOutcome> {
+    // Every operation is drained right after its surface is installed, so
+    // this is the first thing the renderer hears of it: a message queued from
+    // here on goes straight to the runtime's queue. It carries the token of
+    // the submit this thread is handling, if there is one: the renderer finds
+    // the turn of a message of its own by that, and by nothing else.
+    let _ = event_tx.send(TuiEvent::OperationActive {
+        token: controller.submit_token(),
+    });
+    let (mut waiter_guard, wait_rx) = TerminalWaiterGuard::start(client, operation_id);
+    let mut terminal_seen = false;
+    let mut sealed = false;
+    let mut terminal_receipt = None;
+    let mut failure: Option<io::Error> = None;
+    let mut projected_terminal_event = None;
+    let mut projected_terminal_usage = None;
+    let mut projected_compacted_event = None;
+    let mut delivery = OperationDeliveryGuard::for_reader(event_tx, operation_id, controller);
+    let mut parked = false;
+    while (!terminal_seen || terminal_receipt.is_none()) && !sealed && !parked {
+        if projection.active_generation_fence(operation_id).is_some()
+            && controller.begin_surface_background_handoff(operation_id)
+        {
+            let fence = projection
+                .active_generation_fence(operation_id)
+                .expect("background request checked an active generation");
+            let transfer = client.transfer_background(
+                SurfaceRequestId::new(),
+                BackgroundTarget::ActiveGeneration { fence },
+            );
+            let transfer = match transfer {
+                Ok(transfer) => transfer,
+                Err(error) => {
+                    controller.rollback_surface_background_handoff(operation_id);
+                    return Err(io::Error::other(format!(
+                        "typed TUI background transfer failed: {error:?}"
+                    )));
+                }
+            };
+            match transfer {
+                MutationReply::Committed {
+                    value: TransferBackgroundOutput::HandedOff { .. },
+                    ..
+                } => {
+                    if !controller.commit_surface_background_handoff(operation_id) {
+                        let _ = event_tx.send(TuiEvent::Error(
+                            "typed TUI lost its pending background handoff registration after the runtime committed ownership"
+                                .to_string(),
+                        ));
+                    }
+                    controller.remember_surface_delivery_watermark(
+                        operation_id.clone(),
+                        projection.delivery_watermark(operation_id),
+                    );
+                    let _ = event_tx.send(TuiEvent::BackgroundReplyHandoff(operation_id.clone()));
+                    if let Err(error) = spawn_background_presentation(
+                        surface,
+                        operation_id.clone(),
+                        controller,
+                        event_tx.clone(),
+                    ) {
+                        let _ = event_tx.send(TuiEvent::Error(format!(
+                            "typed TUI could not supervise background presentation: {error}"
+                        )));
+                    }
+                    return Ok(TuiHostedOperationOutcome::Turn {
+                        status: "backgrounded".to_string(),
+                    });
+                }
+                MutationReply::Committed {
+                    value: TransferBackgroundOutput::QueuedOnStart { .. },
+                    ..
+                } => {
+                    controller.rollback_surface_background_handoff(operation_id);
+                    failure = Some(io::Error::other(
+                        "typed TUI active turn returned a queued background intent",
+                    ));
+                    sealed = true;
+                }
+                MutationReply::Deferred { mutation, .. } => {
+                    controller.rollback_surface_background_handoff(operation_id);
+                    failure = Some(io::Error::other(format!(
+                        "typed TUI background transfer deferred: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    )));
+                    sealed = true;
+                }
+                // The runtime keeps the turn in the foreground while it
+                // runs subagents: the person reads why, and the turn goes on.
+                MutationReply::Uncommitted {
+                    mutation:
+                        UncommittedMutation::Invalid {
+                            target: Some(MutationTarget::Generation { .. }),
+                            error,
+                            ..
+                        },
+                } if error.error().code == SurfaceMutationErrorCode::IllegalState => {
+                    controller.rollback_surface_background_handoff(operation_id);
+                    let _ = event_tx.send(TuiEvent::TurnKeptInForeground(
+                        error.error().message.as_str().to_string(),
+                    ));
+                }
+                MutationReply::Uncommitted { mutation } => {
+                    controller.rollback_surface_background_handoff(operation_id);
+                    failure = Some(io::Error::other(format!(
+                        "typed TUI background transfer did not commit: {mutation:?}"
+                    )));
+                    sealed = true;
+                }
+            }
+        }
+        let mut next_item = if terminal_seen || sealed {
+            None
+        } else {
+            subscription.recv_timeout(Duration::from_millis(25))
+        };
+        while let Some(item) = next_item {
+            match item {
+                SurfaceSubscriptionItem::Batch { batch } => {
+                    terminal_seen |= batch.events.as_slice().iter().any(|envelope| {
+                        matches!(
+                            &envelope.event,
+                            SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                if &record.operation_id == operation_id
+                        )
+                    });
+                    // A turn brought back from the background before its
+                    // model answered parks on the reply's first call.
+                    parked |= batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .any(|envelope| parks(&envelope.event, operation_id));
+                    send_operation_requests(&batch, operation_id, controller, &mut delivery);
+                    match projection.project_typed_batch(&batch) {
+                        Ok(events) => {
+                            for event in events {
+                                if matches!(event, TuiEvent::SessionCompleted { .. }) {
+                                    projected_terminal_event = Some(event);
+                                } else if matches!(event, TuiEvent::OperationUsageFinalized(_)) {
+                                    projected_terminal_usage = Some(event);
+                                } else if defer_compacted_until_terminal
+                                    && matches!(&event, TuiEvent::Compacted { .. })
+                                {
+                                    projected_compacted_event = Some(event);
+                                } else {
+                                    delivery.send(event, &batch.cursor_after);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            failure = Some(io::Error::other(format!(
+                                "typed TUI projection failed: {error:?}"
+                            )));
+                            sealed = true;
+                            break;
+                        }
+                    }
+                }
+                SurfaceSubscriptionItem::ProviderRetry {
+                    operation_id,
+                    retry,
+                } => {
+                    if let Some(event) = projection.project_provider_retry(&operation_id, retry) {
+                        let _ = event_tx.send(event);
+                    }
+                }
+                SurfaceSubscriptionItem::Gap { required } => {
+                    failure = Some(io::Error::other(format!(
+                        "typed TUI subscription gap requires {:?}",
+                        required.reason
+                    )));
+                    sealed = true;
+                    break;
+                }
+                SurfaceSubscriptionItem::Sealed { .. } => sealed = true,
+            }
+            if sealed || terminal_seen || parked {
+                break;
+            }
+            next_item = subscription.try_recv();
+        }
+        let receipt = if terminal_seen {
+            wait_rx.recv_timeout(Duration::from_millis(25)).ok()
+        } else {
+            wait_rx.try_recv().ok()
+        };
+        if let Some(result) = receipt {
+            match result {
+                Ok(WaitOperationTerminalResult::Terminal { value }) => {
+                    if &value.operation_id == operation_id {
+                        terminal_receipt = Some(value);
+                    } else {
+                        failure = Some(io::Error::other(
+                            "typed TUI terminal waiter returned another operation",
+                        ));
+                        sealed = true;
+                    }
+                }
+                Ok(other) => {
+                    let message = terminal_wait_failure_message(&other);
+                    failure = Some(
+                        if matches!(
+                            other,
+                            WaitOperationTerminalResult::TerminalCommitFailure { .. }
+                                | WaitOperationTerminalResult::TerminalProjectionFailure { .. }
+                        ) {
+                            io::Error::new(io::ErrorKind::Other, TerminalRecoveryRequired(message))
+                        } else {
+                            io::Error::other(message)
+                        },
+                    );
+                    sealed = true;
+                }
+                Err(error) => {
+                    failure = Some(io::Error::other(format!(
+                        "typed TUI terminal wait failed: {error:?}"
+                    )));
+                    sealed = true;
+                }
+            }
+        }
+        if (!terminal_seen || terminal_receipt.is_none()) && !sealed {
+            if controller.is_shutdown() {
+                let _ = client.cancel_operation(SurfaceRequestId::new(), operation_id.clone());
+            }
+        }
+    }
+    if parked && terminal_receipt.is_none() && failure.is_none() {
+        // The runtime holds the turn, as after a hand-off, until the call
+        // is answered: its card opens here, and waits in the dock if the
+        // person closes it.
+        controller.release_parked_surface(operation_id);
+        controller.remember_surface_delivery_watermark(
+            operation_id.clone(),
+            projection.delivery_watermark(operation_id),
+        );
+        waiter_guard.cancel_and_join();
+        if let Err(error) = spawn_background_presentation(
+            surface,
+            operation_id.clone(),
+            controller,
+            event_tx.clone(),
+        ) {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "typed TUI could not supervise background presentation: {error}"
+            )));
+        }
+        return Ok(TuiHostedOperationOutcome::Turn {
+            status: "backgrounded".to_string(),
+        });
+    }
+    if let Some(terminal) = terminal_receipt {
+        let status = terminal_status(terminal.terminal.clone()).to_string();
+        controller.complete_surface(operation_id);
+        controller.remember_surface_delivery_watermark(
+            operation_id.clone(),
+            projection.delivery_watermark(operation_id),
+        );
+        controller.remember_surface_terminal_delivery(operation_id.clone());
+        if let Some(compacted) = projected_compacted_event.take() {
+            delivery.send(compacted, &terminal.cursor);
+        }
+        if let Some(event) = projected_terminal_usage.or_else(|| match &terminal.terminal {
+            OperationTerminal::Succeeded { usage } | OperationTerminal::Blocked { usage, .. } => {
+                Some(crate::surface_projection::operation_usage_event(usage))
+            }
+            _ => None,
+        }) {
+            delivery.send(event, &terminal.cursor);
+        }
+        if let Some(terminal_event) = projected_terminal_event {
+            delivery.send(terminal_event, &terminal.cursor);
+        } else {
+            for event in operation_terminal_events(&terminal.terminal) {
+                delivery.send(event, &terminal.cursor);
+            }
+        }
+        waiter_guard.join();
+        return Ok(TuiHostedOperationOutcome::Turn { status });
+    }
+    if failure.is_none() && (sealed || !terminal_seen) {
+        failure = Some(io::Error::other(
+            "typed TUI surface closed before terminal reconciliation",
+        ));
+    }
+    if let Some(error) = failure {
+        let _ = client.cancel_operation(SurfaceRequestId::new(), operation_id.clone());
+        waiter_guard.cancel_and_join();
+        return Err(error);
+    }
+    waiter_guard.join();
+    let terminal = terminal_receipt.expect("terminal receipt checked above");
+    let status = terminal_status(terminal.terminal);
+    Ok(TuiHostedOperationOutcome::Turn {
+        status: status.to_string(),
+    })
+}
+
+/// Whether `event` parks the operation on a call its provider ran in the
+/// background.
+fn parks(event: &SurfaceEvent, operation_id: &SurfaceOperationId) -> bool {
+    matches!(
+        event,
+        SurfaceEvent::Interaction(deepanvil_runtime::surface::InteractionPatch::Requested {
+            interaction,
+        }) if &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+    )
+}
+
+fn send_operation_requests(
+    batch: &deepanvil_runtime::surface::SurfaceCommitBatch,
+    operation: &SurfaceOperationId,
+    controller: &TuiSurfaceTaskControl,
+    delivery: &mut OperationDeliveryGuard<'_>,
+) {
+    use deepanvil_runtime::surface::InteractionPatch;
+    for envelope in batch.events.as_slice() {
+        if let SurfaceEvent::Interaction(InteractionPatch::Requested { interaction }) =
+            &envelope.event
+            && &interaction.fence.operation_id == operation
+            && let Some(event) = controller.register_surface_interaction(interaction)
+        {
+            delivery.send(event, &batch.cursor_after);
+        } else if delivery.routed
+            && let SurfaceEvent::Interaction(patch) = &envelope.event
+            && let Some(settlement) = settlement_event(patch)
+        {
+            delivery.send(settlement, &batch.cursor_after);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forwarded_transfer_for_test(
+    background: &deepanvil_runtime::surface::SurfaceBackgroundOperation,
+    patch: deepanvil_runtime::surface::InteractionPatch,
+    control: &TuiSurfaceTaskControl,
+) -> TuiEvent {
+    use deepanvil_runtime::surface::*;
+    let before = background.transferred_at.clone();
+    let CursorSourceRevision::Recorded { durable_revision } = before.source_revision else {
+        panic!("expected recorded transfer")
+    };
+    let revision = DurableRevision::try_new(durable_revision.get() + 1).unwrap();
+    let class = CommitClass::Recorded {
+        thread_owner_epoch: background.fence.operation_fence.thread_owner_epoch,
+        durable_revision: revision,
+        commit_id: SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+    };
+    let envelope = SurfaceEventEnvelope {
+        ordinal: 0,
+        event_id: SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+        commit_class: class.clone(),
+        scope: SurfaceScope::Background {
+            fence: background.fence.clone(),
+        },
+        event: SurfaceEvent::Interaction(patch),
+    };
+    let mut batch = SurfaceCommitBatch {
+        cursor_after: SurfaceCursor {
+            next_seq: SequenceNumber::new(before.next_seq.get() + 1),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: revision,
+            },
+            ..before.clone()
+        },
+        cursor_before: before,
+        commit_class: class,
+        event_count: 1,
+        batch_digest: Sha256Digest::new([0; 32]),
+        events: NonEmptyVec::try_new(vec![envelope]).unwrap(),
+    };
+    batch.batch_digest = canonical_batch_digest(&batch);
+    let (sender, events) = mpsc::unbounded();
+    let mut delivery = OperationDeliveryGuard::new(&sender, &background.operation_id, true);
+    send_operation_requests(&batch, &background.operation_id, control, &mut delivery);
+    assert_eq!(events.len(), 1);
+    events.try_recv().unwrap().into_test_payload()
+}
+
+fn settlement_event(patch: &deepanvil_runtime::surface::InteractionPatch) -> Option<TuiEvent> {
+    use deepanvil_runtime::surface::InteractionPatch;
+    match patch {
+        InteractionPatch::Resolved { interaction_id, .. }
+        | InteractionPatch::Cancelled { interaction_id, .. }
+        | InteractionPatch::Expired { interaction_id, .. }
+        | InteractionPatch::Transferred { interaction_id, .. } => Some(
+            TuiEvent::SurfaceRequestSettled(format!("{interaction_id:?}")),
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn follow_queue_operation(
+    follow: deepanvil_runtime::runtime_host::QueueSurfaceFollow,
+    owner: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    controller: &TuiSurfaceTaskControl,
+    sender: &mpsc::Sender<TuiEvent>,
+) -> io::Result<()> {
+    follow_queue_operation_with_read(follow, owner, controller, sender, read_snapshot)
+}
+
+pub(crate) fn follow_queue_operation_with_read(
+    mut follow: deepanvil_runtime::runtime_host::QueueSurfaceFollow,
+    owner: &deepanvil_runtime::runtime_host::RuntimeThreadHandle,
+    controller: &TuiSurfaceTaskControl,
+    sender: &mpsc::Sender<TuiEvent>,
+    final_snapshot: impl FnOnce(&RuntimeSurfaceThreadHandle) -> io::Result<SurfaceSnapshot>,
+) -> io::Result<()> {
+    struct Binding<'control>(&'control TuiSurfaceTaskControl, SurfaceOperationId);
+    impl Drop for Binding<'_> {
+        fn drop(&mut self) {
+            self.0.unbind_followed_surface(&self.1);
+        }
+    }
+    controller.bind_followed_surface(follow.client.clone(), follow.operation.clone());
+    let _binding = Binding(controller, follow.operation.clone());
+    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&follow.baseline.snapshot);
+    projection.focus_operation(follow.operation.clone());
+    let mut delivery = OperationDeliveryGuard::for_reader(sender, &follow.operation, controller);
+    while !controller.is_shutdown() {
+        let Some(item) = follow.subscription.recv_timeout(Duration::from_millis(25)) else {
+            if let Ok(failure) = follow.terminal_failure.try_recv() {
+                let message = terminal_wait_failure_message(&failure);
+                controller.note_follow_recovery(follow.operation.clone(), message);
+                delivery.send(
+                    TuiEvent::TerminalRecoveryNeeded(message.into()),
+                    projection.cursor(),
+                );
+                break;
+            }
+            continue;
+        };
+        let batch = match item {
+            SurfaceSubscriptionItem::Batch { batch } => batch,
+            SurfaceSubscriptionItem::ProviderRetry {
+                operation_id,
+                retry,
+            } => {
+                if let Some(event) = projection.project_provider_retry(&operation_id, retry) {
+                    let _ = sender.send(event);
+                }
+                continue;
+            }
+            SurfaceSubscriptionItem::Gap { required } => {
+                let message = format!("typed TUI subscription gap requires {:?}", required.reason);
+                delivery.error(message, &required.head);
+                if owner
+                    .interrupt_followed_operation(follow.operation.clone())
+                    .is_err()
+                {
+                    delivery.failed(&required.head);
+                    break;
+                }
+                let thread = owner.typed_surface();
+                let receipt = with_snapshot_attachment(&thread, |attachment| {
+                    let (_waiter, receipt) =
+                        TerminalWaiterGuard::start(&attachment.client, &follow.operation);
+                    while !controller.is_shutdown() {
+                        match receipt.recv_timeout(Duration::from_millis(25)) {
+                            Ok(result) => {
+                                return result.map(Some).map_err(|error| {
+                                    io::Error::other(format!("queued terminal read: {error:?}"))
+                                });
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(io::Error::other(
+                                    "queued terminal reader disconnected",
+                                ));
+                            }
+                        }
+                    }
+                    Ok(None)
+                });
+                let receipt = match receipt {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => break,
+                    Err(_) => {
+                        delivery.failed(&required.head);
+                        break;
+                    }
+                };
+                let terminal = match receipt {
+                    WaitOperationTerminalResult::Terminal { value } => value,
+                    failure @ (WaitOperationTerminalResult::TerminalCommitFailure { .. }
+                    | WaitOperationTerminalResult::TerminalProjectionFailure {
+                        ..
+                    }) => {
+                        let message = terminal_wait_failure_message(&failure);
+                        controller.note_follow_recovery(follow.operation.clone(), message);
+                        delivery.send(
+                            TuiEvent::TerminalRecoveryNeeded(message.into()),
+                            &required.head,
+                        );
+                        break;
+                    }
+                    _ => {
+                        delivery.failed(&required.head);
+                        break;
+                    }
+                };
+                let mut terminal_usage = None;
+                match final_snapshot(&thread).and_then(|snapshot| {
+                    terminal_usage = snapshot
+                        .operation_history
+                        .iter()
+                        .find_map(|operation| {
+                            operation
+                                .terminal
+                                .as_ref()
+                                .filter(|record| record.operation_id == follow.operation)
+                        })
+                        .map(|record| {
+                            crate::surface_projection::operation_usage_event(&record.usage)
+                        });
+                    projection = TuiSurfaceProjection::from_surface_snapshot(&snapshot);
+                    projection.focus_operation(follow.operation.clone());
+                    projection
+                        .hydrate_after_delivery_watermark(
+                            &follow.operation,
+                            &controller.surface_delivery_watermark(&follow.operation),
+                        )
+                        .map_err(|error| io::Error::other(format!("{error:?}")))
+                }) {
+                    Ok(events) => {
+                        for event in events {
+                            delivery.send(event, &terminal.cursor);
+                        }
+                        controller.remember_surface_delivery_watermark(
+                            follow.operation.clone(),
+                            projection.delivery_watermark(&follow.operation),
+                        );
+                    }
+                    Err(error) => delivery.error(
+                        format!("queued terminal snapshot reconciliation failed: {error}"),
+                        &terminal.cursor,
+                    ),
+                }
+                if let Some(event) = terminal_usage {
+                    delivery.send(event, &terminal.cursor);
+                }
+                for event in operation_terminal_events(&terminal.terminal) {
+                    delivery.send(event, &terminal.cursor);
+                }
+                controller.remember_surface_terminal_delivery(follow.operation);
+                break;
+            }
+            SurfaceSubscriptionItem::Sealed { .. } => break,
+        };
+        let events = projection.project_typed_batch(&batch).map_err(|error| {
+            io::Error::other(format!("queued operation projection failed: {error:?}"))
+        })?;
+        send_operation_requests(&batch, &follow.operation, controller, &mut delivery);
+        let start = batch
+            .events
+            .as_slice()
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                SurfaceEvent::Operation(OperationPatch::AgentLoopTurnStarted { turn })
+                    if turn.fence.operation_id == follow.operation =>
+                {
+                    Some(&turn.turn_id)
+                }
+                _ => None,
+            });
+        let terminal = batch.events.as_slice().iter().any(|envelope| matches!(&envelope.event, SurfaceEvent::Operation(OperationPatch::Terminal { record }) if record.operation_id == follow.operation));
+        let mut completed = None;
+        for event in events {
+            let event = match (&event, start) {
+                (TuiEvent::TurnStarted { .. }, Some(id)) => TuiEvent::RuntimeTurnStarted {
+                    turn_id: id.as_str().to_owned(),
+                    wake: follow.wake,
+                },
+                _ => event,
+            };
+            if matches!(event, TuiEvent::SessionCompleted { .. }) {
+                completed = Some(event);
+            } else if !delivery.send(event, &batch.cursor_after) {
+                return Ok(());
+            }
+        }
+        if let Some(event) = completed
+            && !delivery.send(event, &batch.cursor_after)
+        {
+            return Ok(());
+        }
+        controller.remember_surface_delivery_watermark(
+            follow.operation.clone(),
+            projection.delivery_watermark(&follow.operation),
+        );
+        if terminal {
+            controller.remember_surface_terminal_delivery(follow.operation);
+            break;
+        }
+        if projection.operation_is_runtime_backgrounded(&follow.operation) {
+            let _ = sender.send(TuiEvent::BackgroundReplyHandoff(follow.operation.clone()));
+            spawn_background_presentation(
+                &owner.surface(),
+                follow.operation,
+                controller,
+                sender.clone(),
+            )?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_background_presentation(
+    surface: &RuntimeSurfaceHandle,
+    operation_id: SurfaceOperationId,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: mpsc::Sender<TuiEvent>,
+) -> io::Result<()> {
+    let surface = surface.clone();
+    let presentation_controller = controller.clone();
+    controller.spawn_surface_presentation(
+        operation_id.clone(),
+        "deepanvil-tui-background-presentation",
+        move |cancellation| {
+            if let Err(error) = monitor_background_presentation(
+                &surface,
+                &operation_id,
+                &presentation_controller,
+                &event_tx,
+                &cancellation,
+            ) {
+                if !presentation_controller.is_shutdown() {
+                    let _ = send_background_presentation_event(
+                        &event_tx,
+                        &presentation_controller,
+                        &cancellation,
+                        TuiEvent::Error(format!(
+                            "typed TUI background presentation failed: {error}"
+                        )),
+                    );
+                }
+            }
+        },
+    )
+}
+
+fn monitor_background_presentation(
+    surface: &RuntimeSurfaceHandle,
+    operation_id: &SurfaceOperationId,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) -> io::Result<()> {
+    let mut approval_notice_sent = false;
+    let mut last_task = None;
+    let mut shown_replies = BTreeMap::new();
+    loop {
+        if background_presentation_stopped(controller, cancellation) {
+            return Ok(());
+        }
+        let attach_deadline = Instant::now() + Duration::from_secs(5);
+        let attachment = loop {
+            if background_presentation_stopped(controller, cancellation) {
+                return Ok(());
+            }
+            match surface.attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+                interaction_capabilities: BTreeSet::new(),
+            }) {
+                AttachResult::FreshAttached { attachment } => break attachment,
+                AttachResult::Unavailable {
+                    reason:
+                        SurfaceUnavailableReason::CapacityExceeded
+                        | SurfaceUnavailableReason::RuntimeUnavailable,
+                } if Instant::now() < attach_deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                AttachResult::ThreadClosed { .. } => return Ok(()),
+                AttachResult::Denied { reason } => {
+                    return Err(io::Error::other(format!(
+                        "background presentation attachment denied: {reason:?}"
+                    )));
+                }
+                AttachResult::Unavailable { reason } => {
+                    return Err(io::Error::other(format!(
+                        "background presentation attachment unavailable: {reason:?}"
+                    )));
+                }
+                AttachResult::CursorAttached { .. }
+                | AttachResult::SnapshotRequired { .. }
+                | AttachResult::InvalidCursor { .. } => {
+                    return Err(io::Error::other(
+                        "background presentation fresh attachment returned an invalid result",
+                    ));
+                }
+            }
+        };
+        let mut subscription = match surface.claim_subscription(&attachment.subscription) {
+            Some(subscription) => subscription,
+            None => {
+                detach(surface, &attachment.client);
+                return Err(io::Error::other(
+                    "background presentation subscription unavailable",
+                ));
+            }
+        };
+        let mut projection =
+            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        if !publish_background_replies(
+            &projection,
+            operation_id,
+            &mut shown_replies,
+            controller,
+            event_tx,
+            cancellation,
+        ) {
+            detach(surface, &attachment.client);
+            return Ok(());
+        }
+        let baseline_projection =
+            SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot);
+        if !send_background_presentation_event(
+            event_tx,
+            controller,
+            cancellation,
+            TuiEvent::SurfaceProjectionSynced(Box::new(baseline_projection)),
+        ) {
+            detach(surface, &attachment.client);
+            return Ok(());
+        }
+        let snapshot_task = projection.background_task_summary_for_operation(operation_id);
+        if last_task.as_ref() != Some(&snapshot_task) {
+            if !publish_background_approval_notice(
+                snapshot_task.clone(),
+                controller,
+                cancellation,
+                event_tx,
+                &mut approval_notice_sent,
+            ) {
+                detach(surface, &attachment.client);
+                return Ok(());
+            }
+            last_task = Some(snapshot_task);
+        }
+        if snapshot_operation_is_terminal(&attachment.baseline.snapshot, operation_id) {
+            // It ended while nothing looked, as on a reattach after a gap.
+            publish_background_ending(
+                &projection,
+                operation_id,
+                projection.cursor().next_seq.get().saturating_sub(1),
+                &shown_replies,
+                controller,
+                event_tx,
+                cancellation,
+            );
+            if let Some(ended) = projection.calls_ended_with(operation_id) {
+                let _ =
+                    send_background_presentation_event(event_tx, controller, cancellation, ended);
+            }
+            detach(surface, &attachment.client);
+            return Ok(());
+        }
+
+        let reattach = loop {
+            if background_presentation_stopped(controller, cancellation) {
+                break false;
+            }
+            let Some(item) = subscription.recv_timeout(Duration::from_millis(25)) else {
+                continue;
+            };
+            match item {
+                SurfaceSubscriptionItem::Batch { batch } => {
+                    let terminal = batch.events.as_slice().iter().find(|envelope| {
+                        matches!(
+                            &envelope.event,
+                            SurfaceEvent::Operation(OperationPatch::Terminal { record })
