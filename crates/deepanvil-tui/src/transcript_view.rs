@@ -1587,3 +1587,797 @@ impl TranscriptRenderCache {
             col += ch.width().unwrap_or(0);
         }
         Some((
+            SelectionPos {
+                row: first_abs_row,
+                col: 0,
+            },
+            SelectionPos {
+                row: first_abs_row + last_row_within,
+                col: last_leading_col,
+            },
+        ))
+    }
+
+    /// Extract the selected text for clipboard copy.
+    ///
+    /// Rows that belong to the same logical (wrapped) line are joined with the
+    /// whitespace the word-wrapper dropped at that boundary (`wrap_gaps`), so
+    /// soft-wrapped prose reads naturally while a hard-split long word (URL)
+    /// stays unbroken. Hard line breaks emit `\n` with trailing whitespace
+    /// trimmed, matching what terminals do on copy.
+    pub fn extract_text(&self, selection: &TranscriptSelection) -> String {
+        let (start, end) = selection.normalized();
+        let message_count = self.entries.len();
+        let total_rows = self.cumulative_heights.last().copied().unwrap_or_default();
+        if message_count == 0 || total_rows == 0 || start.row >= total_rows {
+            return String::new();
+        }
+
+        let mut out = String::new();
+        let mut current_line = String::new();
+        let mut previous: Option<(usize, usize, usize)> = None;
+        for row in start.row..=end.row.min(total_rows - 1) {
+            let Some((message_index, line_index, row_within)) = self.locate_row(row) else {
+                continue;
+            };
+
+            if let Some((prev_message, prev_line, prev_row)) = previous {
+                let soft_wrap = prev_message == message_index
+                    && prev_line == line_index
+                    && prev_row + 1 == row_within;
+                if soft_wrap {
+                    let gap = self.entries[message_index]
+                        .as_ref()
+                        .and_then(|cached| cached.wrapped_lines.get(line_index))
+                        .and_then(|wrapped| wrapped.wrap_gaps.get(prev_row));
+                    if let Some(gap) = gap {
+                        current_line.push_str(gap);
+                    }
+                } else {
+                    let settled = current_line.trim_end().len();
+                    current_line.truncate(settled);
+                    out.push_str(&current_line);
+                    out.push('\n');
+                    current_line.clear();
+                }
+            }
+
+            let (col_start, col_end) = selection.cols_on_row(row).unwrap_or((0, None));
+            // Selection columns are screen columns; a continuation row's hang
+            // sits before its text and is not part of it.
+            let indent = self.entries[message_index]
+                .as_ref()
+                .and_then(|cached| cached.wrapped_lines.get(line_index))
+                .map_or(0, |wrapped| wrapped.row_indent(row_within));
+            current_line.push_str(slice_row_by_columns(
+                self.row_text(message_index, line_index, row_within),
+                col_start.saturating_sub(indent),
+                col_end.map(|end| end.saturating_sub(indent)),
+            ));
+            previous = Some((message_index, line_index, row_within));
+        }
+        let settled = current_line.trim_end().len();
+        current_line.truncate(settled);
+        out.push_str(&current_line);
+        out
+    }
+
+    fn rebuild_cumulative_heights(&mut self) {
+        self.cumulative_heights.clear();
+        self.cumulative_heights.reserve(self.entries.len() + 1);
+        self.cumulative_heights.push(0);
+        for entry in &self.entries {
+            let height = entry
+                .as_ref()
+                .map(|cached| cached.visual_height)
+                .unwrap_or_default();
+            let next = self
+                .cumulative_heights
+                .last()
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(height);
+            self.cumulative_heights.push(next);
+        }
+    }
+
+    fn rebuild_cumulative_heights_from(&mut self, start: usize) {
+        let start = start.min(self.entries.len());
+        if self.cumulative_heights.len() < start + 1 {
+            self.rebuild_cumulative_heights();
+            return;
+        }
+        self.cumulative_heights.truncate(start + 1);
+        for entry in &self.entries[start..] {
+            let height = entry
+                .as_ref()
+                .map(|cached| cached.visual_height)
+                .unwrap_or_default();
+            let next = self
+                .cumulative_heights
+                .last()
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(height);
+            self.cumulative_heights.push(next);
+        }
+    }
+}
+
+fn message_spinner_phase(message: &ChatMessage, tick: u64) -> Option<u8> {
+    match message {
+        ChatMessage::ToolCall { status, .. }
+            if matches!(status.as_str(), "running" | "receiving") =>
+        {
+            Some(((tick / 2) % 10) as u8)
+        }
+        _ => None,
+    }
+}
+
+fn next_generation(current: u64) -> u64 {
+    current.wrapping_add(1).max(1)
+}
+
+fn searchable_logical_line(
+    wrapped: &CompactWrappedLine,
+    absolute_first_row: usize,
+    exclude_spinner: bool,
+) -> SearchableLogicalLine {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut text = String::new();
+    let mut boundaries = Vec::new();
+    for row_within in 0..wrapped.row_count() {
+        let row_start = wrapped.row_boundaries[row_within];
+        let row_end = wrapped.row_boundaries[row_within + 1];
+        let row = &wrapped.text[row_start..row_end];
+        let absolute_row = absolute_first_row.saturating_add(row_within);
+        let mut col = wrapped.row_indent(row_within);
+        for (character_index, character) in row.chars().enumerate() {
+            let spinner = exclude_spinner
+                && row_within == 0
+                && character_index == GUTTER_WIDTH
+                && SPINNER_FRAMES
+                    .iter()
+                    .any(|frame| frame.starts_with(character));
+            if spinner {
+                col = col.saturating_add(character.width().unwrap_or(0));
+                continue;
+            }
+            boundaries.push((
+                text.len(),
+                SelectionPos {
+                    row: absolute_row,
+                    col,
+                },
+            ));
+            text.push(character);
+            col = col.saturating_add(character.width().unwrap_or(0));
+        }
+        if let Some(gap) = wrapped.wrap_gaps.get(row_within) {
+            let next_row = absolute_row.saturating_add(1);
+            let mut gap_col = 0usize;
+            for character in gap.chars() {
+                boundaries.push((
+                    text.len(),
+                    SelectionPos {
+                        row: next_row,
+                        col: gap_col,
+                    },
+                ));
+                text.push(character);
+                gap_col = gap_col.saturating_add(character.width().unwrap_or(0));
+            }
+        }
+    }
+    let end = if let Some(last_row) = wrapped.row_count().checked_sub(1) {
+        let row_start = wrapped.row_boundaries[last_row];
+        let row_end = wrapped.row_boundaries[last_row + 1];
+        let row = &wrapped.text[row_start..row_end];
+        SelectionPos {
+            row: absolute_first_row.saturating_add(last_row),
+            col: wrapped.row_indent(last_row) + UnicodeWidthStr::width(row),
+        }
+    } else {
+        SelectionPos {
+            row: absolute_first_row,
+            col: 0,
+        }
+    };
+    boundaries.push((text.len(), end));
+    SearchableLogicalLine { text, boundaries }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::{HorizontalAlignment, Rect};
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Paragraph, Widget, Wrap};
+    use unicode_width::UnicodeWidthStr;
+
+    use super::{
+        SPINNER_FRAMES, TranscriptRenderCache, TranscriptRenderContext, viewport_paragraph,
+        wrap_line_ratatui_compatible,
+    };
+    use crate::protocol::TuiEvent;
+    use crate::selection::{SelectionGranularity, SelectionPos, TranscriptSelection};
+    use crate::theme::Theme;
+    use crate::transcript_search::{
+        SearchQuery, TranscriptLineIdentity, TranscriptSearchMatch, TranscriptSearchState,
+    };
+    use crate::transcript_state::ChatMessage;
+    use crate::types::AppState;
+    use crate::ui::{build_lines_for_message_after, build_lines_for_messages};
+
+    fn theme() -> Theme {
+        Theme::named(deepanvil_core::config::ThemeName::Dark)
+    }
+
+    fn render_lines(lines: Vec<Line<'static>>, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(area, &mut buffer);
+        buffer
+    }
+
+    fn wrapped_rows(text: &str, width: u16) -> Vec<String> {
+        let wrapped = super::wrap_line(&Line::from(text.to_string()), width, 0);
+        wrapped
+            .materialize_rows(0, wrapped.row_count())
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    const MIXED: &str = "Rust 的所有权是一套编译期的内存管理规则：每个值都有唯一的所有者，\
+        值在所有者离开作用域时自动被释放，因此无需垃圾回收也无需手动 free。";
+
+    #[test]
+    fn a_cjk_run_after_a_word_starts_on_that_words_row() {
+        let rows = wrapped_rows(MIXED, 30);
+        assert!(rows[0].starts_with("Rust 的所有权"), "{rows:?}");
+        // Every row but the last is filled to within a wide character.
+        for row in &rows[..rows.len() - 1] {
+            assert!(row.width() >= 28, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn wide_characters_never_overflow_a_row_or_go_missing() {
+        let texts = [
+            MIXED,
+            "已完成 TUI 视觉统一并接入鲸鱼欢迎页 👨‍👩‍👧‍👦；仍有 1 个 PR 待合并",
+            "中文中文中文中文中文中文",
+        ];
+        for text in texts {
+            let kept = |value: &str| {
+                value
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+            };
+            for width in 2..=48 {
+                let rows = wrapped_rows(text, width);
+                for row in &rows {
+                    assert!(
+                        row.width() <= usize::from(width),
+                        "{width}: {row:?} in {rows:?}"
+                    );
+                }
+                assert_eq!(kept(&rows.concat()), kept(text), "{width}: {rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_punctuation_stays_with_the_character_before_it() {
+        // From six columns up, the widest pair here ("free。") fits a row.
+        for width in 6..=48 {
+            let rows = wrapped_rows(MIXED, width);
+            for row in &rows[1..] {
+                assert!(
+                    !row.starts_with(['，', '。', '：', '；', '！', '？', '、', '）', '」']),
+                    "{width}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    // Wide characters are left out on purpose: the transcript breaks between
+    // them where ratatui breaks only at blanks (see the tests above).
+    #[test]
+    fn compact_wrapper_matches_ratatui_cells_for_unicode_whitespace_and_styles() {
+        let line = Line::from(vec![
+            Span::styled("alpha  ", Style::default().fg(Color::Red)),
+            Span::styled(
+                "ab\u{00a0}wide\u{200b}word ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("tail-tail-tail", Style::default().fg(Color::Blue)),
+        ])
+        .alignment(HorizontalAlignment::Center);
+        let width = 9;
+        let paragraph = Paragraph::new(line.clone()).wrap(Wrap { trim: false });
+        let height = paragraph.line_count(width) as u16;
+        let expected = render_lines(vec![line.clone()], width, height);
+
+        let compact = wrap_line_ratatui_compatible(&line, width);
+        assert_eq!(compact.row_count(), height as usize);
+        let actual = render_lines(
+            compact.materialize_rows(0, compact.row_count()),
+            width,
+            height,
+        );
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_blank_line_of_spaces_takes_one_row() {
+        // A code block's blank line is its indent alone; ratatui's
+        // `trim: false` wrapper gives such a line an extra empty row, so every
+        // blank line in a code block showed twice.
+        for text in [" ", "      ", "\t"] {
+            assert_eq!(wrapped_rows(text, 20).len(), 1, "{text:?}");
+        }
+        assert_eq!(wrapped_rows("ab  ", 2), vec!["ab", " "]);
+    }
+
+    #[test]
+    fn whitespace_heavy_tail_matches_original_paragraph_without_double_wrapping() {
+        let source_lines = vec![Line::from(" ".repeat(2_050)), Line::from("tail")];
+        let width = 1;
+        let visible_height = 10usize;
+        let source = Paragraph::new(source_lines.clone()).wrap(Wrap { trim: false });
+        let total_height = source.line_count(width);
+        let mut expected = Buffer::empty(Rect::new(0, 0, width, visible_height as u16));
+        source
+            .scroll(((total_height - visible_height) as u16, 0))
+            .render(expected.area, &mut expected);
+
+        let messages = vec![ChatMessage::System {
+            text: "whitespace".to_string(),
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, width as usize, 0, false),
+            |_, _, _, _, _, _| source_lines.clone(),
+        );
+        let viewport = cache.viewport(0, usize::MAX, visible_height);
+        let mut actual = Buffer::empty(expected.area);
+        viewport_paragraph(viewport.lines).render(actual.area, &mut actual);
+
+        assert_eq!(actual, expected);
+    }
+
+    /// Build a cache whose message `i` renders exactly `lines_per_message[i]`.
+    fn extraction_cache(
+        lines_per_message: &[Vec<Line<'static>>],
+        width: usize,
+    ) -> TranscriptRenderCache {
+        let messages: Vec<ChatMessage> = (0..lines_per_message.len())
+            .map(|index| ChatMessage::System {
+                text: index.to_string(),
+                expanded: false,
+            })
+            .collect();
+        let revisions: Vec<u64> = (1..=messages.len() as u64).collect();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, width, 0, false),
+            |_, message, _, _, _, _| {
+                let ChatMessage::System { text: index, .. } = message else {
+                    unreachable!()
+                };
+                lines_per_message[index.parse::<usize>().unwrap()].clone()
+            },
+        );
+        cache
+    }
+
+    fn selection(anchor: (usize, usize), head: (usize, usize)) -> TranscriptSelection {
+        let anchor = SelectionPos {
+            row: anchor.0,
+            col: anchor.1,
+        };
+        let head = SelectionPos {
+            row: head.0,
+            col: head.1,
+        };
+        TranscriptSelection {
+            anchor,
+            head,
+            dragging: false,
+            granularity: SelectionGranularity::Cell,
+            origin: (anchor, head),
+        }
+    }
+
+    fn unit_text(cache: &TranscriptRenderCache, bounds: (SelectionPos, SelectionPos)) -> String {
+        cache.extract_text(&TranscriptSelection::unit(
+            SelectionGranularity::Word,
+            bounds.0,
+            bounds.1,
+        ))
+    }
+
+    #[test]
+    fn extract_restores_the_space_dropped_at_a_soft_wrap() {
+        let cache = extraction_cache(&[vec![Line::from("foo bar baz")]], 5);
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            "foo bar baz"
+        );
+    }
+
+    #[test]
+    fn extract_does_not_invent_a_gap_inside_a_hard_split_long_word() {
+        let cache = extraction_cache(&[vec![Line::from("abcdefghij")]], 4);
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            "abcdefghij"
+        );
+    }
+
+    #[test]
+    fn extract_emits_newlines_at_hard_line_and_message_boundaries() {
+        let cache = extraction_cache(
+            &[
+                vec![Line::from("alpha")],
+                vec![Line::from("beta"), Line::from("gamma")],
+            ],
+            20,
+        );
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            "alpha\nbeta\ngamma"
+        );
+    }
+
+    #[test]
+    fn extract_respects_column_ranges_on_a_single_row() {
+        let cache = extraction_cache(&[vec![Line::from("hello world")]], 20);
+        assert_eq!(cache.extract_text(&selection((0, 6), (0, 10))), "world");
+        // Backwards drag selects the same range.
+        assert_eq!(cache.extract_text(&selection((0, 10), (0, 6))), "world");
+    }
+
+    #[test]
+    fn extract_counts_display_columns_for_wide_characters() {
+        // 你=cols 0-1, 好=2-3, 世=4-5, 界=6-7.
+        let cache = extraction_cache(&[vec![Line::from("你好世界")]], 20);
+        assert_eq!(cache.extract_text(&selection((0, 2), (0, 4))), "好世");
+    }
+
+    #[test]
+    fn extract_selects_one_cell_for_same_point_and_nothing_out_of_range() {
+        let cache = extraction_cache(&[vec![Line::from("alpha")]], 20);
+        // Same-cell endpoints still cover one character ('h' at col 3)...
+        assert_eq!(cache.extract_text(&selection((0, 3), (0, 3))), "h");
+        // ...but rows past the transcript extract nothing.
+        assert_eq!(cache.extract_text(&selection((7, 0), (9, 5))), "");
+    }
+
+    #[test]
+    fn viewport_base_row_tracks_scroll_position() {
+        let cache = extraction_cache(
+            &[vec![
+                Line::from("one"),
+                Line::from("two"),
+                Line::from("three"),
+                Line::from("four"),
+            ]],
+            20,
+        );
+        assert_eq!(cache.viewport(0, 0, 2).base_row, 0);
+        assert_eq!(cache.viewport(0, 2, 2).base_row, 2);
+        assert_eq!(cache.viewport(0, usize::MAX, 2).base_row, 2);
+    }
+
+    #[test]
+    fn word_selection_expands_over_same_class_runs() {
+        let cache = extraction_cache(&[vec![Line::from("hello world(x)")]], 40);
+        // Click inside "world" (cols 6-10).
+        let bounds = cache
+            .word_bounds_at(SelectionPos { row: 0, col: 8 })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "world");
+        // Click on the parenthesis selects just the punctuation run.
+        let bounds = cache
+            .word_bounds_at(SelectionPos { row: 0, col: 11 })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "(");
+        // CJK characters are alphanumeric and select as a run.
+        let cache = extraction_cache(&[vec![Line::from("你好 世界")]], 40);
+        let bounds = cache
+            .word_bounds_at(SelectionPos { row: 0, col: 1 })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "你好");
+    }
+
+    #[test]
+    fn word_selection_crosses_hard_split_rows_but_not_soft_wrap_gaps() {
+        // Width 6 splits the long token across rows with EMPTY gaps: the
+        // word continues across the boundary.
+        let cache = extraction_cache(&[vec![Line::from("https_example")]], 6);
+        let bounds = cache
+            .word_bounds_at(SelectionPos { row: 1, col: 2 })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "https_example");
+
+        // "foo bar" at width 4 wraps with a DROPPED SPACE between the rows:
+        // the gap separates the words even though the rows are adjacent.
+        let cache = extraction_cache(&[vec![Line::from("foo bar")]], 4);
+        let bounds = cache
+            .word_bounds_at(SelectionPos { row: 1, col: 1 })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "bar");
+    }
+
+    #[test]
+    fn line_bounds_cover_the_whole_logical_line_across_wrapped_rows() {
+        let cache = extraction_cache(
+            &[vec![Line::from("alpha beta gamma"), Line::from("tail")]],
+            6,
+        );
+        // Click anywhere inside the wrapped first logical line.
+        let bounds = cache
+            .line_bounds_at(SelectionPos { row: 1, col: 0 })
+            .unwrap();
+        assert_eq!(bounds.0, SelectionPos { row: 0, col: 0 });
+        assert_eq!(unit_text(&cache, bounds), "alpha beta gamma");
+        // The second logical line is its own unit.
+        let bounds = cache
+            .line_bounds_at(SelectionPos {
+                row: bounds.1.row + 1,
+                col: 2,
+            })
+            .unwrap();
+        assert_eq!(unit_text(&cache, bounds), "tail");
+    }
+
+    #[test]
+    fn word_selection_past_the_row_end_is_none() {
+        let cache = extraction_cache(&[vec![Line::from("hi")]], 40);
+        assert!(
+            cache
+                .word_bounds_at(SelectionPos { row: 0, col: 10 })
+                .is_none()
+        );
+        assert!(
+            cache
+                .word_bounds_at(SelectionPos { row: 5, col: 0 })
+                .is_none()
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct RenderCounters<'a> {
+        message_builds: &'a Cell<usize>,
+        markdown_parses: &'a Cell<usize>,
+    }
+
+    impl<'a> RenderCounters<'a> {
+        fn new(message_builds: &'a Cell<usize>, markdown_parses: &'a Cell<usize>) -> Self {
+            Self {
+                message_builds,
+                markdown_parses,
+            }
+        }
+    }
+
+    fn prepare_with_counters(
+        cache: &mut TranscriptRenderCache,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        width: usize,
+        syntax_theme_revision: u64,
+        tick: u64,
+        counters: RenderCounters<'_>,
+    ) {
+        let theme = theme();
+        prepare_with_theme_and_counters(
+            cache,
+            messages,
+            revisions,
+            width,
+            &theme,
+            syntax_theme_revision,
+            tick,
+            counters,
+        );
+    }
+
+    fn prepare_with_theme_and_counters(
+        cache: &mut TranscriptRenderCache,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        width: usize,
+        theme: &Theme,
+        syntax_theme_revision: u64,
+        tick: u64,
+        counters: RenderCounters<'_>,
+    ) {
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(theme, width, tick, false)
+                .with_syntax_theme_revision(syntax_theme_revision),
+            |_, message, theme, width, tick, force_expand| {
+                counters
+                    .message_builds
+                    .set(counters.message_builds.get() + 1);
+                if matches!(message, ChatMessage::Assistant(_)) {
+                    counters
+                        .markdown_parses
+                        .set(counters.markdown_parses.get() + 1);
+                }
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+    }
+
+    fn prepare_exact(
+        cache: &mut TranscriptRenderCache,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        width: usize,
+        tick: u64,
+    ) {
+        let theme = theme();
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(&theme, width, tick, false),
+            |_, message, theme, width, tick, force_expand| {
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+    }
+
+    /// Like `prepare_exact`, but builds each message together with whichever
+    /// message immediately precedes it in `messages` — the way `render()`'s
+    /// real `cache.prepare` closure does in `ui.rs` (see `previous =
+    /// index.checked_sub(1).and_then(|i| messages.get(i))`). `prepare_exact`
+    /// builds each message alone, so it can't exercise predecessor-dependent
+    /// rendering (`leading_blank`, `first_of_turn`) the way this does.
+    fn prepare_with_predecessors(
+        cache: &mut TranscriptRenderCache,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        width: usize,
+    ) {
+        let theme = theme();
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(&theme, width, 0, false),
+            |index, message, theme, width, tick, force_expand| {
+                let previous = index.checked_sub(1).and_then(|i| messages.get(i));
+                build_lines_for_message_after(
+                    previous,
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    None,
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn content_generation_changes_only_when_searchable_cache_content_changes() {
+        let messages = vec![ChatMessage::Assistant("alpha".to_string())];
+        let mut revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        assert_eq!(cache.content_generation(), 0);
+
+        prepare_exact(&mut cache, &messages, &revisions, 40, 0);
+        let built = cache.content_generation();
+        assert_ne!(built, 0);
+
+        prepare_exact(&mut cache, &messages, &revisions, 40, 0);
+        let _ = cache.viewport(0, 0, 10);
+        assert_eq!(cache.content_generation(), built);
+
+        revisions[0] += 1;
+        cache.invalidate(0);
+        prepare_exact(&mut cache, &messages, &revisions, 40, 0);
+        assert_ne!(cache.content_generation(), built);
+    }
+
+    #[test]
+    fn spinner_only_patch_does_not_change_search_generation() {
+        let messages = vec![ChatMessage::ToolCall {
+            id: "running".to_string(),
+            name: "read".to_string(),
+            target: None,
+            status: "running".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        prepare_exact(&mut cache, &messages, &revisions, 40, 0);
+        let generation = cache.content_generation();
+
+        prepare_exact(&mut cache, &messages, &revisions, 40, 2);
+
+        assert_eq!(cache.content_generation(), generation);
+    }
+
+    #[test]
+    fn structural_cache_mutations_bump_generation_only_when_effective() {
+        let messages = vec![
+            ChatMessage::System {
+                text: "one".to_string(),
+                expanded: false,
+            },
+            ChatMessage::System {
+                text: "two".to_string(),
+                expanded: false,
+            },
+        ];
+        let revisions = vec![1, 2];
+        let mut cache = TranscriptRenderCache::default();
+        prepare_exact(&mut cache, &messages, &revisions, 40, 0);
+
+        let initial = cache.content_generation();
+        cache.retain(&[true, true]);
+        assert_eq!(cache.content_generation(), initial);
+
+        cache.retain(&[false, true]);
+        let retained = cache.content_generation();
+        assert_ne!(retained, initial);
+
+        cache.truncate(0);
+        let truncated = cache.content_generation();
+        assert_ne!(truncated, retained);
+
+        cache.clear();
+        assert_ne!(cache.content_generation(), truncated);
+    }
+
+    #[test]
+    fn retain_drops_stale_spacing_between_consecutive_tool_calls_after_a_turn_collapses() {
+        // Whole-branch review I1: a turn that interleaved streamed text with
+        // tool calls (`User, chunk, ToolCall, chunk, ToolCall`) collapses to
