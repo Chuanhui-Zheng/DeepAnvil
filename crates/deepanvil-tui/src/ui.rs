@@ -3197,3 +3197,802 @@ fn append_assistant_markdown(
 }
 
 /// Render a collapsed (or expanded) reasoning block: `⋯ thinking · <first line>`
+/// when collapsed, the full text (still line-capped unless `force_expand`)
+/// when expanded. `force_expand` is set only when flushing to the immutable
+/// scrollback, where a truncated view could never be re-expanded.
+fn append_reasoning_lines(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    expanded: bool,
+    force_expand: bool,
+    width: usize,
+    theme: &Theme,
+) {
+    let style = theme.muted_style().add_modifier(Modifier::ITALIC);
+    let mut rows = text.lines().filter(|row| !row.trim().is_empty());
+    let first = rows.next().unwrap_or_default();
+    let prefix = "    ⋯ thinking · ";
+    if !(expanded || force_expand) {
+        let budget = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
+        lines.push(Line::from(vec![
+            Span::styled(prefix.to_string(), style),
+            Span::styled(truncate_to_display_width(first, budget), style),
+        ]));
+        return;
+    }
+    lines.push(Line::from(vec![
+        Span::styled(prefix.to_string(), style),
+        Span::styled(first.to_string(), style),
+    ]));
+    let limit = if force_expand { usize::MAX } else { 11 };
+    for row in rows.take(limit) {
+        lines.push(Line::from(Span::styled(format!("      {row}"), style)));
+    }
+}
+
+/// A system notice collapses to its first row plus a tail row, matching
+/// `append_tool_output_lines`'s `└ ` convention, once it takes more than two
+/// rows at `width` — counted after wrapping, so a single long line such as the
+/// sandbox warning folds too — unless `expanded` or `force_expand` (the
+/// scrollback flush path, which must commit every line) says otherwise. A
+/// notice of one or two rows has no affordance: `transcript_hit::is_collapsible`
+/// asks `system_notice_rows` the same question, so the two never disagree
+/// about whether a notice is worth a hit area.
+fn append_system_lines(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    expanded: bool,
+    force_expand: bool,
+    width: usize,
+    theme: &Theme,
+) {
+    if let Some(prompt) = text
+        .strip_prefix("── Reply to “")
+        .and_then(|text| text.strip_suffix("” ──"))
+    {
+        let available = width.saturating_sub(GUTTER_WIDTH);
+        let prompt = truncate_to_display_width(
+            prompt,
+            available.saturating_sub("── Reply to “” ──".chars().count()),
+        );
+        let rule = truncate_to_display_width(&format!("── Reply to “{prompt}” ──"), available);
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
+    if text == "── Reply of a background turn ──" {
+        let rule = truncate_to_display_width(text, width.saturating_sub(GUTTER_WIDTH));
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
+    let notice = system_notice_lines(text, theme.muted_style(), true);
+    let rows = notice_rows(&notice, width);
+    if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
+        lines.extend(notice);
+        return;
+    }
+    let first = text.lines().next().unwrap_or_default();
+    // `    ℹ ` takes six columns; the rest of the row holds the first line, cut
+    // so the collapsed row never wraps into a second one.
+    let budget = width.saturating_sub(GUTTER_WIDTH + 2);
+    lines.push(Line::from(vec![
+        Span::raw(GUTTER_CONTINUATION),
+        Span::styled(
+            format!("ℹ {}", truncate_to_display_width(first, budget)),
+            theme.muted_style(),
+        ),
+    ]));
+    let hidden = rows.saturating_sub(1);
+    lines.push(Line::from(vec![
+        Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
+        Span::styled(
+            format!("+{} · click or ctrl+o to expand", line_count(hidden)),
+            theme.muted_style(),
+        ),
+    ]));
+}
+
+/// Every line of a notice as drawn in full: `ℹ` opens the first, the rest
+/// hang six columns in, under its text.
+fn system_notice_lines(text: &str, style: Style, gutter: bool) -> Vec<Line<'static>> {
+    let mut rows = text.lines();
+    let first = rows.next().unwrap_or_default();
+    let mut spans = Vec::new();
+    spans.extend(gutter.then(|| Span::raw(GUTTER_CONTINUATION)));
+    spans.push(Span::styled(format!("ℹ {first}"), style));
+    let mut lines = vec![Line::from(spans)];
+    let hanging = if gutter { "      " } else { "" };
+    lines.extend(rows.map(|row| Line::from(Span::styled(format!("{hanging}{row}"), style))));
+    lines
+}
+
+fn notice_rows(lines: &[Line<'_>], width: usize) -> usize {
+    lines
+        .iter()
+        .map(|line| crate::transcript_view::wrapped_row_count(line, width))
+        .sum()
+}
+
+/// Rows a notice takes in full once the transcript wraps it at `width`: what
+/// decides whether it collapses, for the renderer and the hit test alike.
+pub(crate) fn system_notice_rows(text: &str, width: usize) -> usize {
+    if text.starts_with("── Reply to “") || text == "── Reply of a background turn ──"
+    {
+        return 1;
+    }
+    notice_rows(&system_notice_lines(text, Style::default(), true), width)
+}
+
+fn plan_panel_height(state: &AppState) -> u16 {
+    match state.current_plan() {
+        Some((_, plan)) => {
+            let items = plan.len() as u16;
+            // 2 for border, 1 for title = items + 2, capped at 10
+            (items + 2).min(10)
+        }
+        None => 0,
+    }
+}
+
+fn render_plan_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let Some((_, plan)) = state.current_plan() else {
+        return;
+    };
+
+    let (title, accent) = if state.plan_update_failed() {
+        ("Plan · last update failed", theme.warning)
+    } else {
+        ("Plan", theme.border)
+    };
+    let block = crate::chrome::panel_block(theme, title, accent);
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    frame.render_widget(
+        Paragraph::new(plan_lines(None, plan, false, theme, inner.width)),
+        inner,
+    );
+}
+
+pub(crate) fn plan_lines(
+    explanation: Option<&str>,
+    plan: &[deepanvil_core::plan_types::PlanItem],
+    failed: bool,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    use deepanvil_core::plan_types::PlanStatus;
+
+    let mut lines = Vec::new();
+    let step_width = usize::from(width).saturating_sub(3);
+    if failed {
+        lines.push(Line::styled(
+            "Last plan update failed",
+            Style::default().fg(theme.warning),
+        ));
+    }
+    if let Some(explanation) = explanation {
+        lines.extend(
+            crate::display_text::wrap_to_display_width(explanation, usize::from(width))
+                .into_iter()
+                .map(|line| Line::styled(line, theme.muted_style())),
+        );
+    }
+    for item in plan {
+        let (icon, color) = match item.status {
+            PlanStatus::Completed => ("✓", theme.success),
+            PlanStatus::InProgress => ("→", theme.warning),
+            PlanStatus::Pending => ("•", theme.muted),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {icon} "), Style::default().fg(color)),
+            Span::styled(
+                truncate_to_display_width(&item.step.replace('\n', " "), step_width),
+                Style::default().fg(color),
+            ),
+        ]));
+    }
+
+    lines
+}
+
+/// Render a finished plan as an inline checklist in the scrollback. Completed steps are dimmed and
+/// struck through; the in-progress/pending steps keep their live-panel styling so the archived view
+/// matches what the user saw in the bottom panel.
+fn append_archived_plan_lines(
+    lines: &mut Vec<Line<'static>>,
+    explanation: Option<&str>,
+    plan: &[deepanvil_core::plan_types::PlanItem],
+    width: usize,
+    theme: &Theme,
+) {
+    use deepanvil_core::plan_types::PlanStatus;
+
+    lines.push(Line::from(Span::styled(
+        "  Task Plan",
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    if let Some(note) = explanation.map(str::trim).filter(|n| !n.is_empty()) {
+        lines.push(Line::from(Span::styled(
+            format!("  {note}"),
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        )));
+    }
+
+    for item in plan {
+        let (icon, text_style) = match item.status {
+            PlanStatus::Completed => (
+                "✓",
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::CROSSED_OUT),
+            ),
+            PlanStatus::InProgress => ("→", Style::default().fg(theme.warning)),
+            PlanStatus::Pending => ("•", Style::default().fg(theme.muted)),
+        };
+        let icon_style = match item.status {
+            PlanStatus::Completed => Style::default().fg(theme.success),
+            PlanStatus::InProgress => Style::default().fg(theme.warning),
+            PlanStatus::Pending => Style::default().fg(theme.muted),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {icon} "), icon_style),
+            Span::styled(
+                truncate_to_display_width(&item.step.replace('\n', " "), width.saturating_sub(4)),
+                text_style,
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+}
+
+fn append_proposed_plan_lines(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+) {
+    lines.push(Line::from(vec![Span::styled(
+        "  Proposed Plan",
+        Style::default()
+            .fg(theme.approval)
+            .add_modifier(Modifier::BOLD),
+    )]));
+    for mut line in render_markdown(text, width.saturating_sub(2), theme) {
+        line.spans
+            .insert(0, Span::styled("  ", Style::default().fg(theme.muted)));
+        lines.push(line);
+    }
+    lines.push(Line::from(""));
+}
+
+/// "1 line", "3 lines".
+fn line_count(count: usize) -> String {
+    counted(count, "line", "lines")
+}
+
+/// `count` and the word that agrees with it: "1 line", "2 lines",
+/// "1 needs", "2 need".
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// Fit the description first, keeping the complete write verb and name together
+/// whenever they fit. Read arguments can use all the space after their label.
+fn fit_memory_heading(tool: &str, heading: &str, width: usize) -> String {
+    use crate::chrome::HINT_SEPARATOR;
+
+    let heading = crate::terminal_output::printable_output(heading).replace('\n', " ");
+    let (title, description) = if tool == "memory_write" {
+        heading.split_once(HINT_SEPARATOR).unwrap_or((&heading, ""))
+    } else {
+        (heading.as_str(), "")
+    };
+    if title.width() > width {
+        let (verb, rest) = title.split_once(' ').unwrap_or((title, ""));
+        let rest = truncate_to_display_width(rest, width.saturating_sub(verb.width() + 1));
+        return if rest.is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb} {rest}")
+        };
+    }
+    let budget = width.saturating_sub(title.width() + HINT_SEPARATOR.width());
+    let shown = truncate_to_display_width(description, budget);
+    if shown.is_empty() || (shown == "…" && shown != description) {
+        title.to_owned()
+    } else {
+        format!("{title}{HINT_SEPARATOR}{shown}")
+    }
+}
+
+/// Short, human tool names for transcript rows. Unknown names pass through;
+/// `tool:<id>` placeholders (history without a recorded name) become "tool".
+pub(crate) fn tool_display_name(name: &str) -> &str {
+    if name.starts_with("tool:") {
+        return "tool";
+    }
+    match name {
+        "read_file" => "read",
+        "write_file" => "write",
+        "list_files" => "ls",
+        "git_status" => "git status",
+        "ask_user_question" => "ask",
+        "update_plan" => "plan",
+        "web_search" => "search",
+        "task_read_output" => "task output",
+        "task_send_input" => "task input",
+        "task_wait" => "task wait",
+        "task_stop" => "task stop",
+        "task_list" => "tasks",
+        "subagent_message" => "agent message",
+        "WorkflowDraft" | "workflow_draft" => "workflow draft",
+        "WorkflowDraftAction" => "workflow action",
+        "Workflow" => "workflow",
+        other => other,
+    }
+}
+
+fn diff_summary(diff: &str) -> (usize, usize) {
+    diff.lines().fold((0, 0), |(added, removed), line| {
+        if line.starts_with("+++") || line.starts_with("---") {
+            (added, removed)
+        } else if line.starts_with('+') {
+            (added + 1, removed)
+        } else if line.starts_with('-') {
+            (added, removed + 1)
+        } else {
+            (added, removed)
+        }
+    })
+}
+
+fn append_diff_lines(
+    lines: &mut Vec<Line<'static>>,
+    diff: &str,
+    theme: &Theme,
+    refined: Option<&crate::diff_highlight::RefinedDiffStyles>,
+) {
+    let rail = Span::styled("    │ ".to_string(), theme.dim_style());
+    for mut line in crate::diff_highlight::render_unified_diff(diff, theme, refined) {
+        line.spans.insert(0, rail.clone());
+        lines.push(line);
+    }
+}
+
+fn is_tool_image_marker(line: &str) -> bool {
+    #[cfg(test)]
+    tests::TOOL_IMAGE_MARKER_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    if line == "[1 image attached]" {
+        return true;
+    }
+    line.strip_prefix('[')
+        .and_then(|line| line.strip_suffix(" images attached]"))
+        .is_some_and(|count| {
+            !count.is_empty()
+                && count.bytes().all(|byte| byte.is_ascii_digit())
+                && count.parse::<usize>().is_ok_and(|count| count > 0)
+        })
+}
+
+/// How many rows of an expanded script run the live pane shows. A run is
+/// opened to be read through, so far more than a tool's output gets.
+const SCRIPT_RUN_LIVE_ROWS: usize = 200;
+
+/// A script run under its first line: nothing but a way to open it when
+/// collapsed; the script, the calls and what went back when expanded.
+fn append_script_run_lines(
+    lines: &mut Vec<Line<'static>>,
+    body: &str,
+    expanded: bool,
+    force_expand: bool,
+    theme: &Theme,
+) {
+    let body = crate::terminal_output::printable_output(body);
+    let total = body.lines().count();
+    if total == 0 {
+        return;
+    }
+    if !(expanded || force_expand) {
+        lines.push(Line::from(vec![
+            Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
+            Span::styled(
+                format!("+{} · click or ctrl+o to expand", line_count(total)),
+                theme.muted_style(),
+            ),
+        ]));
+        return;
+    }
+    let shown = if force_expand {
+        usize::MAX
+    } else {
+        SCRIPT_RUN_LIVE_ROWS
+    };
+    let rail = Span::styled("    │ ".to_string(), theme.dim_style());
+    for line in body.lines().take(shown) {
+        let style = if crate::script_run::is_section_title(line) {
+            Style::default().fg(theme.text)
+        } else {
+            theme.muted_style()
+        };
+        lines.push(Line::from(vec![
+            rail.clone(),
+            Span::styled(line.to_string(), style),
+        ]));
+    }
+    if force_expand {
+        return;
+    }
+    let tail = if total > shown {
+        format!("{shown} of {total} lines shown · ctrl+o to collapse")
+    } else {
+        format!("{} · ctrl+o to collapse", line_count(total))
+    };
+    lines.push(Line::from(vec![
+        Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
+        Span::styled(tail, theme.muted_style()),
+    ]));
+}
+
+fn append_tool_output_lines(
+    lines: &mut Vec<Line<'static>>,
+    output: &str,
+    expanded: bool,
+    force_expand: bool,
+    width: usize,
+    theme: &Theme,
+) {
+    // Flushing to the immutable scrollback (`force_expand`) commits the entire output so
+    // nothing is hidden behind a stub that Ctrl+O can no longer reveal. The live pane caps
+    // the expanded view at 40 rows and the collapsed view at 2.
+    let output = crate::terminal_output::printable_output(output);
+    let total = output.lines().count();
+    let shown = if force_expand {
+        usize::MAX
+    } else if expanded {
+        40
+    } else {
+        2
+    };
+    // The collapsed view keeps each line to a single row: one long line (a
+    // minified payload, a log line) would otherwise wrap into dozens of rows.
+    let row_budget = (!expanded && !force_expand).then(|| width.saturating_sub(6).max(8));
+    let mut clipped = false;
+    let rail = Span::styled("    │ ".to_string(), theme.dim_style());
+    for line in output.lines().take(shown) {
+        let line = match row_budget {
+            Some(budget) if UnicodeWidthStr::width(line) > budget => {
+                clipped = true;
+                truncate_to_display_width(line, budget)
+            }
+            _ => line.to_string(),
+        };
+        lines.push(Line::from(vec![
+            rail.clone(),
+            Span::styled(line, theme.muted_style()),
+        ]));
+    }
+    if force_expand {
+        return;
+    }
+    // Attachment rows stay reachable even when the surrounding output is folded.
+    let mut attachment_rows = 0;
+    for marker in output
+        .lines()
+        .skip(shown)
+        .filter(|line| is_tool_image_marker(line.trim()))
+    {
+        lines.push(Line::from(vec![
+            rail.clone(),
+            Span::styled(marker.to_string(), theme.muted_style()),
+        ]));
+        attachment_rows += 1;
+    }
+    let hidden = total.saturating_sub(shown).saturating_sub(attachment_rows);
+    let visible = shown.min(total) + attachment_rows;
+    let tail = if expanded && hidden > 0 {
+        format!("{visible} of {total} lines shown · ctrl+o to collapse")
+    } else if hidden > 0 {
+        format!("+{} · ctrl+o to expand", line_count(hidden))
+    } else if clipped {
+        "ctrl+o to expand".to_string()
+    } else if expanded && total > 2 {
+        format!("{total} lines · ctrl+o to collapse")
+    } else {
+        return;
+    };
+    lines.push(Line::from(vec![
+        Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
+        Span::styled(tail, theme.muted_style()),
+    ]));
+}
+
+fn is_workflow_draft_tool(name: &str) -> bool {
+    matches!(name, "WorkflowDraft" | "workflow_draft")
+}
+
+fn append_workflow_draft_preview_lines(
+    lines: &mut Vec<Line<'static>>,
+    output: &str,
+    expanded: bool,
+    force_expand: bool,
+    theme: &Theme,
+) -> bool {
+    let Ok(draft) = serde_json::from_str::<WorkflowDraft>(output) else {
+        return false;
+    };
+    let risk = match draft.source_mutation_risk {
+        WorkflowSourceMutationRisk::ReadOnlyLikely => "read only likely",
+        WorkflowSourceMutationRisk::SourceMutationPossible => "source mutation possible",
+    };
+    let agents = draft
+        .estimated_agent_count
+        .map(|count| counted(count as usize, "agent", "agents"))
+        .unwrap_or_else(|| "dynamic agent count".to_string());
+    lines.push(Line::from(vec![
+        Span::styled(
+            "    │ Workflow preview · ",
+            Style::default()
+                .fg(theme.approval)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            draft.name.clone(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("    │ {}", draft.description),
+        Style::default().fg(theme.text),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("    │ phases · ", Style::default().fg(theme.muted)),
+        Span::styled(draft.phases.join(" → "), Style::default().fg(theme.border)),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "    │ {agents} · concurrency {} · {risk}",
+            draft.max_configured_concurrent_agents
+        ),
+        Style::default().fg(match draft.source_mutation_risk {
+            WorkflowSourceMutationRisk::ReadOnlyLikely => theme.muted,
+            WorkflowSourceMutationRisk::SourceMutationPossible => theme.warning,
+        }),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("    │ draft · {}", draft.draft_id),
+        Style::default().fg(theme.muted),
+    )));
+
+    if expanded || force_expand {
+        lines.push(Line::from(Span::styled(
+            "    │ JavaScript",
+            Style::default()
+                .fg(theme.approval)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let max_lines = if force_expand { usize::MAX } else { 40 };
+        let mut script_lines = draft.script.lines();
+        for script_line in script_lines.by_ref().take(max_lines) {
+            lines.push(Line::from(Span::styled(
+                format!("      {script_line}"),
+                Style::default().fg(theme.muted),
+            )));
+        }
+        let hidden = script_lines.count();
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("      [+{hidden} lines]"),
+                Style::default().fg(theme.muted),
+            )));
+        }
+    }
+    true
+}
+
+fn spinner_frame(tick: u64) -> &'static str {
+    const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    SPINNER_FRAMES[((tick / 2) as usize) % SPINNER_FRAMES.len()]
+}
+
+pub(crate) fn task_status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Running => "running",
+        TaskStatus::Paused => "paused",
+        TaskStatus::Stopping => "stopping",
+        TaskStatus::Stopped => "stopped",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Failed => "failed",
+        TaskStatus::ApprovalRequired => "approval required",
+        TaskStatus::Cancelled => "cancelled",
+    }
+}
+
+fn task_status_color(status: TaskStatus, theme: &Theme) -> Color {
+    match status {
+        TaskStatus::Running | TaskStatus::Stopping => theme.warning,
+        TaskStatus::Completed => theme.success,
+        TaskStatus::Failed | TaskStatus::Blocked => theme.error,
+        TaskStatus::ApprovalRequired => theme.warning,
+        TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Stopped | TaskStatus::Cancelled => {
+            theme.muted
+        }
+    }
+}
+
+impl Theme {
+    pub(crate) fn task_status_style(&self, status: TaskStatus) -> Style {
+        Style::default().fg(task_status_color(status, self))
+    }
+}
+
+/// `" › "`: three columns, replacing the composer's left border.
+pub(crate) const COMPOSER_PROMPT: &str = " › ";
+const COMPOSER_PROMPT_WIDTH: u16 = 3;
+
+/// The editable cells of the composer: below the top rule, right of the prompt,
+/// above the bottom rule.
+pub(crate) fn composer_inner(area: Rect) -> Rect {
+    Rect {
+        x: area.x.saturating_add(COMPOSER_PROMPT_WIDTH),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(COMPOSER_PROMPT_WIDTH),
+        height: area.height.saturating_sub(2),
+    }
+}
+
+/// The composer owns the keyboard (and so draws its accent rule) whenever no
+/// other surface is modal over it.
+fn composer_focused(state: &AppState) -> bool {
+    state.blocking_layer().is_none()
+        && !state.transcript.search.open
+        && !crate::console::actions::side_has_focus(state)
+}
+
+/// Draws the composer as two horizontal rules around a `›` prompt and the
+/// textarea content, replacing the old bordered " Input " block.
+fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    textarea: &TextArea,
+    layout: &TextareaVisualLayout,
+    state: &AppState,
+    theme: &Theme,
+    show_hardware_cursor: bool,
+) {
+    if area.height < 3 || area.width <= COMPOSER_PROMPT_WIDTH {
+        return;
+    }
+    let focused = composer_focused(state);
+    let rule = crate::chrome::rule_line(theme, area.width, focused);
+    frame.render_widget(
+        Paragraph::new(rule.clone()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    frame.render_widget(
+        Paragraph::new(rule),
+        Rect::new(area.x, area.y + area.height - 1, area.width, 1),
+    );
+    let prompt_style = if focused {
+        theme.accent_style()
+    } else {
+        theme.dim_style()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(COMPOSER_PROMPT, prompt_style)),
+        Rect::new(area.x, area.y + 1, COMPOSER_PROMPT_WIDTH, 1),
+    );
+    // Transient "copied N chars" feedback sits on the right end of the top rule.
+    if let Some(notice) = state.copy_notice_at(std::time::Instant::now()) {
+        let text = if notice.local_only {
+            format!(
+                " copied {} (local clipboard only) ",
+                counted(notice.chars, "char", "chars")
+            )
+        } else {
+            format!(
+                " copied {} to clipboard ",
+                counted(notice.chars, "char", "chars")
+            )
+        };
+        let text_width = UnicodeWidthStr::width(text.as_str()) as u16;
+        if text_width + 2 < area.width {
+            frame.render_widget(
+                Paragraph::new(Span::styled(text, Style::default().fg(theme.approval))),
+                Rect::new(area.x + area.width - text_width - 2, area.y, text_width, 1),
+            );
+        }
+    }
+    render_textarea_surface(
+        frame,
+        composer_inner(area),
+        textarea,
+        Some(layout),
+        theme,
+        show_hardware_cursor,
+    );
+}
+
+fn render_search_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if area.is_empty() {
+        return;
+    }
+    let count = format!(
+        " {}/{} ",
+        state.transcript.search.active_ordinal().unwrap_or(0),
+        state.transcript.search.match_count()
+    );
+    let count_width = UnicodeWidthStr::width(count.as_str()).min(area.width as usize) as u16;
+    let prefix = if area.width.saturating_sub(count_width) >= 7 {
+        " Find: "
+    } else {
+        "F:"
+    };
+    let prefix_width = UnicodeWidthStr::width(prefix).min(area.width as usize) as u16;
+    let query_width = area.width.saturating_sub(prefix_width + count_width);
+
+    if prefix_width > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(prefix, Style::default().fg(theme.muted))),
+            Rect::new(area.x, area.y, prefix_width, 1),
+        );
+    }
+    if count_width > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(count, Style::default().fg(theme.muted))),
+            Rect::new(area.right() - count_width, area.y, count_width, 1),
+        );
+    }
+    if query_width == 0 {
+        return;
+    }
+
+    let mut textarea = TextArea::from([state.transcript.search.query()]);
+    textarea.set_cursor_line_style(Style::default());
+    textarea.set_cursor_style(
+        Style::default()
+            .fg(theme.border)
+            .add_modifier(Modifier::REVERSED),
+    );
+    let cursor_column = state.transcript.search.query()[..state.transcript.search.cursor()]
+        .chars()
+        .count()
+        .min(u16::MAX as usize) as u16;
+    textarea.move_cursor(ratatui_textarea::CursorMove::Jump(0, cursor_column));
+    render_textarea_surface(
+        frame,
+        Rect::new(area.x + prefix_width, area.y, query_width, 1),
+        &textarea,
+        None,
+        theme,
+        state.blocking_layer().is_none(),
+    );
+}
+
+fn render_textarea_surface(
+    frame: &mut Frame,
+    area: Rect,
+    textarea: &TextArea,
+    precomputed_layout: Option<&TextareaVisualLayout>,
+    theme: &Theme,
+    show_hardware_cursor: bool,
+) {
+    let inner = render_textarea_block(frame, area, textarea);
+    if inner.is_empty() {
+        return;
+    }
+
