@@ -6393,3 +6393,802 @@ pub(crate) fn composer_click_target(
     if clicked == layout.cursor_visual_row && target == layout.cursor_display_col {
         let DataCursor(cursor_row, cursor_col) = textarea.cursor();
         return Some((
+            cursor_row.min(u16::MAX as usize) as u16,
+            cursor_col.min(u16::MAX as usize) as u16,
+        ));
+    }
+
+    let visual_row = &layout.rows[clicked];
+    let logical_row = visual_row.logical_row;
+
+    // Walk display widths to find the character cell under the pointer.
+    let mut acc = 0usize;
+    let mut char_col = visual_row.logical_range.start;
+    let mut leading_zero_width_start = None;
+    for grapheme in &visual_row.graphemes {
+        if grapheme.width == 0 {
+            if acc == 0 {
+                leading_zero_width_start.get_or_insert(grapheme.logical_range.start);
+            }
+            char_col = grapheme.logical_range.end;
+            continue;
+        }
+        if grapheme.width > 0 && target < acc + grapheme.width {
+            char_col = leading_zero_width_start.unwrap_or(grapheme.logical_range.start);
+            break;
+        }
+        leading_zero_width_start = None;
+        acc += grapheme.width;
+        char_col = grapheme.logical_range.end;
+    }
+    Some((
+        logical_row.min(u16::MAX as usize) as u16,
+        char_col.min(u16::MAX as usize) as u16,
+    ))
+}
+
+/// One selectable action row on the first-run welcome step. The active row is
+/// marked with a caret and a brighter foreground so keyboard focus is visible
+/// without inverting the background.
+fn setup_option_line<'a>(selected: bool, label: &str, key: &str, theme: &Theme) -> Line<'a> {
+    crate::chrome::option_line(theme, selected, key, label, 20, "", 60)
+}
+
+/// Wraps an unbounded interpolated value (a filesystem path, an error
+/// message) instead of letting an un-`.wrap()`ped `Paragraph` clip it, since
+/// the setup popups are sized from their exact row count. Continuation rows
+/// get a two-space indent so they read as part of the same entry.
+fn wrap_notice_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    wrap_text(text, width.saturating_sub(2))
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let row = if index == 0 { row } else { format!("  {row}") };
+            Line::from(Span::styled(row, style))
+        })
+        .collect()
+}
+
+fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme: &Theme) {
+    let area = frame.area();
+
+    match state.setup_step {
+        0 => {
+            let width = 78u16.min(area.width.saturating_sub(4));
+            let inner_width = usize::from(width.saturating_sub(4));
+            // Content rows the popup can actually draw: its own height cap,
+            // minus the panel border, and never past the frame.
+            let max_rows = usize::from(area.height.saturating_sub(4)).min(26);
+
+            let workspace_lines = || {
+                state.first_run.as_ref().map(|first_run| {
+                    wrap_notice_line(
+                        &format!("Workspace: {}", path_for_display(&first_run.workspace)),
+                        inner_width,
+                        Style::default().fg(theme.border),
+                    )
+                })
+            };
+            let trust_line = || {
+                state.first_run.as_ref().map(|first_run| {
+                    Line::from(Span::styled(
+                        format!(
+                            "Folder trust: {}",
+                            if first_run.workspace_trusted {
+                                "trusted"
+                            } else {
+                                "untrusted"
+                            }
+                        ),
+                        Style::default().fg(if first_run.workspace_trusted {
+                            theme.warning
+                        } else {
+                            theme.success
+                        }),
+                    ))
+                })
+            };
+
+            let mut details: Vec<Line<'static>> = Vec::new();
+            if let Some(lines) = workspace_lines() {
+                details.extend(lines);
+            }
+            if let Some(first_run) = &state.first_run {
+                details.extend(wrap_notice_line(
+                    &format!("Auth file: {}", path_for_display(&first_run.auth_path)),
+                    inner_width,
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            if let Some(line) = trust_line() {
+                details.push(line);
+            }
+            if let Some(first_run) = &state.first_run {
+                details.extend(wrap_notice_line(
+                    "Generated tools remain sandboxed and may request explicit access.",
+                    inner_width,
+                    Style::default().fg(theme.text),
+                ));
+                details.push(Line::from(Span::styled(
+                    format!(
+                        "Local doctor checks: {} pass, {} warn, {} fail",
+                        first_run
+                            .diagnostics
+                            .checks
+                            .iter()
+                            .filter(|check| {
+                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Pass
+                            })
+                            .count(),
+                        first_run
+                            .diagnostics
+                            .checks
+                            .iter()
+                            .filter(|check| {
+                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Warn
+                            })
+                            .count(),
+                        first_run
+                            .diagnostics
+                            .checks
+                            .iter()
+                            .filter(|check| {
+                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Fail
+                            })
+                            .count(),
+                    ),
+                    Style::default().fg(theme.muted),
+                )));
+            } else if let Some(error) = &state.first_run_error {
+                details.extend(wrap_notice_line(
+                    &format!("Cannot inspect security state: {error}"),
+                    inner_width,
+                    Style::default().fg(theme.error),
+                ));
+            }
+
+            let options = [
+                setup_option_line(
+                    state.setup_selection == crate::setup_actions::SETUP_TRUST_SELECTION,
+                    "Trust workspace",
+                    "T",
+                    theme,
+                ),
+                setup_option_line(
+                    state.setup_selection == crate::setup_actions::SETUP_UNTRUSTED_SELECTION,
+                    "Continue untrusted",
+                    "U",
+                    theme,
+                ),
+                setup_option_line(
+                    state.setup_selection == crate::setup_actions::SETUP_EXIT_SELECTION,
+                    "Exit",
+                    "E",
+                    theme,
+                ),
+            ];
+            // The actions row count adapts to the frame: on a 12-row terminal
+            // there is no room for a blank row or the key hint, and dropping
+            // them is always better than dropping the options themselves.
+            let mut actions: Vec<Line<'static>> = Vec::new();
+            if max_rows > options.len() {
+                actions.push(Line::from(""));
+            }
+            actions.extend(options);
+            let hint = crate::chrome::hint_line(
+                theme,
+                inner_width,
+                &[("↑↓", "move"), ("Enter", "select"), ("Esc", "exit")],
+            );
+            if max_rows > actions.len() + 1 {
+                actions.push(Line::from(""));
+                actions.push(hint);
+            } else if max_rows > actions.len() {
+                actions.push(hint);
+            }
+
+            let mut content = wrap_notice_line(
+                "Before the first run, review this workspace security boundary.",
+                inner_width,
+                Style::default().fg(theme.text),
+            );
+            content.extend(details);
+            content.extend(actions.clone());
+            if content.len() > max_rows {
+                // Short frame: the prose and the auth/doctor rows are context,
+                // the trust state and the three options are the decision. Keep
+                // the decision, drop the context from the top.
+                let mut compact: Vec<Line<'static>> = Vec::new();
+                if let Some(lines) = workspace_lines() {
+                    compact.extend(lines);
+                }
+                if let Some(line) = trust_line() {
+                    compact.push(line);
+                }
+                while compact.len() + actions.len() > max_rows && !compact.is_empty() {
+                    compact.remove(0);
+                }
+                compact.extend(actions);
+                content = compact;
+            }
+
+            // Sized to the security notice's real content instead of a fixed
+            // height so a trust-state-free first run doesn't pad with blank rows.
+            let popup_area = crate::chrome::dialog_rect(area, width, content.len() as u16, 26);
+            let block = crate::chrome::panel_block(theme, "Welcome", theme.border);
+            let paragraph = Paragraph::new(content).block(block);
+            frame.render_widget(paragraph, popup_area);
+        }
+        1 => {
+            let width = 60u16.min(area.width.saturating_sub(4));
+            let content = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Step 1: API Key",
+                    Style::default()
+                        .fg(theme.border)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  DeepAnvil needs a DeepSeek API key to function.",
+                    Style::default().fg(theme.text),
+                )),
+                Line::from(Span::styled(
+                    "  https://platform.deepseek.com/api_keys",
+                    Style::default().fg(theme.plan_mode),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Paste below and press Enter:",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            // Content rows plus the 3-row textarea surface below it.
+            let textarea_rows = 3u16;
+            let popup_area =
+                crate::chrome::dialog_rect(area, width, content.len() as u16 + textarea_rows, 14);
+
+            let block = crate::chrome::panel_block(theme, "Setup", theme.border);
+            // Derive the textarea's rect from the block's own inset instead
+            // of re-deriving the border offset by hand, so it always lines
+            // up with the padded text above it (`panel_block` reserves one
+            // cell of padding beyond the border on each side).
+            let inner = Layout::vertical([Constraint::Min(3), Constraint::Length(textarea_rows)])
+                .split(block.inner(popup_area));
+
+            let paragraph = Paragraph::new(content).block(block);
+            frame.render_widget(paragraph, popup_area);
+            render_textarea_surface(frame, inner[1], textarea, None, theme, true);
+        }
+        2 => {
+            let width = 60u16.min(area.width.saturating_sub(4));
+            let inner_width = usize::from(width.saturating_sub(4));
+
+            let auth_path = state
+                .first_run
+                .as_ref()
+                .map(|first_run| path_for_display(&first_run.auth_path))
+                .unwrap_or_else(|| "~/.deepanvil/auth.json".to_string());
+            let mut content = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  ✓ API key saved successfully!",
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            // Pre-wrap: a real support-directory path can exceed the popup
+            // width, and the popup below is sized from `content.len()`.
+            content.extend(wrap_notice_line(
+                &format!("  Saved to: {auth_path}"),
+                inner_width,
+                Style::default().fg(theme.muted),
+            ));
+            content.extend([
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  You're all set! DeepAnvil is ready to use.",
+                    Style::default().fg(theme.text),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Press Enter to start...",
+                    Style::default().fg(theme.muted),
+                )),
+            ]);
+            let popup_area = crate::chrome::dialog_rect(area, width, content.len() as u16, 12);
+
+            let block = crate::chrome::panel_block(theme, "Setup Complete", theme.success);
+
+            let paragraph = Paragraph::new(content).block(block);
+            frame.render_widget(paragraph, popup_area);
+        }
+        _ => {}
+    }
+}
+
+struct PendingCodeBlock {
+    language: Option<String>,
+    source: String,
+}
+
+fn append_code_block(lines: &mut Vec<Line<'static>>, pending: PendingCodeBlock, theme: &Theme) {
+    let highlighted = pending.language.as_deref().and_then(|language| {
+        highlight_code(
+            &pending.source,
+            language,
+            theme.syntax_theme,
+            theme.color_level,
+        )
+    });
+
+    if let Some(highlighted) = highlighted {
+        for mut source_line in highlighted {
+            source_line.insert(0, Span::raw("  "));
+            lines.push(Line::from(source_line));
+        }
+    } else {
+        let style = Style::default().fg(theme.muted);
+        for source_line in pending.source.lines() {
+            lines.push(Line::from(Span::styled(format!("  {source_line}"), style)));
+        }
+    }
+}
+
+fn render_markdown(input: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
+    let parser = Parser::new_ext(input, opts);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut current_spans: Vec<Span<'static>> = Vec::new();
+    let mut style_stack: Vec<Style> = vec![Style::default().fg(theme.text)];
+    let mut pending_code_block: Option<PendingCodeBlock> = None;
+    let mut list_depth: u16 = 0;
+
+    // Table buffering state
+    let mut in_table = false;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut current_cell = String::new();
+
+    for event in parser {
+        if let Some(pending) = pending_code_block.as_mut() {
+            match event {
+                Event::Text(text) => pending.source.push_str(&text),
+                Event::End(TagEnd::CodeBlock) => {
+                    let pending = pending_code_block
+                        .take()
+                        .expect("pending code block exists");
+                    append_code_block(&mut lines, pending, theme);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // When inside a table, buffer content instead of rendering immediately
+        if in_table {
+            match event {
+                Event::Start(Tag::TableHead) => {}
+                Event::Start(Tag::TableRow) => {}
+                Event::Start(Tag::TableCell) => {
+                    current_cell.clear();
+                }
+                Event::End(TagEnd::TableCell) => {
+                    current_row.push(std::mem::take(&mut current_cell));
+                }
+                Event::End(TagEnd::TableRow) | Event::End(TagEnd::TableHead) => {
+                    table_rows.push(std::mem::take(&mut current_row));
+                }
+                Event::End(TagEnd::Table) => {
+                    render_table(&table_rows, &mut lines, width, theme);
+                    table_rows.clear();
+                    in_table = false;
+                }
+                Event::Text(text) => {
+                    current_cell.push_str(&text);
+                }
+                Event::Code(code) => {
+                    current_cell.push('`');
+                    current_cell.push_str(&code);
+                    current_cell.push('`');
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match event {
+            Event::Start(Tag::Table(_alignments)) => {
+                flush_line(&mut current_spans, &mut lines);
+                in_table = true;
+                table_rows.clear();
+            }
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    let color = match level {
+                        pulldown_cmark::HeadingLevel::H1 => theme.markdown_h1,
+                        pulldown_cmark::HeadingLevel::H2 => theme.markdown_h2,
+                        _ => theme.markdown_h3,
+                    };
+                    style_stack.push(Style::default().fg(color).add_modifier(Modifier::BOLD));
+                }
+                Tag::Strong => {
+                    let base = *style_stack.last().unwrap_or(&Style::default());
+                    style_stack.push(base.add_modifier(Modifier::BOLD));
+                }
+                Tag::Emphasis => {
+                    let base = *style_stack.last().unwrap_or(&Style::default());
+                    style_stack.push(base.add_modifier(Modifier::ITALIC));
+                }
+                Tag::CodeBlock(kind) => {
+                    flush_line(&mut current_spans, &mut lines);
+                    let language = match kind {
+                        CodeBlockKind::Fenced(info) => Some(info.into_string()),
+                        CodeBlockKind::Indented => None,
+                    };
+                    pending_code_block = Some(PendingCodeBlock {
+                        language,
+                        source: String::new(),
+                    });
+                }
+                Tag::List(_) => {
+                    list_depth += 1;
+                }
+                Tag::Item => {
+                    let indent = "  ".repeat(list_depth.saturating_sub(1) as usize);
+                    current_spans.push(Span::styled(
+                        format!("{indent}• "),
+                        Style::default().fg(theme.muted),
+                    ));
+                }
+                Tag::BlockQuote(_) => {
+                    current_spans.push(Span::styled("│ ", Style::default().fg(theme.muted)));
+                    let base = *style_stack.last().unwrap_or(&Style::default());
+                    style_stack.push(base.fg(theme.muted));
+                }
+                _ => {}
+            },
+            Event::End(tag_end) => match tag_end {
+                TagEnd::Heading(_) => {
+                    style_stack.pop();
+                    flush_line(&mut current_spans, &mut lines);
+                }
+                TagEnd::Strong | TagEnd::Emphasis => {
+                    style_stack.pop();
+                }
+                TagEnd::Paragraph => {
+                    flush_line(&mut current_spans, &mut lines);
+                }
+                TagEnd::List(_) => {
+                    list_depth = list_depth.saturating_sub(1);
+                }
+                TagEnd::Item => {
+                    flush_line(&mut current_spans, &mut lines);
+                }
+                TagEnd::BlockQuote(_) => {
+                    style_stack.pop();
+                    flush_line(&mut current_spans, &mut lines);
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                let style = *style_stack.last().unwrap_or(&Style::default());
+                current_spans.push(Span::styled(text.to_string(), style));
+            }
+            Event::Code(code) => {
+                current_spans.push(Span::styled(
+                    format!("`{code}`"),
+                    Style::default().fg(theme.markdown_inline_code),
+                ));
+            }
+            // A terminal renders no HTML; show it as the text it is.
+            Event::InlineHtml(html) => {
+                let style = *style_stack.last().unwrap_or(&Style::default());
+                current_spans.push(Span::styled(html.to_string(), style));
+            }
+            Event::Html(html) => {
+                let style = *style_stack.last().unwrap_or(&Style::default());
+                for (index, line) in html.trim_end_matches('\n').split('\n').enumerate() {
+                    if index > 0 {
+                        flush_line(&mut current_spans, &mut lines);
+                    }
+                    current_spans.push(Span::styled(line.to_string(), style));
+                }
+                flush_line(&mut current_spans, &mut lines);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                flush_line(&mut current_spans, &mut lines);
+            }
+            _ => {}
+        }
+    }
+
+    flush_line(&mut current_spans, &mut lines);
+    lines
+}
+
+fn render_table(
+    rows: &[Vec<String>],
+    lines: &mut Vec<Line<'static>>,
+    available_width: usize,
+    theme: &Theme,
+) {
+    if rows.is_empty() {
+        return;
+    }
+
+    let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if num_cols == 0 {
+        return;
+    }
+
+    let ideal_widths: Vec<usize> = (0..num_cols)
+        .map(|col| {
+            rows.iter()
+                .map(|row| {
+                    row.get(col)
+                        .map(|c| UnicodeWidthStr::width(c.as_str()))
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0)
+                .max(3)
+        })
+        .collect();
+
+    let col_gap: usize = 2;
+    let overhead = col_gap * (num_cols.saturating_sub(1));
+    let ideal_total = ideal_widths.iter().sum::<usize>() + overhead;
+
+    if ideal_total <= available_width {
+        render_table_grid(rows, &ideal_widths, col_gap, lines, theme);
+    } else {
+        let col_widths = allocate_column_widths(&ideal_widths, available_width, col_gap);
+        let max_col = col_widths.iter().copied().max().unwrap_or(0);
+        if max_col < 12 && num_cols > 2 {
+            render_table_as_records(rows, lines, available_width, theme);
+        } else {
+            render_table_grid(rows, &col_widths, col_gap, lines, theme);
+        }
+    }
+    lines.push(Line::from(""));
+}
+
+fn allocate_column_widths(
+    ideal_widths: &[usize],
+    available_width: usize,
+    col_gap: usize,
+) -> Vec<usize> {
+    let num_cols = ideal_widths.len();
+    let overhead = col_gap * num_cols.saturating_sub(1);
+    let usable = available_width.saturating_sub(overhead);
+
+    let min_widths: Vec<usize> = ideal_widths.iter().map(|&w| w.min(6).max(3)).collect();
+    let min_total: usize = min_widths.iter().sum();
+
+    if usable <= min_total {
+        return min_widths;
+    }
+
+    let ideal_total: usize = ideal_widths.iter().sum();
+    if ideal_total <= usable {
+        return ideal_widths.to_vec();
+    }
+
+    let mut widths = ideal_widths.to_vec();
+    let mut excess = ideal_total - usable;
+
+    while excess > 0 {
+        let max_w = widths.iter().copied().max().unwrap_or(0);
+        if max_w <= 6 {
+            break;
+        }
+        let max_count = widths.iter().filter(|&&w| w == max_w).count();
+        let second_max = widths
+            .iter()
+            .copied()
+            .filter(|&w| w < max_w)
+            .max()
+            .unwrap_or(6);
+        let shrink_each = (max_w - second_max).min((excess + max_count - 1) / max_count);
+        for w in &mut widths {
+            if *w == max_w {
+                let s = shrink_each.min(excess);
+                *w -= s;
+                excess -= s;
+                if excess == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (w, &min_w) in widths.iter_mut().zip(min_widths.iter()) {
+        *w = (*w).max(min_w);
+    }
+    widths
+}
+
+fn render_table_grid(
+    rows: &[Vec<String>],
+    col_widths: &[usize],
+    col_gap: usize,
+    lines: &mut Vec<Line<'static>>,
+    theme: &Theme,
+) {
+    let header_style = Style::default()
+        .fg(theme.markdown_h1)
+        .add_modifier(Modifier::BOLD);
+    let cell_style = Style::default().fg(theme.text);
+    let separator_style = Style::default().fg(theme.muted);
+    let gap_str: String = " ".repeat(col_gap);
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let wrapped_cells: Vec<Vec<String>> = row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let w = col_widths.get(i).copied().unwrap_or(6);
+                wrap_text(cell, w)
+            })
+            .collect();
+
+        let max_lines = wrapped_cells.iter().map(|c| c.len()).max().unwrap_or(1);
+        let style = if row_idx == 0 {
+            header_style
+        } else {
+            cell_style
+        };
+
+        for line_idx in 0..max_lines {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (col_idx, wrapped) in wrapped_cells.iter().enumerate() {
+                let w = col_widths.get(col_idx).copied().unwrap_or(6);
+                let text = wrapped.get(line_idx).map(|s| s.as_str()).unwrap_or("");
+                let display_width = UnicodeWidthStr::width(text);
+                let padding = w.saturating_sub(display_width);
+                spans.push(Span::styled(
+                    format!("{text}{}", " ".repeat(padding)),
+                    style,
+                ));
+                if col_idx < col_widths.len() - 1 {
+                    spans.push(Span::styled(gap_str.clone(), separator_style));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+
+        if row_idx == 0 {
+            let sep: String = col_widths
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let seg = "━".repeat(w);
+                    if i < col_widths.len() - 1 {
+                        format!("{seg}{}", " ".repeat(col_gap))
+                    } else {
+                        seg
+                    }
+                })
+                .collect();
+            lines.push(Line::from(Span::styled(sep, separator_style)));
+        }
+    }
+}
+
+fn render_table_as_records(
+    rows: &[Vec<String>],
+    lines: &mut Vec<Line<'static>>,
+    available_width: usize,
+    theme: &Theme,
+) {
+    let header_style = Style::default()
+        .fg(theme.markdown_h1)
+        .add_modifier(Modifier::BOLD);
+    let key_style = Style::default().fg(theme.markdown_h3);
+    let value_style = Style::default().fg(theme.text);
+    let separator_style = Style::default().fg(theme.muted);
+
+    let headers: Vec<&str> = rows
+        .first()
+        .map(|r| r.iter().map(|s| s.as_str()).collect())
+        .unwrap_or_default();
+
+    let max_key_width = headers
+        .iter()
+        .map(|h| UnicodeWidthStr::width(*h))
+        .max()
+        .unwrap_or(0);
+
+    let value_indent = max_key_width + 3;
+    let value_width = available_width.saturating_sub(value_indent).max(10);
+
+    for (row_idx, row) in rows.iter().enumerate().skip(1) {
+        let record_label = format!("─── Record {} ", row_idx);
+        let fill = "─"
+            .repeat(available_width.saturating_sub(UnicodeWidthStr::width(record_label.as_str())));
+        lines.push(Line::from(vec![
+            Span::styled(record_label, separator_style),
+            Span::styled(fill, separator_style),
+        ]));
+
+        for (col_idx, cell) in row.iter().enumerate() {
+            let key = headers.get(col_idx).copied().unwrap_or("?");
+            let key_pad = max_key_width.saturating_sub(UnicodeWidthStr::width(key));
+
+            let wrapped_value = wrap_text(cell, value_width);
+            if let Some(first_line) = wrapped_value.first() {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{}{}: ", " ".repeat(key_pad), key), key_style),
+                    Span::styled(first_line.clone(), value_style),
+                ]));
+            }
+            for extra_line in wrapped_value.iter().skip(1) {
+                lines.push(Line::from(vec![
+                    Span::styled(" ".repeat(value_indent).to_string(), value_style),
+                    Span::styled(extra_line.clone(), value_style),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !headers.is_empty() && rows.len() > 1 {
+        let header_line = headers.join(" │ ");
+        lines.insert(
+            lines.len().saturating_sub(rows.len()), // insert near the top section
+            Line::from(Span::styled(
+                format!("Columns: {header_line}"),
+                header_style,
+            )),
+        );
+    }
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let text_width = UnicodeWidthStr::width(text);
+    if text_width <= width {
+        return vec![text.to_string()];
+    }
+
+    let mut result: Vec<String> = Vec::new();
+    let mut current_line = String::new();
+    let mut current_width: usize = 0;
+
+    for word in text.split_inclusive(|c: char| c.is_whitespace() || c == '/' || c == '-') {
+        let word_width = UnicodeWidthStr::width(word);
+        if current_width + word_width <= width || current_line.is_empty() {
+            current_line.push_str(word);
+            current_width += word_width;
+        } else {
+            result.push(current_line.trim_end().to_string());
+            current_line = word.to_string();
+            current_width = word_width;
+        }
+    }
+    if !current_line.is_empty() {
+        result.push(current_line.trim_end().to_string());
+    }
+
+    if result.is_empty() {
+        result.push(String::new());
+    }
+    result
+}
+
+fn flush_line(spans: &mut Vec<Span<'static>>, lines: &mut Vec<Line<'static>>) {
+    if !spans.is_empty() {
+        lines.push(Line::from(std::mem::take(spans)));
+    }
+}
+
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod tests;
