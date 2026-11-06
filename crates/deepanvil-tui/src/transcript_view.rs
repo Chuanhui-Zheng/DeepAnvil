@@ -2381,3 +2381,797 @@ mod tests {
     fn retain_drops_stale_spacing_between_consecutive_tool_calls_after_a_turn_collapses() {
         // Whole-branch review I1: a turn that interleaved streamed text with
         // tool calls (`User, chunk, ToolCall, chunk, ToolCall`) collapses to
+        // `User, ToolCall, ToolCall` once the turn completes
+        // (`reconcile_assistant_response`). The second tool call's cached
+        // `leading_blank` was computed against the chunk that used to sit
+        // right before it; if `retain` doesn't invalidate that cache entry,
+        // the stale blank row survives even though the tool call's own
+        // revision never changed.
+        let tool_call = |id: &str, target: &str| ChatMessage::ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            target: Some(target.to_string()),
+            status: "completed".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        };
+        let chunk = |text: &str| ChatMessage::AssistantChunk {
+            text: text.to_string(),
+            trailing_blank: false,
+        };
+        let messages = vec![
+            ChatMessage::User("do it".to_string()),
+            chunk("on it"),
+            tool_call("call-1", "a.rs"),
+            chunk("next"),
+            tool_call("call-2", "b.rs"),
+        ];
+        let revisions = vec![1, 1, 1, 1, 1];
+        let mut cache = TranscriptRenderCache::default();
+        prepare_with_predecessors(&mut cache, &messages, &revisions, 60);
+
+        let retained_messages = vec![
+            messages[0].clone(),
+            messages[2].clone(),
+            messages[4].clone(),
+        ];
+        let retained_revisions = vec![1, 1, 1];
+        cache.retain(&[true, false, true, false, true]);
+        prepare_with_predecessors(&mut cache, &retained_messages, &retained_revisions, 60);
+
+        let viewport = cache.viewport(0, 0, 20);
+        let rows: Vec<String> = viewport
+            .lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let first_tool_row = rows
+            .iter()
+            .position(|row| row.contains("a.rs"))
+            .unwrap_or_else(|| panic!("first tool row not rendered: {rows:#?}"));
+        let second_tool_row = rows
+            .iter()
+            .position(|row| row.contains("b.rs"))
+            .unwrap_or_else(|| panic!("second tool row not rendered: {rows:#?}"));
+        assert_eq!(
+            second_tool_row,
+            first_tool_row + 1,
+            "consecutive tool calls must form one group with no blank row between them: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn retain_recomputes_first_of_turn_after_a_removed_tool_call_between_chunks() {
+        // Whole-branch review I1's second symptom: the `receiving`-tool
+        // cleanup path can remove a tool call sitting between two streamed
+        // chunks. The chunk that follows it should then flip `first_of_turn`
+        // to `false` and drop its role bullet, since it now directly
+        // continues the previous chunk's stream instead of resuming after an
+        // interruption.
+        let messages = vec![
+            ChatMessage::AssistantChunk {
+                text: "alpha".to_string(),
+                trailing_blank: false,
+            },
+            ChatMessage::ToolCall {
+                id: "call-1".to_string(),
+                name: "read".to_string(),
+                target: Some("a.rs".to_string()),
+                status: "receiving".to_string(),
+                output: None,
+                diff: None,
+                kind: None,
+                memory_heading: None,
+                expanded: false,
+            },
+            ChatMessage::AssistantChunk {
+                text: "beta".to_string(),
+                trailing_blank: false,
+            },
+        ];
+        let revisions = vec![1, 1, 1];
+        let mut cache = TranscriptRenderCache::default();
+        prepare_with_predecessors(&mut cache, &messages, &revisions, 60);
+
+        let retained_messages = vec![messages[0].clone(), messages[2].clone()];
+        let retained_revisions = vec![1, 1];
+        cache.retain(&[true, false, true]);
+        prepare_with_predecessors(&mut cache, &retained_messages, &retained_revisions, 60);
+
+        let viewport = cache.viewport(0, 0, 20);
+        let bullets = viewport
+            .lines
+            .iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.as_ref().contains('●'))
+            })
+            .count();
+        assert_eq!(
+            bullets, 1,
+            "the second chunk must not render its own role bullet once it directly \
+             follows the first: {:#?}",
+            viewport.lines
+        );
+    }
+
+    fn prepared_search_cache(
+        lines_per_message: &[Vec<Line<'static>>],
+        width: usize,
+    ) -> TranscriptRenderCache {
+        let messages = (0..lines_per_message.len())
+            .map(|index| ChatMessage::System {
+                text: index.to_string(),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=messages.len() as u64).collect::<Vec<_>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, width, 0, false),
+            |_, message, _, _, _, _| {
+                let ChatMessage::System { text: index, .. } = message else {
+                    unreachable!();
+                };
+                lines_per_message[index.parse::<usize>().unwrap()].clone()
+            },
+        );
+        cache
+    }
+
+    #[test]
+    fn search_maps_span_and_soft_wrap_matches_to_absolute_rows() {
+        let messages = vec![ChatMessage::System {
+            text: "fixture".to_string(),
+            expanded: false,
+        }];
+        let revisions = vec![7];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 6, 0, false),
+            |_, _, _, _, _, _| {
+                vec![Line::from(vec![
+                    Span::styled("alpha ", Style::default().fg(Color::Red)),
+                    Span::styled("beta", Style::default().fg(Color::Blue)),
+                ])]
+            },
+        );
+
+        let matches = cache.search(0, &SearchQuery::new("alpha beta"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start, SelectionPos { row: 0, col: 0 });
+        assert_eq!(matches[0].end, SelectionPos { row: 1, col: 4 });
+        assert_eq!(matches[0].line_identity.message_revision, 7);
+    }
+
+    #[test]
+    fn hanging_indent_lines_continuation_rows_up_under_the_first_content_column() {
+        use super::hanging_indent;
+        let at = |text: &str| hanging_indent(&Line::from(text.to_string()), 80);
+        assert_eq!(at(" ●  reply text"), 4, "assistant gutter");
+        assert_eq!(at("    continuation paragraph"), 4, "gutter continuation");
+        assert_eq!(at("    ℹ notice text"), 6, "notice marker");
+        assert_eq!(at("    • list item"), 6, "bullet under the gutter");
+        assert_eq!(at(" ●  • first item"), 6, "gutter glyph, then a bullet");
+        assert_eq!(at("    12. ordered item"), 8, "ordered-list number");
+        assert_eq!(
+            at("    │     indented output"),
+            10,
+            "rail, then the output's own indent"
+        );
+        assert_eq!(
+            at("    └ +12 lines"),
+            6,
+            "a marker must be followed by whitespace"
+        );
+        assert_eq!(
+            at("    // comment"),
+            4,
+            "punctuation glued to text is not a marker"
+        );
+        assert_eq!(at("plain text"), 0);
+    }
+
+    #[test]
+    fn hanging_indent_is_dropped_where_it_would_squeeze_the_text() {
+        use super::hanging_indent;
+        let line = Line::from("          ten spaces then text".to_string());
+        assert_eq!(hanging_indent(&line, 20), 10);
+        assert_eq!(hanging_indent(&line, 19), 0);
+        let centred = Line::from(" ●  centred".to_string()).alignment(HorizontalAlignment::Center);
+        assert_eq!(hanging_indent(&centred, 80), 0);
+    }
+
+    #[test]
+    fn a_wrapped_gutter_line_hangs_its_continuation_rows_under_the_text() {
+        let cache = prepared_search_cache(&[vec![Line::from(" ●  alpha beta gamma delta")]], 14);
+
+        let rows = cache
+            .viewport(0, 0, 10)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [" ●  alpha beta", "    gamma", "    delta"]);
+    }
+
+    #[test]
+    fn a_long_word_carried_onto_a_narrower_hung_row_is_split_not_clipped() {
+        // The word starts on the full-width first row, so by the time it wraps
+        // it can be wider than a hung row. It must split there instead of
+        // overflowing the row and losing its last cells off the right edge.
+        let word = "x".repeat(40);
+        let cache = prepared_search_cache(&[vec![Line::from(format!("    │ {word}"))]], 20);
+
+        let rows = cache
+            .viewport(0, 0, 10)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        for row in &rows {
+            assert!(UnicodeWidthStr::width(row.as_str()) <= 20, "{rows:?}");
+        }
+        let shown = rows
+            .iter()
+            .map(|row| row.matches('x').count())
+            .sum::<usize>();
+        assert_eq!(shown, 40, "every cell of the word is on screen: {rows:?}");
+    }
+
+    #[test]
+    fn text_after_a_split_long_word_keeps_its_cells_its_copy_and_its_search() {
+        let source = format!("    │ {}中文 tail words here", "x".repeat(33));
+        let cache = prepared_search_cache(&[vec![Line::from(source.clone())]], 20);
+
+        let rows = cache
+            .viewport(0, 0, 20)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        for row in &rows {
+            assert!(UnicodeWidthStr::width(row.as_str()) <= 20, "{rows:?}");
+        }
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            source,
+            "copying rejoins the rows into the source exactly: {rows:?}"
+        );
+        assert_eq!(cache.search(0, &SearchQuery::new("中文 tail")).len(), 1);
+        assert_eq!(cache.search(0, &SearchQuery::new("words here")).len(), 1);
+    }
+
+    #[test]
+    fn the_hang_is_presentation_so_copy_search_and_selection_see_the_text() {
+        let cache = prepared_search_cache(&[vec![Line::from(" ●  alpha beta gamma delta")]], 14);
+        let pos = |row, col| SelectionPos { row, col };
+
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            " ●  alpha beta gamma delta",
+            "copying the wrapped line rejoins it without the hang's blanks"
+        );
+        assert_eq!(cache.extract_text(&selection((1, 0), (1, 8))), "gamma");
+
+        let across_the_wrap = cache.search(0, &SearchQuery::new("beta gam"));
+        assert_eq!(across_the_wrap.len(), 1);
+        assert_eq!(
+            (across_the_wrap[0].start, across_the_wrap[0].end),
+            (pos(0, 10), pos(1, 7))
+        );
+        let last_word = cache.search(0, &SearchQuery::new("delta"));
+        assert_eq!(
+            (last_word[0].start, last_word[0].end),
+            (pos(2, 4), pos(2, 9))
+        );
+
+        assert_eq!(
+            cache.word_bounds_at(pos(1, 6)),
+            Some((pos(1, 4), pos(1, 8)))
+        );
+        assert_eq!(
+            cache.word_bounds_at(pos(1, 1)),
+            None,
+            "the hang holds no text"
+        );
+        assert_eq!(
+            cache.line_bounds_at(pos(1, 6)),
+            Some((pos(0, 0), pos(2, 8)))
+        );
+    }
+
+    #[test]
+    fn search_does_not_cross_hard_lines_or_message_boundaries() {
+        let cache = prepared_search_cache(
+            &[
+                vec![Line::from("alpha"), Line::from("beta")],
+                vec![Line::from("gamma")],
+            ],
+            80,
+        );
+        assert!(cache.search(0, &SearchQuery::new("alpha beta")).is_empty());
+        assert!(cache.search(0, &SearchQuery::new("beta gamma")).is_empty());
+    }
+
+    #[test]
+    fn search_maps_cjk_combining_and_emoji_to_display_columns() {
+        let cache = prepared_search_cache(&[vec![Line::from("A中e\u{301}👍🏽Z")]], 80);
+        let cjk = cache.search(0, &SearchQuery::new("中"));
+        assert_eq!((cjk[0].start.col, cjk[0].end.col), (1, 3));
+        let combining = cache.search(0, &SearchQuery::new("e\u{301}"));
+        assert_eq!((combining[0].start.col, combining[0].end.col), (3, 4));
+        let emoji = cache.search(0, &SearchQuery::new("👍🏽"));
+        assert!(emoji[0].end.col > emoji[0].start.col);
+    }
+
+    #[test]
+    fn search_skips_unprepared_and_flushed_entries_and_keeps_repeated_matches() {
+        let mut unprepared = TranscriptRenderCache::default();
+        unprepared.reconcile_len(1);
+        assert!(unprepared.search(0, &SearchQuery::new("x")).is_empty());
+
+        let repeated = prepared_search_cache(&[vec![Line::from("x x x")]], 80);
+        assert_eq!(repeated.search(0, &SearchQuery::new("x")).len(), 3);
+
+        let flushed = prepared_search_cache(
+            &[
+                vec![Line::from("old target")],
+                vec![Line::from("live target")],
+            ],
+            80,
+        );
+        let found = flushed.search(1, &SearchQuery::new("target"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line_identity.message_revision, 2);
+    }
+
+    #[test]
+    fn search_coordinates_remain_usize_above_u16_max() {
+        let lines = (0..70_000)
+            .map(|index| Line::from(format!("line {index}")))
+            .collect::<Vec<_>>();
+        let cache = prepared_search_cache(&[lines], 80);
+        let found = cache.search(0, &SearchQuery::new("line 69999"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].start.row, 69_999);
+    }
+
+    #[test]
+    fn search_excludes_spinner_glyph_but_keeps_stable_tool_text() {
+        let messages = vec![ChatMessage::ToolCall {
+            id: "running".to_string(),
+            name: "read".to_string(),
+            target: Some("src/lib.rs".to_string()),
+            status: "running".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        prepare_exact(&mut cache, &messages, &revisions, 80, 0);
+
+        assert!(
+            cache
+                .search(0, &SearchQuery::new(SPINNER_FRAMES[0]))
+                .is_empty()
+        );
+        assert_eq!(cache.search(0, &SearchQuery::new("read")).len(), 1);
+        assert_eq!(cache.search(0, &SearchQuery::new("src/lib.rs")).len(), 1);
+    }
+
+    #[test]
+    fn reveal_offset_keeps_visible_match_and_uses_nearest_edge() {
+        let cache = prepared_search_cache(
+            &(0..30)
+                .map(|index| vec![Line::from(format!("line {index}"))])
+                .collect::<Vec<_>>(),
+            80,
+        );
+        let found = |row, revision| {
+            TranscriptSearchMatch::new(
+                SelectionPos { row, col: 0 },
+                SelectionPos { row, col: 4 },
+                TranscriptLineIdentity {
+                    message_revision: revision,
+                    line_index: 0,
+                },
+                0..4,
+            )
+        };
+
+        assert_eq!(cache.reveal_offset(0, 10, 5, &found(12, 13)), 10);
+        assert_eq!(cache.reveal_offset(0, 10, 5, &found(3, 4)), 3);
+        assert_eq!(cache.reveal_offset(0, 10, 5, &found(20, 21)), 16);
+    }
+
+    #[test]
+    fn scroll_only_second_frame_builds_and_parses_zero_messages() {
+        let messages = vec![
+            ChatMessage::Assistant("# Cached\n\nMarkdown body".to_string()),
+            ChatMessage::User("next prompt".to_string()),
+            ChatMessage::Assistant("final answer".to_string()),
+        ];
+        let revisions = vec![1, 2, 3];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        let _ = cache.viewport(0, 0, 4);
+        assert_eq!(builds.get(), 3);
+        assert_eq!(parses.get(), 2);
+
+        builds.set(0);
+        parses.set(0);
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        let _ = cache.viewport(0, 2, 4);
+
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+        assert_eq!(cache.last_prepare_visited(), 0);
+    }
+
+    #[test]
+    fn assistant_delta_rebuilds_only_the_final_message() {
+        let mut messages = vec![
+            ChatMessage::User("question".to_string()),
+            ChatMessage::Assistant("first".to_string()),
+            ChatMessage::Assistant("stream".to_string()),
+        ];
+        let mut revisions = vec![1, 2, 3];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            32,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        builds.set(0);
+        parses.set(0);
+
+        let ChatMessage::Assistant(text) = &mut messages[2] else {
+            unreachable!();
+        };
+        text.push_str("ing delta");
+        revisions[2] = 4;
+        cache.invalidate(2);
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            32,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 1);
+    }
+
+    #[test]
+    fn markdown_theme_color_change_rebuilds_wrapped_lines_once() {
+        let messages = vec![ChatMessage::Assistant(
+            "# Heading\n\nUse `cargo test`.".to_string(),
+        )];
+        let revisions = vec![1];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &theme,
+            theme.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        builds.set(0);
+        parses.set(0);
+
+        let mut changed = theme;
+        changed.markdown_inline_code = Color::Rgb(1, 2, 3);
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &changed,
+            changed.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 1);
+
+        builds.set(0);
+        parses.set(0);
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &changed,
+            changed.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+        assert_eq!(cache.last_prepare_visited(), 0);
+    }
+
+    #[test]
+    fn color_level_identity_rebuilds_wrapped_lines_once() {
+        use crate::terminal_capabilities::TerminalColorLevel;
+
+        let messages = vec![ChatMessage::Assistant("cached body".to_string())];
+        let revisions = vec![1];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &theme,
+            theme.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        builds.set(0);
+        parses.set(0);
+
+        let mut changed = theme;
+        changed.color_level = TerminalColorLevel::Ansi256;
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &changed,
+            changed.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 1);
+
+        builds.set(0);
+        parses.set(0);
+        prepare_with_theme_and_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            &changed,
+            changed.syntax_theme_revision,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+        assert_eq!(cache.last_prepare_visited(), 0);
+    }
+
+    #[test]
+    fn syntax_theme_revision_rebuilds_highlighted_wrapped_lines_once() {
+        let messages = vec![ChatMessage::Assistant(
+            "```rust\nfn highlighted() {}\n```".to_string(),
+        )];
+        let revisions = vec![1];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        builds.set(0);
+        parses.set(0);
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            2,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 1);
+
+        builds.set(0);
+        parses.set(0);
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            2,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+        assert_eq!(cache.last_prepare_visited(), 0);
+    }
+
+    #[test]
+    fn spinner_frames_preserve_patch_byte_length_and_display_width() {
+        let expected_byte_length = SPINNER_FRAMES[0].len();
+
+        for frame in SPINNER_FRAMES {
+            assert_eq!(frame.len(), expected_byte_length);
+            assert_eq!(frame.width(), 1);
+        }
+    }
+
+    #[test]
+    fn spinner_patch_requires_matching_syntax_theme_revision() {
+        let messages = vec![ChatMessage::ToolCall {
+            id: "running".to_string(),
+            name: "read".to_string(),
+            target: None,
+            status: "running".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        builds.set(0);
+        parses.set(0);
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            2,
+            2,
+            RenderCounters::new(&builds, &parses),
+        );
+
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 0);
+    }
+
+    #[test]
+    fn builder_receives_initial_and_selectively_invalidated_message_indices() {
+        let messages = vec![
+            ChatMessage::System {
+                text: "zero".to_string(),
+                expanded: false,
+            },
+            ChatMessage::System {
+                text: "one".to_string(),
+                expanded: false,
+            },
+            ChatMessage::System {
+                text: "two".to_string(),
+                expanded: false,
+            },
+        ];
+        let mut revisions = vec![1, 2, 3];
+        let built_indices = RefCell::new(Vec::new());
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 40, 0, false).with_syntax_theme_revision(1),
+            |index, message, _, _, _, _| {
+                built_indices.borrow_mut().push(index);
+                vec![Line::from(format!("{message:?}"))]
+            },
+        );
+        assert_eq!(*built_indices.borrow(), vec![0, 1, 2]);
+        assert_eq!(cache.last_prepare_visited(), messages.len());
+
+        built_indices.borrow_mut().clear();
+        revisions[1] += 1;
+        cache.invalidate(1);
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 40, 0, false).with_syntax_theme_revision(1),
+            |index, message, _, _, _, _| {
+                built_indices.borrow_mut().push(index);
+                vec![Line::from(format!("{message:?}"))]
+            },
+        );
+
+        assert_eq!(*built_indices.borrow(), vec![1]);
+        assert_eq!(cache.last_prepare_visited(), 1);
+    }
+
+    #[test]
+    fn ten_thousand_messages_search_once_then_steady_scroll_and_navigation_scan_zero() {
+        let messages = (0..10_000)
+            .map(|index| ChatMessage::System {
+                text: format!("message {index} needle"),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=10_000).collect::<Vec<u64>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
