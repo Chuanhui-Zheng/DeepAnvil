@@ -864,3 +864,868 @@ pub(crate) enum BlockingLayer {
 }
 
 impl AppState {
+    const AUTO_RECAP_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(180);
+
+    pub(crate) fn conversation_target(&self) -> &ConversationTarget {
+        &self.conversation_target
+    }
+
+    pub(crate) fn main_can_take_action(&self) -> bool {
+        let parent_status = if self.conversation_target.task_id().is_some() {
+            self.main_behind_child
+        } else if self.status != AppStatus::Idle {
+            return false;
+        } else if self.side_conversation_visible {
+            self.side_conversation
+                .as_ref()
+                .map(|side| side.parent_status)
+        } else {
+            return true;
+        };
+        // A closed or unknown parent cannot accept an action from this view.
+        matches!(
+            parent_status,
+            Some(
+                SideParentStatus::Idle
+                    | SideParentStatus::Finished
+                    | SideParentStatus::Failed
+                    | SideParentStatus::Interrupted
+            )
+        )
+    }
+
+    pub(crate) fn task_transcript(&self) -> Option<&TaskTranscriptViewState> {
+        self.task_transcript.as_ref()
+    }
+
+    pub(crate) fn tracks_main_turn_usage(&self) -> bool {
+        self.conversation_target == ConversationTarget::Main && !self.side_conversation_active()
+    }
+
+    pub(crate) fn main_alarm_view_visible(&self) -> bool {
+        self.tracks_main_turn_usage()
+            && self.panel_mode == PanelMode::Conversation
+            && self.status != AppStatus::Setup
+            && (self.console_layout() == crate::console::ConsoleLayout::Off
+                || (!crate::ui::command_surface_visible(self)
+                    && !self.details_overlay_visible()
+                    && self
+                        .console
+                        .as_ref()
+                        .is_some_and(|console| console.preview.active.is_none())))
+    }
+
+    pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
+        if self.conversation_target != target {
+            crate::console::review::conversation_changed(self);
+            self.surface_metrics.discard_turn();
+        }
+        self.finished_child = false;
+        self.conversation_target = target;
+        if !self.tracks_main_turn_usage() {
+            self.alarms = None;
+            self.schedules = None;
+            self.refresh_agent_display_tasks();
+        }
+    }
+
+    pub(crate) fn clear_task_transcript(&mut self) {
+        self.task_transcript = None;
+    }
+
+    pub(crate) fn invalidate_recap(&mut self) {
+        self.recap = RecapState::Hidden;
+    }
+
+    pub(crate) fn blocking_layer(&self) -> Option<BlockingLayer> {
+        // Image viewer keys run in preflight. The remaining layers follow
+        // status-key precedence.
+        use BlockingLayer::*;
+        [
+            (self.image_viewer.is_some(), ImageViewer),
+            (self.status == AppStatus::Setup, Setup),
+            (self.full_access_confirmation.is_some(), FullAccess),
+            (self.status == AppStatus::WaitingApproval, Approval),
+            (
+                self.status == AppStatus::Idle && self.plan_approval_dialog.is_some(),
+                PlanApproval,
+            ),
+            (
+                self.status == AppStatus::Idle && self.recovery_prompt_visible,
+                Recovery,
+            ),
+            (self.user_input_dialog.is_some(), Questionnaire),
+            (self.rewind.is_some() || self.confirm.is_some(), Confirm),
+            (self.command_surface.is_some(), CommandSurface),
+        ]
+        .into_iter()
+        .find_map(|(open, layer)| open.then_some(layer))
+    }
+
+    pub(crate) fn clear_command_surface(&mut self) {
+        self.command_surface = None;
+        self.confirm = None;
+        self.confirm_visible = false;
+        self.confirm_body_scroll = 0;
+        self.surface_geometry = None;
+    }
+
+    /// Focus return is only an opportunity for automatic recap.  Keep the
+    /// renderer-side gate conservative; the hosted controller still checks
+    /// the runtime evidence count and content marker before starting a worker.
+    pub(crate) fn can_request_auto_recap(&self, now: std::time::Instant) -> bool {
+        self.status == AppStatus::Idle
+            && self.recap == RecapState::Hidden
+            && self.blocking_layer().is_none()
+            && self.task_transcript.is_none()
+            && !self.side_conversation_visible
+            && self.conversation_target.task_id().is_none()
+            && !self
+                .workflow_tasks()
+                .iter()
+                .any(|task| task.status.is_active() || task.status.requires_attention())
+            && self
+                .last_completed_at
+                .and_then(|completed| now.checked_duration_since(completed))
+                .is_some_and(|elapsed| elapsed >= Self::AUTO_RECAP_QUIET_PERIOD)
+    }
+
+    pub(crate) fn mark_focus_cycle(&mut self) -> u64 {
+        self.focus_cycle = self.focus_cycle.wrapping_add(1).max(1);
+        self.focus_cycle
+    }
+
+    /// The recap to draw. One produced for another attachment -- a side
+    /// conversation, a focused child, a session since replaced -- never shows.
+    pub(crate) fn visible_recap(&self) -> &RecapState {
+        static HIDDEN: RecapState = RecapState::Hidden;
+        match &self.recap {
+            RecapState::Pending { attachment, .. }
+            | RecapState::Ready { attachment, .. }
+            | RecapState::Failed { attachment, .. }
+                if self.active_session_attachment != Some(*attachment) =>
+            {
+                &HIDDEN
+            }
+            recap => recap,
+        }
+    }
+
+    pub(crate) fn show_recap_in_transcript(&mut self) {
+        let RecapState::Ready {
+            text,
+            transcript_index,
+            ..
+        } = self.visible_recap()
+        else {
+            return;
+        };
+        let text = format!("{}{text}", crate::recap_view::TRANSCRIPT_HEADER);
+        if let Some(index) = *transcript_index
+            && let Some(ChatMessage::System {
+                text: existing,
+                expanded,
+            }) = self.transcript.messages.get(index)
+            && *existing == text
+        {
+            if !expanded {
+                self.toggle_expandable_at(index);
+            }
+        } else {
+            let index = self.transcript.messages.len();
+            self.push_message(ChatMessage::System {
+                text,
+                expanded: true,
+            });
+            if let RecapState::Ready {
+                transcript_index, ..
+            } = &mut self.recap
+            {
+                *transcript_index = Some(index);
+            }
+        }
+        self.scroll_to_bottom();
+    }
+
+    pub(crate) fn push_action_receipt(&mut self, text: &str) {
+        self.push_notice(crate::command_surface::single_line(text));
+    }
+
+    pub(crate) fn push_notice(&mut self, text: String) {
+        let before_content = self.transcript.has_only_welcome_notices();
+        self.push_message(ChatMessage::System {
+            text,
+            expanded: false,
+        });
+        if before_content {
+            self.transcript.welcome_notice_count += 1;
+        }
+    }
+
+    pub(crate) fn begin_recap(
+        &mut self,
+        request_id: deepanvil_runtime::recap::RecapRequestId,
+        attachment: SessionAttachmentId,
+        source: deepanvil_runtime::recap::RecapSourceFence,
+        trigger: deepanvil_runtime::recap::RecapTrigger,
+    ) {
+        self.recap = RecapState::Pending {
+            request_id,
+            attachment,
+            source,
+            trigger,
+        };
+    }
+
+    pub(crate) fn begin_task_transcript_request(&mut self, request: TaskTranscriptRequest) {
+        self.task_transcript = Some(TaskTranscriptViewState {
+            request,
+            result: None,
+            scroll: 0,
+        });
+    }
+
+    pub(crate) fn task_transcript_scroll(&self) -> u16 {
+        self.task_transcript
+            .as_ref()
+            .map(|view| view.scroll)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn scroll_task_transcript_up(&mut self) {
+        if let Some(view) = self.task_transcript.as_mut() {
+            view.scroll = view.scroll.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn scroll_task_transcript_down(&mut self) {
+        if let Some(view) = self.task_transcript.as_mut() {
+            view.scroll = view.scroll.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_pending_interaction_submission(
+        &mut self,
+        visible_text: String,
+    ) -> Option<TuiInteractionKey> {
+        self.stage_pending_interaction_submission_with_composer(
+            visible_text,
+            self.mention_bindings.clone(),
+            self.atomic_skill_tokens.clone(),
+            self.pending_pastes.clone(),
+        )
+    }
+
+    pub(crate) fn stage_pending_interaction_submission_with_composer(
+        &mut self,
+        visible_text: String,
+        mention_bindings: MentionBindings,
+        atomic_skill_tokens: MentionBindings,
+        pending_pastes: Vec<(String, String)>,
+    ) -> Option<TuiInteractionKey> {
+        let pending_input = self.interaction.pending_input.clone()?;
+        let key = pending_input.key().clone();
+        self.interaction.pending_submission = Some(PendingInteractionSubmission {
+            key: key.clone(),
+            pending_input,
+            mcp_mode: self.interaction.pending_mcp_elicitation_mode.clone(),
+            visible_text,
+            mention_bindings,
+            atomic_skill_tokens,
+            pending_pastes,
+            user_input_dialog: self.user_input_dialog.clone(),
+            response_summary: None,
+        });
+        Some(key)
+    }
+
+    pub(crate) fn discard_pending_interaction_submission(
+        &mut self,
+        key: &TuiInteractionKey,
+    ) -> bool {
+        if self
+            .interaction
+            .pending_submission
+            .as_ref()
+            .is_some_and(|submission| &submission.key == key)
+        {
+            self.interaction.pending_submission = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn restore_pending_interaction_submission(
+        &mut self,
+        key: &TuiInteractionKey,
+        message: String,
+    ) -> Option<String> {
+        let submission = self.interaction.pending_submission.take()?;
+        if submission.key != *key {
+            self.interaction.pending_submission = Some(submission);
+            return None;
+        }
+        self.interaction.pending_input = Some(submission.pending_input);
+        self.interaction.pending_mcp_elicitation_mode = submission.mcp_mode;
+        self.mention_bindings = submission.mention_bindings;
+        self.atomic_skill_tokens = submission.atomic_skill_tokens;
+        self.pending_pastes = submission.pending_pastes;
+        self.user_input_dialog = submission.user_input_dialog;
+        self.reset_assistant_stream();
+        self.clear_receiving_tool_progress();
+        self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+            DiagnosticContext::Interaction,
+            message,
+        )));
+        self.set_status(AppStatus::WaitingUserInput);
+        Some(submission.visible_text)
+    }
+
+    pub(crate) fn side_conversation_active(&self) -> bool {
+        self.side_conversation_visible
+    }
+
+    pub(crate) fn side_conversation_available(&self) -> bool {
+        self.side_conversation.is_some()
+    }
+
+    /// The config entry of the MCP server the catalog names `server`: the
+    /// one entry whose name is `server` once made canonical. `None` when no
+    /// entry, or more than one, is.
+    pub(crate) fn mcp_server_config(&self, server: &str) -> Option<&McpServerConfig> {
+        mcp_server_config_in(&self.mcp_server_configs, server)
+    }
+
+    /// What `/mcp` calls the MCP server the catalog names `server`: the name
+    /// its config entry gives it, as `deepanvil mcp list` shows it, or else the
+    /// catalog's.
+    pub(crate) fn mcp_server_display_name<'a>(&'a self, server: &'a str) -> &'a str {
+        mcp_config_name(&self.mcp_server_configs, server)
+    }
+
+    /// Whether no thread is in view yet, its catalog with it: before the
+    /// first message, `/mcp` shows the MCP servers that started with the
+    /// TUI.
+    pub(crate) fn mcp_servers_before_start(&self) -> bool {
+        !self.surface_mcp_catalog_applied
+    }
+
+    /// The servers `/mcp` lists: the catalog's, under the names their config
+    /// entries give them.
+    pub(crate) fn mcp_panel_servers(&self) -> Vec<McpPanelServer> {
+        self.mcp_catalog
+            .servers
+            .iter()
+            .map(|server| McpPanelServer {
+                key: server.name.clone(),
+                name: self.mcp_server_display_name(&server.name).to_string(),
+                status: server.status.clone(),
+            })
+            .collect()
+    }
+
+    pub fn new(
+        event_tx: mpsc::Sender<UserAction>,
+        app_version: String,
+        model_name: String,
+        cwd: String,
+    ) -> Self {
+        Self {
+            transcript: TranscriptState::new(),
+            welcome_art: WelcomeArtAnimation::default(),
+            image_viewer: None,
+            pending_tool_image_call_id: None,
+            image_renderer: ImageRenderState::default(),
+            image_hit_areas: Vec::new(),
+            collapsible_hit_areas: Vec::new(),
+            agent_hit_areas: Vec::new(),
+            status: AppStatus::Idle,
+            running_started_at: None,
+            app_version,
+            model_name,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            approval_mode: ApprovalMode::default(),
+            pre_plan_approval_mode: None,
+            settings_receipts: HashMap::new(),
+            project_path: cwd.clone(),
+            workspace_path: cwd.clone(),
+            cwd,
+            surface_session: SurfaceSessionProjectionState::default(),
+            main_session_behind_child: SurfaceSessionProjectionState::default(),
+            side_conversation: None,
+            side_conversation_visible: false,
+            active_session_attachment: None,
+            lifecycle_cursor: None,
+            workspace_git: None,
+            event_tx,
+            console_event_tx: None,
+            approval_dialog: None,
+            plan_approval_dialog: None,
+            rewind: None,
+            mcp_catalog: McpCatalogView::default(),
+            surface_mcp_catalog_applied: false,
+            mcp_server_configs: Vec::new(),
+            mcp_actions_in_flight: std::collections::HashMap::new(),
+            pending_mcp_prompts: Vec::new(),
+            next_mcp_prompt_token: 1,
+            attached_session: false,
+            full_access_confirmation: None,
+            command_surface: None,
+            schedule_run_visit: None,
+            schedule_parent_composer: None,
+            console: None,
+            preview_load: None,
+            catalog_read: None,
+            review_work: None,
+            side_draft_projection: None,
+            conversation_drafts: Default::default(),
+            review_comment_waits_for_enter: false,
+            review_editor: None,
+            review_write: None,
+            confirm: None,
+            confirm_visible: false,
+            confirm_body_scroll: 0,
+            surface_geometry: None,
+            painted_surface_area: None,
+            user_input_dialog: None,
+            interaction: InteractionState::default(),
+            approval_allowlist: std::collections::HashSet::new(),
+            continued_background_approvals: std::collections::HashSet::new(),
+            calls_the_mode_could_not_let_go: std::collections::HashSet::new(),
+            conversation_settings_in_view: false,
+            asked_parked_calls: std::collections::HashSet::new(),
+            parked_calls_conversation: None,
+            accepted_mcp_definitions: std::collections::HashMap::new(),
+            parked_on_a_replaced_definition: std::collections::HashSet::new(),
+            denied_approval_stops_turn: false,
+            runtime_turn_id: None,
+            startup_history_pending: false,
+            awaited_turn: None,
+            optimistic_submit: None,
+            returned_queue_entries: HashSet::new(),
+            returned_queue_notices: Vec::new(),
+            turn_hold_idle_since: None,
+            next_submit_token: 0,
+            held_submissions: Vec::new(),
+            setup_step: 0,
+            setup_selection: 0,
+            first_run: None,
+            first_run_error: None,
+            input_history: load_input_history(),
+            pending_pastes: Vec::new(),
+            cleared_draft: None,
+            untyped_memory: Default::default(),
+            composer_images: ComposerImageState::default(),
+            queued_submission: QueuedSubmissionState::default(),
+            alarms: None,
+            schedules: None,
+            schedule_now_ms: None,
+            alarm_now_ms: None,
+            #[cfg(test)]
+            alarm_time_zone: None,
+            history_cursor: None,
+            draft_before_history: None,
+            bindings_before_history: None,
+            last_ctrl_c: None,
+            last_completed_at: None,
+            surface_metrics: SurfaceMetricsState::default(),
+            provider_retry: None,
+            workflow_provider_retries: BTreeMap::new(),
+            slash_menu: None,
+            slash_menu_filter: String::new(),
+            mention: MentionPopupState::default(),
+            mention_bindings: MentionBindings::default(),
+            atomic_skill_tokens: MentionBindings::default(),
+            plan_panel: PlanPanelState::default(),
+            surface_goal: SurfaceGoalProjectionState::default(),
+            surface_operation: SurfaceOperationProjectionState::default(),
+            surface_workflow_tasks: SurfaceWorkflowTaskProjectionState::default(),
+            background_workflow_tasks: Vec::new(),
+            focused_workflow_tasks: Vec::new(),
+            command_ends: Default::default(),
+            conversation_target: ConversationTarget::Main,
+            recovery_prompt_visible: false,
+            recovery_prompt_selected: 0,
+            panel_mode: PanelMode::Conversation,
+            workflow_panel: WorkflowPanelState::default(),
+            agent_workspace: AgentWorkspaceState::default(),
+            agent_dock_selected_task_id: None,
+            main_behind_child: None,
+            pending_console_command: None,
+            finished_child: false,
+            child_input: None,
+            child_queue: QueuedSubmissionState::default(),
+            returned_child_edit: None,
+            child_mcp_catalog: McpCatalogView::default(),
+            tasks_dock_expanded: false,
+            announced_startup_warnings: std::collections::HashSet::new(),
+            announced_subagent_batches: std::collections::HashSet::new(),
+            announced_subagent_terminals: std::collections::HashSet::new(),
+            task_transcript: None,
+            recap: RecapState::Hidden,
+            focus_cycle: 0,
+            pending_workflow_notifications: VecDeque::new(),
+            turn_diagnostic_seen: false,
+            exit_message: None,
+            terminal_lost: false,
+            tick: 0,
+            viewport: ViewportState::default(),
+            edit_highlights: EditHighlightState::default(),
+            vim_mode_label: None,
+        }
+    }
+
+    /// Map a mouse position to transcript content space; `None` outside the
+    /// transcript area (or before the first frame rendered it).
+    pub(crate) fn transcript_pos_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<crate::selection::SelectionPos> {
+        let area = self.viewport.transcript_area?;
+        crate::selection::screen_to_selection_pos(
+            area,
+            self.viewport.viewport_base_row,
+            column,
+            row,
+        )
+    }
+
+    /// Like [`Self::transcript_pos_at`] but clamps to the nearest transcript
+    /// cell, so drags that leave the area keep tracking.
+    pub(crate) fn transcript_pos_at_clamped(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<crate::selection::SelectionPos> {
+        let area = self.viewport.transcript_area?;
+        crate::selection::screen_to_selection_pos_clamped(
+            area,
+            self.viewport.viewport_base_row,
+            column,
+            row,
+        )
+    }
+
+    pub(crate) fn welcome_visible(&self) -> bool {
+        self.status != AppStatus::Setup
+            && !self.startup_history_pending
+            && !self.transcript.awaiting_conversation
+            && self.transcript.has_only_welcome_notices()
+    }
+
+    /// Mouse interaction reads from the same cache as the renderer.
+    pub(crate) fn active_transcript_cache(&self) -> &TranscriptRenderCache {
+        if self.welcome_visible() {
+            &self.transcript.welcome_render_cache
+        } else {
+            &self.transcript.render_cache
+        }
+    }
+
+    pub(crate) fn extract_selection_text(
+        &self,
+        selection: &crate::selection::TranscriptSelection,
+    ) -> String {
+        self.active_transcript_cache().extract_text(selection)
+    }
+
+    pub(crate) fn selection_word_bounds(
+        &self,
+        pos: crate::selection::SelectionPos,
+    ) -> Option<(
+        crate::selection::SelectionPos,
+        crate::selection::SelectionPos,
+    )> {
+        self.active_transcript_cache().word_bounds_at(pos)
+    }
+
+    pub(crate) fn selection_line_bounds(
+        &self,
+        pos: crate::selection::SelectionPos,
+    ) -> Option<(
+        crate::selection::SelectionPos,
+        crate::selection::SelectionPos,
+    )> {
+        self.active_transcript_cache().line_bounds_at(pos)
+    }
+
+    /// How long the "copied N chars" notice stays on the status line.
+    pub(crate) const COPY_NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+
+    /// Stage `text` for the clipboard and start the status-line notice.
+    pub(crate) fn stage_clipboard_copy(&mut self, text: String, now: Instant) {
+        self.viewport.copy_notice = Some(CopyNotice {
+            chars: text.chars().count(),
+            at: now,
+            // Terminals cap OSC 52 length; the app loop will skip the remote
+            // write for oversized text, so the notice must not overclaim.
+            local_only: text.len() > crate::clipboard::OSC52_MAX_TEXT_BYTES,
+        });
+        self.viewport.pending_clipboard_copy = Some(text);
+    }
+
+    pub(crate) fn finish_response_copy(&mut self) -> bool {
+        let Some((position, result)) = self.viewport.response_copies.take_result() else {
+            return false;
+        };
+        match result {
+            Ok(()) => self.push_action_receipt(&format!("Copied response {position}.")),
+            Err(error) => self.push_message(ChatMessage::Error(format!("Copy failed: {error}"))),
+        }
+        true
+    }
+
+    /// The staged copy notice while it is still fresh.
+    pub fn copy_notice_at(&self, now: Instant) -> Option<CopyNotice> {
+        self.viewport
+            .copy_notice
+            .filter(|notice| now.duration_since(notice.at) < Self::COPY_NOTICE_TTL)
+    }
+
+    /// One animation-tick step of edge-drag auto-scroll: scroll a line and
+    /// grow the selection head one content row in the drag direction. The
+    /// head moves in content space, so it stays glued to what it selected.
+    pub(crate) fn apply_drag_edge_scroll(&mut self) {
+        let Some((direction, column)) = self.viewport.drag_edge_scroll else {
+            return;
+        };
+        let col = self
+            .viewport
+            .transcript_area
+            .map(|area| column.saturating_sub(area.x) as usize)
+            .unwrap_or(0);
+        let Some(mut selection) = self
+            .viewport
+            .selection
+            .filter(|selection| selection.dragging)
+        else {
+            return;
+        };
+        if direction < 0 {
+            self.scroll_up(1usize);
+            selection.head.row = selection.head.row.saturating_sub(1);
+        } else {
+            self.scroll_down(1usize);
+            let last_row = self.viewport.total_lines.saturating_sub(1);
+            selection.head.row = selection.head.row.saturating_add(1).min(last_row);
+        }
+        selection.head.col = col;
+        self.viewport.selection = Some(selection);
+    }
+
+    /// Drop the mouse selection (and any armed edge auto-scroll).
+    ///
+    /// Called whenever the transcript's visual row space changes shape —
+    /// terminal resize (re-wrap), message removal/replacement, or an in-place
+    /// rewrite of a non-tail message. Positions kept from the old row space
+    /// would highlight and copy unrelated content.
+    pub(crate) fn invalidate_selection(&mut self) {
+        self.viewport.selection = None;
+        self.viewport.drag_edge_scroll = None;
+    }
+
+    fn allocate_message_revision(&mut self) -> u64 {
+        let revision = self.transcript.next_message_revision;
+        self.transcript.next_message_revision =
+            self.transcript.next_message_revision.wrapping_add(1).max(1);
+        revision
+    }
+
+    pub(crate) fn reconcile_message_tracking(&mut self) {
+        let structure_changed =
+            self.transcript.message_revisions.len() != self.transcript.messages.len();
+        if self.transcript.message_revisions.len() > self.transcript.messages.len() {
+            self.transcript
+                .message_revisions
+                .truncate(self.transcript.messages.len());
+            self.transcript
+                .render_cache
+                .truncate(self.transcript.messages.len());
+            self.invalidate_selection();
+        }
+        while self.transcript.message_revisions.len() < self.transcript.messages.len() {
+            let revision = self.allocate_message_revision();
+            self.transcript.message_revisions.push(revision);
+        }
+        self.transcript
+            .render_cache
+            .reconcile_len(self.transcript.messages.len());
+        if structure_changed {
+            self.rebuild_tool_call_indices();
+            self.assert_tool_call_index_consistent();
+        }
+    }
+
+    fn reset_message_tracking(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        self.transcript.background_reply_revisions.clear();
+        self.transcript.message_revisions.clear();
+        self.transcript.render_cache.clear();
+        while self.transcript.message_revisions.len() < self.transcript.messages.len() {
+            let revision = self.allocate_message_revision();
+            self.transcript.message_revisions.push(revision);
+        }
+        self.transcript
+            .render_cache
+            .reconcile_len(self.transcript.messages.len());
+        self.rebuild_tool_call_indices();
+        self.assert_tool_call_index_consistent();
+    }
+
+    fn rebuild_tool_call_indices(&mut self) {
+        self.transcript.tool_call_indices.clear();
+        for (index, message) in self.transcript.messages.iter().enumerate() {
+            if let ChatMessage::ToolCall { id, .. } = message {
+                self.transcript
+                    .tool_call_indices
+                    .entry(id.clone())
+                    .or_insert(index);
+            }
+        }
+        // A run belongs to its row: once the row is gone, so is the run.
+        let indices = &self.transcript.tool_call_indices;
+        self.transcript
+            .script_runs
+            .retain(|id, _| indices.contains_key(id));
+    }
+
+    pub(crate) fn tool_call_message_index(&self, id: &str) -> Option<usize> {
+        self.transcript.tool_call_indices.get(id).copied()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn assert_tool_call_index_consistent(&self) {
+        let mut canonical = HashMap::new();
+        for (index, message) in self.transcript.messages.iter().enumerate() {
+            if let ChatMessage::ToolCall { id, .. } = message {
+                canonical.entry(id.clone()).or_insert(index);
+            }
+        }
+        debug_assert_eq!(self.transcript.tool_call_indices, canonical);
+    }
+
+    #[cfg(not(any(test, debug_assertions)))]
+    fn assert_tool_call_index_consistent(&self) {}
+
+    #[cfg(test)]
+    fn assert_surface_projection_consistent(&self, projection: &SurfaceProjectionState) {
+        self.surface_session.assert_matches_projection(projection);
+        self.surface_metrics.assert_matches_projection(projection);
+        self.surface_workflow_tasks
+            .assert_matches_projection(projection);
+        debug_assert_eq!(
+            self.workflow_tasks(),
+            sort_workflow_tasks_for_panel(
+                projection
+                    .workflow_tasks
+                    .iter()
+                    .filter(|task| task.task_type != deepanvil_core::task_types::TaskType::Shell)
+                    .cloned()
+                    .collect()
+            )
+        );
+        self.surface_goal.assert_matches_projection(projection);
+        self.surface_operation.assert_matches_projection(projection);
+    }
+
+    /// A turn DeepAnvil started on its own begins its first model call here,
+    /// below every row shown so far, so its reply cannot take the place of
+    /// an earlier reply when no row comes between them.
+    pub(crate) fn start_deepanvil_turn_call(&mut self) {
+        self.reconcile_message_tracking();
+        self.transcript.call_start = self.transcript.messages.len();
+    }
+
+    pub(crate) fn push_message(&mut self, message: ChatMessage) {
+        self.reconcile_message_tracking();
+        if self.welcome_visible() {
+            self.invalidate_selection();
+        }
+        if matches!(&message, ChatMessage::Diagnostic(_)) {
+            self.turn_diagnostic_seen = true;
+        }
+        if let ChatMessage::ToolCall { id, .. } = &message {
+            let reused_tool_id = self.tool_call_message_index(id).is_some();
+            self.remove_applied_highlights_for_tool_id(id);
+            if reused_tool_id {
+                self.clear_pending_edit_highlights();
+            }
+        }
+        let revision = self.allocate_message_revision();
+        if let ChatMessage::ToolCall { id, .. } = &message {
+            self.transcript
+                .tool_call_indices
+                .entry(id.clone())
+                .or_insert(self.transcript.messages.len());
+        }
+        self.transcript.messages.push(message);
+        self.transcript.message_revisions.push(revision);
+        self.transcript
+            .render_cache
+            .reconcile_len(self.transcript.messages.len());
+        // A message landed below the viewport while the user was scrolled
+        // up: feed the jump pill's unread count.
+        if !self.viewport.auto_scroll {
+            self.viewport.unseen_messages = self.viewport.unseen_messages.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn anchor_background_reply_view(&mut self) {
+        if self.viewport.auto_scroll || self.viewport.background_reply_anchor.is_some() {
+            return;
+        }
+        let cache = &self.transcript.render_cache;
+        if let Some(start) = cache.message_row_range(self.transcript.flushed_count)
+            && let Some((message, line)) =
+                cache.row_anchor(start.start.saturating_add(self.viewport.scroll_offset))
+        {
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line,
+                messages: 1,
+                text: None,
+            });
+        }
+    }
+
+    pub(crate) fn splice_background_reply_rows(
+        &mut self,
+        at: usize,
+        position: u64,
+        rows: Vec<ChatMessage>,
+    ) {
+        self.reconcile_message_tracking();
+        let count = rows.len();
+        let inserted = at < self.transcript.messages.len();
+        if let Some(anchor) = &mut self.viewport.background_reply_anchor {
+            if anchor.message == at
+                && let (Some(message), Some(previous)) =
+                    (self.transcript.messages.get(at), rows.last())
+            {
+                let old_previous = at
+                    .checked_sub(1)
+                    .and_then(|before| self.transcript.messages.get(before));
+                let old_blank = crate::ui::leading_blank(old_previous, message);
+                let new_blank = crate::ui::leading_blank(Some(previous), message);
+                anchor.line =
+                    (anchor.line + usize::from(new_blank)).saturating_sub(usize::from(old_blank));
+            }
+            if at <= anchor.message {
+                anchor.message += count;
+            }
+        }
+        let mut revisions = Vec::with_capacity(count);
+        for _ in &rows {
+            let revision = self.allocate_message_revision();
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+            revisions.push(revision);
+        }
+        self.transcript.messages.splice(at..at, rows);
+        self.transcript.message_revisions.splice(at..at, revisions);
+        if inserted {
+            self.transcript.render_cache.insert_rows(at, count);
