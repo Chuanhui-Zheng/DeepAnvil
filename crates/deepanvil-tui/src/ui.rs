@@ -798,3 +798,803 @@ fn render_user_input_choices(
     let preview = dialog.selected_preview();
     let show_preview = preview.is_some() && !dialog.multi_select() && area.width >= 72;
     let (choices_area, preview_area) = if show_preview {
+        let split = Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
+            .split(area);
+        (split[0], Some(split[1]))
+    } else {
+        (area, None)
+    };
+    let option_prefix_width = if dialog.multi_select() { 8 } else { 6 };
+    let max_label_width = dialog
+        .choices()
+        .iter()
+        .map(|choice| UnicodeWidthStr::width(choice.label()))
+        .max()
+        .unwrap_or(0);
+    let label_column_width = max_label_width
+        .min((choices_area.width as usize / 2).saturating_sub(option_prefix_width + 2));
+    let mut lines = Vec::new();
+    for (index, choice) in dialog.choices().iter().enumerate() {
+        let focused = dialog.selected() == index;
+        let marker = if dialog.multi_select() {
+            if dialog.is_checked(index) {
+                "[x]"
+            } else {
+                "[ ]"
+            }
+        } else if focused {
+            "›"
+        } else {
+            " "
+        };
+        let style = if focused {
+            Style::default()
+                .fg(theme.border)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let choice_label = truncate_to_display_width(choice.label(), label_column_width);
+        let label_padding =
+            label_column_width.saturating_sub(UnicodeWidthStr::width(choice_label.as_str()));
+        let label = format!(
+            " {marker} {}  {choice_label}{}",
+            index + 1,
+            " ".repeat(label_padding)
+        );
+        let label_width = UnicodeWidthStr::width(label.as_str());
+        let detail = truncate_to_display_width(
+            choice.description(),
+            choices_area.width.saturating_sub(label_width as u16 + 2) as usize,
+        );
+        lines.push(Line::from(vec![
+            Span::styled(label, style),
+            Span::styled(format!("  {detail}"), Style::default().fg(theme.muted)),
+        ]));
+    }
+    let custom_focused = dialog.selected() == dialog.choices().len();
+    lines.push(Line::from(Span::styled(
+        if custom_focused {
+            " › z  Type a custom answer"
+        } else {
+            "   z  Type a custom answer"
+        },
+        if custom_focused {
+            Style::default()
+                .fg(theme.border)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        },
+    )));
+    frame.render_widget(Paragraph::new(lines), choices_area);
+
+    if let (Some(preview), Some(preview_area)) = (preview, preview_area) {
+        frame.render_widget(
+            Paragraph::new(
+                preview
+                    .lines()
+                    .map(|line| Line::from(Span::styled(line, Style::default().fg(theme.muted))))
+                    .collect::<Vec<_>>(),
+            )
+            .block(
+                Block::default()
+                    .borders(Borders::LEFT)
+                    .title(" preview ")
+                    .border_style(Style::default().fg(theme.muted)),
+            )
+            .wrap(Wrap { trim: false }),
+            preview_area,
+        );
+    } else if let Some(preview) = preview {
+        let preview_y = choices_area
+            .y
+            .saturating_add(dialog.choices().len() as u16 + 1);
+        if preview_y < choices_area.bottom() {
+            let preview_height = choices_area.bottom().saturating_sub(preview_y);
+            frame.render_widget(
+                Paragraph::new(
+                    std::iter::once(Line::from(Span::styled(
+                        "preview",
+                        Style::default().fg(theme.muted),
+                    )))
+                    .chain(preview.lines().take(4).map(|line| {
+                        Line::from(Span::styled(
+                            line.to_string(),
+                            Style::default().fg(theme.muted),
+                        ))
+                    }))
+                    .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false }),
+                Rect::new(
+                    choices_area.x,
+                    preview_y,
+                    choices_area.width,
+                    preview_height,
+                ),
+            );
+        }
+    }
+}
+
+fn render_user_input_text_mode(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &str,
+    theme: &Theme,
+) {
+    let mut text = value.to_string();
+    text.push('▍');
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(label, Style::default().fg(theme.muted))),
+            Line::from(Span::styled(text, Style::default().fg(theme.text))),
+        ])
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn render_user_input_unanswered_confirmation(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &UserInputDialog,
+    theme: &Theme,
+) {
+    let selected = dialog.confirmation_selected().unwrap_or(0);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Some questions are unanswered.",
+            Style::default().fg(theme.warning),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            if selected == 0 {
+                " › Go back and answer"
+            } else {
+                "   Go back and answer"
+            },
+            Style::default().fg(if selected == 0 {
+                theme.border
+            } else {
+                theme.text
+            }),
+        )),
+        Line::from(Span::styled(
+            if selected == 1 {
+                " › Submit answered questions"
+            } else {
+                "   Submit answered questions"
+            },
+            Style::default().fg(if selected == 1 {
+                theme.border
+            } else {
+                theme.text
+            }),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_full_access_confirmation(frame: &mut Frame, state: &AppState, theme: &Theme) {
+    let Some(confirmation) = state.full_access_confirmation.as_ref() else {
+        return;
+    };
+    let area = frame.area();
+    let width = 72u16.min(area.width.saturating_sub(4));
+    let inner_width = usize::from(width.saturating_sub(4));
+
+    let labels = ["Continue with Full Access", "Cancel"];
+    let label_width = labels
+        .iter()
+        .map(|label| UnicodeWidthStr::width(*label))
+        .max()
+        .unwrap_or(0);
+    // Pre-wrap instead of relying on `Paragraph::wrap`: the popup below is
+    // sized from `lines.len()`, so the row count has to be known first. This
+    // is security-consent text, so it must never silently clip.
+    let notices = [
+        (
+            "Full Access removes command approvals and OS sandbox restrictions.",
+            Style::default().fg(theme.warning),
+        ),
+        (
+            "Commands may modify any file and access the network.",
+            Style::default().fg(theme.text),
+        ),
+        (
+            "The active task will use this authority from its next tool call.",
+            Style::default().fg(theme.text),
+        ),
+        (
+            "Tools already running keep the policy they started with.",
+            Style::default().fg(theme.text),
+        ),
+    ];
+    let notice: Vec<Line<'static>> = notices
+        .into_iter()
+        .flat_map(|(text, style)| {
+            wrap_text(text, inner_width)
+                .into_iter()
+                .map(move |row| Line::from(Span::styled(row, style)))
+        })
+        .collect();
+    let choices = [0, 1].map(|index| {
+        crate::chrome::option_line(
+            theme,
+            confirmation.selected == index,
+            "",
+            labels[index],
+            label_width,
+            "",
+            inner_width,
+        )
+    });
+    let hint = crate::chrome::hint_line(
+        theme,
+        inner_width,
+        &[("↑↓", "move"), ("Enter", "confirm"), ("Esc", "cancel")],
+    );
+
+    // The choices and their keys always show. A window too short for all of
+    // it loses the blank rows first, then the end of the notice, marked `…`.
+    // Rows inside the borders of a dialog with a free row above and below:
+    let room = usize::from(area.height.saturating_sub(4));
+    let spaced = notice.len() + choices.len() + 3 <= room;
+    let notice_room = room.saturating_sub(choices.len() + 1);
+    let mut lines: Vec<Line<'static>> = if notice.len() <= notice_room {
+        notice
+    } else {
+        let mut shown: Vec<_> = notice
+            .into_iter()
+            .take(notice_room.saturating_sub(1))
+            .collect();
+        shown.push(Line::from(Span::styled("…", theme.muted_style())));
+        shown
+    };
+    if spaced {
+        lines.push(Line::from(""));
+    }
+    lines.extend(choices);
+    if spaced {
+        lines.push(Line::from(""));
+    }
+    lines.push(hint);
+
+    let popup = crate::chrome::dialog_rect(area, width, lines.len() as u16, area.height);
+    frame.render_widget(Clear, popup);
+    let block = crate::chrome::panel_block(theme, "Enable Full Access?", theme.error);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn queued_preview_lines(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    if state.panel_mode != PanelMode::Conversation || width == 0 {
+        return Vec::new();
+    }
+    let width = width as usize;
+    // What is held back for the conversation to start is not in the runtime's
+    // queue yet, and is listed on its own until it is, whatever runs before
+    // the conversation starts: a command typed before the history (a
+    // `/compact`), or an approval or a question, whose panel takes the
+    // composer's place. The strip has no keys of its own, and `main_layout`
+    // gives it only the rows that panel leaves.
+    if let Some(held) = state.held_submissions_preview() {
+        let header = format!(" Held until the conversation starts · {}", held.len);
+        return preview_strip(header, theme.muted, held, width, theme);
+    }
+    // The runtime's queue is listed with keys that act from the composer.
+    if !matches!(state.status, AppStatus::Idle | AppStatus::Running) {
+        return Vec::new();
+    }
+    let Some(view) = state.queued_submission_view() else {
+        return Vec::new();
+    };
+    let snapshot = view.preview;
+    let header = view.error.as_ref().map_or_else(
+        || {
+            format!(
+                " Queued {} · Ctrl+Enter send now · Alt+Up edit latest",
+                snapshot.len
+            )
+        },
+        |error| format!(" Queue error · {error}"),
+    );
+    let header_color = if view.error.is_some() {
+        theme.error
+    } else {
+        theme.muted
+    };
+    preview_strip(header, header_color, snapshot, width, theme)
+}
+
+/// The rows above the composer that list queued messages: `header`, then the
+/// first and the second, or the first and the latest, of `snapshot`.
+fn preview_strip(
+    header: String,
+    header_color: Color,
+    snapshot: QueuedPreviewSnapshot,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        truncate_to_display_width(&header, width),
+        Style::default().fg(header_color),
+    ))];
+    let item_style = Style::default()
+        .fg(theme.muted)
+        .add_modifier(Modifier::ITALIC);
+    lines.push(Line::from(Span::styled(
+        truncate_to_display_width(&format!(" ↳ {}", snapshot.first), width),
+        item_style,
+    )));
+    if let Some(second) = snapshot.second {
+        lines.push(Line::from(Span::styled(
+            truncate_to_display_width(&format!(" ↳ {second}"), width),
+            item_style,
+        )));
+    } else if let Some(latest) = snapshot.latest {
+        lines.push(Line::from(Span::styled(
+            truncate_to_display_width(
+                &format!(
+                    " … {} more · latest: {latest}",
+                    snapshot.len.saturating_sub(1)
+                ),
+                width,
+            ),
+            item_style,
+        )));
+    }
+    lines.truncate(3);
+    lines
+}
+
+fn render_goal_banner(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    use deepanvil_core::goal_types::{
+        ThreadGoalStatus, format_goal_elapsed_seconds, format_tokens_compact, goal_status_label,
+    };
+
+    let Some(goal) = state.current_goal() else {
+        return;
+    };
+
+    let status_color = match goal.status {
+        ThreadGoalStatus::Active => theme.success,
+        ThreadGoalStatus::Paused => theme.warning,
+        ThreadGoalStatus::Blocked => theme.error,
+        ThreadGoalStatus::UsageLimited
+        | ThreadGoalStatus::BudgetLimited
+        | ThreadGoalStatus::Stalled => theme.warning,
+        ThreadGoalStatus::Complete => theme.success,
+    };
+
+    let block = crate::chrome::panel_block(theme, "Goal", theme.border);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut metadata_spans = vec![Span::styled(
+        format!("● {}", goal_status_label(goal.status)),
+        Style::default().fg(status_color),
+    )];
+    if goal.time_used_seconds > 0 {
+        metadata_spans.push(Span::styled(
+            format!(
+                "  · {}",
+                format_goal_elapsed_seconds(goal.time_used_seconds)
+            ),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    if goal.tokens_used > 0 {
+        metadata_spans.push(Span::styled(
+            format!("  · {} tok", format_tokens_compact(goal.tokens_used)),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    if goal.status.should_continue() {
+        metadata_spans.push(Span::styled(
+            "  · auto-continue",
+            Style::default().fg(theme.muted),
+        ));
+    }
+
+    let metadata_width = metadata_spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum::<usize>();
+    let separator_width = 2usize;
+    let objective_width = (inner.width as usize)
+        .saturating_sub(metadata_width)
+        .saturating_sub(separator_width);
+    let objective = goal
+        .objective
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let objective = truncate_to_display_width(&objective, objective_width);
+    let has_objective = !objective.is_empty();
+
+    let mut spans = vec![Span::styled(
+        objective,
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    )];
+    if has_objective {
+        spans.push(Span::raw("  "));
+    }
+    spans.append(&mut metadata_spans);
+
+    let paragraph = Paragraph::new(Line::from(spans));
+    frame.render_widget(paragraph, inner);
+}
+
+fn apply_transcript_overlays(
+    mut lines: Vec<ratatui::text::Line<'static>>,
+    search: &TranscriptSearchState,
+    selection: Option<TranscriptSelection>,
+    base_row: usize,
+    theme: &Theme,
+) -> Vec<ratatui::text::Line<'static>> {
+    let end_row = base_row.saturating_add(lines.len());
+    for (index, found) in search.visible_matches(base_row, end_row) {
+        let style = if search.active_index() == Some(index) {
+            theme.search_match_active_style()
+        } else {
+            theme.search_match_style()
+        };
+        for absolute_row in found.start.row..=found.last_covered_row() {
+            let Some(line) = lines.get_mut(absolute_row.saturating_sub(base_row)) else {
+                continue;
+            };
+            let Some((col_start, col_end)) = found.cols_on_row(absolute_row) else {
+                continue;
+            };
+            let current = std::mem::take(line);
+            *line = apply_style_to_line_range(current, col_start, col_end, style);
+        }
+    }
+
+    let Some(selection) = selection else {
+        return lines;
+    };
+    lines
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, line)| match selection.cols_on_row(base_row + index) {
+                Some((col_start, col_end)) => {
+                    apply_style_to_line_range(line, col_start, col_end, theme.selection_style())
+                }
+                None => line,
+            },
+        )
+        .collect()
+}
+
+pub(crate) fn render_live_messages(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+) {
+    let width = area.width.max(1) as usize;
+    let visible_height = area.height as usize;
+    state.reconcile_message_tracking();
+    state.viewport.transcript_area = Some(area);
+    // Cleared unconditionally so a frame that takes the empty-transcript
+    // branch below never leaves a stale hit area pointing at a message
+    // index that no longer exists; the non-empty path further down
+    // overwrites this with the real rebuild.
+    state.collapsible_hit_areas = Vec::new();
+
+    if state.welcome_visible() {
+        state
+            .transcript
+            .search
+            .clear_matches(state.transcript.render_cache.content_generation());
+        // The welcome screen renders through its own cache so its text is
+        // selectable and copyable exactly like transcript content.
+        let lines = build_welcome_lines(state, theme, width, visible_height);
+        let welcome_message = [ChatMessage::System {
+            text: String::new(),
+            expanded: false,
+        }];
+        // Invalidating only makes the cache look at the entry again; it
+        // rebuilds it when the revision or the width differs. So the revision
+        // is the content itself: the mode, the model, and the layout (which
+        // follows the height) change at any width.
+        let welcome_revisions = [{
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            lines.hash(&mut hasher);
+            hasher.finish()
+        }];
+        state.transcript.welcome_render_cache.invalidate(0);
+        state.transcript.welcome_render_cache.prepare(
+            &welcome_message,
+            &welcome_revisions,
+            TranscriptRenderContext::new(theme, width, state.tick, false),
+            |_, _, _, _, _, _| lines.clone(),
+        );
+        // Keep the title in view if notices overflow the welcome. The user can
+        // still scroll to the later notices.
+        let viewport = state.transcript.welcome_render_cache.viewport(
+            0,
+            state.viewport.scroll_offset,
+            visible_height,
+        );
+        state.viewport.total_lines = viewport.total_height;
+        state.viewport.visible_height = visible_height;
+        state.viewport.scroll_offset = viewport.scroll_offset;
+        state.viewport.viewport_base_row = viewport.base_row;
+        let lines = apply_transcript_overlays(
+            viewport.lines,
+            &state.transcript.search,
+            state.viewport.selection,
+            viewport.base_row,
+            theme,
+        );
+        frame.render_widget(viewport_paragraph(lines), area);
+        return;
+    }
+
+    let mut requested_scroll = if state.viewport.auto_scroll {
+        usize::MAX
+    } else {
+        state.viewport.scroll_offset
+    };
+    let live_start = state
+        .transcript
+        .flushed_count
+        .min(state.transcript.messages.len());
+    let messages = &state.transcript.messages;
+    let revisions = &state.transcript.message_revisions;
+    let highlights = state.edit_highlights.applied();
+    {
+        let cache = &mut state.transcript.render_cache;
+        let outcome = cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(theme, width, state.tick, false).with_reflow_window(
+                live_start,
+                requested_scroll,
+                visible_height,
+            ),
+            |index, message, theme, width, tick, force_expand| {
+                let refined = AppState::refined_diff_styles_for_message(
+                    revisions, highlights, index, message,
+                );
+                let previous = index.checked_sub(1).and_then(|i| messages.get(i));
+                build_lines_for_message_after(
+                    previous,
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    refined,
+                )
+            },
+        );
+        requested_scroll = outcome.adjusted_scroll.unwrap_or(requested_scroll);
+        if let Some(anchor) = state.viewport.background_reply_anchor.take()
+            && !state.viewport.auto_scroll
+            && let Some(first) = cache.message_row_range(anchor.message)
+            && let Some(last) = cache.message_row_range(anchor.message + anchor.messages - 1)
+            && let Some(base) = cache.message_row_range(live_start)
+        {
+            let fallback = first
+                .start
+                .saturating_add(anchor.line.min((last.end - first.start).saturating_sub(1)));
+            let row = anchor.text.as_deref().and_then(|text| {
+                (first.start..last.end)
+                    .filter(|&row| {
+                        cache
+                            .row_text_at(row)
+                            .is_some_and(|line| line.trim_start_matches(['●', ' ']) == text)
+                    })
+                    .min_by_key(|row| row.abs_diff(fallback))
+            });
+            requested_scroll = row.unwrap_or(fallback).saturating_sub(base.start);
+        }
+    }
+    state.refresh_transcript_search();
+    let viewport =
+        state
+            .transcript
+            .render_cache
+            .viewport(live_start, requested_scroll, visible_height);
+    state.viewport.total_lines = viewport.total_height;
+    state.viewport.visible_height = visible_height;
+    state.viewport.scroll_offset = viewport.scroll_offset;
+    state.viewport.viewport_base_row = viewport.base_row;
+
+    // Overlay the mouse selection on the materialized rows; the render cache
+    // itself stays selection-agnostic so highlighting never invalidates it.
+    let lines = apply_transcript_overlays(
+        viewport.lines,
+        &state.transcript.search,
+        state.viewport.selection,
+        viewport.base_row,
+        theme,
+    );
+
+    let visible_start = viewport.base_row;
+    let visible_end = visible_start.saturating_add(visible_height);
+    state.image_hit_areas = state
+        .transcript
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            let ChatMessage::Image(image) = message else {
+                return None;
+            };
+            let range = state.transcript.render_cache.message_row_range(index)?;
+            let start = range.start.max(visible_start);
+            let end = range.end.min(visible_end);
+            let preview_start = range.start.saturating_add(1);
+            let preview_end = preview_start.saturating_add(usize::from(
+                crate::image_preview::thumbnail_preview_rows(image, width),
+            ));
+            let preview_rect = (preview_start < preview_end
+                && preview_start >= visible_start
+                && preview_end <= visible_end
+                && area.width > 4)
+                .then(|| {
+                    Rect::new(
+                        area.x.saturating_add(2),
+                        area.y + preview_start.saturating_sub(visible_start) as u16,
+                        area.width.saturating_sub(4).min(40),
+                        preview_end.saturating_sub(preview_start) as u16,
+                    )
+                });
+            (start < end).then(|| crate::image_preview::ImageHitArea {
+                rect: Rect::new(
+                    area.x,
+                    area.y + start.saturating_sub(visible_start) as u16,
+                    area.width,
+                    end.saturating_sub(start) as u16,
+                ),
+                preview_rect,
+                target: crate::image_preview::ImageHitTarget::Image(image.clone()),
+            })
+        })
+        .collect();
+
+    for (index, message) in state.transcript.messages.iter().enumerate() {
+        let ChatMessage::ToolCall {
+            id,
+            output: Some(output),
+            ..
+        } = message
+        else {
+            continue;
+        };
+        let Some(range) = state.transcript.render_cache.message_row_range(index) else {
+            continue;
+        };
+        let start = range.start.max(visible_start);
+        let end = range.end.min(visible_end);
+        if start >= end {
+            continue;
+        }
+        let markers = output
+            .lines()
+            .filter(|line| is_tool_image_marker(line.trim()))
+            .collect::<Vec<_>>();
+        if markers.is_empty() {
+            continue;
+        }
+        for row in start..end {
+            if state
+                .transcript
+                .render_cache
+                .row_text_at(row)
+                .is_some_and(|text| {
+                    markers.iter().any(|marker| {
+                        text.trim().strip_prefix("│").unwrap_or(text.trim()).trim() == marker.trim()
+                    })
+                })
+            {
+                state
+                    .image_hit_areas
+                    .push(crate::image_preview::ImageHitArea {
+                        rect: Rect::new(
+                            area.x,
+                            area.y + row.saturating_sub(visible_start) as u16,
+                            area.width,
+                            1,
+                        ),
+                        preview_rect: None,
+                        target: crate::image_preview::ImageHitTarget::ToolResult {
+                            call_id: id.clone(),
+                        },
+                    });
+            }
+        }
+    }
+
+    state.collapsible_hit_areas = crate::transcript_hit::collapsible_hit_areas(
+        &state.transcript.messages,
+        |index| state.transcript.render_cache.message_row_range(index),
+        |row| state.transcript.render_cache.row_text_at(row),
+        visible_start,
+        visible_height,
+        area,
+    );
+
+    frame.render_widget(viewport_paragraph(lines), area);
+    let native_previews = state
+        .image_hit_areas
+        .iter()
+        .filter_map(|hit| match &hit.target {
+            crate::image_preview::ImageHitTarget::Image(image) => {
+                hit.preview_rect.map(|rect| (rect, image.clone()))
+            }
+            crate::image_preview::ImageHitTarget::ToolResult { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    for (rect, image) in native_previews {
+        state.image_renderer.paint_native(
+            frame,
+            &image,
+            rect,
+            crate::image_preview::ImageRenderSurface::Transcript,
+            100,
+            0,
+            0,
+        );
+    }
+}
+
+/// Floating "jump to bottom" pill, shown while the user has scrolled away
+/// from the tail (auto-follow disarmed). While detached it doubles as an
+/// unread indicator: messages landing below bump `unseen_messages`. Clicking
+/// it re-arms follow and clears the count.
+///
+/// Drawn from `render()` after both the transcript and the input row are on
+/// screen, so it can sit on top of whichever is showing: right-aligned on
+/// the composer's (or another input widget's) top rule, or — only when the
+/// input row is hidden entirely (approval / plan-approval dialogs) — centered
+/// on the transcript's last row, same as before. A live copy notice on the
+/// composer rule wins over the pill for that frame rather than sharing cells.
+fn render_jump_to_bottom_pill(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
+    let detached =
+        !state.viewport.auto_scroll && state.viewport.total_lines > state.viewport.visible_height;
+    if !detached || state.copy_notice_at(std::time::Instant::now()).is_some() {
+        return;
+    }
+    let label = match state.viewport.unseen_messages {
+        0 => " Jump to bottom (click) ↓ ".to_string(),
+        1 => " 1 new message (click) ↓ ".to_string(),
+        count => format!(" {count} new messages (click) ↓ "),
+    };
+    let pill_width = UnicodeWidthStr::width(label.as_str()) as u16;
+    let pill = if let Some(input_area) = state.viewport.input_area {
+        (input_area.height >= 3 && pill_width + 2 < input_area.width).then(|| Rect {
+            x: input_area.x + input_area.width - pill_width - 2,
+            y: input_area.y,
+            width: pill_width,
+            height: 1,
+        })
+    } else {
+        state.viewport.transcript_area.and_then(|area| {
+            (area.height > 0 && area.width >= pill_width).then(|| Rect {
+                x: area.x + (area.width - pill_width) / 2,
+                y: area.y + area.height - 1,
+                width: pill_width,
+                height: 1,
+            })
+        })
+    };
+    let Some(pill) = pill else {
+        return;
+    };
+    frame.render_widget(Clear, pill);
+    frame.render_widget(
+        Paragraph::new(Span::styled(label, theme.selection_style().fg(theme.text))),
+        pill,
+    );
+    state.viewport.jump_to_bottom_area = Some(pill);
+}
