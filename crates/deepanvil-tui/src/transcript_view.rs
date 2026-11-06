@@ -793,3 +793,797 @@ impl TranscriptRenderCache {
                         let Ok(end_index) = searchable
                             .boundaries
                             .binary_search_by_key(&byte_range.end, |(byte, _)| *byte)
+                        else {
+                            continue;
+                        };
+                        entry_matches.push(TranscriptSearchMatch::new(
+                            searchable.boundaries[start_index].1,
+                            searchable.boundaries[end_index].1,
+                            TranscriptLineIdentity {
+                                message_revision: cached.revision,
+                                line_index,
+                            },
+                            byte_range,
+                        ));
+                    }
+                }
+                search_index.entries[message_index] = Some(CachedSearchEntry {
+                    generation: cached.search_generation,
+                    matches: entry_matches,
+                });
+            }
+
+            let message_start = self
+                .cumulative_heights
+                .get(message_index)
+                .copied()
+                .unwrap_or_default();
+            if let Some(entry) = search_index.entries[message_index].as_ref() {
+                for found in &entry.matches {
+                    let mut found = found.clone();
+                    found.start.row = found.start.row.saturating_add(message_start);
+                    found.end.row = found.end.row.saturating_add(message_start);
+                    matches.push(found);
+                }
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn reveal_offset(
+        &self,
+        first_retained_message: usize,
+        current_offset: usize,
+        visible_height: usize,
+        found: &TranscriptSearchMatch,
+    ) -> usize {
+        let live_start = first_retained_message.min(self.entries.len());
+        let base_height = self
+            .cumulative_heights
+            .get(live_start)
+            .copied()
+            .unwrap_or_default();
+        let absolute_total = self.cumulative_heights.last().copied().unwrap_or_default();
+        let total_height = absolute_total.saturating_sub(base_height);
+        let max_scroll = total_height.saturating_sub(visible_height);
+        let current = current_offset.min(max_scroll);
+        if visible_height == 0 {
+            return current;
+        }
+
+        let visible_start = base_height.saturating_add(current);
+        let visible_end = visible_start.saturating_add(visible_height);
+        let match_start = found.start.row;
+        let match_end = found.last_covered_row();
+        let target = if match_start < visible_start {
+            match_start.saturating_sub(base_height)
+        } else if match_end >= visible_end {
+            match_end
+                .saturating_add(1)
+                .saturating_sub(visible_height)
+                .saturating_sub(base_height)
+        } else {
+            current
+        };
+        target.min(max_scroll)
+    }
+
+    pub fn reconcile_len(&mut self, len: usize) {
+        if self.entries.len() == len {
+            return;
+        }
+        if len < self.entries.len() {
+            self.entries.truncate(len);
+            self.dirty_indices.retain(|index| *index < len);
+            self.spinner_indices.retain(|index| *index < len);
+            self.reset_reflow_after_structural_change();
+            self.rebuild_cumulative_heights();
+            return;
+        }
+        if self.cumulative_heights.is_empty() {
+            self.cumulative_heights.push(0);
+        }
+        while self.entries.len() < len {
+            let index = self.entries.len();
+            self.entries.push(None);
+            self.dirty_indices.insert(index);
+            self.cumulative_heights
+                .push(self.cumulative_heights.last().copied().unwrap_or_default());
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        let changed = len < self.entries.len();
+        self.entries.truncate(len);
+        self.dirty_indices.retain(|index| *index < len);
+        self.spinner_indices.retain(|index| *index < len);
+        if changed {
+            self.reset_reflow_after_structural_change();
+        }
+        self.rebuild_cumulative_heights();
+        if changed {
+            self.bump_content_generation();
+        }
+    }
+
+    pub(crate) fn insert_rows(&mut self, at: usize, count: usize) {
+        let shift = |index| if index >= at { index + count } else { index };
+        self.dirty_indices = self.dirty_indices.iter().copied().map(shift).collect();
+        self.spinner_indices = self.spinner_indices.iter().copied().map(shift).collect();
+        let successor = at + count;
+        self.entries
+            .splice(at..at, std::iter::repeat_with(|| None).take(count));
+        self.dirty_indices.extend(at..successor);
+        if let Some(entry) = self.entries.get_mut(successor) {
+            // A different preceding row can change the separator and role glyph.
+            *entry = None;
+            self.dirty_indices.insert(successor);
+        }
+        self.reset_reflow_after_structural_change();
+        self.rebuild_cumulative_heights();
+        self.bump_content_generation();
+    }
+
+    pub fn retain(&mut self, keep: &[bool]) {
+        let original_len = self.entries.len();
+        let old_entries = mem::take(&mut self.entries);
+        let old_dirty = mem::take(&mut self.dirty_indices);
+        let old_spinners = mem::take(&mut self.spinner_indices);
+        self.entries.reserve(old_entries.len().min(keep.len()));
+
+        let mut predecessor_dropped = false;
+        for (old_index, entry) in old_entries.into_iter().enumerate() {
+            if !keep.get(old_index).copied().unwrap_or(false) {
+                predecessor_dropped = true;
+                continue;
+            }
+            let new_index = self.entries.len();
+            // A message's leading blank row and (for `AssistantChunk`) its
+            // role glyph are decided from whichever message immediately
+            // precedes it (see `leading_blank`/`first_of_turn` in `ui.rs`).
+            // If that predecessor was just dropped, this survivor's cached
+            // lines can be stale even though nothing about the message
+            // itself changed — `revision`/`width`/`theme` all still match,
+            // so `prepare_entry`'s cache check alone would keep the stale
+            // render. Treat it like an unbuilt entry so it is rebuilt
+            // against its new (current) predecessor.
+            let entry = if mem::take(&mut predecessor_dropped) {
+                None
+            } else {
+                entry
+            };
+            if old_dirty.contains(&old_index) || entry.is_none() {
+                self.dirty_indices.insert(new_index);
+            }
+            if old_spinners.contains(&old_index) {
+                self.spinner_indices.insert(new_index);
+            }
+            self.entries.push(entry);
+        }
+        if self.entries.len() != original_len {
+            self.reset_reflow_after_structural_change();
+        }
+        self.rebuild_cumulative_heights();
+        if self.entries.len() != original_len {
+            self.bump_content_generation();
+        }
+    }
+
+    pub fn invalidate(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.dirty_indices.insert(index);
+        }
+    }
+
+    pub fn prepare<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        context: TranscriptRenderContext<'_>,
+        mut build_message: F,
+    ) -> TranscriptPrepareOutcome
+    where
+        F: FnMut(usize, &ChatMessage, &Theme, usize, u64, bool) -> Vec<Line<'static>>,
+    {
+        let TranscriptRenderContext {
+            width,
+            theme,
+            syntax_theme_revision,
+            tick,
+            force_expand,
+            reflow_window,
+            reflow_entry_budget,
+        } = context;
+        let width = width.max(1);
+        let theme_identity = ThemeIdentity::from(theme);
+        self.reconcile_len(messages.len());
+        let layout_changed = self.prepared_width != Some(width)
+            || self.prepared_theme != Some(theme_identity)
+            || self.prepared_syntax_theme_revision != Some(syntax_theme_revision)
+            || self.prepared_force_expand != Some(force_expand);
+        if layout_changed {
+            let can_schedule = self.prepared_width.is_some()
+                && self.entries.iter().any(Option::is_some)
+                && reflow_window.is_some();
+            if can_schedule {
+                self.reflow_generation = next_generation(self.reflow_generation);
+                self.reflow_schedule = Some(ReflowSchedule {
+                    generation: self.reflow_generation,
+                    pending_indices: (0..messages.len()).collect(),
+                    anchor: reflow_window.and_then(|window| self.reflow_anchor(window)),
+                });
+            } else {
+                self.dirty_indices.extend(0..messages.len());
+                self.reflow_schedule = None;
+            }
+            self.prepared_width = Some(width);
+            self.prepared_theme = Some(theme_identity);
+            self.prepared_syntax_theme_revision = Some(syntax_theme_revision);
+            self.prepared_force_expand = Some(force_expand);
+        }
+        let spinner_phase = ((tick / 2) % 10) as u8;
+        if self.prepared_spinner_phase != Some(spinner_phase) {
+            self.dirty_indices
+                .extend(self.spinner_indices.iter().copied());
+            self.prepared_spinner_phase = Some(spinner_phase);
+        }
+        let mut immediate_indices = mem::take(&mut self.dirty_indices);
+        if let (Some(schedule), Some(window)) = (&self.reflow_schedule, reflow_window) {
+            debug_assert_eq!(schedule.generation, self.reflow_generation);
+            let visible = self.visible_message_range(window);
+            immediate_indices.extend(
+                schedule
+                    .pending_indices
+                    .range(visible.0..visible.1)
+                    .copied(),
+            );
+        }
+        let mut first_height_change: Option<usize> = None;
+        let mut rebuilt_any = false;
+        #[cfg(test)]
+        {
+            self.last_prepare_visited = 0;
+        }
+
+        for index in immediate_indices {
+            let (height_changed, rebuilt) = self.prepare_entry(
+                index,
+                messages,
+                revisions,
+                theme,
+                width,
+                syntax_theme_revision,
+                tick,
+                force_expand,
+                theme_identity,
+                &mut build_message,
+            );
+            if height_changed {
+                first_height_change = Some(
+                    first_height_change
+                        .map(|earliest| earliest.min(index))
+                        .unwrap_or(index),
+                );
+            }
+            rebuilt_any |= rebuilt;
+            if let Some(schedule) = &mut self.reflow_schedule {
+                schedule.pending_indices.remove(&index);
+            }
+        }
+
+        const DEFAULT_REFLOW_ENTRY_BUDGET: usize = 64;
+        let reflow_started = Instant::now();
+        let reflow_entry_budget = reflow_entry_budget.unwrap_or(DEFAULT_REFLOW_ENTRY_BUDGET);
+        let mut budgeted_entries = 0usize;
+        loop {
+            if budgeted_entries >= reflow_entry_budget
+                || (budgeted_entries > 0 && reflow_started.elapsed() >= Duration::from_millis(5))
+            {
+                break;
+            }
+            let Some(index) = self
+                .reflow_schedule
+                .as_ref()
+                .and_then(|schedule| schedule.pending_indices.first().copied())
+            else {
+                break;
+            };
+            let (height_changed, rebuilt) = self.prepare_entry(
+                index,
+                messages,
+                revisions,
+                theme,
+                width,
+                syntax_theme_revision,
+                tick,
+                force_expand,
+                theme_identity,
+                &mut build_message,
+            );
+            if height_changed {
+                first_height_change = Some(
+                    first_height_change
+                        .map(|earliest| earliest.min(index))
+                        .unwrap_or(index),
+                );
+            }
+            rebuilt_any |= rebuilt;
+            budgeted_entries += 1;
+            if let Some(schedule) = &mut self.reflow_schedule {
+                schedule.pending_indices.remove(&index);
+            }
+        }
+
+        if self.cumulative_heights.len() != self.entries.len() + 1 {
+            first_height_change = Some(0);
+        }
+        if let Some(index) = first_height_change {
+            self.rebuild_cumulative_heights_from(index);
+        }
+        if rebuilt_any {
+            self.bump_content_generation();
+        }
+        let adjusted_scroll = self
+            .reflow_schedule
+            .as_ref()
+            .and_then(|schedule| schedule.anchor)
+            .and_then(|anchor| reflow_window.map(|window| self.scroll_for_anchor(window, anchor)));
+        if self
+            .reflow_schedule
+            .as_ref()
+            .is_some_and(|schedule| schedule.pending_indices.is_empty())
+        {
+            self.reflow_schedule = None;
+        }
+        TranscriptPrepareOutcome { adjusted_scroll }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_entry<F>(
+        &mut self,
+        index: usize,
+        messages: &[ChatMessage],
+        revisions: &[u64],
+        theme: &Theme,
+        width: usize,
+        syntax_theme_revision: u64,
+        tick: u64,
+        force_expand: bool,
+        theme_identity: ThemeIdentity,
+        build_message: &mut F,
+    ) -> (bool, bool)
+    where
+        F: FnMut(usize, &ChatMessage, &Theme, usize, u64, bool) -> Vec<Line<'static>>,
+    {
+        let Some(message) = messages.get(index) else {
+            return (false, false);
+        };
+        #[cfg(test)]
+        {
+            self.last_prepare_visited += 1;
+        }
+        let revision = revisions.get(index).copied().unwrap_or_default();
+        let spinner_phase = message_spinner_phase(message, tick);
+        if self.entries[index].as_mut().is_some_and(|cached| {
+            cached.patch_spinner(
+                revision,
+                width,
+                theme_identity,
+                syntax_theme_revision,
+                force_expand,
+                spinner_phase,
+            )
+        }) {
+            return (false, false);
+        }
+        if self.entries[index].as_ref().is_some_and(|cached| {
+            cached.matches(
+                revision,
+                width,
+                theme_identity,
+                syntax_theme_revision,
+                force_expand,
+                spinner_phase,
+            )
+        }) {
+            return (false, false);
+        }
+
+        let lines = build_message(index, message, theme, width, tick, force_expand);
+        let ratatui_width = width.min(u16::MAX as usize) as u16;
+        let wrapped_lines = lines
+            .iter()
+            .map(|line| wrap_line_hanging(line, ratatui_width))
+            .collect::<Vec<_>>();
+        let mut line_cumulative_heights: Vec<usize> = Vec::with_capacity(wrapped_lines.len() + 1);
+        line_cumulative_heights.push(0);
+        for line in &wrapped_lines {
+            let next = line_cumulative_heights
+                .last()
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(line.row_count());
+            line_cumulative_heights.push(next);
+        }
+        let visual_height = line_cumulative_heights.last().copied().unwrap_or_default();
+        if spinner_phase.is_some() {
+            self.spinner_indices.insert(index);
+        } else {
+            self.spinner_indices.remove(&index);
+        }
+        let height_changed = self.entries[index]
+            .as_ref()
+            .is_none_or(|cached| cached.visual_height != visual_height);
+        self.next_search_generation = next_generation(self.next_search_generation);
+        self.entries[index] = Some(CachedMessage {
+            search_generation: self.next_search_generation,
+            revision,
+            width,
+            theme: theme_identity,
+            syntax_theme_revision,
+            force_expand,
+            spinner_phase,
+            wrapped_lines,
+            line_cumulative_heights,
+            visual_height,
+        });
+        (height_changed, true)
+    }
+
+    fn visible_message_range(&self, window: ReflowWindow) -> (usize, usize) {
+        let message_count = self.entries.len();
+        let live_start = window.first_retained_message.min(message_count);
+        if live_start == message_count || window.visible_height == 0 {
+            return (live_start, live_start);
+        }
+        let base_height = self
+            .cumulative_heights
+            .get(live_start)
+            .copied()
+            .unwrap_or_default();
+        let absolute_total = self.cumulative_heights.last().copied().unwrap_or_default();
+        let total_height = absolute_total.saturating_sub(base_height);
+        let scroll_offset = window
+            .requested_scroll
+            .min(total_height.saturating_sub(window.visible_height));
+        let absolute_scroll = base_height.saturating_add(scroll_offset);
+        let absolute_end = absolute_scroll
+            .saturating_add(window.visible_height)
+            .min(absolute_total);
+        let first_visible = self.cumulative_heights[..message_count]
+            .partition_point(|height| *height <= absolute_scroll)
+            .saturating_sub(1)
+            .max(live_start)
+            .min(message_count - 1);
+        let last_visible = self.cumulative_heights[..message_count]
+            .partition_point(|height| *height < absolute_end)
+            .max(first_visible + 1)
+            .min(message_count);
+        (first_visible, last_visible)
+    }
+
+    fn reflow_anchor(&self, window: ReflowWindow) -> Option<ReflowAnchor> {
+        if window.requested_scroll == usize::MAX {
+            return None;
+        }
+        let (message_index, _) = self.visible_message_range(window);
+        let cached = self.entries.get(message_index)?.as_ref()?;
+        let live_start = window.first_retained_message.min(self.entries.len());
+        let base_height = self
+            .cumulative_heights
+            .get(live_start)
+            .copied()
+            .unwrap_or_default();
+        let absolute_total = self.cumulative_heights.last().copied().unwrap_or_default();
+        let total_height = absolute_total.saturating_sub(base_height);
+        let scroll_offset = window
+            .requested_scroll
+            .min(total_height.saturating_sub(window.visible_height));
+        let absolute_scroll = base_height.saturating_add(scroll_offset);
+        Some(ReflowAnchor {
+            message_index,
+            row_within_message: absolute_scroll
+                .saturating_sub(self.cumulative_heights[message_index])
+                .min(cached.visual_height.saturating_sub(1)),
+        })
+    }
+
+    fn scroll_for_anchor(&self, window: ReflowWindow, anchor: ReflowAnchor) -> usize {
+        let live_start = window.first_retained_message.min(self.entries.len());
+        let base_height = self
+            .cumulative_heights
+            .get(live_start)
+            .copied()
+            .unwrap_or_default();
+        let message_start = self
+            .cumulative_heights
+            .get(anchor.message_index)
+            .copied()
+            .unwrap_or(base_height);
+        let row_within = self
+            .entries
+            .get(anchor.message_index)
+            .and_then(Option::as_ref)
+            .map(|cached| {
+                anchor
+                    .row_within_message
+                    .min(cached.visual_height.saturating_sub(1))
+            })
+            .unwrap_or_default();
+        message_start
+            .saturating_add(row_within)
+            .saturating_sub(base_height)
+    }
+
+    #[cfg(test)]
+    fn reflow_pending_for_test(&self) -> bool {
+        self.reflow_schedule
+            .as_ref()
+            .is_some_and(|schedule| !schedule.pending_indices.is_empty())
+    }
+
+    fn reset_reflow_after_structural_change(&mut self) {
+        if let Some(schedule) = &mut self.reflow_schedule {
+            schedule.pending_indices = (0..self.entries.len()).collect();
+            schedule.anchor = None;
+        }
+    }
+
+    pub fn viewport(
+        &self,
+        first_retained_message: usize,
+        requested_scroll: usize,
+        visible_height: usize,
+    ) -> TranscriptViewport {
+        let message_count = self.entries.len();
+        let live_start = first_retained_message.min(message_count);
+        let base_height = self
+            .cumulative_heights
+            .get(live_start)
+            .copied()
+            .unwrap_or_default();
+        let absolute_total = self.cumulative_heights.last().copied().unwrap_or_default();
+        let total_height = absolute_total.saturating_sub(base_height);
+        let max_scroll = total_height.saturating_sub(visible_height);
+        let scroll_offset = requested_scroll.min(max_scroll);
+        if live_start == message_count || visible_height == 0 {
+            return TranscriptViewport {
+                total_height,
+                scroll_offset,
+                base_row: base_height.saturating_add(scroll_offset),
+                #[cfg(test)]
+                first_message: live_start,
+                #[cfg(test)]
+                last_message: live_start,
+                ..TranscriptViewport::default()
+            };
+        }
+
+        let absolute_scroll = base_height.saturating_add(scroll_offset);
+        let absolute_end = absolute_scroll
+            .saturating_add(visible_height)
+            .min(absolute_total);
+        let first_visible = self.cumulative_heights[..message_count]
+            .partition_point(|height| *height <= absolute_scroll)
+            .saturating_sub(1)
+            .max(live_start)
+            .min(message_count - 1);
+        let last_visible = self.cumulative_heights[..message_count]
+            .partition_point(|height| *height < absolute_end)
+            .max(first_visible + 1)
+            .min(message_count);
+
+        let first_message = first_visible;
+        let last_message = last_visible;
+        let mut lines = Vec::new();
+        for message_index in first_message..last_message {
+            let Some(cached) = self.entries[message_index].as_ref() else {
+                continue;
+            };
+            if cached.wrapped_lines.is_empty() {
+                continue;
+            }
+
+            let message_start = self
+                .cumulative_heights
+                .get(message_index)
+                .copied()
+                .unwrap_or_default();
+            let relative_start = absolute_scroll
+                .saturating_sub(message_start)
+                .min(cached.visual_height);
+            let relative_end = absolute_end
+                .saturating_sub(message_start)
+                .min(cached.visual_height);
+            if relative_start >= relative_end {
+                continue;
+            }
+
+            let line_count = cached.wrapped_lines.len();
+            let first_line = cached.line_cumulative_heights[..line_count]
+                .partition_point(|height| *height <= relative_start)
+                .saturating_sub(1)
+                .min(line_count - 1);
+            let last_line = cached.line_cumulative_heights[..line_count]
+                .partition_point(|height| *height < relative_end)
+                .max(first_line + 1)
+                .min(line_count);
+
+            for line_index in first_line..last_line {
+                let line_start = cached.line_cumulative_heights[line_index];
+                let line_end = cached.line_cumulative_heights[line_index + 1];
+                let line_height = line_end.saturating_sub(line_start);
+                let visual_start = relative_start.saturating_sub(line_start).min(line_height);
+                let visual_end = relative_end.saturating_sub(line_start).min(line_height);
+                if visual_start >= visual_end {
+                    continue;
+                }
+
+                let visual_line = &cached.wrapped_lines[line_index];
+                let visual_start = visual_start.min(visual_line.row_count());
+                let visual_end = visual_end.min(visual_line.row_count());
+                lines.extend(visual_line.materialize_rows(visual_start, visual_end));
+            }
+        }
+
+        TranscriptViewport {
+            lines,
+            total_height,
+            scroll_offset,
+            base_row: absolute_scroll,
+            #[cfg(test)]
+            first_message,
+            #[cfg(test)]
+            last_message,
+            #[cfg(test)]
+            rendered_message_count: last_message.saturating_sub(first_message),
+        }
+    }
+
+    /// Resolve an absolute visual row to its message, wrapped line, and row
+    /// index within that line. `None` past the end of the transcript.
+    fn locate_row(&self, row: usize) -> Option<(usize, usize, usize)> {
+        let message_count = self.entries.len();
+        let total_rows = self.cumulative_heights.last().copied().unwrap_or_default();
+        if message_count == 0 || row >= total_rows {
+            return None;
+        }
+        let message_index = self.cumulative_heights[..message_count]
+            .partition_point(|height| *height <= row)
+            .saturating_sub(1);
+        let cached = self.entries.get(message_index).and_then(Option::as_ref)?;
+        let relative = row - self.cumulative_heights[message_index];
+        let line_count = cached.wrapped_lines.len();
+        if line_count == 0 || relative >= cached.visual_height {
+            return None;
+        }
+        let line_index = cached.line_cumulative_heights[..line_count]
+            .partition_point(|height| *height <= relative)
+            .saturating_sub(1);
+        let row_within = relative - cached.line_cumulative_heights[line_index];
+        if row_within >= cached.wrapped_lines[line_index].row_count() {
+            return None;
+        }
+        Some((message_index, line_index, row_within))
+    }
+
+    /// Text of absolute row `row` as the transcript holds it (a continuation
+    /// row's hang excluded), or `None` past the last row.
+    pub(crate) fn row_text_at(&self, row: usize) -> Option<&str> {
+        let (message_index, line_index, row_within) = self.locate_row(row)?;
+        Some(self.row_text(message_index, line_index, row_within))
+    }
+
+    fn row_text(&self, message_index: usize, line_index: usize, row_within: usize) -> &str {
+        let Some(cached) = self.entries.get(message_index).and_then(Option::as_ref) else {
+            return "";
+        };
+        let Some(wrapped) = cached.wrapped_lines.get(line_index) else {
+            return "";
+        };
+        &wrapped.text[wrapped.row_boundaries[row_within]..wrapped.row_boundaries[row_within + 1]]
+    }
+
+    /// Inclusive cell bounds of the same-class run (word) under `pos`. The
+    /// run expands across soft-wrap boundaries within the logical line: a
+    /// non-empty wrap gap (whitespace the wrapper dropped) separates words,
+    /// while an empty gap means a hard-split word (URL) that continues on the
+    /// next row. `None` when the click lands past the end of the row or
+    /// transcript.
+    pub fn word_bounds_at(&self, pos: SelectionPos) -> Option<(SelectionPos, SelectionPos)> {
+        use unicode_width::UnicodeWidthChar;
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum CharClass {
+            Whitespace,
+            Word,
+            Punctuation,
+        }
+        fn classify(ch: char) -> CharClass {
+            if ch.is_whitespace() {
+                CharClass::Whitespace
+            } else if ch.is_alphanumeric() || ch == '_' {
+                CharClass::Word
+            } else {
+                CharClass::Punctuation
+            }
+        }
+
+        let (message_index, line_index, clicked_row_within) = self.locate_row(pos.row)?;
+        let cached = self.entries.get(message_index).and_then(Option::as_ref)?;
+        let wrapped = cached.wrapped_lines.get(line_index)?;
+        let line_first_abs_row = pos.row - clicked_row_within;
+
+        // Cells across the whole logical line, in reading order. `None`
+        // position marks whitespace the wrapper dropped at a soft wrap — it
+        // separates runs like any other whitespace but cannot be selected.
+        let mut cells: Vec<(Option<SelectionPos>, CharClass)> = Vec::new();
+        let mut clicked: Option<usize> = None;
+        for row_within in 0..wrapped.row_count() {
+            let text = self.row_text(message_index, line_index, row_within);
+            let mut col = wrapped.row_indent(row_within);
+            for ch in text.chars() {
+                let width = ch.width().unwrap_or(0);
+                if row_within == clicked_row_within
+                    && col <= pos.col
+                    && pos.col < col + width.max(1)
+                {
+                    clicked = Some(cells.len());
+                }
+                cells.push((
+                    Some(SelectionPos {
+                        row: line_first_abs_row + row_within,
+                        col,
+                    }),
+                    classify(ch),
+                ));
+                col += width;
+            }
+            let separates = wrapped
+                .wrap_gaps
+                .get(row_within)
+                .is_some_and(|gap| !gap.is_empty());
+            if separates {
+                cells.push((None, CharClass::Whitespace));
+            }
+        }
+
+        let clicked = clicked?;
+        let class = cells[clicked].1;
+        let mut first = clicked;
+        while first > 0 && cells[first - 1].1 == class {
+            first -= 1;
+        }
+        let mut last = clicked;
+        while last + 1 < cells.len() && cells[last + 1].1 == class {
+            last += 1;
+        }
+        // Virtual gap cells have no position; shrink to the real ends.
+        while first < last && cells[first].0.is_none() {
+            first += 1;
+        }
+        while last > first && cells[last].0.is_none() {
+            last -= 1;
+        }
+        Some((cells[first].0?, cells[last].0?))
+    }
+
+    /// Inclusive cell bounds of the whole logical (unwrapped) line under
+    /// `pos`: from column 0 of its first visual row to the last character's
+    /// leading column on its last visual row.
+    pub fn line_bounds_at(&self, pos: SelectionPos) -> Option<(SelectionPos, SelectionPos)> {
+        use unicode_width::UnicodeWidthChar;
+
+        let (message_index, line_index, row_within) = self.locate_row(pos.row)?;
+        let cached = self.entries.get(message_index).and_then(Option::as_ref)?;
+        let wrapped = cached.wrapped_lines.get(line_index)?;
+        let first_abs_row = pos.row - row_within;
+        let last_row_within = wrapped.row_count().saturating_sub(1);
+        let last_text = self.row_text(message_index, line_index, last_row_within);
+        let mut col = wrapped.row_indent(last_row_within);
+        let mut last_leading_col = col;
+        for ch in last_text.chars() {
+            last_leading_col = col;
+            col += ch.width().unwrap_or(0);
+        }
+        Some((
