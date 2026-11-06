@@ -2398,3 +2398,802 @@ fn agent_row_label(agent: &WorkflowAgentTaskSummary) -> Line<'static> {
                 "  {} tok ${:.6}",
                 usage.total_tokens(),
                 usage.estimated_cost_usd
+            )
+        })
+        .unwrap_or_default();
+    let error = agent
+        .error
+        .as_deref()
+        .or_else(|| agent.previous_errors.last().map(String::as_str));
+    let detail = error.map(|error| format!("  {error}")).unwrap_or_default();
+
+    Line::from(format!(
+        "{}  {status}{team}  {attempt}  {retry}{elapsed}{usage}{detail}",
+        agent.call_path
+    ))
+}
+
+fn workflow_phase_row_label(
+    phase: &deepanvil_core::task_types::WorkflowPhaseTaskSummary,
+) -> Line<'static> {
+    let status = workflow_run_status_label(phase.status);
+    let fallback = phase
+        .fallback
+        .as_deref()
+        .map(|fallback| format!("  fallback {fallback}"))
+        .unwrap_or_default();
+    let error = phase
+        .error
+        .as_deref()
+        .map(|error| format!("  {error}"))
+        .unwrap_or_default();
+    Line::from(format!(
+        "phase {}  {status}  agents {}{fallback}{error}",
+        phase.name, phase.agent_count
+    ))
+}
+
+fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
+    match status {
+        WorkflowRunStatus::Queued => "queued",
+        WorkflowRunStatus::Running => "running",
+        WorkflowRunStatus::AsyncLaunched => "async",
+        WorkflowRunStatus::Paused => "paused",
+        WorkflowRunStatus::Stopping => "stopping",
+        WorkflowRunStatus::Stopped => "stopped",
+        WorkflowRunStatus::Completed => "completed",
+        WorkflowRunStatus::Failed => "failed",
+        WorkflowRunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn workflow_agent_status_label(status: WorkflowAgentStatus) -> &'static str {
+    match status {
+        WorkflowAgentStatus::Pending => "pending",
+        WorkflowAgentStatus::Running => "running",
+        WorkflowAgentStatus::Cached => "cached",
+        WorkflowAgentStatus::Completed => "completed",
+        WorkflowAgentStatus::Failed => "failed",
+        WorkflowAgentStatus::Cancelled => "cancelled",
+    }
+}
+
+fn workflow_agent_status_color(status: WorkflowAgentStatus, theme: &Theme) -> Color {
+    match status {
+        WorkflowAgentStatus::Completed | WorkflowAgentStatus::Cached => theme.success,
+        WorkflowAgentStatus::Failed | WorkflowAgentStatus::Cancelled => theme.error,
+        WorkflowAgentStatus::Running => theme.warning,
+        WorkflowAgentStatus::Pending => theme.muted,
+    }
+}
+
+/// Whether a task can still be doing something: running, queued, paused,
+/// stopping, or waiting on an approval.
+fn is_live(task: &BackgroundTaskSummary) -> bool {
+    task.status.is_active() || task.status.requires_attention()
+}
+
+/// What an agent is doing now. A finished one is doing nothing, whatever it
+/// last reported.
+fn live_activity(task: &BackgroundTaskSummary) -> Option<&str> {
+    is_live(task)
+        .then_some(task.subagent_current_activity.as_deref())
+        .flatten()
+}
+
+fn subagent_progress_label(task: &BackgroundTaskSummary) -> String {
+    subagent_progress_label_with_activity_limit(task, Some(32))
+}
+
+fn subagent_progress_label_with_activity_limit(
+    task: &BackgroundTaskSummary,
+    activity_limit: Option<usize>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(activity) = live_activity(task) {
+        let activity = one_line_label(activity);
+        parts.push(
+            activity_limit
+                .map(|limit| clamp_label(&activity, limit))
+                .unwrap_or(activity),
+        );
+    }
+    if let Some(agent_type) = task.agent_type.as_deref() {
+        parts.push(agent_type.to_string());
+    }
+    if let Some(turn) = task.subagent_turn {
+        parts.push(format!("turn {turn}"));
+    }
+    parts.push(elapsed_label(task));
+    if let Some(usage) = task.usage {
+        parts.push(format!(
+            "{} tok ${:.6}",
+            usage.total_tokens(),
+            usage.estimated_cost_usd
+        ));
+    }
+    if let Some(continuation) = task.continuation.as_ref() {
+        if continuation.indeterminate {
+            parts.push("continuation indeterminate".to_string());
+        } else if continuation.resumable {
+            parts.push(format!(
+                "resumable {}",
+                clamp_label(&continuation.continuation_id, 12)
+            ));
+        } else {
+            parts.push("continuation active".to_string());
+        }
+    }
+    parts.join(", ")
+}
+
+fn one_line_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clamp_label(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let clamped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{clamped}…")
+}
+
+fn elapsed_label(task: &BackgroundTaskSummary) -> String {
+    let Some(started_at_ms) = task.started_at_ms else {
+        return "not started".to_string();
+    };
+    let end_ms = task.completed_at_ms.unwrap_or_else(current_time_ms);
+    let elapsed_ms = end_ms.saturating_sub(started_at_ms);
+    format!(
+        "elapsed {}",
+        format_elapsed_compact((elapsed_ms / 1000) as u64)
+    )
+}
+
+fn agent_elapsed_label(agent: &WorkflowAgentTaskSummary) -> Option<String> {
+    let started_at_ms = agent.started_at_ms?;
+    let end_ms = agent.completed_at_ms.unwrap_or_else(current_time_ms);
+    let elapsed_ms = end_ms.saturating_sub(started_at_ms);
+    Some(format!(
+        "elapsed {}",
+        format_elapsed_compact((elapsed_ms / 1000) as u64)
+    ))
+}
+
+fn current_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// At or below this width the welcome shows only text.
+const WELCOME_TEXT_ONLY_MAX_WIDTH: usize = 44;
+const WELCOME_INDENT: usize = 2;
+
+fn welcome_text_rows(state: &AppState, theme: &Theme, width: usize) -> Vec<Vec<Span<'static>>> {
+    let accent = theme.accent_style();
+    let muted = theme.muted_style();
+    let text = Style::default().fg(theme.text);
+    let branch = state
+        .workspace_git
+        .as_ref()
+        .map(|git| format!(" · {}", git.label()))
+        .unwrap_or_default();
+    let cwd_width = 48.min(width.saturating_sub(WELCOME_INDENT + branch.width()));
+    let (tip, description) = if state
+        .first_run
+        .as_ref()
+        .is_some_and(|first_run| !first_run.workspace_trusted)
+    {
+        ("/trust", " to let DeepAnvil read and edit this directory")
+    } else {
+        ("/resume", " to continue a saved conversation")
+    };
+    let mut keys = Vec::new();
+    for (key, label) in [
+        ("?", " keys"),
+        ("/", " commands"),
+        ("@", " files"),
+        ("$", " skills"),
+    ] {
+        if !keys.is_empty() {
+            keys.push(Span::raw("   "));
+        }
+        keys.extend([Span::styled(key, accent), Span::styled(label, muted)]);
+    }
+    if state.advertise_console() {
+        keys.extend([
+            Span::raw("   "),
+            Span::styled("Ctrl+T", accent),
+            Span::styled(" console", muted),
+        ]);
+    }
+
+    vec![
+        vec![
+            Span::styled("DeepAnvil", accent.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  v{}", state.app_version), muted),
+        ],
+        vec![],
+        vec![
+            Span::styled(displayed_model_name(&state.model_name).to_string(), text),
+            Span::styled(format!(" · {} · ", state.reasoning_effort.as_str()), muted),
+            Span::styled(
+                state.approval_mode.as_str().to_string(),
+                Style::default().fg(approval_mode_color(state.approval_mode, theme)),
+            ),
+        ],
+        vec![
+            Span::styled(compact_cwd(&state.cwd, cwd_width), text),
+            Span::styled(branch, muted),
+        ],
+        vec![],
+        vec![Span::styled(tip, accent), Span::styled(description, muted)],
+        keys,
+    ]
+}
+
+fn build_welcome_lines(
+    state: &AppState,
+    theme: &Theme,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let mut text = welcome_text_rows(state, theme, width);
+    let mut notices = Vec::new();
+    for message in &state.transcript.messages {
+        if let ChatMessage::System { text, .. } = message {
+            notices.extend(system_notice_lines(text, theme.muted_style(), false));
+        }
+    }
+    let notice_height = notices.len() + usize::from(!notices.is_empty());
+    let art = if width > WELCOME_TEXT_ONLY_MAX_WIDTH
+        && theme.color_level != TerminalColorLevel::Monochrome
+    {
+        [WelcomeArt::Large, WelcomeArt::Head]
+            .into_iter()
+            .find(|art| {
+                width >= art.columns() + 4
+                    && height >= art.rows() + 1 + text.len() + notice_height + 2
+            })
+    } else {
+        None
+    };
+
+    if height < text.len() + notice_height + 1 {
+        text.truncate(1);
+    }
+    let block_height = text.len() + notice_height + art.map_or(0, |art| art.rows() + 1);
+    let top = (height.saturating_sub(block_height) * 42 / 100).max(usize::from(height > 1));
+    let mut lines = vec![Line::default(); top];
+    if let Some(art) = art {
+        let indent = (width - art.columns()) / 2 - art.left_centre_correction();
+        let padding = Span::raw(" ".repeat(indent));
+        for row in art.lines(state.welcome_art.frame()) {
+            let mut spans = vec![padding.clone()];
+            spans.extend(row);
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::default());
+    }
+    lines.extend(text.into_iter().map(|row| centre_welcome_row(row, width)));
+    if !notices.is_empty() {
+        lines.push(Line::default());
+        lines.extend(
+            notices
+                .into_iter()
+                .map(|line| centre_welcome_row(line.spans, width)),
+        );
+    }
+    lines
+}
+
+fn centre_welcome_row(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let row_width: usize = spans.iter().map(Span::width).sum();
+    if row_width == 0 {
+        return Line::default();
+    }
+    let indent = if row_width <= width {
+        (width - row_width) / 2
+    } else {
+        let indent = WELCOME_INDENT.min(width.saturating_sub(1));
+        spans = fit_welcome_row(spans, width - indent);
+        indent
+    };
+    let mut centred = vec![Span::raw(" ".repeat(indent))];
+    centred.extend(spans);
+    Line::from(centred)
+}
+
+/// Reserve one cell for the ellipsis while keeping the styles of each span.
+fn fit_welcome_row(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut remaining = width.saturating_sub(1);
+    for span in spans {
+        let span_width = span.width();
+        if span_width <= remaining {
+            remaining -= span_width;
+            out.push(span);
+        } else {
+            let content = truncate_to_display_width(&format!("{}…", span.content), remaining + 1);
+            out.push(Span::styled(content, span.style));
+            break;
+        }
+    }
+    out
+}
+
+/// Render the lines for a contiguous slice of messages. Used both to flush a settled
+/// prefix into the terminal scrollback and to draw the live bottom pane, so the two
+/// surfaces stay pixel-identical.
+///
+/// `force_expand` overrides each tool/subagent's collapsed view and renders its full
+/// output. The flush path sets this so a completed tool's output is committed to the
+/// immutable scrollback in full — once flushed it can never be re-expanded, so we must
+/// not freeze a truncated view. The live pane passes `false` and honours the per-message
+/// `expanded` flag that `e` toggles.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_lines_for_messages(
+    messages: &[ChatMessage],
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+    force_expand: bool,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut previous: Option<&ChatMessage> = None;
+    for msg in messages {
+        lines.extend(build_lines_for_message_after(
+            previous,
+            msg,
+            theme,
+            width,
+            tick,
+            force_expand,
+            None,
+        ));
+        previous = Some(msg);
+    }
+    lines
+}
+
+/// `build_lines_for_message_after` with no preceding message: no leading
+/// blank row, and a streamed `AssistantChunk` is always treated as the first
+/// chunk of its turn.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_lines_for_message(
+    message: &ChatMessage,
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+    force_expand: bool,
+    refined_diff: Option<&crate::diff_highlight::RefinedDiffStyles>,
+) -> Vec<Line<'static>> {
+    build_lines_for_message_after(
+        None,
+        message,
+        theme,
+        width,
+        tick,
+        force_expand,
+        refined_diff,
+    )
+}
+
+/// Whether `message` starts with a blank separator row. Decided from the
+/// previous message's kind only. A message's predecessor can change when an
+/// earlier message is removed (a turn collapsing tool calls, a discarded
+/// attempt); `TranscriptRenderCache::retain` marks a survivor dirty whenever
+/// its predecessor was dropped, so this may assume `previous` is always the
+/// message immediately before `message` in the *current* transcript.
+pub(crate) fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let previous_ends_blank = matches!(
+        previous,
+        ChatMessage::AssistantChunk {
+            trailing_blank: true,
+            ..
+        }
+    );
+    if previous_ends_blank {
+        return false;
+    }
+    match message {
+        ChatMessage::User(_)
+        | ChatMessage::Diagnostic(_)
+        | ChatMessage::Error(_)
+        | ChatMessage::System { .. }
+        | ChatMessage::Delivery(_)
+        | ChatMessage::ProposedPlan(_)
+        | ChatMessage::PlanUpdate { .. } => true,
+        ChatMessage::Assistant(_) | ChatMessage::AssistantChunk { .. } => matches!(
+            previous,
+            ChatMessage::ToolCall { .. }
+                | ChatMessage::Diagnostic(_)
+                | ChatMessage::Error(_)
+                | ChatMessage::System { .. }
+                | ChatMessage::Delivery(_)
+                | ChatMessage::User(_)
+                | ChatMessage::Image(_)
+        ),
+        ChatMessage::ToolCall { .. } => matches!(
+            previous,
+            ChatMessage::Assistant(_)
+                | ChatMessage::AssistantChunk { .. }
+                | ChatMessage::Reasoning { .. }
+                | ChatMessage::User(_)
+        ),
+        ChatMessage::Reasoning { .. }
+        | ChatMessage::Image(_)
+        | ChatMessage::AssistantCutShort(_) => false,
+    }
+}
+
+/// Whether `e` has something to show or hide on `message` at `width`: a tool
+/// still running (its output is on the way), or a collapsible message whose
+/// collapsed and expanded renderings differ. It asks the renderer, which is
+/// what decides what a collapsed message hides.
+pub(crate) fn expanding_changes_view(message: &ChatMessage, width: usize) -> bool {
+    let mut flipped = message.clone();
+    match &mut flipped {
+        ChatMessage::ToolCall {
+            status, expanded, ..
+        } => {
+            if matches!(status.as_str(), "running" | "receiving") {
+                return true;
+            }
+            *expanded = !*expanded;
+        }
+        ChatMessage::Reasoning { expanded, .. } | ChatMessage::System { expanded, .. } => {
+            *expanded = !*expanded;
+        }
+        _ => return false,
+    }
+    // Only the text is compared, so any theme will do.
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let rows = |message: &ChatMessage| {
+        build_lines_for_message_after(None, message, &theme, width, 0, false, None)
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    rows(message) != rows(&flipped)
+}
+
+/// Render the lines for one message, given the message immediately before it
+/// in the transcript (`None` when it opens the slice being rendered).
+pub(crate) fn build_lines_for_message_after(
+    previous: Option<&ChatMessage>,
+    message: &ChatMessage,
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+    force_expand: bool,
+    refined_diff: Option<&crate::diff_highlight::RefinedDiffStyles>,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if leading_blank(previous, message) {
+        lines.push(Line::from(""));
+    }
+    append_message_lines(
+        &mut lines,
+        previous,
+        message,
+        theme,
+        width,
+        tick,
+        force_expand,
+        refined_diff,
+    );
+    lines
+}
+
+/// Append the rendered lines for a single chat message. Pure with respect to global
+/// state: the only dynamic input is `tick`, which drives the running-tool spinner.
+#[allow(clippy::too_many_arguments)]
+fn append_message_lines(
+    lines: &mut Vec<Line<'static>>,
+    previous: Option<&ChatMessage>,
+    msg: &ChatMessage,
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+    force_expand: bool,
+    refined_diff: Option<&crate::diff_highlight::RefinedDiffStyles>,
+) {
+    match msg {
+        ChatMessage::User(text) => {
+            let text = compact_long_text(text, width.saturating_sub(GUTTER_WIDTH).max(1), 3);
+            let mut rows = text.lines();
+            let first = rows.next().unwrap_or_default().to_string();
+            lines.push(Line::from(vec![
+                crate::chrome::gutter(theme, "›", theme.user)
+                    .patch_style(Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(first, Style::default().fg(theme.user)),
+            ]));
+            for row in rows {
+                lines.push(Line::from(vec![
+                    Span::raw(GUTTER_CONTINUATION),
+                    Span::styled(row.to_string(), Style::default().fg(theme.user)),
+                ]));
+            }
+        }
+        ChatMessage::Image(image) => {
+            lines.extend(crate::image_preview::thumbnail_lines(image, width, theme));
+        }
+        ChatMessage::Reasoning { text, expanded } => {
+            append_reasoning_lines(lines, text, *expanded, force_expand, width, theme);
+        }
+        ChatMessage::Assistant(text) => {
+            // A streamed reply freezes its finished blocks into chunks and
+            // keeps the still-growing tail as `Assistant`; the chunk already
+            // drew the reply's bullet, so the tail only continues it.
+            let first_of_turn = !matches!(previous, Some(ChatMessage::AssistantChunk { .. }));
+            append_assistant_markdown(lines, text, width, theme, false, first_of_turn);
+        }
+        ChatMessage::AssistantChunk {
+            text,
+            trailing_blank,
+        } => {
+            let first_of_turn = !matches!(previous, Some(ChatMessage::AssistantChunk { .. }));
+            append_assistant_markdown(lines, text, width, theme, *trailing_blank, first_of_turn);
+        }
+        ChatMessage::ProposedPlan(text) => {
+            append_proposed_plan_lines(lines, text, width, theme);
+        }
+        ChatMessage::ToolCall {
+            name,
+            target,
+            memory_heading,
+            status,
+            output,
+            diff,
+            kind,
+            expanded,
+            ..
+        } => {
+            let neutral_completed =
+                status == "completed" && matches!(kind.as_deref(), Some("empty" | "no_matches"));
+            let is_edit =
+                diff.is_some() || matches!(name.as_str(), "edit" | "write_file" | "apply_patch");
+            let icon = match status.as_str() {
+                "completed" if is_edit => "✎",
+                "completed" => "✓",
+                "running" | "receiving" => spinner_frame(tick),
+                "denied" | "failed" => "✗",
+                "cancelled" => "×",
+                "indeterminate" => "?",
+                _ => "·",
+            };
+            let color = match status.as_str() {
+                "completed" if neutral_completed => theme.muted,
+                "completed" if is_edit => theme.warning,
+                "completed" => theme.success,
+                "running" | "receiving" => theme.warning,
+                "denied" | "failed" => theme.error,
+                "cancelled" | "indeterminate" => theme.warning,
+                _ => theme.muted,
+            };
+            let status_suffix = match status.as_str() {
+                "completed" | "running" | "receiving" => None,
+                "cancelled" => Some("interrupted"),
+                "indeterminate" => Some("state unknown"),
+                other => Some(other),
+            };
+            let memory_heading = memory_heading.as_deref().filter(|_| {
+                name == "memory_read" || (name == "memory_write" && status == "completed")
+            });
+            let label = if let Some(heading) = memory_heading {
+                let suffix_width = status_suffix.map_or(0, |suffix| 3 + suffix.width());
+                let width = width.saturating_sub(GUTTER_WIDTH + icon.width() + 1 + suffix_width);
+                fit_memory_heading(name, heading, width)
+            } else {
+                crate::terminal_output::printable_output(tool_display_name(name)).into_owned()
+            };
+            let label_width = label.width();
+            // A shell result is the runtime's JSON envelope around the
+            // command's output; show the output, and the envelope only where
+            // it changes what the output means.
+            let terminal = output
+                .as_deref()
+                .and_then(crate::terminal_output::terminal_output_display);
+            let mut spans = vec![
+                Span::raw(GUTTER_CONTINUATION),
+                Span::styled(format!("{icon} "), Style::default().fg(color)),
+                Span::styled(
+                    label,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(target) = target.as_ref().filter(|_| memory_heading.is_none()) {
+                let used = GUTTER_WIDTH + 2 + label_width;
+                let budget = width.saturating_sub(used + 2 + 24).max(8);
+                let target = crate::terminal_output::printable_output(target);
+                spans.push(Span::styled(
+                    format!("  {}", truncate_to_display_width(&target, budget)),
+                    theme.muted_style(),
+                ));
+            }
+            if let Some(diff) = diff {
+                let (added, removed) = diff_summary(diff);
+                spans.push(Span::styled(
+                    format!("  +{added} "),
+                    Style::default().fg(theme.diff_add),
+                ));
+                spans.push(Span::styled(
+                    format!("−{removed}"),
+                    Style::default().fg(theme.diff_remove),
+                ));
+            }
+            if let Some(suffix) = status_suffix {
+                spans.push(Span::styled(
+                    format!(" · {suffix}"),
+                    Style::default().fg(color),
+                ));
+            }
+            if let Some(note) = terminal
+                .as_ref()
+                .and_then(|terminal| terminal.note.as_ref())
+            {
+                spans.push(Span::styled(
+                    format!(" · {note}"),
+                    Style::default().fg(theme.warning),
+                ));
+            }
+            lines.push(Line::from(spans));
+            if name == "memory_write" && memory_heading.is_some() {
+                return;
+            }
+            if let Some(terminal) = terminal.as_ref() {
+                append_tool_output_lines(
+                    lines,
+                    &terminal.output,
+                    *expanded,
+                    force_expand,
+                    width,
+                    theme,
+                );
+            } else if let Some(out) = output {
+                // While its arguments arrive, a script's row is any tool's:
+                // its output says how much has come.
+                if name == crate::script_run::SCRIPT_TOOL && status != "receiving" {
+                    append_script_run_lines(lines, out, *expanded, force_expand, theme);
+                } else if !is_workflow_draft_tool(name)
+                    || !append_workflow_draft_preview_lines(
+                        lines,
+                        out,
+                        *expanded,
+                        force_expand,
+                        theme,
+                    )
+                {
+                    append_tool_output_lines(lines, out, *expanded, force_expand, width, theme);
+                }
+            }
+            if let Some(diff) = diff {
+                append_diff_lines(lines, diff, theme, refined_diff);
+            }
+        }
+        ChatMessage::PlanUpdate { explanation, plan } => {
+            append_archived_plan_lines(lines, explanation.as_deref(), plan, width, theme);
+        }
+        ChatMessage::Error(text) => {
+            append_diagnostic_lines(
+                lines,
+                &TuiDiagnostic::from_message(DiagnosticContext::Runtime, text),
+                theme,
+            );
+        }
+        ChatMessage::AssistantCutShort(reason) => {
+            let marker = match reason {
+                deepanvil_core::conversation::CutShort::Interrupted => "(interrupted)",
+                deepanvil_core::conversation::CutShort::OutputLimit => "(stopped at the output limit)",
+            };
+            lines.push(Line::from(vec![
+                Span::raw(GUTTER_CONTINUATION),
+                Span::styled(marker, theme.dim_style()),
+            ]));
+        }
+        ChatMessage::Diagnostic(diagnostic) => {
+            append_diagnostic_lines(lines, diagnostic, theme);
+        }
+        ChatMessage::Delivery(delivery) => {
+            lines.extend(system_notice_lines(
+                &delivery.label,
+                theme.muted_style(),
+                true,
+            ));
+            if let Some(body) = &delivery.body {
+                for mut line in render_markdown(body, width.saturating_sub(6), theme) {
+                    line.spans.insert(0, Span::raw("      "));
+                    lines.push(line);
+                }
+            }
+        }
+        ChatMessage::System { text, expanded } => {
+            append_system_lines(lines, text, *expanded, force_expand, width, theme);
+        }
+    }
+}
+
+fn append_diagnostic_lines(
+    lines: &mut Vec<Line<'static>>,
+    diagnostic: &TuiDiagnostic,
+    theme: &Theme,
+) {
+    let (icon, accent) = match diagnostic.level() {
+        DiagnosticLevel::Error => ("✗", theme.error),
+        DiagnosticLevel::Warning => ("⚠", theme.warning),
+        DiagnosticLevel::Info => ("ℹ", theme.muted),
+    };
+    lines.push(Line::from(vec![
+        Span::raw(GUTTER_CONTINUATION),
+        Span::styled(format!("{icon} "), Style::default().fg(accent)),
+        Span::styled(
+            diagnostic.title().to_string(),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  [{}]", diagnostic.code()), theme.dim_style()),
+    ]));
+    append_labeled_diagnostic_text(lines, "cause", diagnostic.detail(), theme);
+    if let Some(action) = diagnostic.action() {
+        append_labeled_diagnostic_text(lines, "next", action, theme);
+    }
+}
+
+fn append_labeled_diagnostic_text(
+    lines: &mut Vec<Line<'static>>,
+    label: &str,
+    text: &str,
+    theme: &Theme,
+) {
+    for (index, line) in text.lines().enumerate() {
+        let label = if index == 0 {
+            format!("      {label:<5}  ")
+        } else {
+            "             ".to_string()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(label, theme.dim_style()),
+            Span::styled(line.to_string(), theme.muted_style()),
+        ]));
+    }
+}
+
+/// Render assistant markdown with the role gutter: the first non-empty line
+/// gets the `●` glyph (only when `first_of_turn`; a mid-turn streamed chunk
+/// gets the plain continuation indent instead), every later non-empty line
+/// gets the continuation indent, and blank paragraph-break rows stay empty.
+fn append_assistant_markdown(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    trailing_blank: bool,
+    first_of_turn: bool,
+) {
+    let mut placed_first = false;
+    for mut line in render_markdown(text, width.saturating_sub(GUTTER_WIDTH), theme) {
+        if line.to_string().is_empty() {
+            lines.push(line);
+            continue;
+        }
+        let prefix = if !placed_first && first_of_turn {
+            crate::chrome::gutter(theme, "●", theme.border)
+        } else {
+            Span::raw(GUTTER_CONTINUATION)
+        };
+        placed_first = true;
+        line.spans.insert(0, prefix);
+        lines.push(line);
+    }
+    if trailing_blank {
+        lines.push(Line::from(""));
+    }
+}
+
+/// Render a collapsed (or expanded) reasoning block: `⋯ thinking · <first line>`
