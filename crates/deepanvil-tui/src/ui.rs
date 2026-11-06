@@ -1598,3 +1598,803 @@ fn render_jump_to_bottom_pill(frame: &mut Frame, state: &mut AppState, theme: &T
     );
     state.viewport.jump_to_bottom_area = Some(pill);
 }
+
+/// A short, centered notice shown instead of a full-height panel when there
+/// is nothing to list yet, so an empty view doesn't pad a whole screen of
+/// blank space under a single sentence.
+fn render_empty_tasks_notice(frame: &mut Frame, area: Rect, theme: &Theme, title: &str) {
+    let width = 64u16.min(area.width.saturating_sub(4));
+    let inner_width = usize::from(width.saturating_sub(4));
+    let mut content = vec![Line::from("")];
+    content.extend(
+        wrap_text(
+            "No tasks yet · they appear here when background work starts",
+            inner_width,
+        )
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, theme.muted_style()))),
+    );
+    content.push(Line::from(Span::styled("Esc back", theme.muted_style())));
+
+    let popup = crate::chrome::dialog_rect(area, width, content.len() as u16, 9);
+    frame.render_widget(Clear, popup);
+    let block = crate::chrome::panel_block(theme, title, theme.border);
+    frame.render_widget(
+        Paragraph::new(content)
+            .alignment(HorizontalAlignment::Center)
+            .block(block),
+        popup,
+    );
+}
+
+fn is_stoppable_task(task: &BackgroundTaskSummary) -> bool {
+    !matches!(
+        task.status,
+        TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Blocked
+            | TaskStatus::Cancelled
+            | TaskStatus::Stopped
+    )
+}
+
+fn render_agents_panel(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+    let showing_transcript = state.task_transcript().is_some();
+    let title = if showing_transcript {
+        "Agent Transcript"
+    } else {
+        "Tasks Workspace"
+    };
+
+    if !showing_transcript && state.agent_rows().is_empty() {
+        render_empty_tasks_notice(frame, area, theme, title);
+        return;
+    }
+
+    let block = crate::chrome::panel_block(theme, title, theme.border);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if showing_transcript {
+        render_agent_transcript(frame, inner, state, theme);
+        return;
+    }
+
+    let rows = state.agent_rows();
+
+    if inner.height < 3 || inner.width == 0 {
+        return;
+    }
+
+    let selected_index = state.agent_selected_index().min(rows.len() - 1);
+    let selected = rows[selected_index];
+    let summary = agent_workspace_summary_line(&rows, theme);
+    let hint = agent_workspace_action_hint(selected, theme, state);
+    let focus_lines =
+        agent_workspace_focus_lines(selected, theme, inner.width as usize, state.tick);
+    let fixed_height = 2_u16;
+    let max_focus_height = inner.height.saturating_sub(fixed_height + 1);
+    let focus_height = (focus_lines.len() as u16).min(max_focus_height);
+    let list_height = inner
+        .height
+        .saturating_sub(fixed_height)
+        .saturating_sub(focus_height);
+    let areas = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(list_height),
+        Constraint::Length(focus_height),
+    ])
+    .split(inner);
+
+    frame.render_widget(Paragraph::new(summary), areas[0]);
+    frame.render_widget(Paragraph::new(hint), areas[1]);
+
+    if list_height > 0 {
+        let item_width = inner.width.saturating_sub(3) as usize;
+        let items = rows
+            .iter()
+            .copied()
+            .map(|row| agent_workspace_list_item(row, theme, item_width, state.tick))
+            .collect::<Vec<_>>();
+        let list = List::new(items).highlight_symbol("› ").highlight_style(
+            theme
+                .selection_style()
+                .fg(theme.text)
+                .add_modifier(Modifier::BOLD),
+        );
+        let mut list_state = ListState::default();
+        list_state.select(Some(selected_index));
+        frame.render_stateful_widget(list, areas[2], &mut list_state);
+        let list_area = areas[2];
+        state.agent_hit_areas.extend(
+            (list_state.offset()..rows.len())
+                .take(usize::from(list_area.height))
+                .enumerate()
+                .map(|(row, index)| AgentHitArea {
+                    rect: Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1),
+                    target: AgentHitTarget::WorkspaceRow(index),
+                }),
+        );
+    }
+
+    if focus_height > 0 {
+        frame.render_widget(
+            Paragraph::new(
+                focus_lines
+                    .into_iter()
+                    .take(focus_height as usize)
+                    .collect::<Vec<_>>(),
+            ),
+            areas[3],
+        );
+    }
+}
+
+fn render_agent_transcript(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(view) = state.task_transcript() else {
+        return;
+    };
+    let task = state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.id == view.request.task_id);
+    let task_name = task
+        .map(|task| task.name.as_deref().unwrap_or(task.description.as_str()))
+        .unwrap_or(view.request.task_id.as_str());
+    let mut lines = Vec::new();
+    match view.result.as_ref() {
+        None => {
+            lines.push(Line::from(Span::styled(
+                format!(" Esc back · {task_name}"),
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " Loading safe transcript checkpoint...",
+                Style::default().fg(theme.warning),
+            )));
+        }
+        Some(TaskTranscriptResult::Found(snapshot)) => {
+            let lifecycle = if snapshot.complete {
+                "complete"
+            } else {
+                "live"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" Esc back", Style::default().fg(theme.muted)),
+                Span::styled(
+                    format!(" · {task_name}"),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " · checkpoint {} · turn {} · {lifecycle}",
+                        snapshot.checkpoint_revision, snapshot.turn
+                    ),
+                    Style::default().fg(theme.muted),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {} tool calls · {}",
+                    snapshot.usage.tool_calls,
+                    format_elapsed_compact(snapshot.usage.wall_time_ms / 1_000)
+                ),
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+            for item in &snapshot.items {
+                match item {
+                    TaskTranscriptItem::User { content } => push_agent_transcript_text(
+                        &mut lines,
+                        "you › ",
+                        content.as_str(),
+                        theme.text,
+                    ),
+                    TaskTranscriptItem::Assistant { content } => push_agent_transcript_text(
+                        &mut lines,
+                        "agent › ",
+                        content.as_str(),
+                        theme.text,
+                    ),
+                    TaskTranscriptItem::ToolCall { name, .. } => lines.push(Line::from(vec![
+                        Span::styled("tool ↗ ", Style::default().fg(theme.warning)),
+                        Span::styled(name.as_str().to_string(), Style::default().fg(theme.text)),
+                    ])),
+                    TaskTranscriptItem::ToolResult {
+                        content, status, ..
+                    } => {
+                        let (prefix, color) = match status {
+                            TaskTranscriptToolStatus::Completed => ("tool ✓ ", theme.success),
+                            TaskTranscriptToolStatus::Failed => ("tool × ", theme.error),
+                            TaskTranscriptToolStatus::Denied => ("tool denied ", theme.approval),
+                            TaskTranscriptToolStatus::NotImplemented => {
+                                ("tool unsupported ", theme.warning)
+                            }
+                            TaskTranscriptToolStatus::Cancelled => ("tool cancelled ", theme.muted),
+                            TaskTranscriptToolStatus::Indeterminate => {
+                                ("tool indeterminate ", theme.warning)
+                            }
+                        };
+                        let terminal =
+                            crate::terminal_output::terminal_output_display(content.as_str());
+                        let text = terminal
+                            .as_ref()
+                            .map_or(content.as_str(), |terminal| terminal.output.as_str());
+                        push_agent_transcript_text(&mut lines, prefix, text, color);
+                    }
+                }
+            }
+        }
+        // A running agent has no checkpoint until its first step settles;
+        // until then its live activity is all there is to show. A child on a
+        // thread of this process keeps no checkpoints at all.
+        Some(TaskTranscriptResult::Unavailable(_))
+            if task.is_some_and(|task| task.status.is_active()) =>
+        {
+            lines.push(Line::from(Span::styled(
+                format!(" Esc back · {task_name}"),
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+            let heading = if task.is_some_and(|task| task.subagent_child_thread_id.is_some()) {
+                " Live activity"
+            } else {
+                " No transcript checkpoint yet · one appears after the agent's first step"
+            };
+            lines.push(Line::from(Span::styled(
+                heading,
+                Style::default().fg(theme.warning),
+            )));
+            lines.push(Line::from(""));
+            let history = task
+                .map(|task| task.subagent_activity_history.as_slice())
+                .unwrap_or_default();
+            for entry in history.iter().rev().take(12).rev() {
+                let turn = entry
+                    .turn
+                    .map(|turn| format!(" · turn {turn}"))
+                    .unwrap_or_default();
+                lines.push(Line::from(Span::styled(
+                    format!(" {}{turn}", entry.activity),
+                    Style::default().fg(theme.text),
+                )));
+            }
+        }
+        Some(TaskTranscriptResult::NotFound(error))
+        | Some(TaskTranscriptResult::Invalid(error))
+        | Some(TaskTranscriptResult::Stale(error))
+        | Some(TaskTranscriptResult::Unavailable(error)) => {
+            lines.push(Line::from(Span::styled(
+                format!(" Esc back · {task_name}"),
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(" Transcript unavailable · {}", error.message),
+                Style::default().fg(theme.error),
+            )));
+            if let Some(current_revision) = error.current_revision {
+                lines.push(Line::from(Span::styled(
+                    format!(" Current task revision: {current_revision}"),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((state.task_transcript_scroll(), 0)),
+        area,
+    );
+}
+
+fn push_agent_transcript_text<'a>(
+    lines: &mut Vec<Line<'a>>,
+    prefix: &str,
+    content: &str,
+    color: Color,
+) {
+    let content = crate::terminal_output::printable_output(content);
+    let mut content_lines = content.lines();
+    if let Some(first) = content_lines.next() {
+        lines.push(Line::from(vec![
+            Span::styled(prefix.to_string(), Style::default().fg(color)),
+            Span::styled(first.to_string(), Style::default().fg(color)),
+        ]));
+    }
+    let indent = " ".repeat(prefix.chars().count());
+    lines.extend(content_lines.map(|line| {
+        Line::from(vec![
+            Span::raw(indent.clone()),
+            Span::styled(line.to_string(), Style::default().fg(color)),
+        ])
+    }));
+}
+
+fn agent_workspace_summary_line<'a>(rows: &[AgentWorkspaceRow<'_>], theme: &Theme) -> Line<'a> {
+    let active = rows.iter().filter(|row| row.is_active()).count();
+    let attention = rows.iter().filter(|row| row.requires_attention()).count();
+    let noun = if rows.len() == 1 { "task" } else { "tasks" };
+    let mut spans = vec![
+        Span::styled(
+            format!(" {} {noun}", rows.len()),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {active} active"),
+            Style::default().fg(theme.muted),
+        ),
+    ];
+    if attention > 0 {
+        spans.push(Span::styled(
+            format!(" · {} approval", counted(attention, "needs", "need")),
+            Style::default().fg(theme.approval),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn agent_workspace_action_hint<'a>(
+    row: AgentWorkspaceRow<'_>,
+    theme: &Theme,
+    state: &AppState,
+) -> Line<'a> {
+    let mut text = " Esc close · ↑↓ select".to_string();
+    match row {
+        AgentWorkspaceRow::Subagent { task, .. } => {
+            if task.publication_revision.is_some() {
+                if crate::agent_workspace_actions::agent_open_target(state, task)
+                    != crate::agent_workspace_actions::AgentOpenTarget::Panel
+                {
+                    text.push_str(" · Enter open conversation");
+                } else {
+                    text.push_str(" · Enter transcript");
+                }
+            }
+            if is_stoppable_task(task) {
+                text.push_str(" · s stop");
+            }
+            if task
+                .continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.resumable && !continuation.indeterminate)
+            {
+                text.push_str(" · r resume · R retry · /task-follow-up");
+            }
+        }
+        AgentWorkspaceRow::BackgroundTask { task, .. } => {
+            if task.task_type == TaskType::Workflow {
+                text.push_str(" · workflow controls in /workflows");
+            } else if is_stoppable_task(task) {
+                text.push_str(" · s stop");
+            }
+        }
+        AgentWorkspaceRow::WorkflowAgent { .. } => {
+            text.push_str(" · workflow-owned · read only");
+        }
+    }
+    Line::from(Span::styled(text, Style::default().fg(theme.muted)))
+}
+
+fn agent_workspace_list_item<'a>(
+    row: AgentWorkspaceRow<'_>,
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+) -> ListItem<'a> {
+    let (name, status, detail, color, running) = match row {
+        AgentWorkspaceRow::Subagent { task, .. } => {
+            let name = task.name.as_deref().unwrap_or(task.description.as_str());
+            let detail = match live_activity(task) {
+                Some(activity) => format!("subagent · {activity}"),
+                None if is_live(task) => "subagent · waiting for activity".to_string(),
+                None => "subagent".to_string(),
+            };
+            (
+                name.to_string(),
+                task_status_label(task.status).to_string(),
+                detail,
+                task_status_color(task.status, theme),
+                task.status == TaskStatus::Running,
+            )
+        }
+        AgentWorkspaceRow::BackgroundTask { task, .. } => {
+            let name = task.name.as_deref().unwrap_or(task.description.as_str());
+            let kind = task_type_label(task);
+            let detail = match live_activity(task).or(task.tool.as_deref()) {
+                Some(activity) if is_live(task) => format!("{kind} · {activity}"),
+                _ if is_live(task) => format!("{kind} · waiting for activity"),
+                _ => kind.to_string(),
+            };
+            (
+                name.to_string(),
+                task_status_label(task.status).to_string(),
+                detail,
+                task_status_color(task.status, theme),
+                task.status == TaskStatus::Running,
+            )
+        }
+        AgentWorkspaceRow::WorkflowAgent { workflow, agent } => {
+            let workflow_name = workflow
+                .name
+                .as_deref()
+                .unwrap_or(workflow.description.as_str());
+            let team = agent
+                .team
+                .as_deref()
+                .map(|team| format!("team {team} · "))
+                .unwrap_or_default();
+            (
+                format!("{workflow_name} / {}", agent.call_path),
+                workflow_agent_status_label(agent.status).to_string(),
+                format!("{team}attempt {}/{}", agent.attempt, agent.max_attempts),
+                workflow_agent_status_color(agent.status, theme),
+                agent.status == WorkflowAgentStatus::Running,
+            )
+        }
+    };
+    let icon = if running { spinner_frame(tick) } else { "●" };
+    let text = truncate_to_display_width(
+        &one_line_label(&format!("{icon} {name} · {status} · {detail}")),
+        width,
+    );
+    ListItem::new(Line::from(Span::styled(text, Style::default().fg(color))))
+}
+
+fn agent_workspace_focus_lines<'a>(
+    row: AgentWorkspaceRow<'_>,
+    theme: &Theme,
+    width: usize,
+    tick: u64,
+) -> Vec<Line<'a>> {
+    let line = |text: String, color: Color| {
+        Line::from(Span::styled(
+            truncate_to_display_width(&text, width),
+            Style::default().fg(color),
+        ))
+    };
+    match row {
+        AgentWorkspaceRow::Subagent { task, parent } => {
+            let name = task.name.as_deref().unwrap_or(task.description.as_str());
+            let parent = parent
+                .map(|parent| {
+                    parent
+                        .name
+                        .as_deref()
+                        .unwrap_or(parent.description.as_str())
+                })
+                .unwrap_or("session");
+            let mut metadata = vec![format!("parent {parent}")];
+            metadata.push(format!(
+                "subagent {}",
+                task.agent_type.as_deref().unwrap_or("general")
+            ));
+            if let Some(turn) = task.subagent_turn {
+                metadata.push(format!("turn {turn}"));
+            }
+            if let Some(usage) = task.usage {
+                metadata.push(format!("{} tok", usage.total_tokens()));
+            }
+            metadata.push(elapsed_label(task));
+
+            let mut lines = vec![
+                line(format!(" Focus {name}"), theme.text),
+                line(format!(" {}", metadata.join(" · ")), theme.muted),
+            ];
+            if let Some(activity) = live_activity(task) {
+                let marker = if task.status == TaskStatus::Running {
+                    spinner_frame(tick)
+                } else {
+                    "●"
+                };
+                lines.push(line(format!(" {marker} now {activity}"), theme.warning));
+            }
+            for entry in task
+                .subagent_activity_history
+                .iter()
+                .rev()
+                .take(deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY)
+                .rev()
+            {
+                let turn = entry
+                    .turn
+                    .map(|turn| format!(" · turn {turn}"))
+                    .unwrap_or_default();
+                lines.push(line(
+                    format!(" · history {}{turn}", entry.activity),
+                    theme.muted,
+                ));
+            }
+            if let Some(continuation) = task.continuation.as_ref() {
+                let recovery = if continuation.indeterminate {
+                    format!(
+                        " recovery indeterminate · revision {}",
+                        continuation.revision
+                    )
+                } else if continuation.resumable {
+                    format!(
+                        " recovery resumable {} · revision {}",
+                        continuation.continuation_id, continuation.revision
+                    )
+                } else {
+                    format!(" recovery active · revision {}", continuation.revision)
+                };
+                lines.push(line(recovery, theme.muted));
+            }
+            if matches!(task.status, TaskStatus::Failed | TaskStatus::Blocked)
+                && let Some(error) = visible_task_error(task)
+            {
+                lines.extend(
+                    task_detail_text_rows(" error", error)
+                        .into_iter()
+                        .map(|detail| line(detail.to_string(), theme.error)),
+                );
+            }
+            lines
+        }
+        AgentWorkspaceRow::BackgroundTask { task, parent } => {
+            let name = task.name.as_deref().unwrap_or(task.description.as_str());
+            let parent = parent
+                .map(|parent| {
+                    parent
+                        .name
+                        .as_deref()
+                        .unwrap_or(parent.description.as_str())
+                })
+                .unwrap_or("session");
+            let mut metadata = vec![
+                format!("parent {parent}"),
+                task_type_label(task).to_string(),
+            ];
+            if let Some(usage) = task.usage {
+                metadata.push(format!("{} tok", usage.total_tokens()));
+            }
+            metadata.push(elapsed_label(task));
+            let mut lines = vec![
+                line(format!(" Focus {name}"), theme.text),
+                line(format!(" {}", metadata.join(" · ")), theme.muted),
+            ];
+            if let Some(activity) = live_activity(task) {
+                lines.push(line(format!(" now {activity}"), theme.warning));
+            }
+            lines
+        }
+        AgentWorkspaceRow::WorkflowAgent { workflow, agent } => {
+            let workflow_name = workflow
+                .name
+                .as_deref()
+                .unwrap_or(workflow.description.as_str());
+            let mut metadata = vec![
+                format!("parent {workflow_name}"),
+                "workflow agent".to_string(),
+            ];
+            if let Some(team) = agent.team.as_deref() {
+                metadata.push(format!("team {team}"));
+            }
+            metadata.push(format!("attempt {}/{}", agent.attempt, agent.max_attempts));
+            if let Some(usage) = agent.usage {
+                metadata.push(format!("{} tok", usage.total_tokens()));
+            }
+            if let Some(elapsed) = agent_elapsed_label(agent) {
+                metadata.push(elapsed);
+            }
+            vec![
+                line(format!(" Focus {}", agent.call_path), theme.text),
+                line(format!(" {}", metadata.join(" · ")), theme.muted),
+                line(" workflow-owned · read only".to_string(), theme.muted),
+            ]
+        }
+    }
+}
+
+fn workflow_phase_detail_rows(
+    task: &BackgroundTaskSummary,
+) -> Vec<&deepanvil_core::task_types::WorkflowPhaseTaskSummary> {
+    task.workflow_phases
+        .iter()
+        .filter(|phase| {
+            phase.error.is_some()
+                || phase.fallback.is_some()
+                || matches!(
+                    phase.status,
+                    WorkflowRunStatus::Failed
+                        | WorkflowRunStatus::Cancelled
+                        | WorkflowRunStatus::Stopped
+                )
+        })
+        .collect()
+}
+
+const TASK_DETAIL_MAX_LINES: usize = 3;
+const TASK_DETAIL_MAX_CHARS: usize = 120;
+
+pub(crate) fn workflow_surface_detail(task: &BackgroundTaskSummary) -> Vec<Line<'static>> {
+    let mut rows = vec![Line::from(task_detail_label(task))];
+    for (label, value) in [
+        ("run", task.workflow_run_id.clone()),
+        ("script", task.workflow_script_path.clone()),
+        (
+            "launch",
+            task.workflow_launch_input
+                .as_ref()
+                .map(workflow_launch_input_label),
+        ),
+        (
+            "failures",
+            (task.workflow_failure_count > 0).then(|| task.workflow_failure_count.to_string()),
+        ),
+        ("final", task.workflow_final_summary.clone()),
+    ] {
+        if let Some(value) = value {
+            rows.push(Line::from(format!("{label} {value}")));
+        }
+    }
+    for (label, text) in [
+        ("result", task.result.as_deref()),
+        ("error", visible_task_error(task)),
+    ] {
+        if let Some(text) = text {
+            rows.extend(task_detail_text_rows(label, text));
+        }
+    }
+    rows.extend(
+        workflow_phase_detail_rows(task)
+            .into_iter()
+            .map(workflow_phase_row_label),
+    );
+    rows.extend(task.workflow_agents.iter().map(agent_row_label));
+    rows
+}
+
+fn visible_task_error(task: &BackgroundTaskSummary) -> Option<&str> {
+    task.error
+        .as_deref()
+        .filter(|_| task.task_type != TaskType::Subagent || task.status != TaskStatus::Cancelled)
+}
+
+fn task_detail_text_rows(label: &str, text: &str) -> Vec<Line<'static>> {
+    let mut lines = text.lines().peekable();
+    let prefix = format!("{label} ");
+    let indent = " ".repeat(prefix.len());
+    (0..TASK_DETAIL_MAX_LINES)
+        .map_while(|index| {
+            let mut detail = clamp_label(lines.next()?, TASK_DETAIL_MAX_CHARS);
+            if index + 1 == TASK_DETAIL_MAX_LINES
+                && lines.peek().is_some()
+                && !detail.ends_with('…')
+            {
+                detail.push('…');
+            }
+            let lead = if index == 0 { &prefix } else { &indent };
+            Some(Line::from(format!("{lead}{detail}")))
+        })
+        .collect()
+}
+
+fn workflow_launch_input_label(input: &deepanvil_core::workflow_types::WorkflowInput) -> String {
+    let mut parts = Vec::new();
+    if let Some(draft_id) = input.draft_id.as_deref() {
+        parts.push(format!("draftId={draft_id}"));
+    }
+    if let Some(name) = input.name.as_deref() {
+        parts.push(format!("name={name}"));
+    }
+    if let Some(script_path) = input.script_path.as_deref() {
+        parts.push(format!("scriptPath={script_path}"));
+    }
+    if let Some(resume_from) = input.resume_from_run_id.as_deref() {
+        parts.push(format!("resumeFrom={resume_from}"));
+    }
+    if let Some(args) = &input.args {
+        parts.push(format!("args={args}"));
+    }
+    if parts.is_empty() {
+        "inline script".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub(crate) fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
+    match task.task_type {
+        TaskType::MainSession => "session",
+        TaskType::Workflow => "workflow",
+        TaskType::Subagent => "subagent",
+        TaskType::Shell => "shell",
+        TaskType::Monitor => "monitor",
+    }
+}
+
+pub(crate) fn task_detail_label(task: &BackgroundTaskSummary) -> String {
+    let detail = match task.task_type {
+        TaskType::Workflow => workflow_progress_label(task),
+        TaskType::Subagent => subagent_progress_label(task),
+        TaskType::MainSession
+            if task.is_backgrounded && task.status == TaskStatus::ApprovalRequired =>
+        {
+            if let Some(tool) = task.tool.as_deref() {
+                return format!("waiting on {tool} • backgrounded • {}", elapsed_label(task));
+            }
+            format!("backgrounded • {}", elapsed_label(task))
+        }
+        TaskType::MainSession if task.is_backgrounded => {
+            format!("backgrounded • {}", elapsed_label(task))
+        }
+        TaskType::MainSession | TaskType::Shell | TaskType::Monitor => elapsed_label(task),
+    };
+
+    let mut visibility = Vec::new();
+    if task.retry_count > 0 {
+        visibility.push(format!("retried {}", task.retry_count));
+    }
+    if task.output_truncated {
+        visibility.push("output truncated".to_string());
+    }
+    if visibility.is_empty() {
+        detail
+    } else {
+        format!("{detail} • {}", visibility.join(" • "))
+    }
+}
+
+fn workflow_progress_label(task: &BackgroundTaskSummary) -> String {
+    let total_phases = task.phase_count.unwrap_or_default();
+    let Some(progress) = task.workflow_progress else {
+        return match task.phase_count {
+            Some(count) => counted(count, "phase", "phases"),
+            None => "phases -".to_string(),
+        };
+    };
+
+    let mut parts = vec![format!(
+        "agents {}/{}",
+        progress.completed_agents, progress.total_agents
+    )];
+    if progress.running_agents > 0 {
+        parts.push(format!("running {}", progress.running_agents));
+    }
+    if progress.failed_agents > 0 {
+        parts.push(format!("failed {}", progress.failed_agents));
+    }
+
+    let phase_total = if total_phases == 0 {
+        progress
+            .completed_phases
+            .saturating_add(progress.running_phases)
+            .saturating_add(progress.failed_phases)
+    } else {
+        total_phases
+    };
+    parts.push(format!(
+        "phases {}/{}",
+        progress.completed_phases, phase_total
+    ));
+    parts.join(", ")
+}
+
+fn agent_row_label(agent: &WorkflowAgentTaskSummary) -> Line<'static> {
+    let status = workflow_agent_status_label(agent.status);
+    let attempt = format!("attempt {}/{}", agent.attempt, agent.max_attempts);
+    let retry = if agent.previous_errors.is_empty() {
+        "retry errors 0".to_string()
+    } else {
+        format!("retry errors {}", agent.previous_errors.len())
+    };
+    let team = agent
+        .team
+        .as_deref()
+        .map(|team| format!("  team {team}"))
+        .unwrap_or_default();
+    let elapsed = agent_elapsed_label(agent)
+        .map(|elapsed| format!("  {elapsed}"))
+        .unwrap_or_default();
+    let usage = agent
+        .usage
+        .map(|usage| {
+            format!(
+                "  {} tok ${:.6}",
+                usage.total_tokens(),
+                usage.estimated_cost_usd
