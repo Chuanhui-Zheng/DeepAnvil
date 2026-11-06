@@ -5594,3 +5594,802 @@ impl ComposerPopup {
                     "{}/{}",
                     state.mention.selected.saturating_add(1),
                     candidates.len()
+                )
+            })
+        } else {
+            mention_status_text(
+                phase,
+                state.mention.progress.scanned_paths,
+                candidates.is_empty(),
+            )
+        };
+        Some(Self {
+            title: if skills { "Skills" } else { "Mentions" }.into(),
+            items: candidates
+                .iter()
+                .map(|candidate| {
+                    use deepanvil_runtime::mentions::MentionKind;
+                    let description = candidate.description.as_str();
+                    let description = if candidate.kind == MentionKind::Skill {
+                        // The catalog supplies a display name followed by the skill description.
+                        description.split_once(" — ").map_or_else(
+                            || {
+                                if description == candidate.display {
+                                    ""
+                                } else {
+                                    description
+                                }
+                            },
+                            |(_, detail)| detail,
+                        )
+                    } else {
+                        description
+                    };
+                    let metadata = if skills {
+                        description.to_owned()
+                    } else if description.is_empty() {
+                        candidate.kind.label().to_owned()
+                    } else {
+                        format!(
+                            "{}{separator}{description}",
+                            candidate.kind.label(),
+                            separator = crate::chrome::HINT_SEPARATOR
+                        )
+                    };
+                    popup_item(&candidate.display, &metadata, None)
+                })
+                .collect(),
+            selected: state.mention.selected,
+            status,
+            hints: &["Enter to insert", "PgUp/PgDn to page", "Esc to close"],
+        })
+    }
+}
+
+fn popup_item(
+    title: &str,
+    description: &str,
+    group: Option<&str>,
+) -> crate::command_surface::SurfaceItem {
+    crate::command_surface::SurfaceItem {
+        id: String::new(),
+        title: title.to_owned(),
+        meta: vec![crate::chrome::MetaField {
+            text: description.to_owned(),
+            priority: 1,
+        }],
+        marker: None,
+        group: group.map(str::to_owned),
+    }
+}
+
+struct PopupGeometry {
+    area: Rect,
+    rows: Vec<surface_view::ListRow>,
+    show_status: bool,
+    hint_rows: usize,
+}
+
+impl PopupGeometry {
+    fn hit(&self, column: u16, row: u16) -> Option<usize> {
+        let relative = row.checked_sub(self.area.y + 2)?;
+        if !self.area.contains(Position::new(column, row)) {
+            return None;
+        }
+        self.rows.iter().find_map(|entry| match *entry {
+            surface_view::ListRow::Item { item, row, .. }
+                if (row..entry.bottom()).contains(&relative) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+    }
+}
+
+fn popup_geometry(frame: Rect, input: Rect, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    let left = input.x.max(frame.x);
+    let width = input.right().min(frame.right()).checked_sub(left)?;
+    let bottom = input.y.clamp(frame.y, frame.bottom());
+    let available = bottom.saturating_sub(frame.y).checked_sub(2)?;
+    if width == 0 {
+        return None;
+    }
+
+    let status_space = available.saturating_sub(if popup.items.is_empty() { 0 } else { 2 });
+    let show_status = popup.status.is_some() && status_space > 0;
+    let hint_rows = crate::chrome::wrap_hint_sentences(width, popup.hints)
+        .len()
+        .min(usize::from(status_space - u16::from(show_status)));
+    let list_height = available - u16::from(show_status) - hint_rows as u16;
+    let (_, rows) =
+        surface_view::list_window(&popup.items, popup.selected, 0, list_height, 12, false);
+    let height =
+        2 + rows.last().map_or(0, |row| row.bottom()) + u16::from(show_status) + hint_rows as u16;
+    Some(PopupGeometry {
+        area: Rect::new(left, bottom - height, width, height),
+        rows,
+        show_status,
+        hint_rows,
+    })
+}
+
+fn composer_popup_geometry(state: &AppState, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    if state.blocking_layer().is_some() || state.transcript.search.open {
+        return None;
+    }
+    popup_geometry(
+        state.viewport.stack_area()?,
+        state.viewport.input_area?,
+        popup,
+    )
+}
+
+pub(crate) fn slash_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    let popup = ComposerPopup::slash(state.slash_menu.as_ref()?);
+    composer_popup_geometry(state, &popup)?.hit(column, row)
+}
+
+pub(crate) fn mention_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    if state.slash_menu.is_some() {
+        return None;
+    }
+    composer_popup_geometry(state, &ComposerPopup::mentions(state)?)?.hit(column, row)
+}
+
+pub(crate) fn mention_menu_page_size(state: &AppState) -> usize {
+    let Some(popup) = ComposerPopup::mentions(state) else {
+        return 1;
+    };
+    composer_popup_geometry(state, &popup)
+        .map(|geometry| {
+            geometry
+                .rows
+                .iter()
+                .filter(|row| matches!(row, surface_view::ListRow::Item { .. }))
+                .count()
+                .max(1)
+        })
+        .unwrap_or(1)
+}
+
+pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -> bool {
+    let popup = state
+        .slash_menu
+        .as_ref()
+        .map(ComposerPopup::slash)
+        .or_else(|| ComposerPopup::mentions(state));
+    popup
+        .and_then(|popup| composer_popup_geometry(state, &popup))
+        .is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
+}
+
+fn render_slash_menu(
+    frame: &mut Frame,
+    bounds: Rect,
+    input: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
+    if let Some(menu) = &state.slash_menu {
+        render_composer_popup(
+            frame,
+            bounds,
+            input,
+            &ComposerPopup::slash(menu),
+            &[],
+            theme,
+        );
+    }
+}
+
+fn render_mention_candidates(
+    frame: &mut Frame,
+    bounds: Rect,
+    input: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
+    if let Some(popup) = ComposerPopup::mentions(state) {
+        render_composer_popup(
+            frame,
+            bounds,
+            input,
+            &popup,
+            &state.mention.candidates,
+            theme,
+        );
+    }
+}
+
+fn render_composer_popup(
+    frame: &mut Frame,
+    bounds: Rect,
+    input: Rect,
+    popup: &ComposerPopup,
+    matches: &[deepanvil_runtime::mentions::MentionCandidate],
+    theme: &Theme,
+) {
+    let Some(geometry) = popup_geometry(bounds, input, popup) else {
+        return;
+    };
+    let area = geometry.area;
+    frame.render_widget(Clear, area);
+    let mut lines = vec![
+        crate::chrome::surface_rule(theme, area.width),
+        crate::chrome::surface_title_line(theme, &popup.title, &[], 0, area.width),
+    ];
+    for entry in geometry.rows {
+        match entry {
+            surface_view::ListRow::Group { item, row } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                lines.push(crate::chrome::group_line(
+                    theme,
+                    popup.items[item].group.as_deref().unwrap_or_default(),
+                ));
+            }
+            surface_view::ListRow::Item { item, row, .. } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                let [mut title, metadata] = surface_view::surface_item_lines(
+                    theme,
+                    &popup.items[item],
+                    item == popup.selected,
+                    area.width,
+                );
+                if let Some(candidate) = matches.get(item) {
+                    crate::chrome::highlight_item_matches(theme, &mut title, &candidate.indices);
+                }
+                lines.extend([title, metadata]);
+            }
+        }
+    }
+    if geometry.show_status
+        && let Some(status) = &popup.status
+    {
+        lines.push(Line::styled(
+            truncate_to_display_width(status, usize::from(area.width)),
+            theme.muted_style(),
+        ));
+    }
+    lines.extend(
+        crate::chrome::hint_sentences(theme, area.width, popup.hints)
+            .into_iter()
+            .take(geometry.hint_rows),
+    );
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Text for the trailing status row in the mention popup; always rendered in
+/// the popup's dim style (`render_mention_candidates`), so no color travels
+/// with it.
+fn mention_status_text(
+    phase: &SearchPhase,
+    scanned_paths: usize,
+    candidates_empty: bool,
+) -> Option<String> {
+    match phase {
+        SearchPhase::Searching => Some("⋯ Searching files…".to_string()),
+        SearchPhase::Scanning => Some(format!("⋯ Scanning… {scanned_paths} paths")),
+        SearchPhase::Refreshing => Some("⋯ Refreshing…".to_string()),
+        SearchPhase::Complete if candidates_empty => Some("⋯ No matches".to_string()),
+        SearchPhase::Complete => None,
+        SearchPhase::Incomplete { .. } => Some("⋯ Search incomplete".to_string()),
+        SearchPhase::Stopping => Some("⋯ Stopping search…".to_string()),
+    }
+}
+
+/// Fixed (not state-dependent) notice shown above the plan-approval
+/// options; how many rows it wraps to at a given width is the only thing
+/// that varies, and `plan_approval_popup`/`plan_approval_option_hit_index`/
+/// `render_plan_approval_dialog` all need to agree on that row count.
+const PLAN_READY_NOTICE: &str = "The plan is ready. Choose whether to start implementation.";
+
+fn plan_approval_popup(area: Rect) -> Rect {
+    let width = 72u16.min(area.width.saturating_sub(4));
+    let inner_width = usize::from(width.saturating_sub(4));
+    let notice_rows = wrap_text(PLAN_READY_NOTICE, inner_width).len() as u16;
+    // notice + blank + 2 options + blank + hint, plus the 2 border rows
+    // `render_plan_approval_dialog` always draws.
+    let content_rows = notice_rows + 5;
+    let height = content_rows
+        .saturating_add(2)
+        .min(area.height.saturating_sub(2))
+        .max(1)
+        // Belt-and-suspenders: keeps the popup inside `area` even if a
+        // future non-zero-origin viewport hits the `.max(1)` floor above at
+        // `area.height <= 2`, where the bottom-anchor math below would
+        // otherwise place it above `area.y`.
+        .min(area.height);
+    let y = area
+        .bottom()
+        .saturating_sub(height.saturating_add(1))
+        .max(area.y);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        y,
+        width,
+        height,
+    )
+}
+
+pub(crate) fn plan_approval_option_hit_index(
+    state: &AppState,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    state.plan_approval_dialog.as_ref()?;
+    let popup = plan_approval_popup(state.viewport.frame_area?);
+    if column <= popup.x || column + 1 >= popup.right() {
+        return None;
+    }
+    let inner_width = usize::from(popup.width.saturating_sub(4));
+    let notice_rows = wrap_text(PLAN_READY_NOTICE, inner_width).len() as u16;
+    let first_option_row = popup.y + 1 + notice_rows + 1;
+    let index = row.checked_sub(first_option_row)? as usize;
+    (index < 2).then_some(index)
+}
+
+fn render_plan_approval_dialog(frame: &mut Frame, state: &AppState, theme: &Theme) {
+    let Some(dialog) = state.plan_approval_dialog.as_ref() else {
+        return;
+    };
+    let popup = plan_approval_popup(frame.area());
+    frame.render_widget(Clear, popup);
+    let inner_width = usize::from(popup.width.saturating_sub(4));
+
+    let target_mode = state.pre_plan_approval_mode.unwrap_or_default().as_str();
+    let labels = ["Yes, implement this plan", "No, stay in Plan mode"];
+    let details = [
+        format!("Switch to {target_mode} and start coding."),
+        "Continue planning with feedback.".to_string(),
+    ];
+    let label_width = labels
+        .iter()
+        .map(|label| UnicodeWidthStr::width(*label))
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line<'static>> = wrap_text(PLAN_READY_NOTICE, inner_width)
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, Style::default().fg(theme.text))))
+        .collect();
+    lines.push(Line::from(""));
+    for (index, label) in labels.iter().enumerate() {
+        lines.push(crate::chrome::option_line(
+            theme,
+            index == dialog.selected,
+            &(index + 1).to_string(),
+            label,
+            label_width,
+            &details[index],
+            inner_width,
+        ));
+    }
+    lines.push(Line::from(""));
+    lines.push(crate::chrome::hint_line(
+        theme,
+        inner_width,
+        &[
+            ("↑↓", "move"),
+            ("Enter", "confirm"),
+            ("PgUp/PgDn", "review plan"),
+            ("Esc", "stay in Plan mode"),
+        ],
+    ));
+
+    let block = crate::chrome::panel_block(theme, "Plan ready", theme.plan_mode);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Shared layout for the approval dialog, used by the renderer and the mouse
+/// hit-test so option rows can never drift apart.
+struct ApprovalDialogGeometry {
+    popup: Rect,
+    shown_diff_lines: usize,
+    /// Whether a truncation row was counted into `first_option_row`. Can be
+    /// `false` even when the diff itself is truncated, if the height floor
+    /// leaves no room to show the row; the renderer must key off this field,
+    /// not the diff's truncation state, so it never draws a row the geometry
+    /// didn't budget for.
+    truncation_row: bool,
+    first_option_row: u16,
+}
+
+pub(crate) fn confirmation_preview_lines(diff: &str, width: usize) -> Vec<String> {
+    crate::terminal_output::printable_output(diff)
+        .lines()
+        .flat_map(|line| {
+            let (indent, text) = line
+                .strip_prefix("  ")
+                .map_or(("", line), |text| ("  ", text));
+            let width = width.saturating_sub(indent.len()).max(1);
+            let mut rows = Vec::new();
+            let mut remaining = text;
+            loop {
+                let mut used = 0;
+                let mut last_space = None;
+                let mut end = remaining.len();
+                for (offset, grapheme) in remaining.grapheme_indices(true) {
+                    if offset > 0 && grapheme == " " {
+                        last_space = Some(offset);
+                    }
+                    let columns = UnicodeWidthStr::width(grapheme);
+                    if used > 0 && used + columns > width {
+                        end = last_space.unwrap_or(offset);
+                        break;
+                    }
+                    used += columns;
+                }
+                rows.push(format!("{indent}{}", &remaining[..end]));
+                if end == remaining.len() {
+                    break;
+                }
+                remaining = remaining[end..].trim_start_matches(' ');
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            rows
+        })
+        .collect()
+}
+
+fn approval_preview_line_count(dialog: &ApprovalDialog, width: u16) -> usize {
+    dialog.diff.as_deref().map_or(0, |diff| {
+        if dialog.is_confirmation_card() {
+            confirmation_preview_lines(diff, usize::from(width.saturating_sub(6))).len()
+        } else {
+            diff.lines().count()
+        }
+    })
+}
+
+/// Mirrors `user_input_region_height`: an upper-bound row budget for the
+/// composer slot so `render()` can size `chunks[6]` before the panel exists.
+/// `approval_dialog_geometry` then lays the actual content out within
+/// whatever height this reserves, truncating further if it must.
+fn approval_region_height(frame: Rect, dialog: &ApprovalDialog) -> u16 {
+    let tool_rows = u16::from(dialog.permission_kind.is_some());
+    let target_rows = u16::from(dialog.target.is_some());
+    let diff_line_count = approval_preview_line_count(dialog, frame.width);
+    // A diff takes up to a third of the screen; PgUp/PgDn page through the
+    // rest of it.
+    let diff_cap = usize::from((frame.height / 3).max(8));
+    let diff_rows = diff_line_count.min(diff_cap) as u16;
+    let truncation_row = u16::from(diff_line_count > diff_cap);
+    let option_rows = dialog.options.len() as u16;
+    (2 + tool_rows + target_rows + diff_rows + truncation_row + 1 + option_rows + 1 + 1).max(8)
+}
+
+/// How many diff lines the approval panel shows at once, as last drawn.
+pub(crate) fn approval_preview_page(state: &AppState) -> usize {
+    match (state.approval_dialog.as_ref(), state.viewport.input_area) {
+        (Some(dialog), Some(area)) => approval_dialog_geometry(area, dialog)
+            .shown_diff_lines
+            .max(1),
+        _ => 1,
+    }
+}
+
+pub(crate) fn approval_preview_last_page(state: &AppState, page: usize) -> usize {
+    state.approval_dialog.as_ref().map_or(0, |dialog| {
+        let width = state.viewport.input_area.map_or(0, |area| area.width);
+        approval_preview_line_count(dialog, width).saturating_sub(page)
+    })
+}
+
+fn approval_dialog_geometry(area: Rect, dialog: &ApprovalDialog) -> ApprovalDialogGeometry {
+    // `area` is the composer slot itself now (sized by `approval_region_height`),
+    // not the whole frame, so the popup fills it exactly instead of being
+    // centered and width-capped by `chrome::dialog_rect`.
+    let max_height = area.height;
+    // Content rows once laid out: tool (0/1, permission requests only) +
+    // target (0/1) + diff + truncation row + a blank separator + one row per
+    // option + a trailing blank + the hint row.
+    let tool_rows = u16::from(dialog.permission_kind.is_some());
+    let target_rows = u16::from(dialog.target.is_some());
+    let header_rows = tool_rows + target_rows;
+    let fixed_content_rows = header_rows + dialog.options.len() as u16 + 3;
+    let max_content_rows = max_height.saturating_sub(2);
+    let available_diff_rows = max_content_rows.saturating_sub(fixed_content_rows) as usize;
+    let source_diff_lines = approval_preview_line_count(dialog, area.width);
+    let diff_truncated = source_diff_lines > available_diff_rows;
+    let truncation_row = usize::from(diff_truncated && available_diff_rows > 0);
+    let shown_diff_lines =
+        source_diff_lines.min(available_diff_rows.saturating_sub(truncation_row));
+    let popup = area;
+    // Border, then the tool/target header lines, then the bounded diff
+    // block, then the blank separator before the first option.
+    let first_option_row =
+        popup.y + 1 + header_rows + shown_diff_lines as u16 + truncation_row as u16 + 1;
+    ApprovalDialogGeometry {
+        popup,
+        shown_diff_lines,
+        truncation_row: truncation_row > 0,
+        first_option_row,
+    }
+}
+
+/// Which approval option a click lands on, if any.
+pub(crate) fn approval_option_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    let dialog = state.approval_dialog.as_ref()?;
+    let area = state.viewport.input_area?;
+    let geometry = approval_dialog_geometry(area, dialog);
+    let popup = geometry.popup;
+    if popup.width < 3 || popup.height < 3 {
+        return None;
+    }
+    if column <= popup.x || column + 1 >= popup.x + popup.width {
+        return None;
+    }
+    if row + 1 >= popup.y + popup.height {
+        return None;
+    }
+    let index = row.checked_sub(geometry.first_option_row)? as usize;
+    (index < dialog.options.len()).then_some(index)
+}
+
+fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog, theme: &Theme) {
+    if area.is_empty() {
+        return;
+    }
+    let geometry = approval_dialog_geometry(area, dialog);
+    let popup = geometry.popup;
+    let inner_width = usize::from(popup.width.saturating_sub(4));
+    let mut content: Vec<Line<'static>> = Vec::new();
+    // A plain tool approval already names the tool in its title ("Approve ·
+    // <tool>"); a permission request's title names the risk instead
+    // ("Network Permission Required"), so the tool has to appear in the body.
+    if dialog.permission_kind.is_some() {
+        content.push(Line::from(vec![
+            Span::styled("tool  ", theme.muted_style()),
+            Span::styled(
+                dialog.tool.clone(),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    // The command or path being approved is drawn as text: an escape sequence
+    // in it must not be able to redraw what the user is agreeing to.
+    if let Some(target) = dialog.target.as_deref() {
+        content.push(Line::from(Span::styled(
+            truncate_to_display_width(
+                &crate::terminal_output::printable_output(target),
+                inner_width,
+            ),
+            Style::default().fg(theme.text),
+        )));
+    }
+    if let Some(diff) = &dialog.diff {
+        let rail = Span::styled("│ ".to_string(), theme.dim_style());
+        let width = inner_width.saturating_sub(2);
+        let printable = crate::terminal_output::printable_output(diff);
+        let wrapped;
+        let lines: Vec<&str> = if dialog.is_confirmation_card() {
+            wrapped = confirmation_preview_lines(diff, width);
+            wrapped.iter().map(String::as_str).collect()
+        } else {
+            printable.lines().collect()
+        };
+        let total = lines.len();
+        let first = dialog
+            .diff_scroll
+            .min(total.saturating_sub(geometry.shown_diff_lines));
+        for line in lines
+            .into_iter()
+            .skip(first)
+            .take(geometry.shown_diff_lines)
+        {
+            let color = if line.starts_with('+') {
+                theme.diff_add
+            } else if line.starts_with('-') {
+                theme.diff_remove
+            } else if line.starts_with("@@") || line.starts_with('$') {
+                theme.border
+            } else {
+                theme.muted
+            };
+            content.push(Line::from(vec![
+                rail.clone(),
+                Span::styled(
+                    truncate_to_display_width(line, inner_width.saturating_sub(2)),
+                    Style::default().fg(color),
+                ),
+            ]));
+        }
+        if geometry.truncation_row {
+            let position = if geometry.shown_diff_lines == 0 {
+                "… preview truncated".to_string()
+            } else {
+                format!(
+                    "… lines {}–{} of {total} · PgUp/PgDn scroll",
+                    first + 1,
+                    first + geometry.shown_diff_lines
+                )
+            };
+            content.push(Line::from(Span::styled(position, theme.dim_style())));
+        }
+    }
+    content.push(Line::from(""));
+    let labels: Vec<String> = dialog
+        .options
+        .iter()
+        .map(|option| match (*option, dialog.is_confirmation_card()) {
+            (ApprovalOption::Once, true) => "Confirm".to_owned(),
+            (ApprovalOption::Deny, true) => "Refuse".to_owned(),
+            _ => approval_option_label(*option, &dialog.tool, dialog.target.as_deref()),
+        })
+        .collect();
+    let label_width = labels
+        .iter()
+        .map(|label| UnicodeWidthStr::width(label.as_str()))
+        .max()
+        .unwrap_or(0);
+    for (index, option) in dialog.options.iter().enumerate() {
+        content.push(crate::chrome::option_line(
+            theme,
+            index == dialog.selected,
+            &option.key().to_string(),
+            &labels[index],
+            label_width,
+            if dialog.is_confirmation_card() {
+                ""
+            } else {
+                approval_option_detail(*option, &dialog.tool, dialog.target.as_deref())
+            },
+            inner_width,
+        ));
+    }
+    content.push(Line::from(""));
+    // `dialog.options` is never all four `ApprovalOption`s in numeric order
+    // (see `ApprovalDialog::options_for`): a target-less call skips key 2
+    // and offers 1, 3, 4. List the keys that actually exist instead of
+    // advertising a `1-4` range that can pick nothing on key 2.
+    let pick_keys = dialog
+        .options
+        .iter()
+        .map(|option| option.key().to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    content.push(crate::chrome::hint_line(
+        theme,
+        inner_width,
+        &[
+            ("↑↓", "move"),
+            (pick_keys.as_str(), "pick"),
+            ("Enter", "confirm"),
+            (
+                "Esc",
+                if dialog.is_confirmation_card() {
+                    "refuse"
+                } else {
+                    "deny"
+                },
+            ),
+        ],
+    ));
+    // Permission-specific risk titles stay in `ApprovalDialog::title()`; the
+    // ordinary case names the tool being approved instead of a generic label.
+    let title = match dialog.permission_kind {
+        None => format!("Approve · {}", dialog.tool),
+        Some(_) => dialog.title().trim().to_string(),
+    };
+    let block = crate::chrome::panel_block(theme, &title, theme.approval);
+    frame.render_widget(Paragraph::new(content).block(block), popup);
+}
+
+/// A computer approval for one of the user's existing windows.
+fn is_existing_window(tool: &str, target: Option<&str>) -> bool {
+    tool == "computer"
+        && target.is_some_and(|target| {
+            deepanvil_core::computer_apps::ComputerTarget::parse(target)
+                .window
+                .is_some()
+        })
+}
+
+fn approval_option_label(option: ApprovalOption, tool: &str, target: Option<&str>) -> String {
+    match option {
+        ApprovalOption::Once
+            if tool == "computer" && target.is_some_and(|target| target.ends_with("#secure")) =>
+        {
+            "Allow typing this once".to_string()
+        }
+        ApprovalOption::Once if is_existing_window(tool, target) => {
+            "Allow this window once".to_string()
+        }
+        ApprovalOption::Once => "Allow once".to_string(),
+        ApprovalOption::AlwaysTool if tool == "computer" => {
+            "Allow all apps this session".to_string()
+        }
+        ApprovalOption::AlwaysTool => format!("Allow {tool} this session"),
+        ApprovalOption::AlwaysTarget if is_existing_window(tool, target) => {
+            "Allow this window this session".to_string()
+        }
+        ApprovalOption::AlwaysTarget if tool == "computer" => {
+            "Allow this app this session".to_string()
+        }
+        ApprovalOption::AlwaysTarget => "Allow this exact call".to_string(),
+        ApprovalOption::AlwaysTargetSaved if tool == "computer" => {
+            "Always allow this app (saved)".to_string()
+        }
+        ApprovalOption::AlwaysTargetSaved => "Always allow this target (saved)".to_string(),
+        ApprovalOption::AlwaysToolSaved if tool == "computer" => {
+            "Always allow all apps (saved)".to_string()
+        }
+        ApprovalOption::AlwaysToolSaved => format!("Always allow {tool} (saved)"),
+        ApprovalOption::AlwaysServerSaved => match deepanvil_core::mcp_types::mcp_tool_server(tool) {
+            Some(server) => format!("Always allow the {server} server (saved)"),
+            None => "Always allow this server (saved)".to_string(),
+        },
+        ApprovalOption::Deny => "Deny".to_string(),
+    }
+}
+
+fn approval_option_detail(
+    option: ApprovalOption,
+    tool: &str,
+    target: Option<&str>,
+) -> &'static str {
+    match option {
+        ApprovalOption::Once => "run it now",
+        ApprovalOption::AlwaysTool if tool == "computer" => {
+            "skip approval for every app until you quit"
+        }
+        ApprovalOption::AlwaysTool => "skip approval for this tool until you quit",
+        ApprovalOption::AlwaysTarget if is_existing_window(tool, target) => {
+            "skip approval for this window until you quit"
+        }
+        ApprovalOption::AlwaysTarget if tool == "computer" => {
+            "skip approval for this app until you quit"
+        }
+        ApprovalOption::AlwaysTarget => "remember only this exact call",
+        ApprovalOption::AlwaysTargetSaved if tool == "computer" => {
+            "save an allow rule for this app"
+        }
+        ApprovalOption::AlwaysTargetSaved => "save an allow rule for this target",
+        ApprovalOption::AlwaysToolSaved if tool == "computer" => "save an allow rule for every app",
+        ApprovalOption::AlwaysToolSaved => "save an allow rule so future sessions skip it too",
+        ApprovalOption::AlwaysServerSaved => {
+            "save an allow rule covering every tool on this server"
+        }
+        ApprovalOption::Deny
+            if is_existing_window(tool, target)
+                && !target.is_some_and(|target| target.ends_with("#secure")) =>
+        {
+            "keep the window to yourself; DeepAnvil opens its own"
+        }
+        ApprovalOption::Deny => "ask DeepAnvil for another way",
+    }
+}
+
+/// Map a click inside the composer to a `(row, col)` cursor position in the
+/// textarea, replicating `render_composer`'s wrap and scroll behavior.
+pub(crate) fn composer_click_target(
+    textarea: &TextArea,
+    area: Rect,
+    column: u16,
+    row: u16,
+) -> Option<(u16, u16)> {
+    let inner = composer_inner(area);
+    if inner.is_empty() || !inner.contains(ratatui::layout::Position::new(column, row)) {
+        return None;
+    }
+    if textarea.is_empty() {
+        return Some((0, 0));
+    }
+
+    let width = inner.width as usize;
+    let layout = textarea_visual_layout(textarea, width);
+    if layout.rows.is_empty() {
+        return Some((0, 0));
+    }
+
+    // Same scroll-to-cursor behavior as render_input.
+    let start = textarea_visible_start(&layout, inner.height as usize);
+    let clicked = (start + (row - inner.y) as usize).min(layout.rows.len() - 1);
+    let target = (column - inner.x) as usize;
+    if clicked == layout.cursor_visual_row && target == layout.cursor_display_col {
+        let DataCursor(cursor_row, cursor_col) = textarea.cursor();
+        return Some((
