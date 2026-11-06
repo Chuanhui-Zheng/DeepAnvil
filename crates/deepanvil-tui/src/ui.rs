@@ -3996,3 +3996,802 @@ fn render_textarea_surface(
         return;
     }
 
+    let computed_layout;
+    let layout = if let Some(layout) = precomputed_layout {
+        layout
+    } else {
+        computed_layout = textarea_visual_layout_with_selection(
+            textarea,
+            inner.width as usize,
+            theme.selection_style(),
+        );
+        &computed_layout
+    };
+    let visible_height = inner.height as usize;
+    let start = textarea_visible_start(layout, visible_height);
+    let end = (start + visible_height).min(layout.lines.len());
+    let visible = layout.lines[start..end].to_vec();
+    let paragraph = Paragraph::new(visible)
+        .style(textarea.style())
+        .alignment(layout.alignment);
+    frame.render_widget(paragraph, inner);
+
+    if show_hardware_cursor && let Some(position) = visible_textarea_cursor(layout, inner) {
+        frame.set_cursor_position(position);
+    }
+}
+
+/// Renders the textarea's own block (search bar and setup screens still use a
+/// bordered `Block`; the composer no longer does) and returns its inner rect,
+/// or `area` unchanged when the textarea carries no block. The transient copy
+/// notice is composer-only chrome now; see `render_composer`.
+fn render_textarea_block(frame: &mut Frame, area: Rect, textarea: &TextArea) -> Rect {
+    if let Some(block) = textarea.block() {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    }
+}
+
+/// Total composer height: the visible textarea lines plus the top and bottom
+/// rules.
+fn composer_input_height(layout: &TextareaVisualLayout) -> u16 {
+    (layout.lines.len().max(1) as u16).saturating_add(2)
+}
+
+fn composer_visual_layout(
+    area_width: u16,
+    textarea: &TextArea,
+    theme: &Theme,
+) -> TextareaVisualLayout {
+    let inner_width = usize::from(area_width.saturating_sub(COMPOSER_PROMPT_WIDTH)).max(1);
+    textarea_visual_layout_with_selection(textarea, inner_width, theme.selection_style())
+}
+
+struct TextareaVisualLayout {
+    lines: Vec<Line<'static>>,
+    cursor_visual_row: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    cursor_display_col: usize,
+    cursor_cell_width: usize,
+    alignment: HorizontalAlignment,
+    rows: Vec<TextareaVisualRow>,
+}
+
+struct TextareaVisualRow {
+    logical_row: usize,
+    logical_range: Range<usize>,
+    graphemes: Vec<TextareaHitGrapheme>,
+}
+
+struct TextareaHitGrapheme {
+    logical_range: Range<usize>,
+    width: usize,
+}
+
+#[derive(Clone, Copy)]
+enum TextareaCursorCell {
+    Occupied { display_col: usize, width: usize },
+    Space,
+}
+
+impl TextareaCursorCell {
+    fn display_col(self, raw_display_col: usize) -> usize {
+        match self {
+            Self::Occupied { display_col, .. } => display_col,
+            Self::Space => raw_display_col,
+        }
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Self::Occupied { width, .. } => width,
+            Self::Space => 1,
+        }
+    }
+}
+
+/// Layout without an explicit selection style: the production caller
+/// (`composer_click_target`) only reads cursor/row geometry and never paints
+/// `.lines()`, so the exact selection color is moot there; tests that do
+/// inspect styled spans need a real, theme-adapted style to tell selected
+/// text apart from plain text, so this falls back to the dark theme's own
+/// `selection_style()` instead of an arbitrary literal color.
+fn textarea_visual_layout(textarea: &TextArea, width: usize) -> TextareaVisualLayout {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    textarea_visual_layout_with_selection(textarea, width, theme.selection_style())
+}
+
+fn textarea_visual_layout_with_selection(
+    textarea: &TextArea,
+    width: usize,
+    selection_style: Style,
+) -> TextareaVisualLayout {
+    if textarea.is_empty() {
+        let mut spans = vec![Span::styled(" ", textarea.cursor_style())];
+        if let Some(style) = textarea.placeholder_style() {
+            spans.push(Span::styled(textarea.placeholder_text().to_string(), style));
+        }
+        return TextareaVisualLayout {
+            lines: vec![Line::from(spans)],
+            cursor_visual_row: 0,
+            cursor_display_col: 0,
+            cursor_cell_width: 1,
+            alignment: textarea.alignment(),
+            rows: vec![TextareaVisualRow {
+                logical_row: 0,
+                logical_range: 0..0,
+                graphemes: Vec::new(),
+            }],
+        };
+    }
+
+    let DataCursor(cursor_row, cursor_col) = textarea.cursor();
+    let selection = textarea.selection_range();
+    let mut visual_lines = Vec::new();
+    let mut visual_rows = Vec::new();
+    let mut cursor_visual_line = 0usize;
+    let mut cursor_display_col = 0usize;
+    let mut cursor_cell_width = 0usize;
+
+    for (row, original_line) in textarea.lines().iter().enumerate() {
+        let display_line = textarea_display_line(textarea, original_line);
+        let graphemes = textarea_graphemes(&display_line);
+        let ranges = textarea_wrap_ranges(&graphemes, display_line.chars().count(), width);
+        for (range_index, range) in ranges.iter().enumerate() {
+            let range_graphemes = textarea_graphemes_in_range(&graphemes, range);
+            let visual_index = visual_lines.len();
+            let is_last_range = range_index + 1 == ranges.len();
+            let contains_cursor = row == cursor_row
+                && cursor_in_visual_range(
+                    cursor_col,
+                    range,
+                    is_last_range,
+                    original_line.chars().count(),
+                );
+            let raw_cursor_display_col = contains_cursor
+                .then(|| textarea_display_width(&display_line, range.start, cursor_col));
+            let cursor_inside_grapheme = contains_cursor
+                && range_graphemes.iter().any(|grapheme| {
+                    grapheme.logical_range.start < cursor_col
+                        && cursor_col < grapheme.logical_range.end
+                });
+            let needs_synthetic_cursor = raw_cursor_display_col
+                .is_some_and(|display_col| width > 0 && display_col >= width)
+                && !cursor_inside_grapheme;
+            let cursor_cell = raw_cursor_display_col.and_then(|raw_display_col| {
+                if needs_synthetic_cursor || width == 0 {
+                    None
+                } else {
+                    let cursor_cell =
+                        textarea_cursor_cell(range_graphemes, cursor_col, raw_display_col);
+                    cursor_visual_line = visual_index;
+                    cursor_display_col = cursor_cell.display_col(raw_display_col);
+                    cursor_cell_width = cursor_cell.width();
+                    Some(cursor_cell)
+                }
+            });
+            visual_lines.push(render_textarea_visual_line(
+                original_line,
+                row,
+                range.clone(),
+                textarea,
+                selection,
+                cursor_cell,
+                range_graphemes,
+                selection_style,
+            ));
+            visual_rows.push(TextareaVisualRow {
+                logical_row: row,
+                logical_range: range.clone(),
+                graphemes: range_graphemes
+                    .iter()
+                    .map(|grapheme| TextareaHitGrapheme {
+                        logical_range: grapheme.logical_range.clone(),
+                        width: grapheme.width,
+                    })
+                    .collect(),
+            });
+            if needs_synthetic_cursor {
+                cursor_visual_line = visual_lines.len();
+                cursor_display_col = 0;
+                cursor_cell_width = 1;
+                visual_lines.push(Line::from(Span::styled(" ", textarea.cursor_style())));
+                visual_rows.push(TextareaVisualRow {
+                    logical_row: row,
+                    logical_range: cursor_col..cursor_col,
+                    graphemes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if visual_lines.is_empty() {
+        visual_lines.push(Line::from(Span::styled(" ", textarea.cursor_style())));
+        visual_rows.push(TextareaVisualRow {
+            logical_row: 0,
+            logical_range: 0..0,
+            graphemes: Vec::new(),
+        });
+    }
+
+    TextareaVisualLayout {
+        lines: visual_lines,
+        cursor_visual_row: cursor_visual_line,
+        cursor_display_col,
+        cursor_cell_width,
+        alignment: textarea.alignment(),
+        rows: visual_rows,
+    }
+}
+
+fn textarea_display_line(textarea: &TextArea, logical_line: &str) -> String {
+    match textarea.mask_char() {
+        Some(mask) => std::iter::repeat(mask)
+            .take(logical_line.chars().count())
+            .collect(),
+        None => logical_line.to_string(),
+    }
+}
+
+struct TextareaGrapheme<'a> {
+    text: &'a str,
+    logical_range: Range<usize>,
+    width: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEXTAREA_GRAPHEME_TOKENIZATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_textarea_grapheme_tokenization_count() {
+    TEXTAREA_GRAPHEME_TOKENIZATIONS.set(0);
+}
+
+#[cfg(test)]
+fn textarea_grapheme_tokenization_count() -> usize {
+    TEXTAREA_GRAPHEME_TOKENIZATIONS.get()
+}
+
+fn textarea_graphemes(line: &str) -> Vec<TextareaGrapheme<'_>> {
+    #[cfg(test)]
+    TEXTAREA_GRAPHEME_TOKENIZATIONS.with(|count| count.set(count.get() + 1));
+    let mut logical_start = 0usize;
+    line.graphemes(true)
+        .map(|text| {
+            let logical_end = logical_start + text.chars().count();
+            let grapheme = TextareaGrapheme {
+                text,
+                logical_range: logical_start..logical_end,
+                width: UnicodeWidthStr::width(text),
+            };
+            logical_start = logical_end;
+            grapheme
+        })
+        .collect()
+}
+
+fn textarea_graphemes_in_range<'a>(
+    graphemes: &'a [TextareaGrapheme<'a>],
+    range: &Range<usize>,
+) -> &'a [TextareaGrapheme<'a>] {
+    let start = graphemes.partition_point(|grapheme| grapheme.logical_range.end <= range.start);
+    let end = graphemes.partition_point(|grapheme| grapheme.logical_range.start < range.end);
+    &graphemes[start.min(end)..end]
+}
+
+fn cursor_in_visual_range(
+    cursor_col: usize,
+    range: &Range<usize>,
+    is_last_range: bool,
+    line_len: usize,
+) -> bool {
+    range.contains(&cursor_col) || (is_last_range && cursor_col == line_len)
+}
+
+fn textarea_display_width(display_line: &str, start: usize, end: usize) -> usize {
+    UnicodeWidthStr::width(textarea_char_slice(display_line, start, end))
+}
+
+fn textarea_char_slice(text: &str, start: usize, end: usize) -> &str {
+    let start = textarea_char_byte_index(text, start);
+    let end = textarea_char_byte_index(text, end);
+    &text[start.min(end)..end]
+}
+
+fn textarea_char_byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte_index, _)| byte_index)
+}
+
+fn textarea_cursor_cell(
+    graphemes: &[TextareaGrapheme<'_>],
+    cursor_col: usize,
+    raw_display_col: usize,
+) -> TextareaCursorCell {
+    let mut display_col = 0usize;
+    let mut cursor_in_zero_width_grapheme = false;
+    for grapheme in graphemes {
+        let next_display_col = display_col + grapheme.width;
+        if grapheme.width == 0 {
+            cursor_in_zero_width_grapheme |= grapheme.logical_range.contains(&cursor_col);
+        } else if grapheme.logical_range.contains(&cursor_col)
+            || cursor_in_zero_width_grapheme
+            || raw_display_col < next_display_col
+        {
+            return TextareaCursorCell::Occupied {
+                display_col,
+                width: grapheme.width,
+            };
+        }
+        display_col = next_display_col;
+    }
+    TextareaCursorCell::Space
+}
+
+fn textarea_visible_start(layout: &TextareaVisualLayout, visible_height: usize) -> usize {
+    if layout.lines.len() <= visible_height {
+        0
+    } else if layout.cursor_visual_row >= visible_height {
+        layout.cursor_visual_row + 1 - visible_height
+    } else {
+        0
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn visible_textarea_cursor(layout: &TextareaVisualLayout, inner: Rect) -> Option<Position> {
+    if inner.is_empty()
+        || layout.alignment != HorizontalAlignment::Left
+        || layout.cursor_visual_row >= layout.lines.len()
+        || layout
+            .cursor_display_col
+            .checked_add(layout.cursor_cell_width)?
+            > inner.width as usize
+    {
+        return None;
+    }
+    let start = textarea_visible_start(layout, inner.height as usize);
+    let row = layout.cursor_visual_row.checked_sub(start)?;
+    if row >= inner.height as usize {
+        return None;
+    }
+    Some(Position::new(
+        inner
+            .x
+            .checked_add(layout.cursor_display_col.try_into().ok()?)?,
+        inner.y.checked_add(row.try_into().ok()?)?,
+    ))
+}
+
+fn render_textarea_visual_line(
+    original_line: &str,
+    row: usize,
+    range: Range<usize>,
+    textarea: &TextArea,
+    selection: Option<((usize, usize), (usize, usize))>,
+    cursor_cell: Option<TextareaCursorCell>,
+    graphemes: &[TextareaGrapheme<'_>],
+    selection_style: Style,
+) -> Line<'static> {
+    let base_style = textarea.style();
+    let cursor_style = textarea.cursor_style();
+    let cursor_line_style = textarea.cursor_line_style();
+    let mut spans = Vec::new();
+    let mut pending = String::new();
+    let mut pending_style = base_style;
+    let mut attached_zero_width = String::new();
+    let mut attached_logical_start = None;
+    let mut rendered_visible_grapheme = false;
+    let mut display_col = 0usize;
+
+    for grapheme in graphemes {
+        if grapheme.width == 0 {
+            attached_logical_start.get_or_insert(grapheme.logical_range.start);
+            attached_zero_width.push_str(grapheme.text);
+            continue;
+        }
+        let logical_range = attached_logical_start
+            .take()
+            .unwrap_or(grapheme.logical_range.start)
+            ..grapheme.logical_range.end;
+        let next_display_col = display_col + grapheme.width;
+        let style = if matches!(
+            cursor_cell,
+            Some(TextareaCursorCell::Occupied {
+                display_col: cursor_col,
+                ..
+            }) if display_col == cursor_col
+        ) {
+            cursor_style
+        } else if logical_range
+            .clone()
+            .any(|col| selection_contains(selection, row, col))
+        {
+            selection_style
+        } else if row == textarea.cursor().0 {
+            cursor_line_style
+        } else {
+            base_style
+        };
+        let mut rendered_grapheme = std::mem::take(&mut attached_zero_width);
+        rendered_grapheme.push_str(grapheme.text);
+        attached_zero_width.clear();
+        push_styled_text(
+            &mut spans,
+            &mut pending,
+            &mut pending_style,
+            &rendered_grapheme,
+            style,
+        );
+        rendered_visible_grapheme = true;
+        display_col = next_display_col;
+    }
+
+    let zero_width_cursor_cell = !attached_zero_width.is_empty() && !rendered_visible_grapheme;
+    if zero_width_cursor_cell {
+        let logical_start = attached_logical_start.unwrap_or(range.end);
+        let logical_range = logical_start..range.end;
+        let style = if cursor_cell.is_some() {
+            cursor_style
+        } else if logical_range
+            .clone()
+            .any(|col| selection_contains(selection, row, col))
+        {
+            selection_style
+        } else if row == textarea.cursor().0 {
+            cursor_line_style
+        } else {
+            base_style
+        };
+        let mut cursor_cell = String::from(" ");
+        cursor_cell.push_str(&attached_zero_width);
+        push_styled_text(
+            &mut spans,
+            &mut pending,
+            &mut pending_style,
+            &cursor_cell,
+            style,
+        );
+    } else if !attached_zero_width.is_empty() {
+        pending.push_str(&attached_zero_width);
+    }
+    flush_pending_span(&mut spans, &mut pending, pending_style);
+
+    if matches!(cursor_cell, Some(TextareaCursorCell::Space)) && !zero_width_cursor_cell {
+        spans.push(Span::styled(" ", cursor_style));
+    } else if selection_contains(selection, row, range.end)
+        && range.end == original_line.chars().count()
+    {
+        spans.push(Span::styled(" ", selection_style));
+    }
+
+    Line::from(spans)
+}
+
+fn selection_contains(
+    selection: Option<((usize, usize), (usize, usize))>,
+    row: usize,
+    col: usize,
+) -> bool {
+    let Some(((start_row, start_col), (end_row, end_col))) = selection else {
+        return false;
+    };
+    (row > start_row || (row == start_row && col >= start_col))
+        && (row < end_row || (row == end_row && col < end_col))
+}
+
+fn push_styled_text(
+    spans: &mut Vec<Span<'static>>,
+    pending: &mut String,
+    pending_style: &mut Style,
+    text: &str,
+    style: Style,
+) {
+    if pending.is_empty() {
+        *pending_style = style;
+    } else if *pending_style != style {
+        flush_pending_span(spans, pending, *pending_style);
+        *pending_style = style;
+    }
+    pending.push_str(text);
+}
+
+fn flush_pending_span(spans: &mut Vec<Span<'static>>, pending: &mut String, pending_style: Style) {
+    if !pending.is_empty() {
+        spans.push(Span::styled(std::mem::take(pending), pending_style));
+    }
+}
+
+fn textarea_wrap_ranges(
+    graphemes: &[TextareaGrapheme<'_>],
+    line_len: usize,
+    width: usize,
+) -> Vec<Range<usize>> {
+    if graphemes.is_empty() || width == 0 {
+        return vec![0..line_len];
+    }
+
+    let mut ranges = Vec::new();
+    let mut current_start = None;
+    let mut current_end = 0usize;
+    let mut current_width = 0usize;
+    let mut segment_start = 0;
+
+    for segment_end in 1..=graphemes.len() {
+        let final_grapheme = &graphemes[segment_end - 1];
+        if segment_end < graphemes.len() && !textarea_grapheme_ends_segment(final_grapheme) {
+            continue;
+        }
+        let segment = &graphemes[segment_start..segment_end];
+        let segment_logical_start = segment[0].logical_range.start;
+        let segment_logical_end = segment
+            .last()
+            .map(|grapheme| grapheme.logical_range.end)
+            .unwrap_or(segment_logical_start);
+        let segment_width = segment.iter().map(|grapheme| grapheme.width).sum::<usize>();
+
+        if segment_width > width {
+            if let Some(start) = current_start.take() {
+                ranges.push(start..current_end);
+            }
+            let (start, end, display_width) =
+                push_hard_wrapped_segment(&mut ranges, segment, width);
+            current_start = Some(start);
+            current_end = end;
+            current_width = display_width;
+        } else if current_start.is_none() {
+            current_start = Some(segment_logical_start);
+            current_end = segment_logical_end;
+            current_width = segment_width;
+        } else if current_width + segment_width <= width {
+            current_end = segment_logical_end;
+            current_width += segment_width;
+        } else {
+            ranges.push(current_start.unwrap_or(segment_logical_start)..current_end);
+            current_start = Some(segment_logical_start);
+            current_end = segment_logical_end;
+            current_width = segment_width;
+        }
+
+        segment_start = segment_end;
+    }
+
+    if let Some(start) = current_start {
+        ranges.push(start..current_end);
+    } else if ranges.is_empty() {
+        ranges.push(0..line_len);
+    }
+    ranges
+}
+
+fn textarea_grapheme_ends_segment(grapheme: &TextareaGrapheme<'_>) -> bool {
+    grapheme
+        .text
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '-')
+}
+
+fn push_hard_wrapped_segment(
+    ranges: &mut Vec<Range<usize>>,
+    segment: &[TextareaGrapheme<'_>],
+    width: usize,
+) -> (usize, usize, usize) {
+    let mut chunk_start = segment
+        .first()
+        .map(|grapheme| grapheme.logical_range.start)
+        .unwrap_or(0);
+    let mut current_col = chunk_start;
+    let mut current_width = 0usize;
+
+    for grapheme in segment {
+        if current_width > 0 && grapheme.width > 0 && current_width + grapheme.width > width {
+            ranges.push(chunk_start..current_col);
+            chunk_start = grapheme.logical_range.start;
+            current_width = 0;
+        }
+        current_col = grapheme.logical_range.end;
+        current_width += grapheme.width;
+    }
+
+    (chunk_start, current_col, current_width)
+}
+
+fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    // The live status dot + elapsed time moved to the activity line above the composer
+    // (see `render_activity`); this bottom line is now purely persistent metadata.
+    let line = status_line(state, theme, area.width as usize);
+
+    let paragraph = Paragraph::new(line);
+    frame.render_widget(paragraph, area);
+}
+
+fn workspace_status_spans(
+    state: &AppState,
+    theme: &Theme,
+    available_width: usize,
+) -> Vec<Span<'static>> {
+    let separator = " · ";
+    let separator_width = UnicodeWidthStr::width(separator);
+    if available_width <= separator_width {
+        return Vec::new();
+    }
+
+    let git_label = state.workspace_git.as_ref().map(GitIdentity::label);
+    let git_width = git_label
+        .as_deref()
+        .map(|label| separator_width + UnicodeWidthStr::width(label))
+        .unwrap_or(0);
+
+    let make_spans = |cwd: String, git: Option<String>| {
+        let mut spans = vec![Span::styled(cwd, Style::default().fg(theme.muted))];
+        if let Some(git) = git {
+            spans.push(Span::styled(
+                format!("{separator}{git}"),
+                Style::default().fg(theme.muted),
+            ));
+        }
+        spans
+    };
+
+    if let Some(git) = git_label.as_ref()
+        && available_width > separator_width + git_width
+    {
+        let cwd = compact_cwd(
+            &state.cwd,
+            available_width
+                .saturating_sub(separator_width)
+                .saturating_sub(git_width),
+        );
+        if !cwd.is_empty() {
+            return make_spans(cwd, Some(git.clone()));
+        }
+    }
+
+    let cwd = compact_cwd(&state.cwd, available_width - separator_width);
+    if cwd.is_empty() {
+        Vec::new()
+    } else {
+        make_spans(cwd, None)
+    }
+}
+
+fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
+    if let Some(retry) = state
+        .provider_retry
+        .as_ref()
+        .or_else(|| state.workflow_provider_retries.values().next_back())
+    {
+        let reason: String = retry
+            .reason
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let status = format!(
+            " Retrying in {}s (attempt {} of {}): {reason}",
+            retry.delay_ms.div_ceil(1000),
+            retry.attempt,
+            retry.max_attempts
+        );
+        return Line::from(Span::styled(
+            crate::display_text::truncate_to_display_width(&status, width),
+            Style::default().fg(theme.warning),
+        ));
+    }
+    let separator = " · ";
+    let shortcuts_owned = state.rewind.is_none()
+        && matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        );
+    // Left zone: mode chip (or side-conversation label) plus vim mode.
+    let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
+    if state.side_conversation_active()
+        && let Some(side) = state.side_conversation.as_ref()
+    {
+        left.push(Span::styled(
+            format!("Side · {} · Ctrl+/ back", side.parent_status.label()),
+            Style::default().fg(theme.plan_mode),
+        ));
+    } else {
+        left.push(Span::styled(
+            if shortcuts_owned {
+                state.approval_mode.as_str().to_owned()
+            } else {
+                format!("⇧Tab {}", state.approval_mode.as_str())
+            },
+            Style::default()
+                .fg(approval_mode_color(state.approval_mode, theme))
+                .add_modifier(Modifier::BOLD),
+        ));
+        if state.side_conversation_available() {
+            left.push(Span::styled(
+                "  Side · Ctrl+/".to_string(),
+                Style::default().fg(theme.plan_mode),
+            ));
+        }
+    }
+    let vim_mode = state
+        .vim_mode_label
+        .map(|label| Span::styled(format!("  {label}"), Style::default().fg(theme.warning)));
+
+    // Right zone, shrunk in this order: tokens · cost first, then the model ·
+    // effort cell (down to an 8-cell floor), then `ctx ◔ N%`, then the
+    // `? help` hint, and only then the model itself. Identity outranks the
+    // hint on a 40-cell terminal: `?` is still discoverable without it.
+    let mut model_text = format!(
+        "{}{separator}{}",
+        displayed_model_name(&state.model_name),
+        state.reasoning_effort.as_str()
+    );
+    let context_span = (state.context_limit_tokens() > 0).then(|| context_cell(state, theme));
+    let context_width = context_span
+        .as_ref()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .unwrap_or(0);
+    let usage = state.usage();
+    let usage_span = (usage.total_tokens() > 0).then(|| {
+        Span::styled(
+            format!(
+                "{separator}{}{separator}{}",
+                format_token_count(usage.total_tokens()),
+                format_cost(usage.estimated_cost_usd)
+            ),
+            theme.muted_style(),
+        )
+    });
+    let usage_width = usage_span
+        .as_ref()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .unwrap_or(0);
+    let help_text = if shortcuts_owned {
+        String::new()
+    } else {
+        format!("{separator}? help ")
+    };
+    let help_width = UnicodeWidthStr::width(help_text.as_str());
+
+    let span_width = |spans: &[Span<'static>]| -> usize {
+        spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum()
+    };
+    let left_width = span_width(&left) + vim_mode.as_ref().map_or(0, Span::width);
+
+    // Total right-zone width for a given state of the shrinkable cells.
+    let total = |model_width: usize, has_context: bool, has_usage: bool, has_help: bool| {
+        left_width
+            + model_width
+            + if has_context { context_width } else { 0 }
+            + if has_usage { usage_width } else { 0 }
+            + if has_help { help_width } else { 0 }
+            + 2
+    };
+
+    const MODEL_MIN_WIDTH: usize = 8;
+    let mut has_context = context_span.is_some();
+    let mut has_usage = usage_span.is_some();
+    let mut has_help = !shortcuts_owned;
+    let mut has_model = true;
+    let mut model_width = UnicodeWidthStr::width(model_text.as_str());
+
+    const CONSOLE_HINT: &str = "  Console · Ctrl+T";
+    let console_hint_width = CONSOLE_HINT.width();
+    let hint_fits = state.advertise_console()
+        && total(model_width, has_context, has_usage, has_help) + console_hint_width <= width;
+
+    // 1. Drop tokens/cost first.
+    if has_usage && total(model_width, has_context, has_usage, has_help) > width {
+        has_usage = false;
+    }
+    // 2. Truncate model · effort down to the 8-cell floor.
+    if total(model_width, has_context, has_usage, has_help) > width {
+        let reserved = left_width
