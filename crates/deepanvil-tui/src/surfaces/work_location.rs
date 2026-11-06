@@ -968,3 +968,972 @@ pub(super) fn view(
                     .as_ref()
                     .and_then(|fb| fb.branches.iter().find(|b| b.name == branch_name))
             {
+                let occupied = branch
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|path| !same_folder(path, Path::new(&state.workspace_path)));
+                if !branch.current && !occupied {
+                    hints.push("Enter to switch".into());
+                }
+            }
+        }
+    }
+    if surface.form.is_none() {
+        hints.push("Tab to switch tabs".into());
+    }
+
+    let empty_text = if surface.tab == 1 {
+        if data.read_branches_token.is_some() {
+            "Loading branches…"
+        } else if let Some(error) = &data.branches_error {
+            error.as_str()
+        } else {
+            "No matching branches."
+        }
+    } else if data.read_locations_token.is_some() {
+        "Loading worktrees…"
+    } else {
+        "No matching locations."
+    };
+
+    let search_placeholder = if surface.form.is_some() {
+        String::new()
+    } else if surface.tab == 1 {
+        "Search branches".into()
+    } else {
+        "Search locations".into()
+    };
+
+    SurfaceView {
+        title: surface.kind.title().into(),
+        title_note,
+        form_error: data.form_error.clone(),
+        tabs: vec!["Locations".into(), "Branches".into()],
+        search_placeholder,
+        items,
+        empty_text: empty_text.into(),
+        detail,
+        hints,
+    }
+}
+
+fn any_write_pending(state: &AppState, data: &WorkLocationState) -> bool {
+    state.review_write.is_some()
+        || data.creating_worktree_token.is_some()
+        || data.removing_worktree_token.is_some()
+        || data.switching_branch_token.is_some()
+}
+
+fn handle_location_primary(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    kind: RowKind,
+) -> SurfaceOutcome {
+    if !state.main_can_take_action() {
+        return SurfaceOutcome::Notice(RUNNING_MESSAGE.into());
+    }
+    let SurfaceData::WorkLocation(data) = &surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    if any_write_pending(state, data) {
+        return SurfaceOutcome::Stay;
+    }
+    match kind {
+        RowKind::Local => {
+            crate::console::terminal::close(state);
+            let action = UserAction::NewSessionIn {
+                cwd: PathBuf::from(&state.project_path),
+            };
+            state.enter_running_for_command(&action);
+            SurfaceOutcome::CloseAndDispatch(action)
+        }
+        RowKind::NewWorktree => {
+            let Some(project) = &data.project else {
+                return SurfaceOutcome::Stay;
+            };
+            let root = project.root.clone();
+            let taken = project.taken.clone();
+            spawn_create_into(&state.console_event_tx, surface, root, taken);
+            SurfaceOutcome::Stay
+        }
+        RowKind::Worktree(wt) => {
+            if wt.missing {
+                return SurfaceOutcome::Notice(format!(
+                    "This worktree is missing on disk: {}. Press Ctrl+D to prune it.",
+                    path_for_display(&wt.path)
+                ));
+            }
+            let prefix = data
+                .project
+                .as_ref()
+                .map(|project| project.prefix.as_path())
+                .unwrap_or_else(|| Path::new(""));
+            let cwd = conversation_folder(&wt.path, prefix);
+            crate::console::terminal::close(state);
+            let action = UserAction::NewSessionIn { cwd };
+            state.enter_running_for_command(&action);
+            SurfaceOutcome::CloseAndDispatch(action)
+        }
+        RowKind::NewBranch | RowKind::Branch(_) => SurfaceOutcome::Stay,
+    }
+}
+
+fn handle_worktree_remove(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    wt: DeepAnvilWorktree,
+) -> SurfaceOutcome {
+    let SurfaceData::WorkLocation(data) = &surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    let Some(project) = &data.project else {
+        return SurfaceOutcome::Stay;
+    };
+    if any_write_pending(state, data) {
+        return SurfaceOutcome::Stay;
+    }
+    if worktree_is_current(state, project, &wt) {
+        return SurfaceOutcome::Notice(REMOVE_CURRENT_MESSAGE.into());
+    }
+    if !wt.missing && wt.changed > 0 {
+        let branch = wt.branch.unwrap_or_else(|| format!("deepanvil/{}", wt.name));
+        return SurfaceOutcome::Confirm(remove_confirm_request(
+            wt.name, &branch, wt.changed, wt.commits,
+        ));
+    }
+    let root = project.root.clone();
+    let name = wt.name.clone();
+    let branch = wt.branch.unwrap_or_else(|| format!("deepanvil/{name}"));
+    spawn_remove_into(&state.console_event_tx, surface, root, name, branch, false);
+    SurfaceOutcome::Stay
+}
+
+fn check_branch_write_ready(
+    state: &AppState,
+    data: &WorkLocationState,
+) -> Result<(), &'static str> {
+    if state.attached_session {
+        return Err(ATTACHED_MESSAGE);
+    }
+    if !state.main_can_take_action() {
+        return Err(RUNNING_BRANCH_MESSAGE);
+    }
+    if any_write_pending(state, data) {
+        return Err(BUSY_WRITE_MESSAGE);
+    }
+    Ok(())
+}
+
+fn start_branch_worker(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    folder: PathBuf,
+    branch: String,
+    create: bool,
+) -> SurfaceOutcome {
+    spawn_branch_into(&state.console_event_tx, surface, folder, branch, create);
+    SurfaceOutcome::Stay
+}
+
+fn handle_branch_form_submit(state: &mut AppState, surface: &mut CommandSurface) -> SurfaceOutcome {
+    let ready = {
+        let SurfaceData::WorkLocation(data) = &surface.data else {
+            return SurfaceOutcome::Stay;
+        };
+        check_branch_write_ready(state, data)
+    };
+    if let Err(message) = ready {
+        surface.form = None;
+        if let SurfaceData::WorkLocation(data) = &mut surface.data {
+            data.form_error = None;
+        }
+        return SurfaceOutcome::Notice(message.into());
+    }
+    let name = surface
+        .form
+        .as_ref()
+        .and_then(|form| form.fields.first())
+        .and_then(|field| match &field.kind {
+            FormFieldKind::Text { value, .. } => Some(value.trim().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        if let SurfaceData::WorkLocation(data) = &mut surface.data {
+            data.form_error = Some("Enter a branch name.".into());
+        }
+        return SurfaceOutcome::Stay;
+    }
+    let folder = PathBuf::from(&state.workspace_path);
+    start_branch_worker(state, surface, folder, name, true)
+}
+
+pub(super) fn on_command(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    command: SurfaceCommand,
+) -> SurfaceOutcome {
+    if state.attached_session {
+        return SurfaceOutcome::Notice(ATTACHED_MESSAGE.into());
+    }
+    if matches!(command, SurfaceCommand::SubmitForm) {
+        return handle_branch_form_submit(state, surface);
+    }
+    let rows = {
+        let SurfaceData::WorkLocation(data) = &surface.data else {
+            return SurfaceOutcome::Stay;
+        };
+        active_rows(state, surface.tab, &surface.query, data)
+    };
+    let Some(row) = rows.get(surface.selected) else {
+        return SurfaceOutcome::Stay;
+    };
+    let kind = row.kind.clone();
+    match (surface.tab, command) {
+        (0, SurfaceCommand::Primary) => handle_location_primary(state, surface, kind),
+        (0, SurfaceCommand::Shortcut('d')) => {
+            if let RowKind::Worktree(wt) = kind {
+                handle_worktree_remove(state, surface, wt)
+            } else {
+                SurfaceOutcome::Stay
+            }
+        }
+        (1, SurfaceCommand::Primary) => {
+            let ready = {
+                let SurfaceData::WorkLocation(data) = &surface.data else {
+                    return SurfaceOutcome::Stay;
+                };
+                check_branch_write_ready(state, data)
+            };
+            if let Err(message) = ready {
+                return SurfaceOutcome::Notice(message.into());
+            }
+            match kind {
+                RowKind::NewBranch => {
+                    if let SurfaceData::WorkLocation(data) = &mut surface.data {
+                        data.form_error = None;
+                    }
+                    surface.form = Some(SurfaceForm {
+                        title: "New branch".into(),
+                        fields: vec![FormField {
+                            label: "Name".into(),
+                            kind: FormFieldKind::Text {
+                                value: String::new(),
+                                placeholder: "branch name".into(),
+                                masked: false,
+                            },
+                        }],
+                        focus: 0,
+                    });
+                    SurfaceOutcome::Stay
+                }
+                RowKind::Branch(branch) => {
+                    if branch.current {
+                        return SurfaceOutcome::Notice(format!(
+                            "Already on branch {}.",
+                            branch.name
+                        ));
+                    }
+                    if let Some(wt_path) = branch
+                        .worktree_path
+                        .as_deref()
+                        .filter(|path| !same_folder(path, Path::new(&state.workspace_path)))
+                    {
+                        let wt_label = deepanvil_worktree_of(wt_path)
+                            .map(|place| format!("worktree {}", place.name))
+                            .unwrap_or_else(|| path_for_display(wt_path));
+                        return SurfaceOutcome::Notice(format!(
+                            "Branch {} is checked out in {wt_label}.",
+                            branch.name
+                        ));
+                    }
+                    let folder = PathBuf::from(&state.workspace_path);
+                    start_branch_worker(state, surface, folder, branch.name, false)
+                }
+                RowKind::Local | RowKind::NewWorktree | RowKind::Worktree(_) => {
+                    SurfaceOutcome::Stay
+                }
+            }
+        }
+        _ => SurfaceOutcome::Stay,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_fixture_worktrees(
+    state: &mut AppState,
+    project: ProjectWorktrees,
+    root_trusted: bool,
+) {
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    if let SurfaceData::WorkLocation(data) = &mut surface.data {
+        data.project = Some(project);
+        data.locations_loaded = true;
+        data.root_trusted = root_trusted;
+        data.read_locations_token = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_fixture_branches(state: &mut AppState, branches: FolderBranches) {
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    if let SurfaceData::WorkLocation(data) = &mut surface.data {
+        data.branches = Some(branches);
+        data.branches_loaded = true;
+        data.read_branches_token = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_surface::{ConfirmAction, SurfaceKind};
+    use crate::command_surface_actions::{handle_command_surface_key, handle_confirm_key};
+    use crate::git_command::test_repo::{commit, init, repo_git};
+    use crate::protocol::{TuiEvent, UserAction};
+    use crate::test_support::isolate_deepanvil_home;
+    use crate::types::AppStatus;
+    use crossbeam_channel as mpsc;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::time::Duration;
+
+    fn wait_for_event(
+        events: &mpsc::Receiver<TuiEvent>,
+        mut pred: impl FnMut(&TuiEvent) -> bool,
+    ) -> TuiEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = events
+                .recv_timeout(left)
+                .expect("timely work_location event");
+            if pred(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn open_in_repo(
+        repo: &Path,
+    ) -> (
+        AppState,
+        mpsc::Receiver<UserAction>,
+        mpsc::Receiver<TuiEvent>,
+        crate::test_support::DeepAnvilHomeGuard,
+    ) {
+        let home = isolate_deepanvil_home();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx,
+            "test-session".into(),
+            "mock".into(),
+            repo.display().to_string(),
+        );
+        state.console_event_tx = Some(event_tx);
+        state.project_path = repo.display().to_string();
+        state.workspace_path = repo.display().to_string();
+        state.cwd = crate::workspace_status::display_cwd(repo);
+        (state, action_rx, event_rx, home)
+    }
+
+    fn drain_worktrees_loaded(state: &mut AppState, event_rx: &mpsc::Receiver<TuiEvent>) {
+        let event = wait_for_event(event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreesLoaded { .. })
+        });
+        state.update(event);
+    }
+
+    fn drain_branches_loaded(state: &mut AppState, event_rx: &mpsc::Receiver<TuiEvent>) {
+        let event = wait_for_event(event_rx, |ev| matches!(ev, TuiEvent::BranchesLoaded { .. }));
+        state.update(event);
+    }
+
+    #[test]
+    fn work_location_lists_local_new_and_the_project_worktrees() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let wt = crate::worktrees::create_worktree(repo.path(), "wt-1207-aaaa").unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        let surface = state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+        assert_eq!(surface.kind.title(), "Work location");
+        let view = super::view(
+            &state,
+            surface,
+            match &surface.data {
+                SurfaceData::WorkLocation(d) => d,
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(view.tabs, vec!["Locations", "Branches"]);
+        assert_eq!(view.items.len(), 3);
+        assert_eq!(view.items[0].title, "Local");
+        assert!(
+            view.items[0]
+                .meta
+                .iter()
+                .any(|m| m.text.contains("current"))
+        );
+        assert_eq!(view.items[1].title, "New worktree");
+        assert_eq!(view.items[2].title, wt.name);
+    }
+
+    #[test]
+    fn enter_on_new_worktree_creates_it_then_starts_a_conversation_there() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        // Move to "New worktree" (index 1) and press Enter.
+        let tx = state.event_tx.clone();
+        handle_command_surface_key(&mut state, key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("surface waits while creating");
+        let view = crate::surfaces::view(&state, surface, 120);
+        assert!(view.items.iter().any(|i| i.title == "Creating worktree…"));
+
+        let created = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeCreated { .. })
+        });
+        let created_path = match &created {
+            TuiEvent::WorktreeCreated { result: Ok(wt), .. } => wt.path.clone(),
+            other => panic!("expected WorktreeCreated Ok, got {other:?}"),
+        };
+        state.update(created);
+        assert!(state.command_surface.is_none());
+        let sent = action_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("NewSessionIn");
+        assert!(matches!(sent, UserAction::NewSessionIn { cwd } if cwd == created_path));
+    }
+
+    #[test]
+    fn enter_on_local_starts_a_conversation_in_the_project_folder() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let wt = crate::worktrees::create_worktree(repo.path(), "wt-1207-loc1").unwrap();
+        let (mut state, action_rx, event_rx, _home) = open_in_repo(repo.path());
+        state.workspace_path = wt.path.display().to_string();
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        let tx = state.event_tx.clone();
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.is_none());
+        let sent = action_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("NewSessionIn Local");
+        assert!(matches!(sent, UserAction::NewSessionIn { cwd } if cwd == repo.path()));
+    }
+
+    #[test]
+    fn new_worktree_is_refused_while_the_conversation_runs() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+        state.status = AppStatus::Running;
+
+        let tx = state.event_tx.clone();
+        handle_command_surface_key(&mut state, key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("stays open with notice");
+        assert_eq!(surface.notice.as_deref(), Some(RUNNING_MESSAGE));
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ctrl_d_removes_a_clean_worktree_and_confirms_a_changed_one() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let clean = crate::worktrees::create_worktree(repo.path(), "wt-1207-cln1").unwrap();
+        let dirty = crate::worktrees::create_worktree(repo.path(), "wt-1207-drt1").unwrap();
+        fs::write(dirty.path.join("untracked.txt"), "dirty").unwrap();
+
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        // Select clean worktree and Ctrl+D -> immediate remove without confirmation.
+        let clean_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == clean.name)
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = clean_idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(state.confirm.is_none());
+        let removed = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(removed);
+        assert!(!clean.path.exists());
+        assert_eq!(
+            state.command_surface.as_ref().unwrap().notice.as_deref(),
+            Some(format!("Removed {}.", clean.name).as_str())
+        );
+
+        // Select dirty worktree and Ctrl+D -> confirmation dialog, then Confirm removes it.
+        let dirty_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == dirty.name)
+                .unwrap()
+        };
+        state.command_surface.as_mut().unwrap().selected = dirty_idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        let confirm = state
+            .confirm
+            .as_ref()
+            .expect("dirty remove requires confirmation");
+        assert_eq!(confirm.title, format!("Remove {}", dirty.name));
+        assert_eq!(confirm.confirm_label, "Remove");
+        assert!(
+            matches!(&confirm.action, ConfirmAction::RemoveWorktree { name } if name == &dirty.name)
+        );
+        state.confirm_visible = true;
+        handle_confirm_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let removed_dirty = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(removed_dirty);
+        assert!(!dirty.path.exists());
+    }
+
+    #[test]
+    fn the_current_folder_cannot_be_removed() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let current = crate::worktrees::create_worktree(repo.path(), "wt-1207-cur1").unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        state.workspace_path = current.path.display().to_string();
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        let idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == current.name)
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(state.confirm.is_none());
+        assert_eq!(
+            state.command_surface.as_ref().unwrap().notice.as_deref(),
+            Some(REMOVE_CURRENT_MESSAGE)
+        );
+        assert!(current.path.exists());
+    }
+
+    #[test]
+    fn an_attached_session_cannot_change_location() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, action_rx, event_rx, _home) = open_in_repo(repo.path());
+        state.attached_session = true;
+        open(&mut state);
+        assert!(event_rx.try_recv().is_err());
+        assert_eq!(
+            state.command_surface.as_ref().unwrap().notice.as_deref(),
+            Some(ATTACHED_MESSAGE)
+        );
+        let tx = state.event_tx.clone();
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.is_some());
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn outside_a_repository_only_local_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(dir.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        let surface = state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&state, surface, 120);
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].title, "Local");
+        assert_eq!(
+            surface.notice.as_deref(),
+            Some("Worktrees need a git repository.")
+        );
+    }
+
+    #[test]
+    fn an_untrusted_top_level_says_its_worktrees_are_untrusted() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+        let notice = state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            .unwrap();
+        assert!(
+            notice.contains("isn't trusted, so its worktrees aren't either. Run /trust add in a worktree conversation to trust it."),
+            "unexpected notice: {notice}"
+        );
+    }
+
+    #[test]
+    fn a_stale_worktree_read_is_dropped() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        let first = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreesLoaded { .. })
+        });
+        let wrong_token = match first {
+            TuiEvent::WorktreesLoaded {
+                token,
+                result,
+                root_trusted,
+            } => TuiEvent::WorktreesLoaded {
+                token: token + 999,
+                result,
+                root_trusted,
+            },
+            _ => unreachable!(),
+        };
+        state.update(wrong_token);
+        let surface = state.command_surface.as_ref().unwrap();
+        let SurfaceData::WorkLocation(data) = &surface.data else {
+            unreachable!();
+        };
+        assert!(!data.locations_loaded);
+    }
+
+    #[test]
+    fn branch_tab_switches_and_creates_local_branch() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        repo_git(repo.path(), &["checkout", "-b", "feature/existing"]);
+        commit(repo.path(), "feature commit", None);
+        repo_git(repo.path(), &["checkout", "-"]);
+
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+
+        let existing_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            assert_eq!(s.tab, 1);
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == "feature/existing")
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = existing_idx;
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let switched = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::BranchSwitched { .. })
+        });
+        state.update(switched);
+        assert!(state.command_surface.is_none());
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("feature/existing".into()))
+        );
+
+        // Open branches again and create a new branch via inline form.
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+        let tx = state.event_tx.clone();
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.as_ref().unwrap().form.is_some());
+        for ch in "topic/new-branch".chars() {
+            handle_command_surface_key(&mut state, key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let created = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::BranchSwitched { .. })
+        });
+        state.update(created);
+        assert!(state.command_surface.is_none());
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("topic/new-branch".into()))
+        );
+    }
+
+    #[test]
+    fn branch_switch_refuses_occupied_worktree_branch_and_active_review_write() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let wt = crate::worktrees::create_worktree(repo.path(), "wt-1207-occ1").unwrap();
+        let wt_branch = wt.branch.expect("created worktree branch");
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+
+        let wt_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == wt_branch)
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = wt_idx;
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let notice = state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            .unwrap();
+        assert!(notice.contains("worktree"), "{notice}");
+
+        // Switching while review_write is active is refused.
+        state.review_write = Some(crate::console::review::PendingWrite::for_test());
+        state.command_surface.as_mut().unwrap().selected = 0;
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.as_ref().unwrap().form.is_none());
+        assert!(state.command_surface.as_ref().unwrap().notice.is_some());
+    }
+
+    #[test]
+    fn ten_worktrees_show_a_cleanup_reminder_and_missing_worktree_prunes_keeping_commits() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let doomed = crate::worktrees::create_worktree(repo.path(), "wt-1207-miss").unwrap();
+        commit(&doomed.path, "unmerged worktree commit", None);
+        fs::remove_dir_all(&doomed.path).unwrap();
+
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        // Verify missing worktree row and prune via Ctrl+D keeping unmerged branch.
+        let miss_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            let v = crate::surfaces::view(&state, s, 120);
+            let idx = v.items.iter().position(|i| i.title == doomed.name).unwrap();
+            assert!(
+                v.items[idx].meta.iter().any(|m| m.text == "missing"),
+                "{:?}",
+                v.items[idx]
+                    .meta
+                    .iter()
+                    .map(|m| &m.text)
+                    .collect::<Vec<_>>()
+            );
+            idx
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = miss_idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        let removed = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(removed);
+        let notice = state
+            .command_surface
+            .as_ref()
+            .unwrap()
+            .notice
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            notice,
+            "Removed wt-1207-miss. Kept branch deepanvil/wt-1207-miss (1 commit)."
+        );
+
+        // Verify >= 10 worktrees title_note reminder.
+        let worktrees = (0..10)
+            .map(|idx| DeepAnvilWorktree {
+                name: format!("wt-1207-{idx:04}"),
+                path: repo
+                    .path()
+                    .join(format!(".deepanvil/worktrees/wt-1207-{idx:04}")),
+                branch: Some(format!("deepanvil/wt-1207-{idx:04}")),
+                changed: 0,
+                commits: 0,
+                missing: false,
+            })
+            .collect();
+        set_fixture_worktrees(
+            &mut state,
+            ProjectWorktrees {
+                root: repo.path().to_path_buf(),
+                prefix: PathBuf::new(),
+                head: ProjectHead {
+                    git: GitIdentity::Branch("main".into()),
+                    commit: "1234567".into(),
+                },
+                local_changes: false,
+                worktrees,
+                taken: Vec::new(),
+            },
+            true,
+        );
+        let s = state.command_surface.as_ref().unwrap();
+        let v = crate::surfaces::view(&state, s, 120);
+        assert_eq!(
+            v.title_note.as_deref(),
+            Some("10 worktrees · remove the ones you're done with")
+        );
+    }
+
+    #[test]
+    fn branch_switch_still_updates_workspace_git_after_closing_surface() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        repo_git(repo.path(), &["checkout", "-b", "feature/in-flight"]);
+        repo_git(repo.path(), &["checkout", "-"]);
+
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+
+        let target_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == "feature/in-flight")
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = target_idx;
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        // Close the surface while git switch runs in the background.
+        handle_command_surface_key(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.is_none());
+
+        let switched = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::BranchSwitched { .. })
+        });
+        state.update(switched);
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("feature/in-flight".into()))
+        );
+    }
+
+    #[test]
+    fn removal_needs_confirmation_updates_worktree_and_opens_confirm_and_form_omits_tab_hint() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let wt = crate::worktrees::create_worktree(repo.path(), "wt-1207-race").unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        // Worktree becomes dirty after initial load before Ctrl+D runs.
+        fs::write(wt.path.join("late.txt"), "dirty").unwrap();
+        let idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == wt.name)
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        let needs_confirm = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(needs_confirm);
+        let confirm = state
+            .confirm
+            .as_ref()
+            .expect("confirmation opened directly");
+        assert_eq!(confirm.title, format!("Remove {}", wt.name));
+        if let SurfaceData::WorkLocation(data) = &state.command_surface.as_ref().unwrap().data {
+            let cached = data
+                .project
+                .as_ref()
+                .unwrap()
+                .worktrees
+                .iter()
+                .find(|entry| entry.name == wt.name)
+                .unwrap();
+            assert!(cached.changed > 0);
+        }
+        state.confirm_visible = true;
+        handle_confirm_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let removed = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(removed);
+        assert!(!wt.path.exists());
+
+        // Switching to Branches and opening New branch form hides "Tab to switch tabs".
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let s = state.command_surface.as_ref().unwrap();
+        assert!(s.form.is_some());
+        let v = crate::surfaces::view(&state, s, 120);
+        assert!(
+            !v.hints.iter().any(|h| h == "Tab to switch tabs"),
+            "{:?}",
+            v.hints
+        );
+    }
+}
