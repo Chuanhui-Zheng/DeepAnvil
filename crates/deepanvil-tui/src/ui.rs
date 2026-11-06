@@ -4795,3 +4795,802 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
     // 2. Truncate model · effort down to the 8-cell floor.
     if total(model_width, has_context, has_usage, has_help) > width {
         let reserved = left_width
+            + if has_help { help_width } else { 0 }
+            + 2
+            + if has_context { context_width } else { 0 };
+        let floor = MODEL_MIN_WIDTH.min(model_width);
+        let budget = width.saturating_sub(reserved).max(floor);
+        if budget < model_width {
+            model_text = truncate_to_display_width(&model_text, budget);
+            model_width = UnicodeWidthStr::width(model_text.as_str());
+        }
+    }
+    // 3. Drop context entirely.
+    if has_context && total(model_width, has_context, has_usage, has_help) > width {
+        has_context = false;
+    }
+    // 4. Drop the `? help` hint before the model.
+    if has_help && total(model_width, has_context, has_usage, has_help) > width {
+        has_help = false;
+    }
+    // 5. Drop model · effort entirely — only once everything else is gone.
+    if has_model && total(model_width, has_context, has_usage, has_help) > width {
+        has_model = false;
+    }
+
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if has_model {
+        right.push(Span::styled(model_text, theme.muted_style()));
+    }
+    if has_context {
+        right.push(context_span.expect("has_context implies context_span is Some"));
+    }
+    if has_usage {
+        right.push(usage_span.expect("has_usage implies usage_span is Some"));
+    }
+    if has_help {
+        right.push(Span::styled(help_text, theme.muted_style()));
+    }
+    let right_width = span_width(&right);
+
+    // Middle zone: cwd · branch, only when there is room for at least 12 cells.
+    let mut available = width.saturating_sub(left_width + right_width);
+    let middle = workspace_status_spans(state, theme, available.saturating_sub(4));
+    let middle_width = span_width(&middle);
+    let show_middle = middle_width > 0 && available >= middle_width + 4;
+    // Keep the workspace text and right zone that would fit without the hint.
+    let reserved = if show_middle { middle_width + 4 } else { 0 };
+    if hint_fits && available >= reserved + console_hint_width {
+        left.push(Span::styled(
+            CONSOLE_HINT,
+            Style::default().fg(theme.plan_mode),
+        ));
+        available -= console_hint_width;
+    }
+    left.extend(vim_mode);
+
+    let mut spans = left;
+    if show_middle {
+        let gap = (available - middle_width) / 2;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(middle);
+        spans.push(Span::raw(" ".repeat(available - middle_width - gap)));
+    } else {
+        spans.push(Span::raw(" ".repeat(available)));
+    }
+    spans.extend(right);
+    Line::from(spans)
+}
+
+/// Humanize token counts for the status bar: 950 → "950", 8_664 → "8.7k",
+/// 1_250_000 → "1.3M". Full precision lives in `/cost`.
+pub(crate) fn format_token_count(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    }
+}
+
+/// Session cost with just enough precision to be meaningful: sub-cent costs
+/// show four decimals, anything larger the familiar two.
+pub(crate) fn format_cost(cost_usd: f64) -> String {
+    if cost_usd < 0.01 {
+        format!("${cost_usd:.4}")
+    } else {
+        format!("${cost_usd:.2}")
+    }
+}
+
+fn approval_mode_color(mode: ApprovalMode, theme: &Theme) -> Color {
+    match mode {
+        ApprovalMode::Suggest => theme.border,
+        ApprovalMode::AutoEdit => theme.approval,
+        ApprovalMode::FullAuto => theme.error,
+        ApprovalMode::Plan => theme.plan_mode,
+    }
+}
+
+/// First activity row used by focused unit tests. Production rendering uses the full
+/// bounded stack returned by `activity_lines`.
+#[cfg(test)]
+fn activity_line(state: &AppState, theme: &Theme) -> Option<String> {
+    // Width is generous and unused by any non-hint row; focused tests here
+    // never assert on the expanded dock's trailing hint line.
+    activity_lines(state, theme, 120)
+        .into_iter()
+        .next()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+}
+
+const MAX_DEFAULT_SUBAGENTS: usize = 4;
+/// Row cap for the subagent list once the tasks dock is expanded (`/tasks`
+/// or an automatic reveal). Higher than the compact default because the
+/// dock now owns the activity area instead of sharing it with a panel.
+const MAX_EXPANDED_SUBAGENTS: usize = 6;
+
+#[cfg(test)]
+fn activity_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    activity_rows(state, theme, width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// The activity area's lines, each with what a click on it reaches.
+fn activity_rows(
+    state: &AppState,
+    theme: &Theme,
+    width: u16,
+) -> Vec<(Line<'static>, Option<AgentHitTarget>)> {
+    let mut rows = Vec::new();
+    if state.composer_images.is_paste_in_flight() {
+        rows.push((
+            Line::from(Span::styled(
+                " ● reading image...".to_string(),
+                Style::default().fg(theme.warning),
+            )),
+            None,
+        ));
+    } else if let Some(line) = foreground_activity_line(state, theme) {
+        rows.push((line, None));
+    }
+    if let Some(line) = main_behind_child_line(state, theme) {
+        rows.push((line, Some(AgentHitTarget::Main)));
+    }
+    if state.main_alarm_view_visible() {
+        let alarms = state
+            .alarms
+            .as_ref()
+            .zip(state.alarm_now_ms.as_ref().and_then(|now| now()));
+        let schedules = state
+            .schedules
+            .as_ref()
+            .zip(state.schedule_now_ms.as_ref().and_then(|now| now()));
+        if let Some(line) = schedule_activity_row(alarms, schedules, &chrono::Local, width, theme) {
+            rows.push((line, None));
+        }
+    }
+
+    // The console Overview lists agents and background tasks.
+    if let Some(focus) = state.agent_dock_focus()
+        && matches!(
+            state.panel_mode,
+            PanelMode::Conversation | PanelMode::Agents
+        )
+    {
+        rows.extend(background_task_activity_rows(
+            state.agent_display_tasks(),
+            theme,
+            state.tick,
+            focus,
+            state.tasks_dock_visible(),
+            state.status == AppStatus::Idle,
+            width,
+        ));
+    }
+    rows
+}
+
+/// Name and target of the tool currently executing in the live pane, if any.
+fn current_tool_label(state: &AppState) -> Option<String> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            ChatMessage::ToolCall {
+                name,
+                target,
+                status,
+                ..
+            } if matches!(status.as_str(), "running" | "receiving") => {
+                let name = tool_display_name(name);
+                Some(match target {
+                    Some(target) => format!("{name} {}", truncate_to_display_width(target, 48)),
+                    None => name.to_string(),
+                })
+            }
+            _ => None,
+        })
+}
+
+fn stream_phase_label(state: &AppState) -> &'static str {
+    match state.transcript.messages.last() {
+        Some(ChatMessage::Reasoning { .. }) => "thinking",
+        Some(ChatMessage::AssistantChunk { .. }) | Some(ChatMessage::Assistant(_)) => "writing",
+        // Before its first model request, a turn waits for the MCP servers
+        // still connecting.
+        _ if !turn_has_model_output(state)
+            && state.mcp_catalog.servers.iter().any(|server| {
+                server.status == crate::surface_projection::McpServerStatusView::Starting
+            }) =>
+        {
+            "connecting MCP servers"
+        }
+        _ => "working",
+    }
+}
+
+/// Whether the model has said or done anything since the user's last
+/// message: thought, written, planned, or called a tool.
+fn turn_has_model_output(state: &AppState) -> bool {
+    state
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| !matches!(message, ChatMessage::User(_)))
+        .any(|message| {
+            matches!(
+                message,
+                ChatMessage::Reasoning { .. }
+                    | ChatMessage::Assistant(_)
+                    | ChatMessage::AssistantChunk { .. }
+                    | ChatMessage::ProposedPlan(_)
+                    | ChatMessage::ToolCall { .. }
+                    | ChatMessage::PlanUpdate { .. }
+            )
+        })
+}
+
+/// Under a child's conversation: what the main conversation is doing, when
+/// that matters to what the user can do here. A click on it returns.
+fn main_behind_child_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
+    state.conversation_target().task_id()?;
+    let (text, color) = match state.main_behind_child? {
+        crate::types::SideParentStatus::Running => ("Main is running · Esc return", theme.warning),
+        crate::types::SideParentStatus::NeedsApproval => {
+            ("Main needs your approval · Esc return", theme.approval)
+        }
+        crate::types::SideParentStatus::NeedsInput => {
+            ("Main needs your answer · Esc return", theme.approval)
+        }
+        _ if state.finished_child => ("Main is idle · Esc return", theme.muted),
+        _ => return None,
+    };
+    Some(Line::from(Span::styled(
+        format!(" ● {text}"),
+        Style::default().fg(color),
+    )))
+}
+
+fn foreground_activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
+    let spinner = spinner_frame(state.tick);
+    match &state.status {
+        AppStatus::Idle | AppStatus::Setup => None,
+        AppStatus::Running => {
+            let live_elapsed = state
+                .running_started_at
+                .map(|started| started.elapsed().as_secs())
+                .unwrap_or_default();
+            let persisted_goal_elapsed = state
+                .current_goal()
+                .filter(|goal| goal.status.should_continue())
+                .map(|goal| goal.time_used_seconds.max(0) as u64)
+                .unwrap_or_default();
+            let elapsed =
+                format_elapsed_compact(persisted_goal_elapsed.saturating_add(live_elapsed));
+            let detail =
+                current_tool_label(state).unwrap_or_else(|| stream_phase_label(state).to_string());
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {spinner} Running {elapsed}"),
+                    Style::default().fg(theme.warning),
+                ),
+                Span::styled(format!(" · {detail}"), theme.muted_style()),
+            ];
+            if state.conversation_target().task_id().is_none() {
+                spans.push(Span::styled(" · Esc interrupt", theme.dim_style()));
+            } else if !state.finished_child {
+                spans.push(Span::styled(" · /stop", theme.dim_style()));
+            }
+            Some(Line::from(spans))
+        }
+        AppStatus::Compacting => Some(Line::from(Span::styled(
+            format!(" {spinner} Compacting context…"),
+            Style::default().fg(theme.warning),
+        ))),
+        AppStatus::WaitingApproval => Some(Line::from(Span::styled(
+            " ● Waiting for your approval".to_string(),
+            Style::default().fg(theme.approval),
+        ))),
+        AppStatus::WaitingUserInput => Some(Line::from(Span::styled(
+            " ● Waiting for your answer".to_string(),
+            Style::default().fg(theme.approval),
+        ))),
+    }
+}
+
+#[cfg(test)]
+fn background_task_activity_lines(
+    tasks: &[BackgroundTaskSummary],
+    theme: &Theme,
+    tick: u64,
+    selected_task_id: Option<&str>,
+    expanded: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    background_task_activity_rows(
+        tasks,
+        theme,
+        tick,
+        crate::workflow_panel::AgentDockFocus {
+            selected: selected_task_id,
+            viewed: None,
+        },
+        expanded,
+        true,
+        width,
+    )
+    .into_iter()
+    .map(|(line, _)| line)
+    .collect()
+}
+
+/// The subagent rows the dock draws when there are more than it has room for:
+/// In a visit the mark stays visible; otherwise attention takes priority.
+/// The rows come back in list (start) order, never priority order.
+fn dock_rows<'a>(
+    visible: &[&'a BackgroundTaskSummary],
+    focus: crate::workflow_panel::AgentDockFocus<'_>,
+    cap: usize,
+) -> Vec<&'a BackgroundTaskSummary> {
+    if visible.len() <= cap {
+        return visible.to_vec();
+    }
+    let priority = |task: &BackgroundTaskSummary| -> u8 {
+        if focus.viewed.is_some() && focus.selected == Some(task.id.as_str()) {
+            0
+        } else if task.status.requires_attention() {
+            1
+        } else if focus.selected == Some(task.id.as_str()) {
+            2
+        } else {
+            3
+        }
+    };
+    let mut picked = (0..visible.len()).collect::<Vec<_>>();
+    // Stable: ties keep list order.
+    picked.sort_by_key(|&index| priority(visible[index]));
+    picked.truncate(cap);
+    picked.sort_unstable();
+    picked.into_iter().map(|index| visible[index]).collect()
+}
+
+#[cfg(test)]
+fn alarm_activity_row<Tz: chrono::TimeZone>(
+    view: &AlarmsView,
+    now_ms: i64,
+    tz: &Tz,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    schedule_activity_row(Some((view, now_ms)), None, tz, width, theme)
+}
+
+fn schedule_activity_row<Tz: chrono::TimeZone>(
+    alarms: Option<(&AlarmsView, i64)>,
+    schedules: Option<(&deepanvil_runtime::schedules::SchedulesView, i64)>,
+    tz: &Tz,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use crate::chrome::truncate_renderer_width;
+    use crate::surfaces::schedule::format_due_time;
+    use deepanvil_runtime::schedules::{PausedBy, TaskState};
+
+    let alarm_count = alarms.map_or(0, |(view, _)| view.alarms.len());
+    let nearest_alarm = alarms.and_then(|(view, now)| {
+        view.alarms
+            .first()
+            .map(|alarm| (alarm.due_at_ms, now, alarm.note.as_str()))
+    });
+    let hold = alarms
+        .filter(|_| alarm_count > 0)
+        .and_then(|(view, _)| view.hold);
+    let mut task_count = 0;
+    let mut failure_count = 0;
+    let mut nearest_task = None;
+    if let Some((view, now)) = schedules {
+        for task in &view.tasks {
+            match task.state {
+                TaskState::Active => {
+                    if let Some(due) = task.next_due_at_ms {
+                        task_count += 1;
+                        if nearest_task.is_none_or(|(nearest, _, _)| due < nearest) {
+                            nearest_task = Some((due, now, task.name.as_str()));
+                        }
+                    }
+                }
+                TaskState::Paused {
+                    by: PausedBy::Failures,
+                } => failure_count += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut prefix = " ◷ ".to_owned();
+    let mut suffix = String::new();
+    let label = if let Some(hold) = hold {
+        let noun = if alarm_count == 1 { "alarm" } else { "alarms" };
+        prefix.push_str(&match hold {
+            AlarmHold::Limit => format!("{alarm_count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"),
+            AlarmHold::Interrupted => format!("{alarm_count} {noun} waiting for your next message"),
+        });
+        nearest_task.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!(" · next task {time} · "));
+            name
+        })
+    } else {
+        let nearest = [nearest_alarm, nearest_task]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(due, _, _)| due);
+        nearest.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!("{time} · "));
+            let others = alarm_count + task_count - 1;
+            if others > 0 {
+                suffix = format!(" · {others} more");
+            }
+            name
+        })
+    };
+    if failure_count > 0 {
+        let noun = if failure_count == 1 { "task" } else { "tasks" };
+        let failed = format!("{failure_count} {noun} paused after failed runs");
+        if hold.is_none() && label.is_none() {
+            prefix.push_str(&format!("{failed} · /schedule"));
+        } else {
+            suffix.push_str(&format!(" · {failed}"));
+        }
+    } else if hold.is_none() && label.is_none() {
+        return None;
+    }
+    let width = usize::from(width);
+    if let Some(label) = label {
+        let available = width.saturating_sub(prefix.width() + suffix.width());
+        if available == 0 {
+            prefix.push('…');
+        } else {
+            prefix.push_str(&truncate_renderer_width(&one_line_label(label), available));
+        }
+    }
+    prefix.push_str(&suffix);
+    Some(Line::styled(
+        truncate_renderer_width(&prefix, width),
+        Style::default().fg(theme.muted),
+    ))
+}
+
+/// `idle` is whether Enter can open a background approval now: opening one
+/// takes over the status line, so it waits for a running turn to end.
+fn background_task_activity_rows(
+    tasks: &[BackgroundTaskSummary],
+    theme: &Theme,
+    tick: u64,
+    focus: crate::workflow_panel::AgentDockFocus<'_>,
+    expanded: bool,
+    idle: bool,
+    width: u16,
+) -> Vec<(Line<'static>, Option<AgentHitTarget>)> {
+    let activity_row = |text: String, color: Color| -> Line<'static> {
+        Line::from(Span::styled(format!(" {text}"), Style::default().fg(color)))
+    };
+    let mut lines = Vec::new();
+
+    // Expanded is the `/tasks` dock: it always shows a header (even with
+    // nothing running) so the dock has something to display and advertise
+    // its close hint, and its counts span every task type -- not just
+    // subagents -- so a MainSession approval is reflected even though it
+    // never becomes a selectable row below.
+    if expanded {
+        let overall = TaskActivitySummary::from_tasks(tasks);
+        lines.push((
+            activity_row(
+                format!(
+                    "◆ Tasks · {} active · {} approval",
+                    overall.active_count,
+                    counted(overall.attention_count, "needs", "need")
+                ),
+                if overall.requires_attention() {
+                    theme.approval
+                } else {
+                    theme.warning
+                },
+            ),
+            Some(AgentHitTarget::Workspace),
+        ));
+    }
+
+    let visible_subagents = tasks
+        .iter()
+        .filter(|task| focus.includes(task))
+        .collect::<Vec<_>>();
+    if !visible_subagents.is_empty() {
+        let subagent_cap = if expanded {
+            MAX_EXPANDED_SUBAGENTS
+        } else {
+            MAX_DEFAULT_SUBAGENTS
+        };
+        if !expanded {
+            let active = visible_subagents
+                .iter()
+                .filter(|task| task.status.is_active())
+                .count();
+            let attention = visible_subagents
+                .iter()
+                .filter(|task| task.status.requires_attention())
+                .count();
+            let mut header = format!("● Agents {active} active");
+            if attention > 0 {
+                header.push_str(&format!(" · {attention} attention"));
+            }
+            header.push_str(" · /agents view");
+            lines.push((
+                activity_row(
+                    header,
+                    if attention > 0 {
+                        theme.approval
+                    } else {
+                        theme.warning
+                    },
+                ),
+                Some(AgentHitTarget::Workspace),
+            ));
+        }
+        lines.push((
+            activity_row("  ○ Main [default]".to_string(), theme.text),
+            Some(AgentHitTarget::DockMain),
+        ));
+
+        for task in dock_rows(&visible_subagents, focus, subagent_cap) {
+            let selected = focus.selected == Some(task.id.as_str());
+            let selection = if selected { "›" } else { "○" };
+            let status = task_status_label(task.status);
+            let name = task.name.as_deref().unwrap_or(task.description.as_str());
+            let icon = if task.status == TaskStatus::Running {
+                spinner_frame(tick)
+            } else {
+                "●"
+            };
+            let color = task_status_color(task.status, theme);
+            let marker = if task.status == TaskStatus::Running && !selected {
+                icon
+            } else {
+                selection
+            };
+            let target = Some(AgentHitTarget::DockAgent(task.id.clone()));
+            lines.push((
+                activity_row(
+                    format!(
+                        "  {}",
+                        one_line_label(&format!("{marker} {name} · {status}"))
+                    ),
+                    color,
+                ),
+                target.clone(),
+            ));
+            let detail = if live_activity(task).is_some() || !is_live(task) {
+                subagent_progress_label_with_activity_limit(task, Some(64))
+            } else {
+                let mut detail = vec!["waiting for activity".to_string()];
+                if let Some(agent_type) = task.agent_type.as_deref() {
+                    detail.push(agent_type.to_string());
+                }
+                if let Some(turn) = task.subagent_turn {
+                    detail.push(format!("turn {turn}"));
+                }
+                detail.push(elapsed_label(task));
+                detail.join(", ")
+            };
+            lines.push((activity_row(format!("    {detail}"), theme.muted), target));
+        }
+        let overflow = visible_subagents.len().saturating_sub(subagent_cap);
+        if overflow > 0 {
+            lines.push((
+                activity_row(format!("  +{overflow} more · /tasks manage"), theme.muted),
+                Some(AgentHitTarget::Workspace),
+            ));
+        }
+    }
+
+    let pending_approval = tasks
+        .iter()
+        .any(crate::workflow_panel::is_pending_background_approval);
+    let activity = tasks
+        .iter()
+        .filter(|task| task.task_type != TaskType::Subagent)
+        .fold(TaskActivitySummary::default(), |mut activity, task| {
+            if task.status.is_active() {
+                activity.active_count += 1;
+            }
+            if task.status.requires_attention() {
+                activity.attention_count += 1;
+            }
+            activity
+        });
+    if activity.has_active_tasks() || activity.requires_attention() {
+        let mut labels = Vec::with_capacity(2);
+        if activity.active_count > 0 {
+            let noun = if activity.active_count == 1 {
+                "task"
+            } else {
+                "tasks"
+            };
+            labels.push(format!(
+                "{} background {noun} running",
+                activity.active_count
+            ));
+        }
+        if activity.attention_count > 0 {
+            let verb = if activity.attention_count == 1 {
+                "needs"
+            } else {
+                "need"
+            };
+            labels.push(format!("{} {verb} approval", activity.attention_count));
+        }
+
+        let color = if activity.requires_attention() {
+            theme.approval
+        } else {
+            theme.warning
+        };
+        lines.push((
+            activity_row(format!("● {}", labels.join(" · ")), color),
+            pending_approval.then_some(AgentHitTarget::BackgroundApproval),
+        ));
+    }
+
+    // Trailing hint row: leading space matches `activity_row`'s left margin
+    // so the hint lines up with every other row in the dock. It lists only
+    // keys that do something now: Shift+Up/Down picks an agent, and Enter
+    // opens the picked agent, or else the first background approval.
+    if expanded {
+        let agent_selected = focus
+            .selected
+            .is_some_and(|selected| visible_subagents.iter().any(|task| task.id == selected));
+        let mut keys = Vec::with_capacity(3);
+        if !visible_subagents.is_empty() {
+            keys.push(("Shift+↑↓", "select"));
+        }
+        if agent_selected {
+            keys.push(("Enter", "open"));
+        } else if pending_approval && idle {
+            keys.push(("Enter", "approve"));
+        }
+        keys.push(("Esc", "close"));
+        let hint = crate::chrome::hint_line(theme, usize::from(width).saturating_sub(1), &keys);
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(hint.spans);
+        lines.push((Line::from(spans), None));
+    }
+
+    lines
+}
+
+fn render_activity(frame: &mut Frame, area: Rect, activity_lines: &[Line<'static>]) {
+    if area.height == 0 {
+        return;
+    }
+    // First row stays blank as a spacer between the transcript tail and the indicator.
+    let mut lines = vec![Line::from("")];
+    let visible_rows = usize::from(area.height.saturating_sub(1));
+    lines.extend(activity_lines.iter().take(visible_rows).cloned());
+    let paragraph = Paragraph::new(lines);
+    frame.render_widget(paragraph, area);
+}
+
+pub(crate) fn format_elapsed_compact(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        return format!("{elapsed_secs}s");
+    }
+    if elapsed_secs < 3600 {
+        let minutes = elapsed_secs / 60;
+        let seconds = elapsed_secs % 60;
+        return format!("{minutes}m {seconds:02}s");
+    }
+    let hours = elapsed_secs / 3600;
+    let minutes = (elapsed_secs % 3600) / 60;
+    let seconds = elapsed_secs % 60;
+    format!("{hours}h {minutes:02}m {seconds:02}s")
+}
+
+/// Consumed share of the compaction line, as a ring glyph beside the same
+/// number (0% = empty, 100% = automatic compaction is due). Fed by the
+/// provider-reported prompt tokens once a turn completes. Pure local
+/// observability — never sent upstream, so it cannot affect DeepSeek's prefix
+/// cache. Hidden until a real budget is known.
+fn context_cell(state: &AppState, theme: &Theme) -> Span<'static> {
+    let used_tokens = state.context_used_tokens();
+    let limit_tokens = state.context_limit_tokens();
+    if limit_tokens == 0 {
+        return Span::raw("");
+    }
+    let used = used_tokens.min(limit_tokens);
+    let percent = u32::try_from((used * 100) / limit_tokens).unwrap_or(u32::MAX);
+    let color = if percent < 50 {
+        theme.success
+    } else if percent < 80 {
+        theme.warning
+    } else {
+        theme.error
+    };
+    Span::styled(
+        format!(" · ctx {} {percent}%", context_ring(percent)),
+        Style::default().fg(color),
+    )
+}
+
+/// A quarter-step ring that fills with the number beside it, so the glyph
+/// cannot be read as the opposite of the percentage: `○ 0%` is an untouched
+/// window, `● 100%` is the line where compaction starts.
+fn context_ring(percent: u32) -> &'static str {
+    match percent {
+        0..=12 => "○",
+        13..=37 => "◔",
+        38..=62 => "◑",
+        63..=87 => "◕",
+        _ => "●",
+    }
+}
+
+/// The help panel's rows and how many of them fit in `area`.
+struct ComposerPopup {
+    title: String,
+    items: Vec<crate::command_surface::SurfaceItem>,
+    selected: usize,
+    status: Option<String>,
+    hints: &'static [&'static str],
+}
+
+impl ComposerPopup {
+    fn slash(menu: &crate::types::SlashMenu) -> Self {
+        Self {
+            title: "Commands".into(),
+            items: menu
+                .items
+                .iter()
+                .map(|item| {
+                    popup_item(
+                        &item.command,
+                        &item.description,
+                        Some(crate::commands::command_group(&item.command)),
+                    )
+                })
+                .collect(),
+            selected: menu.selected,
+            status: None,
+            hints: &["Enter to run", "Tab to complete", "Esc to close"],
+        }
+    }
+
+    fn mentions(state: &AppState) -> Option<Self> {
+        let phase = state.mention.phase.as_ref()?;
+        let candidates = &state.mention.candidates;
+        let skills = state.mention.sigil == Some(deepanvil_runtime::mentions::MentionSigil::Dollar);
+        let status = if skills {
+            Some(if candidates.is_empty() {
+                "No matching skills.".to_string()
+            } else {
+                format!(
+                    "{}/{}",
+                    state.mention.selected.saturating_add(1),
+                    candidates.len()
