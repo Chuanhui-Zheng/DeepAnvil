@@ -3175,3 +3175,797 @@ mod tests {
         let mut cache = TranscriptRenderCache::default();
         let theme = theme();
         cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+
+        let mut search = TranscriptSearchState::default();
+        search.open_new();
+        search.replace_query("needle");
+        search.refresh_with(cache.content_generation(), 0, |query| {
+            cache.search(0, query)
+        });
+        assert_eq!(search.match_count(), 10_000);
+        assert_eq!(cache.last_search_lines_visited(), 10_000);
+
+        search.refresh_with(cache.content_generation(), 0, |_| unreachable!());
+        let _ = cache.viewport(0, 5_000, 20);
+        search.refresh_with(cache.content_generation(), 5_000, |_| unreachable!());
+        search.next();
+        search.previous();
+        assert_eq!(search.scan_count_for_test(), 1);
+    }
+
+    #[test]
+    fn transcript_search_ignores_unchanged_render_frames_and_rescans_only_changed_entries() {
+        let messages = (0..5_000)
+            .map(|index| ChatMessage::System {
+                text: format!("message {index} needle"),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let mut revisions = (1..=5_000).collect::<Vec<u64>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+
+        let mut search = TranscriptSearchState::default();
+        search.open_new();
+        search.replace_query("needle");
+        search.refresh_with(cache.content_generation(), 0, |query| {
+            cache.search(0, query)
+        });
+        assert_eq!(cache.last_search_lines_visited(), 5_000);
+
+        for _ in 0..100 {
+            search.refresh_with(cache.content_generation(), 0, |_| unreachable!());
+        }
+        assert_eq!(search.scan_count_for_test(), 1);
+
+        revisions[4_999] += 1;
+        cache.invalidate(4_999);
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+        search.refresh_with(cache.content_generation(), 0, |query| {
+            cache.search(0, query)
+        });
+
+        assert_eq!(cache.last_search_lines_visited(), 1);
+        assert_eq!(search.scan_count_for_test(), 2);
+        assert_eq!(search.match_count(), 5_000);
+    }
+
+    #[test]
+    fn thousand_streaming_blocks_rebuild_only_the_active_tail() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            tx,
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        for index in 0..1_000 {
+            state.update(TuiEvent::MessageDelta(format!("block {index}\n\n")));
+        }
+
+        assert_eq!(state.transcript.messages.len(), 1_000);
+        assert!(
+            state
+                .transcript
+                .messages
+                .iter()
+                .all(|message| matches!(message, ChatMessage::AssistantChunk { .. }))
+        );
+        let frozen_revisions = state.transcript.message_revisions.clone();
+        let theme = theme();
+        let built_indices = RefCell::new(Vec::new());
+        let rebuilt_text_bytes = Cell::new(0);
+        state.transcript.render_cache.prepare(
+            &state.transcript.messages,
+            &state.transcript.message_revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false).with_syntax_theme_revision(1),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                if let ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } =
+                    message
+                {
+                    rebuilt_text_bytes.set(rebuilt_text_bytes.get() + text.len());
+                }
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+        assert_eq!(state.transcript.render_cache.last_prepare_visited(), 1_000);
+
+        built_indices.borrow_mut().clear();
+        rebuilt_text_bytes.set(0);
+        state.update(TuiEvent::MessageDelta("live tail\n".to_string()));
+        state.transcript.render_cache.prepare(
+            &state.transcript.messages,
+            &state.transcript.message_revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false).with_syntax_theme_revision(1),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                if let ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } =
+                    message
+                {
+                    rebuilt_text_bytes.set(rebuilt_text_bytes.get() + text.len());
+                }
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+
+        assert_eq!(*built_indices.borrow(), vec![1_000]);
+        assert_eq!(state.transcript.render_cache.last_prepare_visited(), 1);
+        assert_eq!(rebuilt_text_bytes.get(), "live tail\n".len());
+        assert_eq!(
+            &state.transcript.message_revisions[..1_000],
+            frozen_revisions.as_slice()
+        );
+
+        built_indices.borrow_mut().clear();
+        state.transcript.render_cache.prepare(
+            &state.transcript.messages,
+            &state.transcript.message_revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false).with_syntax_theme_revision(1),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+        assert!(built_indices.borrow().is_empty());
+        assert_eq!(state.transcript.render_cache.last_prepare_visited(), 0);
+
+        let _ = state.transcript.render_cache.viewport(0, 500, 20);
+        state.transcript.render_cache.prepare(
+            &state.transcript.messages,
+            &state.transcript.message_revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false).with_syntax_theme_revision(1),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                build_lines_for_messages(
+                    std::slice::from_ref(message),
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                )
+            },
+        );
+        assert!(built_indices.borrow().is_empty());
+        assert_eq!(state.transcript.render_cache.last_prepare_visited(), 0);
+
+        for (width, theme, syntax_revision, force_expand) in [
+            (79, theme, 1, false),
+            (
+                79,
+                Theme::named(deepanvil_core::config::ThemeName::Light),
+                1,
+                false,
+            ),
+            (
+                79,
+                Theme::named(deepanvil_core::config::ThemeName::Light),
+                2,
+                false,
+            ),
+            (
+                79,
+                Theme::named(deepanvil_core::config::ThemeName::Light),
+                2,
+                true,
+            ),
+        ] {
+            built_indices.borrow_mut().clear();
+            state.transcript.render_cache.prepare(
+                &state.transcript.messages,
+                &state.transcript.message_revisions,
+                TranscriptRenderContext::new(&theme, width, 0, force_expand)
+                    .with_syntax_theme_revision(syntax_revision),
+                |index, message, theme, width, tick, force_expand| {
+                    built_indices.borrow_mut().push(index);
+                    build_lines_for_messages(
+                        std::slice::from_ref(message),
+                        theme,
+                        width,
+                        tick,
+                        force_expand,
+                    )
+                },
+            );
+            assert_eq!(built_indices.borrow().len(), 1_001);
+            assert_eq!(state.transcript.render_cache.last_prepare_visited(), 1_001);
+        }
+    }
+
+    #[test]
+    fn assistant_chunk_selection_preserves_checkpoint_spacing_and_code() {
+        let messages = vec![
+            ChatMessage::AssistantChunk {
+                text: "first paragraph\n\n".to_string(),
+                trailing_blank: true,
+            },
+            ChatMessage::AssistantChunk {
+                text: "```rust\nfn main() {}\n```\n".to_string(),
+                trailing_blank: false,
+            },
+            ChatMessage::Assistant("tail".to_string()),
+        ];
+        let revisions = vec![1, 2, 3];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |index, message, theme, width, tick, force_expand| {
+                // Unlike the single-message-slice pattern used elsewhere in this
+                // file's cache-mechanics tests, this test renders `AssistantChunk`
+                // sequences, whose first line (the `●` gutter vs. continuation
+                // indent) depends on genuine adjacency, so the real previous
+                // sibling must be threaded through instead of isolating `message`.
+                let previous = index.checked_sub(1).and_then(|i| messages.get(i));
+                build_lines_for_message_after(
+                    previous,
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    None,
+                )
+            },
+        );
+
+        // One `●` opens the reply; the fenced code line and "tail" both
+        // continue it (indent only). "tail" is the stream's still-growing end,
+        // held as `Assistant` while the finished blocks before it froze into
+        // chunks, so it is the same answer rather than a new one — no `●` of
+        // its own, and no blank separator, since `leading_blank` doesn't insert
+        // one after a plain `AssistantChunk`.
+        assert_eq!(
+            cache.extract_text(&selection((0, 0), (99, 99))),
+            " ●  first paragraph\n\n      fn main() {}\n    tail"
+        );
+    }
+
+    #[test]
+    fn tick_patches_running_or_receiving_spinners_without_rebuilding_messages() {
+        let tool = |id: &str, status: &str| ChatMessage::ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            target: None,
+            status: status.to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        };
+        let messages = vec![
+            ChatMessage::Assistant("stable markdown".to_string()),
+            tool("running", "running"),
+            tool("receiving", "receiving"),
+            tool("completed", "completed"),
+        ];
+        let revisions = vec![1, 2, 3, 4];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        let before = cache.entries[1].as_ref().unwrap().wrapped_lines[0]
+            .text
+            .clone();
+        builds.set(0);
+        parses.set(0);
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            40,
+            1,
+            2,
+            RenderCounters::new(&builds, &parses),
+        );
+        let after = cache.entries[1].as_ref().unwrap().wrapped_lines[0]
+            .text
+            .clone();
+
+        assert_eq!(builds.get(), 0);
+        assert_eq!(parses.get(), 0);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn thousands_of_messages_render_a_bounded_viewport_window() {
+        let messages = (0..5_000)
+            .map(|index| ChatMessage::System {
+                text: format!("message {index}"),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=messages.len() as u64).collect::<Vec<_>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone()), Line::from("")],
+                _ => unreachable!(),
+            },
+        );
+        let viewport = cache.viewport(0, 7_000, 20);
+
+        assert_eq!(cache.len(), 5_000);
+        assert!(viewport.rendered_message_count <= 12);
+        assert!(viewport.last_message <= viewport.first_message + 12);
+    }
+
+    #[test]
+    fn offsets_above_u16_max_remain_representable_and_navigable() {
+        let messages = (0..40_000)
+            .map(|index| ChatMessage::System {
+                text: format!("message {index}"),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=messages.len() as u64).collect::<Vec<_>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone()), Line::from("")],
+                _ => unreachable!(),
+            },
+        );
+        let viewport = cache.viewport(0, 70_000, 20);
+
+        assert_eq!(viewport.total_height, 80_000);
+        assert_eq!(viewport.scroll_offset, 70_000);
+        assert!(viewport.first_message > u16::MAX as usize / 2);
+    }
+
+    #[test]
+    fn retained_prefix_rebases_total_height_and_visible_message_indices() {
+        let messages = (0..100)
+            .map(|index| ChatMessage::System {
+                text: format!("message {index}"),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=messages.len() as u64).collect::<Vec<_>>();
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+        let viewport = cache.viewport(50, 0, 10);
+
+        assert_eq!(viewport.total_height, 50);
+        assert_eq!(viewport.first_message, 50);
+        assert_eq!(viewport.last_message, 60);
+        assert_eq!(viewport.lines[0].spans[0].content, "message 50");
+        assert_eq!(viewport.lines[9].spans[0].content, "message 59");
+    }
+
+    #[test]
+    fn tall_message_discards_complete_logical_lines_before_materializing_rows() {
+        let messages = vec![
+            ChatMessage::System {
+                text: "tall".to_string(),
+                expanded: false,
+            },
+            ChatMessage::System {
+                text: "tail".to_string(),
+                expanded: false,
+            },
+        ];
+        let revisions = vec![1, 2];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } if text == "tall" => (0..70_000)
+                    .map(|index| Line::from(format!("line {index}")))
+                    .collect(),
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+        let viewport = cache.viewport(0, 69_980, 20);
+
+        assert_eq!(viewport.scroll_offset, 69_980);
+        assert!(viewport.lines.len() <= 21);
+        assert_eq!(viewport.lines[0].spans[0].content, "line 69980");
+    }
+
+    #[test]
+    fn tall_message_bounds_logical_lines_at_the_top_of_the_viewport() {
+        let messages = vec![ChatMessage::System {
+            text: "tall".to_string(),
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, _, _, _, _, _| {
+                (0..70_000)
+                    .map(|index| Line::from(format!("line {index}")))
+                    .collect()
+            },
+        );
+        let viewport = cache.viewport(0, 0, 20);
+
+        assert!(viewport.lines.len() <= 20);
+        assert_eq!(viewport.lines[0].spans[0].content, "line 0");
+        assert_eq!(viewport.lines[19].spans[0].content, "line 19");
+    }
+
+    #[test]
+    fn trimming_stops_after_the_first_partially_visible_wrapped_line() {
+        let messages = vec![
+            ChatMessage::System {
+                text: "wrapped".to_string(),
+                expanded: false,
+            },
+            ChatMessage::System {
+                text: "later".to_string(),
+                expanded: false,
+            },
+        ];
+        let revisions = vec![1, 2];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 5, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } if text == "wrapped" => {
+                    vec![Line::from("abcdefghijklmnopqrstuvwxy")]
+                }
+                ChatMessage::System { .. } => vec![Line::from("b"), Line::from("c")],
+                _ => unreachable!(),
+            },
+        );
+        let viewport = cache.viewport(0, 3, 4);
+
+        assert_eq!(viewport.lines.len(), 4);
+        assert_eq!(viewport.lines[0].spans[0].content, "pqrst");
+        assert_eq!(viewport.lines[1].spans[0].content, "uvwxy");
+        assert_eq!(viewport.lines[2].spans[0].content, "b");
+        assert_eq!(viewport.lines[3].spans[0].content, "c");
+    }
+
+    #[test]
+    fn one_logical_line_above_u16_rows_rebases_to_the_requested_row() {
+        let body = format!("{}Z{}", "a".repeat(69_980), "b".repeat(19));
+        let messages = vec![ChatMessage::System {
+            text: "huge".to_string(),
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 1, 0, false),
+            |_, _, _, _, _, _| vec![Line::from(body.clone())],
+        );
+        let viewport = cache.viewport(0, 69_980, 20);
+
+        assert_eq!(viewport.total_height, 70_000);
+        assert_eq!(viewport.scroll_offset, 69_980);
+        assert_eq!(viewport.lines[0].spans[0].content, "Z");
+    }
+
+    #[test]
+    fn oversized_logical_line_bounds_materialized_content_at_the_top() {
+        let body = "a".repeat(70_000);
+        let messages = vec![ChatMessage::System {
+            text: "huge".to_string(),
+            expanded: false,
+        }];
+        let revisions = vec![1];
+        let mut cache = TranscriptRenderCache::default();
+        let theme = theme();
+
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 1, 0, false),
+            |_, _, _, _, _, _| vec![Line::from(body.clone())],
+        );
+        let viewport = cache.viewport(0, 0, 20);
+        let materialized_width = viewport
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.width())
+            .sum::<usize>();
+
+        assert_eq!(viewport.lines.len(), 20);
+        assert_eq!(materialized_width, 20);
+        assert!(
+            cache.oversized_storage_segments(0, 0) <= 2,
+            "the cache must not retain one Line/Span/String allocation per visual row"
+        );
+    }
+
+    #[test]
+    fn terminal_width_change_recomputes_layout_and_clamps_scroll() {
+        let messages = vec![ChatMessage::Assistant(
+            "a deliberately long markdown paragraph that wraps differently".repeat(8),
+        )];
+        let revisions = vec![1];
+        let builds = Cell::new(0);
+        let parses = Cell::new(0);
+        let mut cache = TranscriptRenderCache::default();
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            80,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        let wide_height = cache.viewport(0, usize::MAX, 5).total_height;
+        builds.set(0);
+        parses.set(0);
+
+        prepare_with_counters(
+            &mut cache,
+            &messages,
+            &revisions,
+            20,
+            1,
+            0,
+            RenderCounters::new(&builds, &parses),
+        );
+        let narrow = cache.viewport(0, usize::MAX, 5);
+
+        assert_eq!(builds.get(), 1);
+        assert_eq!(parses.get(), 1);
+        assert!(narrow.total_height > wide_height);
+        assert_eq!(narrow.scroll_offset, narrow.total_height.saturating_sub(5));
+    }
+
+    #[test]
+    fn transcript_reflow_is_budgeted_and_converges() {
+        let messages = (0..5_000)
+            .map(|index| ChatMessage::System {
+                text: format!(
+                    "message {index}: {}",
+                    "content that changes wrapped height ".repeat(3)
+                ),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=5_000).collect::<Vec<u64>>();
+        let theme = theme();
+        let mut cache = TranscriptRenderCache::default();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+
+        let visible_height = 12;
+        let mut requested_scroll = cache.cumulative_heights[2_500];
+        let anchor_message = cache
+            .viewport(0, requested_scroll, visible_height)
+            .first_message;
+        let mut calls = 0;
+        loop {
+            let visible_before = cache
+                .viewport(0, requested_scroll, visible_height)
+                .rendered_message_count;
+            let adjusted = cache.prepare(
+                &messages,
+                &revisions,
+                TranscriptRenderContext::new(&theme, 20, 0, false)
+                    .with_reflow_window(0, requested_scroll, visible_height)
+                    .with_reflow_entry_budget(32),
+                |_, message, _, _, _, _| match message {
+                    ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                    _ => unreachable!(),
+                },
+            );
+            requested_scroll = adjusted.adjusted_scroll.unwrap_or(requested_scroll);
+            assert!(
+                cache.last_prepare_visited() <= visible_before + 32,
+                "visited {} entries with {visible_before} visible",
+                cache.last_prepare_visited()
+            );
+            assert_eq!(
+                cache
+                    .viewport(0, requested_scroll, visible_height)
+                    .first_message,
+                anchor_message
+            );
+            calls += 1;
+            if !cache.reflow_pending_for_test() {
+                break;
+            }
+            assert!(calls < 200, "budgeted reflow did not converge");
+        }
+
+        let mut unlimited = TranscriptRenderCache::default();
+        unlimited.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 20, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(
+            cache.viewport(0, 0, usize::MAX).total_height,
+            unlimited.viewport(0, 0, usize::MAX).total_height
+        );
+    }
+
+    #[test]
+    fn transcript_reflow_has_a_default_entry_budget() {
+        let messages = (0..5_000)
+            .map(|index| ChatMessage::System {
+                text: format!(
+                    "message {index}: {}",
+                    "content that changes wrapped height ".repeat(3)
+                ),
+                expanded: false,
+            })
+            .collect::<Vec<_>>();
+        let revisions = (1..=5_000).collect::<Vec<u64>>();
+        let theme = theme();
+        let mut cache = TranscriptRenderCache::default();
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+
+        let visible_height = 12;
+        let requested_scroll = cache.cumulative_heights[2_500];
+        let visible_before = cache
+            .viewport(0, requested_scroll, visible_height)
+            .rendered_message_count;
+        cache.prepare(
+            &messages,
+            &revisions,
+            TranscriptRenderContext::new(&theme, 20, 0, false).with_reflow_window(
+                0,
+                requested_scroll,
+                visible_height,
+            ),
+            |_, message, _, _, _, _| match message {
+                ChatMessage::System { text, .. } => vec![Line::from(text.clone())],
+                _ => unreachable!(),
+            },
+        );
+
+        assert!(
+            cache.last_prepare_visited() <= visible_before + 64,
+            "default reflow visited {} entries with {visible_before} visible",
+            cache.last_prepare_visited()
+        );
+        assert!(cache.reflow_pending_for_test());
+    }
+
+    /// Every row the transcript draws for messages full of emoji sequences,
+    /// flags, CJK and ambiguous-width characters fits the width. Messages
+    /// come out of `build_lines_for_messages` unwrapped; the rows on screen
+    /// are the ones the transcript's own wrapper makes from them.
+    #[test]
+    fn messages_with_emoji_sequences_and_cjk_stay_within_the_width() {
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let text = "构建完成 👩‍💻 🇨🇳 ™ ½ — 修改了 `foo_bar.rs`，共 12 处：👍🏽 ✔️ ⚠️ ".repeat(3);
+        let (mut lines, mut rows) = (0, 0);
+        for width in [20, 41, 80] {
+            for message in [
+                ChatMessage::Assistant(text.clone()),
+                ChatMessage::User(text.clone()),
+            ] {
+                for line in build_lines_for_messages(
+                    std::slice::from_ref(&message),
+                    &theme,
+                    width,
+                    0,
+                    false,
+                ) {
+                    lines += 1;
+                    let wrapped = super::wrap_line_hanging(&line, width as u16);
+                    for row in wrapped.materialize_rows(0, wrapped.row_count()) {
+                        rows += 1;
+                        assert!(row.width() <= width, "width {width}: {row:?}");
+                    }
+                }
+            }
+        }
+        // The text is far wider than every width, so it must have wrapped.
+        assert!(rows > lines, "{rows} rows from {lines} lines");
+    }
+}
