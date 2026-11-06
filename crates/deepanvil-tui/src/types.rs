@@ -1729,3 +1729,868 @@ impl AppState {
         self.transcript.message_revisions.splice(at..at, revisions);
         if inserted {
             self.transcript.render_cache.insert_rows(at, count);
+        } else {
+            self.transcript
+                .render_cache
+                .reconcile_len(self.transcript.messages.len());
+        }
+        self.rebuild_tool_call_indices();
+        if let Some(tail) = &mut self.transcript.assistant_stream_tail
+            && *tail >= at
+        {
+            *tail += count;
+        }
+        if self.transcript.call_start >= at {
+            self.transcript.call_start += count;
+        }
+        if self.transcript.finalized_count >= at {
+            self.transcript.finalized_count += count;
+        }
+        if !self.viewport.auto_scroll {
+            self.viewport.unseen_messages = self.viewport.unseen_messages.saturating_add(count);
+        }
+        self.invalidate_selection();
+    }
+
+    pub(crate) fn current_turn_has_diagnostic(&self) -> bool {
+        self.turn_diagnostic_seen
+    }
+
+    pub(crate) fn push_user_message_with_images(
+        &mut self,
+        text: String,
+        images: &[ComposerImageAttachment],
+    ) {
+        self.push_message(ChatMessage::User(text));
+        for image in images {
+            self.push_message(ChatMessage::Image(image.preview()));
+        }
+    }
+
+    pub(crate) fn begin_image_render_frame(&mut self) {
+        self.image_hit_areas = Vec::new();
+    }
+
+    /// Shows `messages` in place of the rows, for a conversation taken up
+    /// anew: what waited for the rows before, the queue's copy and the
+    /// deliveries held back, goes too. The queue's copy comes again from the
+    /// runtime once the conversation is bound.
+    pub(crate) fn replace_messages(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
+        self.transcript.pending_deliveries.clear();
+        self.reset_queued_user_messages();
+        self.replace_rows(messages);
+    }
+
+    /// Shows `messages` in place of the rows of the same conversation, read
+    /// again. What is not a row stays: the queue's copy and the deliveries
+    /// held back until the reply ends.
+    pub(crate) fn replace_rows(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
+        self.reset_assistant_stream();
+        self.transcript.handed_off_reply_revisions.clear();
+        // Local welcome notices are absent from authoritative history snapshots.
+        self.transcript
+            .messages
+            .truncate(self.transcript.welcome_notice_count);
+        self.transcript
+            .messages
+            .extend(crate::transcript_state::shown_history(messages));
+        self.turn_diagnostic_seen = self
+            .transcript
+            .messages
+            .iter()
+            .rev()
+            .take_while(|message| !matches!(message, ChatMessage::User(_)))
+            .any(crate::approval_actions::explains_the_end);
+        self.clear_applied_edit_highlights();
+        self.clear_pending_edit_highlights();
+        self.reset_message_tracking();
+        self.transcript.finalized_count = 0;
+        self.transcript.flushed_count = 0;
+        self.transcript.call_start = self.transcript.messages.len();
+        self.viewport.unseen_messages = 0;
+        self.invalidate_selection();
+    }
+
+    pub(crate) fn clear_messages(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        self.reset_assistant_stream();
+        self.transcript.background_reply_snapshot = None;
+        self.transcript.shown_background_replies.clear();
+        self.transcript.handed_off_reply_revisions.clear();
+        self.transcript.background_reply_revisions.clear();
+        self.transcript.pending_deliveries.clear();
+        self.reset_queued_user_messages();
+        self.transcript.search.reset();
+        self.transcript.messages.clear();
+        self.transcript.welcome_notice_count = 0;
+        self.transcript.awaiting_conversation = false;
+        self.turn_diagnostic_seen = false;
+        self.transcript.message_revisions.clear();
+        self.transcript.tool_call_indices.clear();
+        self.transcript.script_runs.clear();
+        self.transcript.recorded_output_without_row = None;
+        self.transcript.render_cache.clear();
+        self.clear_applied_edit_highlights();
+        self.clear_pending_edit_highlights();
+        self.transcript.finalized_count = 0;
+        self.transcript.flushed_count = 0;
+        self.transcript.call_start = 0;
+        self.viewport.total_lines = 0;
+        self.viewport.unseen_messages = 0;
+        self.invalidate_selection();
+    }
+
+    pub(crate) fn reset_session_projection(&mut self) {
+        self.surface_metrics.reset_turns();
+        self.reset_view_projection();
+    }
+
+    pub(crate) fn reset_view_projection(&mut self) {
+        crate::console::review::conversation_changed(self);
+        self.clear_command_surface();
+        self.settings_receipts.clear();
+        self.pending_tool_image_call_id = None;
+        // Queue revisions and queued turn identities belong to the thread
+        // being projected, and start afresh when its session is replaced.
+        self.queued_submission = QueuedSubmissionState::default();
+        self.alarms = None;
+        self.schedules = None;
+        self.refresh_agent_display_tasks();
+        self.runtime_turn_id = None;
+        self.surface_session.reset();
+        self.lifecycle_cursor = None;
+        self.task_transcript = None;
+        self.clear_messages();
+        self.clear_plan_panel();
+        self.transcript.proposed_plan_parser = ProposedPlanStreamParser::default();
+        self.surface_goal.reset();
+        self.surface_operation.reset();
+        self.surface_workflow_tasks.reset();
+        self.background_workflow_tasks.clear();
+        self.focused_workflow_tasks.clear();
+        self.recovery_prompt_visible = false;
+        self.recovery_prompt_selected = 0;
+        self.surface_metrics.reset_view();
+        self.approval_dialog = None;
+        self.interaction.pending_input = None;
+        self.interaction.pending_mcp_elicitation_mode = None;
+        self.interaction.pending_submission = None;
+        self.approval_allowlist.clear();
+        self.slash_menu = None;
+        self.mention = MentionPopupState::default();
+        self.plan_approval_dialog = None;
+        self.rewind = None;
+        self.full_access_confirmation = None;
+        self.user_input_dialog = None;
+        self.pre_plan_approval_mode = None;
+        self.reset_history_navigation();
+        self.last_ctrl_c = None;
+        self.panel_mode = PanelMode::Conversation;
+        self.reset_workflow_panel();
+        self.agent_dock_selected_task_id = None;
+        self.child_input = None;
+        if let Some(composer) = self.child_queue.take_pending_edit() {
+            self.returned_child_edit = Some(composer);
+        }
+        self.child_queue = QueuedSubmissionState::default();
+        self.child_mcp_catalog = McpCatalogView::default();
+        self.set_conversation_target(ConversationTarget::Main);
+        self.announced_startup_warnings.clear();
+        self.announced_subagent_batches.clear();
+        self.announced_subagent_terminals.clear();
+        self.pending_workflow_notifications.clear();
+        self.provider_retry = None;
+        self.workflow_provider_retries.clear();
+        self.last_completed_at = None;
+        self.viewport.pending_clipboard_copy = None;
+        self.viewport.response_copies = crate::clipboard::ResponseCopies::new();
+        self.viewport.last_left_click = None;
+        self.viewport.copy_notice = None;
+        self.viewport.composer_mouse_selecting = false;
+        self.viewport.scroll_offset = 0;
+        self.viewport.auto_scroll = true;
+        self.set_status(AppStatus::Idle);
+    }
+
+    pub(crate) fn truncate_messages(&mut self, len: usize) {
+        if self
+            .transcript
+            .assistant_stream_tail
+            .is_none_or(|tail_index| tail_index >= len)
+        {
+            self.reset_assistant_stream();
+        }
+        self.reconcile_message_tracking();
+        let did_truncate = len < self.transcript.messages.len();
+        if did_truncate {
+            self.invalidate_selection();
+            self.clear_pending_edit_highlights();
+            for revision in &self.transcript.message_revisions[len..] {
+                self.transcript.background_reply_revisions.remove(revision);
+            }
+            if self
+                .viewport
+                .background_reply_anchor
+                .as_ref()
+                .is_some_and(|anchor| anchor.message >= len)
+            {
+                self.viewport.background_reply_anchor = None;
+            }
+        }
+        self.transcript.messages.truncate(len);
+        self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
+        self.transcript.message_revisions.truncate(len);
+        self.transcript.render_cache.truncate(len);
+        self.transcript.finalized_count = self.transcript.finalized_count.min(len);
+        self.transcript.flushed_count = self.transcript.flushed_count.min(len);
+        self.transcript.call_start = self.transcript.call_start.min(len);
+        self.prune_applied_diff_highlights();
+        if did_truncate {
+            self.rebuild_tool_call_indices();
+        }
+    }
+
+    pub(crate) fn replace_message(&mut self, index: usize, message: ChatMessage) -> bool {
+        self.reconcile_message_tracking();
+        if index >= self.transcript.messages.len() {
+            return false;
+        }
+        self.remove_applied_highlight_for_message(index);
+        let previous_tool_id =
+            self.transcript
+                .messages
+                .get(index)
+                .and_then(|message| match message {
+                    ChatMessage::ToolCall { id, .. } => Some(id.clone()),
+                    _ => None,
+                });
+        let next_tool_id = match &message {
+            ChatMessage::ToolCall { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        self.transcript.messages[index] = message;
+        if previous_tool_id != next_tool_id {
+            self.rebuild_tool_call_indices();
+        }
+        self.touch_message(index);
+        true
+    }
+
+    pub(crate) fn mutate_message<R>(
+        &mut self,
+        index: usize,
+        mutate: impl FnOnce(&mut ChatMessage) -> R,
+    ) -> Option<R> {
+        self.reconcile_message_tracking();
+        self.remove_applied_highlight_for_message(index);
+        let previous_tool_id =
+            self.transcript
+                .messages
+                .get(index)
+                .and_then(|message| match message {
+                    ChatMessage::ToolCall { id, .. } => Some(id.clone()),
+                    _ => None,
+                });
+        let result = mutate(self.transcript.messages.get_mut(index)?);
+        let current_tool_id =
+            self.transcript
+                .messages
+                .get(index)
+                .and_then(|message| match message {
+                    ChatMessage::ToolCall { id, .. } => Some(id.clone()),
+                    _ => None,
+                });
+        if previous_tool_id != current_tool_id {
+            self.rebuild_tool_call_indices();
+        }
+        self.touch_message(index);
+        Some(result)
+    }
+
+    pub(crate) fn touch_message(&mut self, index: usize) -> bool {
+        self.reconcile_message_tracking();
+        if index >= self.transcript.message_revisions.len() {
+            return false;
+        }
+        if index < self.transcript.welcome_notice_count
+            && !matches!(self.transcript.messages[index], ChatMessage::System { .. })
+        {
+            self.transcript.welcome_notice_count = index;
+        }
+        let old_revision = self.transcript.message_revisions[index];
+        self.cancel_pending_edit_highlight_for_message(index, old_revision);
+        self.remove_applied_highlight_for_message(index);
+        // Rewriting any message but the tail can change its height and shift
+        // every row below it. Tail rewrites (streaming deltas) leave earlier
+        // rows in place, so a selection above the stream stays valid.
+        if index + 1 != self.transcript.messages.len() {
+            self.invalidate_selection();
+        }
+        let revision = self.allocate_message_revision();
+        for handed_off in self.transcript.handed_off_reply_revisions.values_mut() {
+            if handed_off.remove(&old_revision) {
+                handed_off.insert(revision);
+            }
+        }
+        if let Some(position) = self
+            .transcript
+            .background_reply_revisions
+            .remove(&old_revision)
+        {
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+        }
+        self.transcript.message_revisions[index] = revision;
+        self.transcript.render_cache.invalidate(index);
+        true
+    }
+
+    pub(crate) fn retain_messages(&mut self, mut keep: impl FnMut(&ChatMessage) -> bool) {
+        self.reconcile_message_tracking();
+        let messages = std::mem::take(&mut self.transcript.messages);
+        let revisions = std::mem::take(&mut self.transcript.message_revisions);
+        let active_tail = self.transcript.assistant_stream_tail;
+        let anchor = self.viewport.background_reply_anchor.take();
+        let anchor_had_separator = anchor.as_ref().is_some_and(|anchor| {
+            messages.get(anchor.message).is_some_and(|message| {
+                let previous = anchor
+                    .message
+                    .checked_sub(1)
+                    .and_then(|index| messages.get(index));
+                crate::ui::leading_blank(previous, message)
+            })
+        });
+        let mut retained_tail = None;
+        let finalized_count = self.transcript.finalized_count.min(messages.len());
+        let flushed_count = self.transcript.flushed_count.min(messages.len());
+        let call_start = self.transcript.call_start.min(messages.len());
+        let mut retained_finalized = 0;
+        let mut retained_flushed = 0;
+        let mut retained_before_call = 0;
+        let mut retained_welcome_notices = 0;
+        let mut retained_mask = Vec::with_capacity(messages.len());
+        let mut removed_tool_revisions = Vec::new();
+        for (index, (message, revision)) in messages.into_iter().zip(revisions).enumerate() {
+            let retain = keep(&message);
+            retained_mask.push(retain);
+            if retain {
+                if let Some(mut anchor) = anchor.clone()
+                    && anchor.message == index
+                {
+                    let old_previous = retained_mask.get(index.wrapping_sub(1));
+                    if old_previous == Some(&false) {
+                        // The old separator is part of the cached line index.
+                        let old_blank = usize::from(anchor_had_separator);
+                        let new_blank = usize::from(crate::ui::leading_blank(
+                            self.transcript.messages.last(),
+                            &message,
+                        ));
+                        anchor.line = (anchor.line + new_blank).saturating_sub(old_blank);
+                    }
+                    anchor.message = self.transcript.messages.len();
+                    self.viewport.background_reply_anchor = Some(anchor);
+                }
+                if active_tail == Some(index) {
+                    retained_tail = Some(self.transcript.messages.len());
+                }
+                retained_finalized += usize::from(index < finalized_count);
+                retained_flushed += usize::from(index < flushed_count);
+                retained_before_call += usize::from(index < call_start);
+                retained_welcome_notices +=
+                    usize::from(index < self.transcript.welcome_notice_count);
+                self.transcript.messages.push(message);
+                self.transcript.message_revisions.push(revision);
+            } else {
+                self.transcript.background_reply_revisions.remove(&revision);
+                if matches!(message, ChatMessage::ToolCall { .. }) {
+                    removed_tool_revisions.push(revision);
+                }
+            }
+        }
+        self.transcript.render_cache.retain(&retained_mask);
+        self.rebuild_tool_call_indices();
+        if active_tail.is_some() {
+            if retained_tail.is_some() {
+                self.transcript.assistant_stream_tail = retained_tail;
+            } else {
+                self.reset_assistant_stream();
+            }
+        }
+        self.transcript.finalized_count = retained_finalized;
+        self.transcript.flushed_count = retained_flushed;
+        self.transcript.call_start = retained_before_call;
+        self.transcript.welcome_notice_count = retained_welcome_notices;
+        if retained_mask.iter().any(|retain| !retain) {
+            for revision in removed_tool_revisions {
+                self.remove_applied_highlight_revision(revision);
+            }
+            self.clear_pending_edit_highlights();
+            self.prune_applied_diff_highlights();
+            self.invalidate_selection();
+        }
+        self.assert_tool_call_index_consistent();
+    }
+
+    pub fn enter_running(&mut self) {
+        self.enter_running_at(None);
+    }
+
+    pub(crate) fn enter_running_for_command(&mut self, action: &UserAction) {
+        let previous_status = self.status;
+        let pending = self.pending_console_command.take();
+        self.enter_running();
+        self.pending_console_command =
+            if self.console.is_some() && previous_status != AppStatus::Running {
+                action
+                    .optimistic_command()
+                    .map(|kind| (kind, previous_status))
+            } else {
+                pending
+            };
+    }
+
+    pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
+        self.pending_console_command = None;
+        self.plan_approval_dialog = None;
+        self.rewind = None;
+        if self.running_started_at.is_none() {
+            self.turn_diagnostic_seen = false;
+        }
+        if self.running_started_at.is_none() || started_at_ms.is_some() {
+            let now = Instant::now();
+            let elapsed = started_at_ms.map_or(0, |start| {
+                (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_sub(start)
+            });
+            self.running_started_at = Some(
+                now.checked_sub(std::time::Duration::from_millis(elapsed))
+                    .unwrap_or(now),
+            );
+        }
+        self.status = AppStatus::Running;
+    }
+
+    pub fn set_status(&mut self, status: AppStatus) {
+        self.pending_console_command = None;
+        let became_idle = self.status != AppStatus::Idle && status == AppStatus::Idle;
+        if status == AppStatus::Running {
+            self.enter_running();
+        } else if matches!(
+            status,
+            AppStatus::Compacting | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) {
+            self.status = status;
+        } else {
+            self.status = status;
+            self.running_started_at = None;
+            self.turn_diagnostic_seen = false;
+        }
+        if matches!(
+            status,
+            AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) && let Some(console) = self.console.as_mut()
+        {
+            console.focus = crate::console::ConsoleFocus::Center;
+            crate::console::preview::sync_preview(self);
+        }
+        if became_idle {
+            crate::surfaces::rewind::request_list_when_idle(self);
+        }
+    }
+
+    pub fn scroll_up(&mut self, lines: impl ScrollAmount) {
+        let lines = lines.as_usize();
+        // With everything already on screen there is nothing to scroll: a wheel tick
+        // here (trackpad inertia, an accidental touch) must not silently unpin
+        // auto-follow — the view wouldn't move, so the user gets no feedback that
+        // follow was disarmed, and the transcript then stops tracking new content
+        // the moment it grows past one screen.
+        if self.viewport.total_lines <= self.viewport.visible_height {
+            return;
+        }
+        self.viewport.background_reply_anchor = None;
+        self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
+        self.viewport.auto_scroll = false;
+    }
+
+    pub fn scroll_down(&mut self, lines: impl ScrollAmount) {
+        let lines = lines.as_usize();
+        self.viewport.background_reply_anchor = None;
+        let max_scroll = self
+            .viewport
+            .total_lines
+            .saturating_sub(self.viewport.visible_height);
+        self.viewport.scroll_offset = self
+            .viewport
+            .scroll_offset
+            .saturating_add(lines)
+            .min(max_scroll);
+        if self.viewport.scroll_offset >= max_scroll {
+            self.viewport.auto_scroll = true;
+            // Back at the tail: nothing below is unseen any more.
+            self.viewport.unseen_messages = 0;
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        let max_scroll = self
+            .viewport
+            .total_lines
+            .saturating_sub(self.viewport.visible_height);
+        self.viewport.scroll_offset = max_scroll;
+        self.viewport.auto_scroll = true;
+        self.viewport.unseen_messages = 0;
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        self.viewport.scroll_offset = 0;
+        self.viewport.auto_scroll = false;
+    }
+
+    pub fn accepts_mouse_scroll_at(&self, now: Instant) -> bool {
+        const COMPLETION_MOUSE_SCROLL_GRACE: std::time::Duration =
+            std::time::Duration::from_millis(800);
+        self.last_completed_at.is_none_or(|completed_at| {
+            now.duration_since(completed_at) >= COMPLETION_MOUSE_SCROLL_GRACE
+        })
+    }
+
+    pub fn advance_tick(&mut self) {
+        if self.status == AppStatus::Running
+            || self
+                .agent_display_tasks()
+                .iter()
+                .any(|task| task.status.is_active())
+        {
+            self.tick = self.tick.wrapping_add(1);
+        }
+    }
+
+    /// The width the transcript last drew at. Whether a long notice collapses
+    /// depends on how many rows it wraps into, so the toggles must ask at the
+    /// width the renderer used. Before the first frame nothing has wrapped.
+    fn transcript_width(&self) -> usize {
+        self.viewport
+            .transcript_area
+            .map_or(usize::MAX, |area| usize::from(area.width.max(1)))
+    }
+
+    pub fn toggle_latest_expandable(&mut self) -> bool {
+        // Only the live pane is mutable and re-renderable. Anything below `flushed_count`
+        // has been committed to the terminal's immutable scrollback (in fully-expanded
+        // form), so `e` can only toggle a live tool/subagent/reasoning message.
+        let live_start = self
+            .transcript
+            .flushed_count
+            .min(self.transcript.messages.len());
+        let width = self.transcript_width();
+        let live = &self.transcript.messages[live_start..];
+        let changes = |message: &ChatMessage| {
+            is_collapsible(message, width) && crate::ui::expanding_changes_view(message, width)
+        };
+        let is_thinking = |message: &ChatMessage| matches!(message, ChatMessage::Reasoning { .. });
+        // `e` is "expand the latest tool output": a thinking row, which shows
+        // no hint, only when no tool output or notice would change.
+        let Some(index) = live
+            .iter()
+            .rposition(|message| !is_thinking(message) && changes(message))
+            .or_else(|| {
+                live.iter()
+                    .rposition(|message| is_thinking(message) && changes(message))
+            })
+        else {
+            return false;
+        };
+        self.mutate_message(live_start + index, |message| match message {
+            ChatMessage::ToolCall { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            ChatMessage::Reasoning { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            ChatMessage::System { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            _ => unreachable!(),
+        });
+        true
+    }
+
+    /// Expands or collapses the message at `index` — the click counterpart
+    /// to `toggle_latest_expandable`. Returns `false` without touching
+    /// anything when `index` is before `flushed_count` (already committed to
+    /// the terminal's immutable scrollback), out of range, or not a
+    /// collapsible message.
+    pub fn toggle_expandable_at(&mut self, index: usize) -> bool {
+        if index < self.transcript.flushed_count {
+            return false;
+        }
+        let Some(message) = self.transcript.messages.get(index) else {
+            return false;
+        };
+        if !is_collapsible(message, self.transcript_width()) {
+            return false;
+        }
+        self.mutate_message(index, |message| match message {
+            ChatMessage::ToolCall { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            ChatMessage::Reasoning { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            ChatMessage::System { expanded, .. } => {
+                *expanded = !*expanded;
+            }
+            _ => unreachable!(),
+        });
+        true
+    }
+
+    /// `Shift+E`: one target state for every collapsible live message rather
+    /// than flipping each row independently. If any of them is collapsed,
+    /// expands them all; if they are all already expanded, collapses them
+    /// all. Live == not yet flushed to the terminal's immutable scrollback
+    /// (see `toggle_latest_expandable`). Returns whether anything changed —
+    /// always `true` when the live pane has at least one collapsible
+    /// message, since the target is by construction the opposite of the
+    /// current uniform state.
+    pub fn toggle_all_expandable(&mut self) -> bool {
+        let live_start = self
+            .transcript
+            .flushed_count
+            .min(self.transcript.messages.len());
+        let width = self.transcript_width();
+        let collapsible_indices: Vec<usize> = self.transcript.messages[live_start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| is_collapsible(message, width))
+            .map(|(offset, _)| live_start + offset)
+            .collect();
+        if collapsible_indices.is_empty() {
+            return false;
+        }
+        let all_expanded = collapsible_indices.iter().all(|&index| {
+            matches!(
+                self.transcript.messages[index],
+                ChatMessage::ToolCall { expanded: true, .. }
+                    | ChatMessage::Reasoning { expanded: true, .. }
+                    | ChatMessage::System { expanded: true, .. }
+            )
+        });
+        let target = !all_expanded;
+        for index in collapsible_indices {
+            self.mutate_message(index, |message| match message {
+                ChatMessage::ToolCall { expanded, .. } => *expanded = target,
+                ChatMessage::Reasoning { expanded, .. } => *expanded = target,
+                ChatMessage::System { expanded, .. } => *expanded = target,
+                _ => unreachable!(),
+            });
+        }
+        true
+    }
+}
+
+impl AppState {
+    pub fn nth_final_assistant_response(&self, position: usize) -> Option<&str> {
+        if position == 0 {
+            return None;
+        }
+        self.transcript
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|message| match message {
+                ChatMessage::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .nth(position - 1)
+    }
+
+    /// Allowlist key for a tool alone.
+    pub fn approval_key_tool(tool: &str) -> String {
+        tool.to_string()
+    }
+
+    /// Allowlist key for a tool scoped to a specific target.
+    pub fn approval_key_target(tool: &str, target: &str) -> String {
+        format!("{tool}\u{0}{target}")
+    }
+
+    /// Allowlist key for every tool on an MCP server (a saved or
+    /// session-only "always allow this server" grant).
+    pub fn approval_key_mcp_server(server: &str) -> String {
+        format!("mcp__{server}__*")
+    }
+
+    /// Whether the MCP catalog marks `tool` (an `mcp__server__tool` rule
+    /// name) as changed since the person last confirmed it.
+    pub(crate) fn mcp_definition_changed(&self, tool: &str) -> bool {
+        self.mcp_catalog
+            .tools
+            .iter()
+            .any(|listed| listed.rule_name == tool && listed.definition_change.is_some())
+    }
+
+    /// Whether the definition `digest` of the MCP tool `tool` is the one
+    /// the person accepted last in `/mcp`, this session.
+    pub(crate) fn mcp_definition_accepted(&self, tool: &str, digest: Option<&str>) -> bool {
+        digest.is_some_and(|digest| {
+            self.accepted_mcp_definitions
+                .get(tool)
+                .is_some_and(|accepted| accepted == digest)
+        })
+    }
+
+    /// True if a pending approval for this tool/target was already granted an
+    /// "always allow" this session, whether by tool, by target, or (for an
+    /// MCP tool) by its whole server. A grant for every app never covers
+    /// command-running apps, password entry, one of the user's existing windows,
+    /// or a computer call without an app; command-running apps and windows can
+    /// still be granted by their exact target.
+    pub fn approval_is_allowlisted(&self, tool: &str, target: Option<&str>) -> bool {
+        // An MCP tool whose definition changed asks the person, whatever
+        // they allowed before it changed.
+        if self.mcp_definition_changed(tool) {
+            return false;
+        }
+        let tool_grant_applies = tool != "computer"
+            || target.is_some_and(|target| {
+                let target = deepanvil_core::computer_apps::ComputerTarget::parse(target);
+                !target.secure
+                    && target.window.is_none()
+                    && !deepanvil_core::computer_apps::runs_commands(&target.app)
+            });
+        if tool_grant_applies
+            && self
+                .approval_allowlist
+                .contains(&Self::approval_key_tool(tool))
+        {
+            return true;
+        }
+        if let Some(server) = deepanvil_core::mcp_types::mcp_tool_server(tool)
+            && self
+                .approval_allowlist
+                .contains(&Self::approval_key_mcp_server(server))
+        {
+            return true;
+        }
+        if let Some(target) = target {
+            return self
+                .approval_allowlist
+                .contains(&Self::approval_key_target(tool, target));
+        }
+        false
+    }
+
+    /// Whether the message at `index` will never change again, so it is safe to flush
+    /// into the append-only scrollback.
+    ///
+    /// - A finalized message (`index < finalized_count`) is frozen by definition.
+    /// - A `ToolCall`/`Subagent` is settled once it leaves the `running` status; its
+    ///   output/diff are then complete.
+    /// - A `Reasoning`/`Assistant`/`ProposedPlan` block grows via streaming deltas only
+    ///   while it is the last message, so it is settled once a newer message follows it,
+    ///   or once the turn ends (`turn_ended`).
+    /// - Everything else (`User`/`Diagnostic`/`Error`/`System`/`PlanUpdate`) is immutable on
+    ///   arrival.
+    fn message_is_settled(&self, index: usize, turn_ended: bool) -> bool {
+        if index < self.transcript.finalized_count {
+            return true;
+        }
+        let is_last = index + 1 == self.transcript.messages.len();
+        match &self.transcript.messages[index] {
+            ChatMessage::ToolCall { status, .. } => {
+                !matches!(status.as_str(), "running" | "receiving")
+            }
+            ChatMessage::Reasoning { .. }
+            | ChatMessage::Assistant(_)
+            | ChatMessage::ProposedPlan(_) => turn_ended || !is_last,
+            ChatMessage::AssistantChunk { .. }
+            | ChatMessage::AssistantCutShort(_)
+            | ChatMessage::User(_)
+            | ChatMessage::Image(_)
+            | ChatMessage::Diagnostic(_)
+            | ChatMessage::Error(_)
+            | ChatMessage::Delivery(_)
+            | ChatMessage::System { .. }
+            | ChatMessage::PlanUpdate { .. } => true,
+        }
+    }
+
+    /// The new value `flushed_count` may advance to: the end of the longest run of
+    /// settled messages starting at the current `flushed_count`. Scrollback is
+    /// append-only, so a single unsettled message (e.g. a still-running tool call)
+    /// blocks everything after it from flushing, even if those later messages are
+    /// themselves settled — flushing them now would print them out of order.
+    pub fn flushable_prefix_end(&self, turn_ended: bool) -> usize {
+        let mut end = self.transcript.flushed_count;
+        if self.transcript.has_only_welcome_notices() {
+            return end;
+        }
+        while end < self.transcript.messages.len() && self.message_is_settled(end, turn_ended) {
+            end += 1;
+        }
+        end
+    }
+
+    pub fn remove_after_last_user(&mut self) {
+        if let Some(index) = self
+            .transcript
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, ChatMessage::User(_)))
+        {
+            self.truncate_messages(index);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "state_integration_tests.rs"]
+mod tests;
+
+impl AppState {
+    pub(crate) fn submission_target(&self, steer: bool) -> crate::protocol::SubmissionTarget {
+        use crate::protocol::{MessageTarget, SubmissionTarget};
+
+        let thread_id = self.surface_session.thread_id();
+        let mut target = SubmissionTarget {
+            attachment: self.active_session_attachment,
+            ..SubmissionTarget::default()
+        };
+        if let Some(task_id) = self.conversation_target.task_id() {
+            target.destination = MessageTarget::ReadOnly;
+            if let Some(context) = self.child_input.as_ref()
+                && let Some(thread) = thread_id
+                && !self.finished_child
+                && context.thread_id == thread
+            {
+                target.destination = MessageTarget::Agent {
+                    owner: context.owner.clone(),
+                    task_id: task_id.to_owned(),
+                    thread,
+                };
+                if steer {
+                    target.operation = self.foreground_operation_id().cloned();
+                }
+            }
+        } else if self.side_conversation_active()
+            && let Some(thread) = thread_id
+        {
+            target.destination = MessageTarget::Side { thread };
+        } else {
+            target.main_thread = thread_id;
+        }
+        target
+    }
+
+    pub(crate) fn composer_mcp_catalog(&self) -> &McpCatalogView {
+        if self.conversation_target.task_id().is_some() {
+            &self.child_mcp_catalog
+        } else {
+            &self.mcp_catalog
+        }
+    }
+}
