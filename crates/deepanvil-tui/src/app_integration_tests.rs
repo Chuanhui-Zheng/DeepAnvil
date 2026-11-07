@@ -785,3 +785,790 @@ fn wait_for_mcp_process_exit(pid: &str) {
 
 #[cfg(unix)]
 #[test]
+fn runtime_replaces_root_mcp_registry_and_reaps_replaced_stdio_process() {
+    with_deepanvil_home(|_| {
+        let fixture = tempdir().expect("MCP fixture directory");
+        let script = fixture.path().join("lifecycle_mcp.sh");
+        let first_pid_file = fixture.path().join("first.pid");
+        let second_pid_file = fixture.path().join("second.pid");
+        std::fs::write(
+                &script,
+                r#"marker=$1
+printf '%s\n' "$$" > "$marker"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"lifecycle","version":"1"}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"heartbeat","description":"lifecycle fixture","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+  esac
+done
+"#,
+            )
+            .expect("write MCP fixture");
+        let mut first_config = test_config(HistoryMode::Record);
+        first_config.mcp_servers =
+            vec![stdio_mcp_server("first-session", &script, &first_pid_file)];
+        let config = Arc::new(Mutex::new(first_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let event_tx = mpsc::unbounded().0;
+        let pending = test_pending_workflow_notifications();
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let host_handle = host.handle();
+        let mut thread = None;
+
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        ensure_hosted_thread(
+            &mut thread,
+            &host_handle,
+            &config,
+            &preloaded,
+            "First MCP session",
+            &event_tx,
+            &control,
+        )
+        .expect("first hosted session");
+
+        let first_pid = wait_for_mcp_pid(&first_pid_file);
+        let first_registry = thread
+            .as_ref()
+            .expect("first runtime thread")
+            .mcp_registry();
+        assert!(
+            first_registry.errors().is_empty(),
+            "runtime must construct the first session registry from its RunConfig: {:?}",
+            first_registry.errors()
+        );
+        assert!(
+            first_registry
+                .tools()
+                .iter()
+                .any(|tool| tool.server == "first_session" && tool.name == "heartbeat"),
+            "runtime must expose the first session's MCP tools"
+        );
+        drop(first_registry);
+
+        config.lock().unwrap().mcp_servers =
+            vec![stdio_mcp_server("next-session", &script, &second_pid_file)];
+        start_new_hosted_session(
+            &mut thread,
+            &host_handle,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+        )
+        .expect("replacement hosted session");
+
+        let second_pid = wait_for_mcp_pid(&second_pid_file);
+        let next_registry = thread
+            .as_ref()
+            .expect("replacement runtime thread")
+            .mcp_registry();
+        assert!(
+            next_registry.errors().is_empty(),
+            "replacement registry must initialize cleanly: {:?}",
+            next_registry.errors()
+        );
+        assert!(
+            next_registry
+                .tools()
+                .iter()
+                .any(|tool| tool.server == "next_session" && tool.name == "heartbeat"),
+            "runtime must construct a replacement registry from the new session's RunConfig"
+        );
+        assert!(
+            !next_registry
+                .tools()
+                .iter()
+                .any(|tool| tool.server == "first_session"),
+            "the replacement session must not retain the previous registry"
+        );
+        drop(next_registry);
+
+        wait_for_mcp_process_exit(&first_pid);
+
+        thread
+            .take()
+            .expect("replacement runtime thread")
+            .shutdown()
+            .expect("replacement thread shutdown");
+        wait_for_mcp_process_exit(&second_pid);
+        host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+fn test_state() -> (AppState, mpsc::Receiver<UserAction>) {
+    let (tx, rx) = mpsc::unbounded();
+    (
+        AppState::new(
+            tx,
+            "0.0.0-test".to_string(),
+            "auto".to_string(),
+            "/tmp".to_string(),
+        ),
+        rx,
+    )
+}
+
+fn recovery_projection_for_test(
+    operation_id: deepanvil_runtime::surface::SurfaceOperationId,
+) -> SurfaceProjectionState {
+    SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(1),
+        session_id: Some("recovery-projection-session".to_string()),
+        title: "Recovery projection".to_string(),
+        usage_revision: 1,
+        usage: deepanvil_core::cost_types::UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: None,
+        foreground_operation_id: Some(operation_id.clone()),
+        recoverable_operation_id: Some(operation_id),
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    }
+}
+
+#[test]
+fn syntax_workspace_root_preserves_real_configured_path() {
+    let directory = tempdir().expect("syntax workspace");
+    let mut config = test_config(HistoryMode::Disabled);
+    config.cwd = Some(directory.path().to_path_buf());
+
+    assert_eq!(
+        syntax_workspace_root(&config),
+        directory.path().to_path_buf()
+    );
+}
+
+#[test]
+fn mention_search_roots_reuse_captured_workspace_fallback() {
+    let directory = tempdir().expect("captured mention workspace");
+    let mut config = test_config(HistoryMode::Disabled);
+    config.cwd = None;
+
+    assert_eq!(
+        mention_search_roots(&config, directory.path()),
+        vec![directory.path().to_path_buf()]
+    );
+}
+
+#[test]
+fn startup_configures_exact_workspace_before_replay_without_starting_runtime() {
+    let directory = tempdir().expect("startup syntax workspace");
+    let theme = Theme::named(ThemeName::Light);
+    let (mut state, _rx) = test_state();
+    let historical = ChatMessage::ToolCall {
+        id: "historical-edit".to_string(),
+        name: "edit".to_string(),
+        target: Some("src/item.py".to_string()),
+        status: "completed".to_string(),
+        output: None,
+        diff: Some("--- a/src/item.py\n+++ b/src/item.py\n@@ -1 +1 @@\n-old\n+new\n".to_string()),
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+
+    configure_and_preload_tui_state(
+        &mut state,
+        directory.path().to_path_buf(),
+        theme.syntax_theme,
+        theme.color_level,
+        [historical],
+    );
+
+    assert_eq!(
+        state.syntax_workspace_root_for_test(),
+        Some(directory.path())
+    );
+    assert_eq!(
+        state.syntax_theme_for_test(),
+        crate::syntax_highlight::SyntaxTheme::OneHalfLight
+    );
+    assert_eq!(
+        state.syntax_color_level_for_test(),
+        crate::terminal_capabilities::TerminalColorLevel::TrueColor
+    );
+    assert_eq!(state.transcript.messages.len(), 1);
+    assert!(!state.edit_highlight_runtime_started_for_test());
+    assert_eq!(state.pending_edit_highlight_count_for_test(), 0);
+}
+
+#[test]
+fn startup_configuration_reuses_captured_workspace_after_cwd_changes() {
+    struct CurrentDirGuard(PathBuf);
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).expect("restore current directory");
+        }
+    }
+
+    let _lock = crate::test_support::lock_process_env();
+    let original = std::env::current_dir().expect("original current directory");
+    let workspace_a = tempdir().expect("workspace A");
+    let workspace_b = tempdir().expect("workspace B");
+    let _restore = CurrentDirGuard(original);
+    std::env::set_current_dir(workspace_a.path()).expect("set workspace A");
+    let mut config = test_config(HistoryMode::Disabled);
+    config.cwd = None;
+    let captured_workspace = syntax_workspace_root(&config);
+    std::env::set_current_dir(workspace_b.path()).expect("set workspace B");
+    let theme = Theme::named(ThemeName::Catppuccin);
+    let (mut state, _rx) = test_state();
+
+    configure_tui_syntax_state(
+        &mut state,
+        captured_workspace.clone(),
+        theme.syntax_theme,
+        theme.color_level,
+    );
+
+    assert_eq!(
+        state.syntax_workspace_root_for_test(),
+        Some(captured_workspace.as_path())
+    );
+    assert_eq!(
+        state.syntax_theme_for_test(),
+        crate::syntax_highlight::SyntaxTheme::CatppuccinMocha
+    );
+}
+
+#[test]
+fn syntax_workspace_root_uses_current_dir_when_config_cwd_is_none() {
+    struct CurrentDirGuard(PathBuf);
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).expect("restore current directory");
+        }
+    }
+
+    let _lock = crate::test_support::lock_process_env();
+    let original = std::env::current_dir().expect("original current directory");
+    let directory = tempdir().expect("fallback syntax workspace");
+    let _restore = CurrentDirGuard(original);
+    std::env::set_current_dir(directory.path()).expect("set fallback current directory");
+    let mut config = test_config(HistoryMode::Disabled);
+    config.cwd = None;
+    let theme = Theme::named(ThemeName::Dark);
+    let (mut state, _rx) = test_state();
+    let expected_workspace = syntax_workspace_root(&config);
+
+    assert_eq!(
+        expected_workspace
+            .canonicalize()
+            .expect("canonical captured workspace"),
+        directory
+            .path()
+            .canonicalize()
+            .expect("canonical fallback workspace")
+    );
+    configure_tui_syntax_state(
+        &mut state,
+        expected_workspace.clone(),
+        theme.syntax_theme,
+        theme.color_level,
+    );
+    assert_eq!(
+        state.syntax_workspace_root_for_test(),
+        Some(expected_workspace.as_path())
+    );
+}
+
+fn test_pending_workflow_notifications() -> bridge::PendingWorkflowNotifications {
+    bridge::PendingWorkflowNotifications::new()
+}
+
+fn test_task_surface() -> (
+    deepanvil_runtime::runtime_host::RuntimeHost,
+    RuntimeThreadHandle,
+    TuiSurfaceActions,
+) {
+    let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+    let thread = host
+        .handle()
+        .start_thread(test_config(HistoryMode::Disabled), "task surface test")
+        .expect("runtime thread");
+    let actions = TuiSurfaceActions::new(thread.typed_surface());
+    (host, thread, actions)
+}
+
+#[test]
+fn invalid_mcp_reload_keeps_last_valid_attachment_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Mutex::new(test_config(HistoryMode::Record));
+    let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test()
+        .with_user_config_dir(Some(dir.path().to_path_buf()));
+    let load =
+        || crate::hosted_session_lifecycle::config_for_attachment(&config, &control).mcp_servers;
+    let valid = "[[mcp_servers]]\nname = 'notes'\ncommand = 'fixture'\n";
+    std::fs::write(&path, valid).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, format!("{valid}[[mcp_servers]]\nname = 'bad-notes'\ncommand = 'fixture'\ntool_timeout_ms = 'soon'\n")).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, "mcp_servers = []\n").unwrap();
+    assert!(load().is_empty());
+}
+
+#[test]
+fn mcp_side_catalog_uses_its_own_server_config() {
+    with_deepanvil_home(|home| {
+        let mut main = test_config(HistoryMode::Record);
+        main.cwd = Some(home.to_path_buf());
+        main.mcp_servers = vec![deepanvil_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            command: Some("fixture".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let mut side = main.clone();
+        side.history_mode = HistoryMode::Disabled;
+        side.mcp_servers = vec![deepanvil_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            transport: deepanvil_core::mcp_types::McpTransportKind::Http,
+            url: Some("https://example.invalid/mcp".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let parent = host.handle().start_thread(main.clone(), "Main").unwrap();
+        let child = host
+            .handle()
+            .start_side_thread(&parent, side, "Side")
+            .unwrap();
+        let (mut state, _) = test_state();
+        let shared = Arc::new(Mutex::new(main.clone()));
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        for (thread, transport) in [(&child, "http"), (&parent, "stdio")] {
+            let target = if transport == "http" {
+                crate::hosted_session::HistoryTarget::Side
+            } else {
+                crate::hosted_session::HistoryTarget::Conversation
+            };
+            let (projection, _) =
+                crate::hosted_session::read_hosted_projection_batch(thread, target).unwrap();
+            state.update(TuiEvent::SessionProjectionReset(Box::new(projection)));
+            let (tx, rx) = mpsc::unbounded();
+            announce_runtime_ready(thread, &tx, &control);
+            for event in rx.try_iter() {
+                state.update(event);
+            }
+            let action_tx = state.event_tx.clone();
+            handle_slash_command("/mcp", &mut main, &shared, &mut state, &action_tx);
+            let frame = crate::test_support::frame_string(&mut state, 120, 34);
+            assert!(
+                frame.lines().any(|line| line.contains(transport)),
+                "{frame}"
+            );
+            state.clear_command_surface();
+        }
+        child.shutdown().unwrap();
+        parent.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn runtime_ready_warns_about_an_mcp_server_that_failed_to_start() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.mcp_servers = vec![deepanvil_core::mcp_types::McpServerConfig {
+            name: "gone".to_string(),
+            command: Some(home.join("missing-server").to_string_lossy().into_owned()),
+            ..Default::default()
+        }];
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config, "runtime-ready MCP warning")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+
+        announce_runtime_ready(&thread, &event_tx, &control);
+
+        // The server fails in the background; the warning comes once it has.
+        let warnings = std::iter::from_fn(|| event_rx.recv_timeout(Duration::from_secs(10)).ok())
+            .filter_map(|event| match event {
+                TuiEvent::StartupWarning(warning) if warning.contains("MCP server") => {
+                    Some(warning)
+                }
+                _ => None,
+            })
+            .take(1)
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [warning] if warning.starts_with("failed to start MCP server 'gone': ")
+            ),
+            "{warnings:?}"
+        );
+
+        thread.shutdown().expect("runtime thread shutdown");
+        control.shutdown();
+        host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_initialize_error_redacts_authorization_in_frames_and_logs() {
+    with_deepanvil_home(|home| {
+        let script = home.join("mcp-fixture.sh");
+        let credential = "fixture-authorization-value";
+        std::fs::write(&script, format!(
+            "read -r request\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32603,\"message\":\"Authorization: Bearer {credential}\"}}}}'\n"
+        )).unwrap();
+        let mut config = test_config(HistoryMode::Record);
+        config.mcp_servers = vec![stdio_mcp_server("notes", &script, &home.join("unused"))];
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "MCP initialize fixture")
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        let (mut state, _) = test_state();
+        let warning = loop {
+            match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                TuiEvent::StartupWarning(warning) if warning.contains("initialize") => {
+                    break warning;
+                }
+                event => state.update(event),
+            }
+        };
+        assert!(warning.contains("initialize"), "{warning}");
+        assert!(
+            !warning.contains(credential),
+            "credential reached the startup log"
+        );
+        state.update(TuiEvent::StartupWarning(warning));
+        crate::surfaces::mcp::open(&mut state, None, config.mcp_servers);
+        for (width, height) in [(80, 12), (120, 34)] {
+            let frame = crate::test_support::frame_string(&mut state, width, height);
+            assert!(!frame.contains(credential), "credential reached the frame");
+        }
+        thread.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+        assert!(!recorded_session_logs(home).contains(credential));
+    });
+}
+
+#[test]
+fn runtime_ready_reports_mcp_startup_warnings_only_with_its_projection() {
+    with_deepanvil_home(|home| {
+        // A thread that records no history has no typed surface to project.
+        let mut config = test_config(HistoryMode::Disabled);
+        config.cwd = Some(home.to_path_buf());
+        config.mcp_servers = vec![deepanvil_core::mcp_types::McpServerConfig {
+            name: "gone".to_string(),
+            command: Some(home.join("missing-server").to_string_lossy().into_owned()),
+            ..Default::default()
+        }];
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config, "runtime-ready MCP warning without projection")
+            .expect("runtime thread");
+        // Startup is over, so its warnings would come at once.
+        assert!(thread.mcp_registry().wait_for_startup(&|| false));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+
+        announce_runtime_ready(&thread, &event_tx, &control);
+
+        // As the thread start's own warnings, they come with the projection.
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TuiEvent::Error(error) if error.starts_with("failed to project the active conversation")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::StartupWarning(_))),
+            "{events:?}"
+        );
+
+        thread.shutdown().expect("runtime thread shutdown");
+        control.shutdown();
+        host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config, "runtime-ready projection")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let startup_warnings = thread.startup_warnings().to_vec();
+
+        announce_runtime_ready(&thread, &event_tx, &control);
+
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            events.len(),
+            6 + startup_warnings.len(),
+            "runtime-ready events: {events:?}"
+        );
+        assert!(
+            matches!(events[0], TuiEvent::MentionRuntimeReady(_)),
+            "first runtime-ready event: {:?}",
+            events[0]
+        );
+        assert!(
+            matches!(events[1], TuiEvent::PromptQueueUpdated(_)),
+            "second runtime-ready event: {:?}",
+            events[1]
+        );
+        assert!(matches!(events[2], TuiEvent::AlarmsUpdated(None)));
+        assert!(matches!(events[3], TuiEvent::SchedulesUpdated(None)));
+        assert!(
+            matches!(events[4], TuiEvent::SettingsUpdated { .. }),
+            "fifth runtime-ready event: {:?}",
+            events[4]
+        );
+        assert!(
+            matches!(events[5], TuiEvent::SurfaceProjectionSynced(_)),
+            "sixth runtime-ready event: {:?}",
+            events[5]
+        );
+        for (event, warning) in events[6..].iter().zip(&startup_warnings) {
+            assert!(
+                matches!(event, TuiEvent::StartupWarning(actual) if actual == warning),
+                "startup warning event: {event:?}"
+            );
+        }
+
+        thread.shutdown().expect("runtime thread shutdown");
+        control.shutdown();
+        host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+fn the_first_alarm_view_arrives_on_attach() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.alarms.interactive = true;
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "main with alarms").unwrap();
+        let store = thread.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        store.set(60_000, "check CI").unwrap();
+        let expected = store.view();
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        assert!(
+            events.try_iter().any(
+                |event| matches!(event, TuiEvent::AlarmsUpdated(Some(view)) if view == expected)
+            )
+        );
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn recurring_page_and_dock_render_live_and_after_resume() {
+    use deepanvil_runtime::runtime_host::RuntimeHost;
+
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "Scheduled CI").unwrap();
+        let session = thread.session_id().unwrap().to_owned();
+        let render = |thread: &deepanvil_runtime::runtime_host::RuntimeThreadHandle, live| {
+            let (sender, events) = mpsc::unbounded();
+            let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+            let mut state = crate::test_support::test_state();
+            let alarms = thread.alarms().unwrap();
+            let store = thread.schedules().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            alarms.set_clock(Arc::new(move || now));
+            store.set_clock(Arc::new(move || now));
+            state.alarm_now_ms = Some(Box::new(move || Some(now)));
+            state.schedule_now_ms = Some(Box::new(move || Some(now)));
+            announce_runtime_ready(thread, &sender, &control);
+            let apply_until =
+                |state: &mut crate::types::AppState,
+                 ready: &dyn Fn(&crate::types::AppState) -> bool| {
+                    while !ready(state) {
+                        state.update(events.recv_timeout(Duration::from_secs(2)).unwrap());
+                    }
+                };
+            apply_until(&mut state, &|state| {
+                state.alarms.is_some() && state.schedules.is_some()
+            });
+            crate::surfaces::schedule::open(&mut state);
+            if live {
+                let empty_page = crate::test_support::frame_string(&mut state, 140, 35);
+                assert!(empty_page.contains("Nothing is scheduled."), "{empty_page}");
+                alarms.set(now + 120_000, "Check CI alarm").unwrap();
+                crate::surfaces::schedule::tests::create_task(
+                    &store,
+                    "Weekly dependency review",
+                    10,
+                );
+                crate::surfaces::schedule::tests::create_task(&store, "Daily status", 15);
+                apply_until(&mut state, &|state| {
+                    state
+                        .alarms
+                        .as_ref()
+                        .is_some_and(|view| view.alarms.len() == 1)
+                        && state
+                            .schedules
+                            .as_ref()
+                            .is_some_and(|view| view.tasks.len() == 2)
+                });
+            }
+            let page = crate::test_support::frame_string(&mut state, 140, 35);
+            let alarm = page.find("Check CI alarm").expect("alarm row");
+            let first = page
+                .find("Weekly dependency review")
+                .expect("first task row");
+            let second = page.find("Daily status").expect("second task row");
+            assert!(alarm < first && first < second, "{page}");
+            state.command_surface = None;
+            let dock = crate::test_support::frame_string(&mut state, 140, 35);
+            assert!(
+                dock.lines()
+                    .any(|line| line.contains("Check CI alarm · 2 more")),
+                "{dock}"
+            );
+
+            control.shutdown();
+        };
+        render(&thread, true);
+        thread.shutdown().unwrap();
+        config.history_mode = HistoryMode::Resume(session.clone());
+        let reopened = host.start_thread(config, "Scheduled CI").unwrap();
+        assert_eq!(reopened.session_id(), Some(session.as_str()));
+        render(&reopened, false);
+        reopened.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_conversation_without_a_store_clears_the_alarm_state() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "without alarms").unwrap();
+        assert!(thread.alarms().is_none());
+        assert!(thread.schedules().is_none());
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let mut state = crate::test_support::test_state();
+        state.update(TuiEvent::AlarmsUpdated(Some(
+            deepanvil_runtime::AlarmsView::default(),
+        )));
+        state.update(TuiEvent::SchedulesUpdated(Some(Default::default())));
+        announce_runtime_ready(&thread, &event_tx, &control);
+        for event in events.try_iter() {
+            if matches!(
+                event,
+                TuiEvent::AlarmsUpdated(_) | TuiEvent::SchedulesUpdated(_)
+            ) {
+                state.update(event);
+            }
+        }
+        assert_eq!(state.alarms, None);
+        assert_eq!(state.schedules, None);
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn hosted_tui_saved_workflow_routes_through_runtime_host() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    with_deepanvil_home(|home| {
+        let temp = tempdir().expect("workflow workspace");
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).expect("workflow directory");
+        std::fs::write(
+            workflow_dir.join("runtime-owned.js"),
+            "export const meta = { name: 'runtime-owned', description: 'Runtime host test', phases: ['main'] };\nexport default await phase('main', async () => agent('inspect repo'));",
+        )
+        .expect("saved workflow");
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            temp.path(),
+            home,
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust workflow workspace");
+
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(temp.path().to_path_buf());
+        config.output_format = OutputFormat::Jsonl;
+        config.approval_mode = ApprovalMode::FullAuto;
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    CancelToken::new(),
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::RunWorkflow {
+                name: "runtime-owned".to_string(),
+                args: None,
+            })
+            .expect("run saved workflow action");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut events = Vec::new();
+        while Instant::now() < deadline
+            && !events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::WorkflowNotification { .. }))
+        {
+            if let Ok(event) = event_rx.recv_timeout(Duration::from_millis(50)) {
+                events.push(event);
+            }
