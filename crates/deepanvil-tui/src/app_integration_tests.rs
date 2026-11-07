@@ -5507,3 +5507,790 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_foregrounded_once() {
                     break;
                 }
                 _ => {}
+            }
+        }
+        assert!(saw_completed_delta);
+
+        harness.send(UserAction::ForegroundTask {
+            task_id: task.id.clone(),
+        });
+        let duplicate = harness.recv_until(|event| matches!(event, TuiEvent::Error(_)));
+        assert!(
+            matches!(
+                duplicate,
+                TuiEvent::Error(ref message) if message.contains("already delivered")
+            ),
+            "unexpected duplicate foreground result: {duplicate:?}"
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_canonical_approval_uses_operation_fence_and_resumes_turn() {
+    with_deepanvil_home(|home| {
+        std::fs::write(home.join("approval.txt"), "old").expect("approval fixture");
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let mut harness = HostedTuiHarness::start(config, None);
+        harness.send(UserAction::Submit(
+            "edit approval.txt :: old => new".to_string(),
+            Default::default(),
+        ));
+
+        let key = match harness.recv_until(|event| matches!(event, TuiEvent::ApprovalNeeded { .. }))
+        {
+            TuiEvent::ApprovalNeeded { key, .. } => key,
+            _ => unreachable!(),
+        };
+        assert!(harness.runtime.controller().has_surface_active());
+        harness.send(UserAction::RespondToInteraction {
+            key,
+            response: TuiInteractionResponse::Approval(true),
+        });
+
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "success"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(home.join("approval.txt")).unwrap(),
+            "new"
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_canonical_permission_uses_operation_fence_and_resumes_turn() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
+        ));
+
+        let key = match harness
+            .recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }))
+        {
+            TuiEvent::PermissionApprovalNeeded { key, .. } => key,
+            _ => unreachable!(),
+        };
+        assert!(harness.runtime.controller().has_surface_active());
+        harness.send(UserAction::RespondToInteraction {
+            key,
+            response: TuiInteractionResponse::Permission(
+                crate::protocol::TuiPermissionDecision::AllowOnce,
+            ),
+        });
+
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "success"
+        ));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn model_form_applies_pro_and_reports_refused_mode_during_an_auto_edit_turn() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.cwd = Some(home.to_path_buf());
+        let mut harness = HostedTuiHarness::start(config, None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".into(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".into(),
+            deepanvil_core::model::FLASH_MODEL.into(),
+            home.display().to_string(),
+        );
+        state.approval_mode = ApprovalMode::AutoEdit;
+        state.enter_running();
+        for (focus, arrow, accepted) in [(0, KeyCode::Down, true), (2, KeyCode::Left, false)] {
+            crate::surfaces::model_mode::open(&mut state, focus);
+            for code in [arrow, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(
+                    &mut state,
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    &harness.action_tx,
+                );
+            }
+            let before = state.transcript.messages.len();
+            let reply = harness.recv_until(|event| {
+                if let TuiEvent::SettingsUpdated { .. } = event {
+                    state.update(event.clone());
+                }
+                matches!(event, TuiEvent::SettingsReply { .. })
+            });
+            assert!(
+                matches!(&reply, TuiEvent::SettingsReply { result, .. } if result.is_ok() == accepted),
+                "{reply:?}"
+            );
+            state.update(reply);
+            assert_eq!(state.model_name, deepanvil_core::model::PRO_MODEL);
+            assert_eq!(state.approval_mode, ApprovalMode::AutoEdit);
+            assert_eq!(
+                state.transcript.messages.len(),
+                before + usize::from(accepted)
+            );
+            if !accepted {
+                assert!(state.command_surface.as_ref().unwrap().notice.is_some());
+            }
+        }
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_approval_wait_allows_full_access_and_then_resumes_the_same_turn() {
+    for (permission, mode) in [
+        (true, ApprovalMode::Suggest),
+        (true, ApprovalMode::AutoEdit),
+        (false, ApprovalMode::Suggest),
+    ] {
+        with_deepanvil_home(|home| {
+            let mut config = test_config(HistoryMode::Record);
+            config.approval_mode = mode;
+            config.cwd = Some(home.to_path_buf());
+            std::fs::write(home.join("approval.txt"), "old").unwrap();
+            let mut harness = HostedTuiHarness::start(config.clone(), None);
+            harness.send(UserAction::Submit(
+                if permission {
+                    "request_network_permissions_then_done example.com".to_string()
+                } else {
+                    "edit approval.txt :: old => new".to_string()
+                },
+                Default::default(),
+            ));
+            let approval = harness.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::PermissionApprovalNeeded { .. } | TuiEvent::ApprovalNeeded { .. }
+                )
+            });
+            let key = match &approval {
+                TuiEvent::PermissionApprovalNeeded { key, .. }
+                | TuiEvent::ApprovalNeeded { key, .. } => key.clone(),
+                _ => unreachable!(),
+            };
+            let mut state = AppState::new(
+                harness.action_tx.clone(),
+                "test".into(),
+                "mock".into(),
+                "/tmp".into(),
+            );
+            state.approval_mode = mode;
+            state.update(approval);
+            crate::key_event_actions::handle_key_event_preflight(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                &mut state,
+                &config,
+                &harness.action_tx,
+                &mut VimState::new(false),
+                false,
+                || Ok(()),
+            )
+            .unwrap();
+            assert!(state.full_access_confirmation.is_some());
+            for code in [KeyCode::Up, KeyCode::Enter] {
+                crate::full_access_confirmation_actions::handle_full_access_confirmation_key(
+                    &KeyEvent::new(code, KeyModifiers::NONE),
+                    &mut state,
+                    &harness.action_tx,
+                );
+            }
+            let updated = harness.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::SettingsUpdated { .. } | TuiEvent::OperationRejected(_)
+                )
+            });
+            assert!(
+                matches!(
+                    &updated,
+                    TuiEvent::SettingsUpdated {
+                        approval_mode: ApprovalMode::FullAuto,
+                        ..
+                    }
+                ),
+                "{updated:?}"
+            );
+            state.update(updated);
+            assert_eq!(state.approval_mode, ApprovalMode::FullAuto);
+            assert_eq!(state.status, AppStatus::WaitingApproval);
+            assert_eq!(
+                state.approval_dialog.as_ref().unwrap().interaction,
+                Some(key)
+            );
+            let applied = harness.config.lock().unwrap().clone();
+            assert_eq!(
+                applied.execution_profile,
+                deepanvil_core::capability::ExecutionProfile::TrustedHost
+            );
+            assert!(applied.active_permission_profile.is_none());
+
+            // The request admitted under the old policy still needs its answer.
+            resolve_approval_option(&mut state, &harness.action_tx, ApprovalOption::Once);
+            let terminal =
+                harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+            assert!(matches!(
+                terminal,
+                TuiEvent::SessionCompleted { status } if status == "success"
+            ));
+            if !permission {
+                assert_eq!(
+                    std::fs::read_to_string(home.join("approval.txt")).unwrap(),
+                    "new"
+                );
+            }
+            harness.shutdown();
+        });
+    }
+}
+
+#[test]
+fn hosted_full_access_supersedes_older_queued_mode_but_keeps_reasoning_change() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
+        ));
+        let approval =
+            harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.update(approval);
+        harness.send(UserAction::SetModel(
+            crate::slash_command_actions::encode_settings_intent(
+                None,
+                Some(deepanvil_core::config::ReasoningEffort::High),
+                Some(ApprovalMode::AutoEdit),
+            ),
+        ));
+        harness.send(UserAction::SetModel(
+            crate::slash_command_actions::encode_confirmed_full_access_intent(None, None),
+        ));
+        let full_access =
+            harness.recv_until(|event| matches!(event, TuiEvent::SettingsUpdated { .. }));
+        state.update(full_access);
+        assert_eq!(state.approval_mode, ApprovalMode::FullAuto);
+        resolve_approval_option(&mut state, &harness.action_tx, ApprovalOption::Once);
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let older_settings =
+            harness.recv_until(|event| matches!(event, TuiEvent::SettingsUpdated { .. }));
+        state.update(older_settings);
+        assert_eq!(
+            state.reasoning_effort,
+            deepanvil_core::config::ReasoningEffort::High
+        );
+        assert_eq!(state.approval_mode, ApprovalMode::FullAuto);
+        assert_eq!(
+            harness.config.lock().unwrap().approval_mode,
+            ApprovalMode::FullAuto
+        );
+        let runtime = harness.runtime.controller().runtime_thread().unwrap();
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(runtime.typed_surface())
+            .read_snapshot()
+            .unwrap();
+        assert_eq!(
+            snapshot.settings.effective.approval_mode,
+            deepanvil_runtime::surface::SurfaceApprovalMode::FullAuto
+        );
+
+        // A later intentional mode change remains available.
+        harness.send(UserAction::SetModel(
+            crate::slash_command_actions::encode_settings_intent(
+                None,
+                None,
+                Some(ApprovalMode::Plan),
+            ),
+        ));
+        let later_settings =
+            harness.recv_until(|event| matches!(event, TuiEvent::SettingsUpdated { .. }));
+        state.update(later_settings);
+        assert_eq!(state.approval_mode, ApprovalMode::Plan);
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn rejected_active_full_access_keeps_the_pending_approval_answerable() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
+        ));
+        let approval =
+            harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.update(approval);
+        let key = state.approval_dialog.as_ref().unwrap().interaction.clone();
+        harness.runtime.controller().restrict_hosted_settings(true);
+        harness.send(UserAction::SetModel(
+            crate::slash_command_actions::encode_confirmed_full_access_intent(None, None),
+        ));
+        let rejected = harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::Error(_)
+                    | TuiEvent::OperationRejected(_)
+                    | TuiEvent::SettingsUpdated { .. }
+            )
+        });
+        state.update(rejected);
+        assert_eq!(state.status, AppStatus::WaitingApproval);
+        assert_eq!(state.approval_dialog.as_ref().unwrap().interaction, key);
+        assert_eq!(
+            harness.config.lock().unwrap().approval_mode,
+            ApprovalMode::Suggest
+        );
+        resolve_approval_option(&mut state, &harness.action_tx, ApprovalOption::Once);
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_canonical_user_input_uses_operation_fence_and_resumes_turn() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "ask continue?".to_string(),
+            Default::default(),
+        ));
+
+        let (key, question_id) = match harness
+            .recv_until(|event| matches!(event, TuiEvent::UserInputRequested { .. }))
+        {
+            TuiEvent::UserInputRequested { key, questionnaire } => {
+                assert_eq!(questionnaire.questions.len(), 1);
+                assert_eq!(questionnaire.questions[0].question, "continue?");
+                (key, questionnaire.questions[0].id.clone())
+            }
+            _ => unreachable!(),
+        };
+        assert!(harness.runtime.controller().has_surface_active());
+        harness.send(UserAction::RespondToInteraction {
+            key,
+            response: TuiInteractionResponse::UserQuestionnaire(
+                crate::protocol::TuiUserInputResponse::Submitted {
+                    answers: vec![crate::protocol::TuiUserInputAnswer {
+                        question_id,
+                        answers: vec!["yes".to_string()],
+                    }],
+                },
+            ),
+        });
+
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "success"
+        ));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_interrupt_targets_activation_race_and_waits_for_terminal() {
+    with_deepanvil_home(|_| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = test_pending_workflow_notifications();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let event_tx = spawn_unwrapped_tui_test_event_sender(event_tx);
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::new();
+        let mut runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx.clone(),
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    config, preloaded, event_tx, commands, controller, pending, host,
+                );
+            },
+        )
+        .expect("hosted TUI runtime");
+
+        action_tx
+            .send(UserAction::Submit(
+                "mock_stream_delay_ms 1000".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+        action_tx.send(UserAction::Interrupt).unwrap();
+        loop {
+            if let TuiEvent::SessionCompleted { status } =
+                event_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            {
+                assert_eq!(status, "cancelled");
+                assert_eq!(runtime.controller().current_id(), None);
+                break;
+            }
+        }
+        runtime.shutdown().expect("hosted runtime shutdown");
+    });
+}
+
+#[test]
+fn hosted_submission_start_failure_rejects_prompt_and_preserves_preloaded() {
+    with_deepanvil_home(|_| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(Some(transcript("preserved-session"))));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::new();
+        let pending = test_pending_workflow_notifications();
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host_handle = host.handle();
+        host.shutdown().unwrap();
+        let mut thread = None;
+
+        handle_hosted_submitted_turn(
+            SubmittedTurn::user("retry me".to_string()),
+            &config,
+            &preloaded,
+            &mut thread,
+            &event_tx,
+            &controller.clone(),
+            &pending,
+            &host_handle,
+        );
+
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::SubmissionRejected {
+                prompt, message, ..
+            })
+                if prompt == "retry me"
+                    && message.contains("failed to initialize conversation history")
+        ));
+        assert!(thread.is_none());
+        assert_eq!(
+            preloaded
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|transcript| transcript.meta.session_id.as_str()),
+            Some("preserved-session")
+        );
+    });
+}
+
+#[test]
+fn action_commands_leave_one_receipt_line() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_owned());
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        let tx = harness.action_tx.clone();
+        handle_slash_command("/compact", &mut config, &shared, &mut harness.state, &tx);
+        assert!(matches!(
+            harness.recv_until(|event| matches!(
+                event,
+                TuiEvent::Error(_) | TuiEvent::Compacted { .. }
+            )),
+            TuiEvent::Compacted {
+                before_messages: 0,
+                after_messages: 0,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&harness.state.transcript.messages[..], [ChatMessage::System { text, .. }] if text == "There is nothing to compact.")
+        );
+        assert_eq!(harness.state.status, AppStatus::Idle);
+        let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+        assert_eq!(
+            frame
+                .lines()
+                .filter(|line| line.contains("There is nothing to compact."))
+                .count(),
+            1
+        );
+        harness.send(UserAction::Submit(
+            "receipt seed".into(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let tx = harness.action_tx.clone();
+        for (command, expect) in [
+            ("/copy 1", "Copied response"),
+            ("/trust add", "Trusted"),
+            ("/base-url https://example.test/v1", "Base URL set"),
+            ("/remember prefer short receipts", "Remembered in"),
+            ("/model deepseek-pro", "Model set to deepseek-pro."),
+            ("/mode suggest", "Approval mode set to suggest."),
+            (
+                "/rename Receipt Test",
+                "Renamed conversation to Receipt Test",
+            ),
+            (
+                "/fork Receipt Branch",
+                "Forked conversation as Receipt Branch",
+            ),
+        ] {
+            let before = harness
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+            if command.starts_with("/copy") {
+                assert_eq!(
+                    harness
+                        .state
+                        .transcript
+                        .messages
+                        .iter()
+                        .filter(|message| matches!(message, ChatMessage::System { .. }))
+                        .count(),
+                    before
+                );
+                harness
+                    .state
+                    .viewport
+                    .response_copies
+                    .start(|_| Err(std::io::Error::other("clipboard unavailable")));
+                finish_copy_for_test(&mut harness.state);
+                assert!(
+                    matches!(harness.state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "Copy failed: clipboard unavailable")
+                );
+                let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+                assert_eq!(
+                    frame
+                        .lines()
+                        .filter(|line| line.contains("Copy failed: clipboard unavailable"))
+                        .count(),
+                    1
+                );
+                handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+                harness.state.viewport.response_copies.start(|text| {
+                    assert!(!text.is_empty());
+                    Ok(())
+                });
+                finish_copy_for_test(&mut harness.state);
+            } else if !command.starts_with("/trust") && !command.starts_with("/base-url") {
+                harness.recv_until(|event| match command.split_whitespace().next().unwrap() {
+                    "/remember" => matches!(event, TuiEvent::Notice(_)),
+                    "/model" | "/mode" => matches!(event, TuiEvent::SettingsReply { result: Ok(()), .. }),
+                    "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
+                    _ => unreachable!("unexpected command {command}"),
+                });
+                while let Ok(event) = harness.event_rx.recv_timeout(Duration::from_millis(50)) {
+                    if let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) {
+                        harness.state.update(event);
+                    }
+                }
+            }
+            let messages = &harness.state.transcript.messages;
+            assert!(
+                matches!(messages.last(), Some(ChatMessage::System { text, expanded: false }) if text.contains(expect) && text.lines().count() == 1),
+                "{command}: {messages:?}"
+            );
+            let count = messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            if command.starts_with("/fork") {
+                assert_eq!(messages.iter().filter(|message| matches!(message, ChatMessage::System { text, .. } if text.contains(expect))).count(), 1);
+            } else {
+                assert_eq!(count, before + 1, "{command}");
+            }
+            let frame = crate::test_support::frame_string(&mut harness.state, 160, 34);
+            assert_eq!(
+                frame.lines().filter(|line| line.contains(expect)).count(),
+                1,
+                "{command}: {frame}"
+            );
+        }
+    });
+}
+
+fn finish_copy_for_test(state: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.finish_response_copy() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn recap_detail_goes_to_the_conversation_not_a_dialog() {
+    use deepanvil_runtime::recap::RecapTrigger;
+
+    let mut config = test_config(HistoryMode::Disabled);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let mut recap = |state: &mut AppState| {
+        handle_slash_command("/recap", &mut config, &shared_config, state, &action_tx);
+        action_rx.try_iter().collect::<Vec<_>>()
+    };
+    let attachment = crate::protocol::SessionAttachmentId::new(1);
+    let source = || {
+        let cursor = crate::surface_projection::test_surface_cursor(7);
+        deepanvil_runtime::recap::RecapSourceFence {
+            marker: deepanvil_runtime::recap::RecapContentMarker {
+                thread_id: cursor.thread_id.clone(),
+                incarnation: cursor.incarnation.clone(),
+                completed_user_operations: 3,
+                evidence_digest: deepanvil_runtime::surface::Sha256Digest::digest("command"),
+            },
+            cursor,
+        }
+    };
+
+    // Nothing on screen: ask for one, once.
+    let (mut state, _) = test_state();
+    state.status = AppStatus::Idle;
+    assert!(matches!(recap(&mut state)[..], [UserAction::RequestRecap]));
+    assert_eq!(state.recap, crate::types::RecapState::Requested);
+    assert!(recap(&mut state).is_empty());
+
+    // An automatic one on its way becomes the answer to this command.
+    let (mut state, _) = test_state();
+    state.status = AppStatus::Idle;
+    state.active_session_attachment = Some(attachment);
+    state.update(TuiEvent::RecapPending {
+        request_id: deepanvil_runtime::recap::RecapRequestId(7),
+        attachment,
+        source: source(),
+        trigger: RecapTrigger::Automatic,
+    });
+    assert!(recap(&mut state).is_empty());
+    state.update(TuiEvent::RecapReady {
+        request_id: deepanvil_runtime::recap::RecapRequestId(7),
+        attachment,
+        source: source(),
+        text: "done".to_string(),
+        usage: deepanvil_runtime::recap::RecapUsage::Cached,
+    });
+    assert!(
+        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: true }] if text == "Recap\ndone")
+    );
+    assert!(state.blocking_layer().is_none());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("↳ Recap"));
+    assert!(!frame.contains("╭ Recap"));
+    assert!(state.toggle_expandable_at(0));
+    assert!(recap(&mut state).is_empty());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { expanded: true, .. }]
+    ));
+
+    // Mid-turn: say when it will work, and nothing else.
+    let (mut state, _) = test_state();
+    state.status = AppStatus::Running;
+    let messages = state.transcript.messages.len();
+    assert!(recap(&mut state).is_empty());
+    assert!(matches!(state.recap, crate::types::RecapState::Notice(_)));
+    assert_eq!(state.transcript.messages.len(), messages);
+}
+
+#[test]
+fn remember_slash_command_dispatches_scope_without_writing_memory() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let shared_config = Arc::new(Mutex::new(config.clone()));
+        let (mut state, _) = test_state();
+        let (action_tx, action_rx) = mpsc::unbounded();
+
+        handle_slash_command(
+            "/remember project: prefer runtime ownership",
+            &mut config,
+            &shared_config,
+            &mut state,
+            &action_tx,
+        );
+
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::Remember {
+                scope: crate::protocol::TuiMemoryScope::Project,
+                note,
+            }) if note == "prefer runtime ownership"
+        ));
+        assert!(
+            deepanvil_runtime::memory::load_for_cwd(home, true).is_empty(),
+            "the renderer-side slash action must not persist memory"
+        );
+    });
+}
+
+#[test]
+fn resume_slash_command_never_implicitly_resumes_a_recoverable_operation() {
+    with_deepanvil_home(|_| {
+        let mut config = test_config(HistoryMode::Record);
+        let shared_config = Arc::new(Mutex::new(config.clone()));
+        let (mut state, _) = test_state();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+            recovery_projection_for_test(
+                deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
+                    0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+                ])
+                .unwrap(),
+            ),
+        )));
+
+        handle_slash_command(
+            "/resume",
+            &mut config,
+            &shared_config,
+            &mut state,
+            &action_tx,
+        );
+
+        assert!(action_rx.try_recv().is_err());
+        assert_eq!(state.status, AppStatus::Idle);
+        assert!(matches!(
+            state.command_surface.as_ref(),
+            Some(surface) if surface.kind == crate::command_surface::SurfaceKind::Sessions
+        ));
+    });
+}
+
+#[test]
+fn cancel_operation_slash_command_dispatches_explicit_runtime_action() {
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+
+    let (mut cancel_state, _) = test_state();
+    let (cancel_tx, cancel_rx) = mpsc::unbounded();
+    let cancel_operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 2,
+    ])
+    .unwrap();
+    cancel_state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        recovery_projection_for_test(cancel_operation_id.clone()),
+    )));
+    handle_slash_command(
+        "/cancel-operation",
