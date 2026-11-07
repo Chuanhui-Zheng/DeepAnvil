@@ -10229,3 +10229,789 @@ fn rewind_action_form_marks_restore_code_only_after_two_moves_at_120_by_34() {
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
     let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_keeps_the_selected_row_visible_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_explains_unavailable_actions() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("it has no file snapshot"), "{frame}");
+    assert!(frame.contains("Restore code only"), "{frame}");
+}
+
+#[test]
+fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
+    let (mut state, _) = test_state();
+    state.rewind = Some(crate::types::RewindState::new(Some(
+        rewind_checkpoint_view(0, true),
+    )));
+    state.rewind.as_mut().unwrap().pending = true;
+    state.update(TuiEvent::RewindFailed("disk full".into()));
+    assert!(!state.rewind.as_ref().unwrap().pending);
+    assert_eq!(
+        state.rewind.as_ref().unwrap().error.as_deref(),
+        Some("disk full")
+    );
+    assert!(state.transcript.messages.is_empty());
+}
+
+/// A rewind of the conversation shows the conversation it kept, read again
+/// from the surface, then a rule, the files report and the target's prompt
+/// in the composer.
+#[test]
+fn rewind_completed_shows_the_kept_conversation_and_restores_the_prompt() {
+    let (mut state, _rx) = test_state();
+    state.push_message(ChatMessage::User("first".to_string()));
+    state.push_message(ChatMessage::Assistant("answer one".to_string()));
+    state.push_message(ChatMessage::User("second".to_string()));
+    state.push_message(ChatMessage::Assistant("answer two".to_string()));
+    state.push_message(ChatMessage::User("third".to_string()));
+    let action_tx = state.event_tx.clone();
+    let pending = test_pending_workflow_notifications();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut textarea = make_textarea(&VimState::new(false), &theme);
+    let mut vim_state = VimState::new(false);
+    let mut presentation = TerminalPresentation::new(
+        false,
+        TerminalPresentationProfile {
+            osc9_supported: false,
+            tmux_passthrough: false,
+        },
+    );
+
+    for event in [
+        TuiEvent::ConversationRewound {
+            cursor: crate::surface_projection::test_surface_cursor(1),
+            agent_lines: Default::default(),
+            messages: vec![
+                ChatMessage::User("first".to_string()),
+                ChatMessage::Assistant("answer one".to_string()),
+            ],
+            plan: None,
+        },
+        TuiEvent::RewindCompleted(rewind_outcome(
+            deepanvil_core::rewind::RewindMode::Both,
+            1,
+            false,
+        )),
+    ] {
+        crate::runtime_event_actions::handle_runtime_event(
+            event,
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim_state,
+            &theme,
+            &mut presentation,
+        );
+    }
+
+    assert!(state.rewind.is_none());
+    assert_eq!(textarea_text(&textarea), "prompt 1");
+    let users = state
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| matches!(message, ChatMessage::User(_)))
+        .count();
+    assert_eq!(users, 1, "{:?}", state.transcript.messages);
+    assert!(
+        state.transcript.messages.iter().any(|message| matches!(
+            message,
+            ChatMessage::System { text, .. }
+                if text.contains("Rewound to message #2")
+        )),
+        "{:?}",
+        state.transcript.messages
+    );
+    assert!(
+        state.transcript.messages.iter().any(|message| matches!(
+            message,
+            ChatMessage::System { text, .. }
+                if text.contains("Restored 2 files (+10 −3), deleted 1")
+        )),
+        "{:?}",
+        state.transcript.messages
+    );
+}
+
+/// The terminal UI as the app runs it: each event goes through the reducer
+/// and then through what follows it, such as starting the turn of a
+/// background workflow that finished.
+struct DrivenTui {
+    state: AppState,
+    actions: mpsc::Receiver<UserAction>,
+    action_tx: mpsc::Sender<UserAction>,
+    pending: bridge::PendingWorkflowNotifications,
+    textarea: ratatui_textarea::TextArea<'static>,
+    vim: crate::vim::VimState,
+    theme: crate::theme::Theme,
+    presentation: crate::terminal_presentation::TerminalPresentation,
+}
+
+impl DrivenTui {
+    fn new() -> Self {
+        let (action_tx, actions) = mpsc::unbounded();
+        Self {
+            state: AppState::new(
+                action_tx.clone(),
+                "0.0.0-test".to_string(),
+                "auto".to_string(),
+                "/tmp".to_string(),
+            ),
+            actions,
+            action_tx,
+            pending: bridge::PendingWorkflowNotifications::new(),
+            textarea: ratatui_textarea::TextArea::default(),
+            vim: crate::vim::VimState::new(false),
+            theme: crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark),
+            presentation: crate::terminal_presentation::TerminalPresentation::new(
+                false,
+                crate::terminal_presentation::TerminalPresentationProfile {
+                    osc9_supported: false,
+                    tmux_passthrough: false,
+                },
+            ),
+        }
+    }
+
+    fn send(&mut self, event: TuiEvent) {
+        crate::runtime_event_actions::handle_runtime_event(
+            event,
+            &mut self.state,
+            &self.action_tx,
+            &self.pending,
+            &mut self.textarea,
+            &mut self.vim,
+            &self.theme,
+            &mut self.presentation,
+        );
+    }
+
+    /// A prompt the person sent, and the start of its turn.
+    fn typed(&mut self, prompt: &str) {
+        self.state
+            .push_message(ChatMessage::User(prompt.to_string()));
+        self.send(TuiEvent::TurnStarted {
+            turn: 1,
+            task: None,
+            started_at_ms: None,
+        });
+    }
+
+    fn streams(&mut self, text: &str) {
+        self.send(TuiEvent::MessageDelta(text.to_string()));
+    }
+
+    fn turn_ends(&mut self, reply: &str) {
+        self.send(TuiEvent::AssistantResponseCompleted(
+            Some(reply.to_string()),
+            None,
+        ));
+        self.send(TuiEvent::SessionCompleted {
+            status: "success".to_string(),
+        });
+    }
+
+    fn workflow_finishes(&mut self) {
+        self.send(TuiEvent::WorkflowNotification {
+            id: "workflow-1".to_string(),
+            notice: crate::test_support::workflow_result("Two findings."),
+            status: "completed".to_string(),
+            summary: "workflow: Two findings.".to_string(),
+        });
+    }
+
+    /// Whether the terminal UI started the finished workflow's turn. The
+    /// controller then runs it, and the turn's start reaches the view.
+    fn starts_the_workflow_turn(&mut self) -> bool {
+        let started = self
+            .actions
+            .try_iter()
+            .any(|action| matches!(action, UserAction::SubmitWorkflowNotification(_)));
+        if started {
+            self.send(TuiEvent::TurnStarted {
+                turn: 2,
+                task: None,
+                started_at_ms: None,
+            });
+        }
+        started
+    }
+
+    fn shown(&self) -> Vec<String> {
+        self.state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) => Some(format!("user: {text}")),
+                ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                    Some(format!("assistant: {}", text.trim()))
+                }
+                ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+                ChatMessage::Delivery(delivery) => Some(format!("delivery: {}", delivery.label)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn queued_prompt(text: &str) -> deepanvil_runtime::prompt_queue::PromptQueueSnapshot {
+    deepanvil_runtime::prompt_queue::PromptQueueSnapshot {
+        items: vec![deepanvil_runtime::prompt_queue::QueuedSubmission {
+            id: deepanvil_runtime::prompt_queue::QueuedSubmissionId::new(),
+            client_user_message_id: deepanvil_runtime::prompt_queue::ClientUserMessageId::new(),
+            input: deepanvil_runtime::prompt_queue::PromptQueueInput::text(text),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        }],
+        ..Default::default()
+    }
+}
+
+/// A workflow ends while the first reply streams, and a second message is
+/// queued. The view shows the workflow's note inside the first reply and
+/// the second message after it; the runtime holds the first message, the
+/// second, then the workflow's prompt, whose turn the terminal UI starts
+/// only after the queued message's. Returns the driven terminal UI and what
+/// it showed when the workflow's turn started.
+fn workflow_finished_mid_reply_with_a_message_queued() -> (DrivenTui, Vec<String>) {
+    let mut tui = DrivenTui::new();
+    tui.typed("First question.");
+    tui.streams("Part one. ");
+    tui.workflow_finishes();
+    tui.streams("Part two.");
+    let queue = queued_prompt("Second question.");
+    let queued_turn = queue.items[0].client_user_message_id.turn_id().to_string();
+    tui.send(TuiEvent::PromptQueueUpdated(queue));
+    tui.turn_ends("Part one. Part two.");
+    assert!(
+        !tui.starts_the_workflow_turn(),
+        "the queued message goes before the workflow's turn"
+    );
+    tui.send(TuiEvent::RuntimeTurnStarted {
+        turn_id: queued_turn,
+        wake: None,
+    });
+    tui.send(TuiEvent::PromptQueueUpdated(
+        deepanvil_runtime::prompt_queue::PromptQueueSnapshot {
+            revision: deepanvil_runtime::prompt_queue::QueueRevision::from_u64(1),
+            ..Default::default()
+        },
+    ));
+    tui.streams("Answer two.");
+    tui.turn_ends("Answer two.");
+    let before_workflow_turn = tui.shown();
+    assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
+    tui.streams("Workflow reply.");
+    tui.turn_ends("Workflow reply.");
+    (tui, before_workflow_turn)
+}
+
+/// The queued message's turn goes before the workflow's: the workflow's
+/// note stays inside the first reply, the rest of that reply below it, and
+/// the workflow's reply shows after the second answer.
+#[test]
+fn a_workflow_turn_started_after_a_queued_message_shows_below_it() {
+    let (tui, before_workflow_turn) = workflow_finished_mid_reply_with_a_message_queued();
+    let note = before_workflow_turn
+        .iter()
+        .position(|line| line == "notice: Workflow completed. workflow: Two findings.")
+        .unwrap_or_else(|| panic!("the note shows: {before_workflow_turn:?}"));
+    assert!(
+        before_workflow_turn[note + 1..]
+            .iter()
+            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
+        "the reply goes on below the note: {before_workflow_turn:?}"
+    );
+    assert!(
+        before_workflow_turn.ends_with(&[
+            "user: Second question.".to_string(),
+            "assistant: Answer two.".to_string()
+        ]),
+        "{before_workflow_turn:?}"
+    );
+    assert!(
+        tui.shown().starts_with(
+            &[
+                before_workflow_turn.clone(),
+                vec!["assistant: Workflow reply.".to_string()]
+            ]
+            .concat()
+        ),
+        "{:?}",
+        tui.shown()
+    );
+}
+
+/// Without a queue the workflow's turn starts when the first reply ends.
+/// Its reply shows below the whole first reply, the part below the note
+/// included: it does not take the place of the first reply's end.
+#[test]
+fn a_workflow_turn_reply_does_not_take_the_place_of_the_reply_its_note_interrupted() {
+    let mut tui = DrivenTui::new();
+    tui.typed("First question.");
+    tui.streams("Part one. ");
+    tui.workflow_finishes();
+    tui.streams("Part two.");
+    tui.turn_ends("Part one. Part two.");
+    let before_workflow_turn = tui.shown();
+    assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
+    tui.streams("Workflow reply.");
+    tui.turn_ends("Workflow reply.");
+    assert!(
+        before_workflow_turn
+            .iter()
+            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
+        "{before_workflow_turn:?}"
+    );
+    assert!(
+        tui.shown().starts_with(
+            &[
+                before_workflow_turn,
+                vec!["assistant: Workflow reply.".to_string()]
+            ]
+            .concat()
+        ),
+        "the workflow's reply does not take the place of the first reply's end: {:?}",
+        tui.shown()
+    );
+}
+
+/// Each turn DeepAnvil starts when an alarm is due or background agents finish
+/// shows its note where it begins, except an alarm's note next to the alarm
+/// it announces. Each reply starts below the note: none takes the place of
+/// an earlier reply.
+#[test]
+fn turns_alarms_and_finished_agents_started_show_where_they_begin() {
+    use deepanvil_runtime::runtime_host::RuntimeWake;
+
+    let run = || {
+        let mut tui = DrivenTui::new();
+        tui.typed("First question.");
+        tui.streams("Answer one.");
+        tui.turn_ends("Answer one.");
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "alarm-wake".to_string(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        tui.streams("The alarm fired.");
+        tui.turn_ends("The alarm fired.");
+        let mut alarm = crate::test_support::delivery("a1", "Alarm due: check CI", None);
+        alarm.kind = deepanvil_runtime::schedules::delivery::DeliveryKind::Alarm;
+        tui.send(TuiEvent::Delivery(alarm));
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "second-alarm-wake".to_string(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        tui.streams("CI is green.");
+        tui.turn_ends("CI is green.");
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "agents-wake".to_string(),
+            wake: Some(RuntimeWake::ChildResults),
+        });
+        tui.streams("The agents found two things.");
+        tui.turn_ends("The agents found two things.");
+        tui.typed("Second question.");
+        tui.streams("Answer two.");
+        tui.turn_ends("Answer two.");
+        tui
+    };
+    let shown = run().shown();
+    assert!(
+        shown.windows(2).any(|pair| pair
+            == [
+                "delivery: Alarm due: check CI".to_string(),
+                "assistant: CI is green.".to_string()
+            ]),
+        "the alarm's note is left out next to the alarm: {shown:?}"
+    );
+    assert_eq!(
+        shown,
+        [
+            "user: First question.",
+            "assistant: Answer one.",
+            "notice: Alarm due",
+            "assistant: The alarm fired.",
+            "delivery: Alarm due: check CI",
+            "assistant: CI is green.",
+            "notice: Background agents finished; continuing with their results.",
+            "assistant: The agents found two things.",
+            "user: Second question.",
+            "assistant: Answer two.",
+        ]
+    );
+}
+
+#[test]
+fn a_code_only_rewind_leaves_the_conversation_view_alone() {
+    let (mut state, _rx) = test_state();
+    state.push_message(ChatMessage::User("first".to_string()));
+    state.push_message(ChatMessage::User("second".to_string()));
+    state.update(TuiEvent::RewindCompleted(rewind_outcome(
+        deepanvil_core::rewind::RewindMode::Code,
+        0,
+        false,
+    )));
+    let users = state
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| matches!(message, ChatMessage::User(_)))
+        .count();
+    assert_eq!(users, 2, "{:?}", state.transcript.messages);
+    assert!(
+        state.transcript.messages.iter().any(|message| matches!(
+            message,
+            ChatMessage::System { text, .. }
+                if text.contains("Restored 2 files (+10 −3), deleted 1")
+        )),
+        "{:?}",
+        state.transcript.messages
+    );
+}
+
+#[test]
+fn hosted_tui_routes_rewind_requests_through_the_runtime() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        // Listing a fresh recorded conversation comes back empty.
+        harness.send(UserAction::ListRewindCheckpoints);
+        let listed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+            matches!(event, TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_))
+        });
+        assert!(
+            matches!(&listed, TuiEvent::RewindCheckpoints(checkpoints) if checkpoints.is_empty()),
+            "{listed:?}"
+        );
+        // A target the runtime cannot resolve is reported as a rewind
+        // failure, which the dialog shows and keeps open on.
+        harness.send(UserAction::RewindToCheckpoint {
+            target: "item_missing".to_string(),
+            mode: deepanvil_core::rewind::RewindMode::Conversation,
+            dry_run: true,
+        });
+        let failed = harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::RewindPreviewFailed { .. } | TuiEvent::RewindPreviewed(_)
+            )
+        });
+        assert!(
+            matches!(&failed, TuiEvent::RewindPreviewFailed { message, .. } if !message.is_empty()),
+            "{failed:?}"
+        );
+        harness.shutdown();
+    });
+}
+
+/// Concatenates every recorded `*.jsonl` transcript under an isolated DeepAnvil
+/// home. The TUI never reads the writer's path itself; this is only how a test
+/// inspects the durable side of a rewind without exposing that path.
+fn recorded_session_logs(home: &std::path::Path) -> String {
+    fn collect(dir: &std::path::Path, out: &mut String) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().and_then(std::ffi::OsStr::to_str) == Some("jsonl") {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    out.push_str(&text);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    collect(&home.join("sessions"), &mut out);
+    out
+}
+
+/// A summarize rewind is the one rewind that spends a model call, and that
+/// call has to happen in the runtime's summarizer rather than in the TUI's
+/// reducer. This drives the whole hosted path — controller → runtime thread →
+/// `summarize_range` with the mock provider — over a conversation with two
+/// recorded prompts: the first checkpoint is dry-run (which must not call the
+/// model and must not write anything durable), then applied, and the test
+/// asserts the report, the notice, the untouched view, and the durable
+/// `session.rewind` record.
+#[test]
+fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
+    with_deepanvil_home(|home| {
+        let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
+        // The composer mirrors the user row before the turn runs, so seed the
+        // view the summarize must leave alone.
+        for prompt in ["first summarize prompt", "second summarize prompt"] {
+            harness
+                .state
+                .push_message(ChatMessage::User(prompt.to_string()));
+            harness.send(UserAction::Submit(prompt.to_string(), Default::default()));
+            let terminal = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+                matches!(event, TuiEvent::SessionCompleted { .. })
+            });
+            assert!(
+                matches!(&terminal, TuiEvent::SessionCompleted { status } if status == "success"),
+                "{terminal:?}"
+            );
+        }
+
+        harness.send(UserAction::ListRewindCheckpoints);
+        let listed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+            matches!(event, TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_))
+        });
+        let checkpoints = match listed {
+            TuiEvent::RewindCheckpoints(checkpoints) => checkpoints,
+            other => panic!("listing rewind checkpoints failed: {other:?}"),
+        };
+        assert!(checkpoints.len() >= 2, "{checkpoints:?}");
+        let first = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.prompt_preview == "first summarize prompt")
+            .expect("the first prompt is a rewindable checkpoint");
+        assert!(first.conversation_available);
+        let first_ordinal = first.ordinal;
+        // Summarize modes need no file snapshot: the conversation is enough.
+        let target = first.message_id.clone();
+
+        // Dry-run: describe what apply would summarize, without spending tokens.
+        harness.send(UserAction::RewindToCheckpoint {
+            target: target.clone(),
+            mode: deepanvil_core::rewind::RewindMode::SummarizeFrom,
+            dry_run: true,
+        });
+        let previewed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+            matches!(
+                event,
+                TuiEvent::RewindPreviewed(_) | TuiEvent::RewindPreviewFailed { .. }
+            )
+        });
+        let preview = match previewed {
+            TuiEvent::RewindPreviewed(preview) => preview,
+            other => panic!("the summarize dry-run failed: {other:?}"),
+        };
+        assert!(preview.report.dry_run);
+        assert_eq!(preview.report.mode, "summarize_from");
+        assert_eq!(preview.user_ordinal, first_ordinal);
+        assert_eq!(preview.prompt.as_deref(), Some("first summarize prompt"));
+        let conversation = preview
+            .report
+            .conversation
+            .as_ref()
+            .expect("the summarize dry-run describes the conversation cut");
+        assert_eq!(conversation.kind, "summarize_from");
+        assert!(
+            preview
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == "summarize_requires_model"),
+            "the dry-run must say apply calls the summarizer: {:?}",
+            preview.report.warnings
+        );
+        assert!(preview.report.rewind_id.is_none());
+        // No model call, no rewrite: nothing durable changed yet.
+        assert!(
+            !recorded_session_logs(home).contains("\"session.rewind\""),
+            "a dry-run must not append a rewind record"
+        );
+
+        // Apply: the runtime summarizes the range after the first prompt with
+        // the mock provider and records the rewind.
+        harness.send(UserAction::RewindToCheckpoint {
+            target,
+            mode: deepanvil_core::rewind::RewindMode::SummarizeFrom,
+            dry_run: false,
+        });
+        let completed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+            matches!(
+                event,
+                TuiEvent::RewindCompleted(_) | TuiEvent::RewindFailed(_)
+            )
+        });
+        let outcome = match completed {
+            TuiEvent::RewindCompleted(outcome) => outcome,
+            other => panic!("applying the summarize rewind failed: {other:?}"),
+        };
+        assert!(!outcome.report.dry_run);
+        assert_eq!(outcome.report.mode, "summarize_from");
+        assert_eq!(
+            outcome
+                .report
+                .conversation
+                .as_ref()
+                .map(|conversation| conversation.kind.as_str()),
+            Some("summarize_from")
+        );
+        assert!(
+            outcome.report.rewind_id.is_some(),
+            "an applied rewind is recorded: {:?}",
+            outcome.report
+        );
+
+        // The reducer left the visible history alone and said what happened.
+        let users = harness
+            .state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| matches!(message, ChatMessage::User(_)))
+            .count();
+        assert_eq!(users, 2, "{:?}", harness.state.transcript.messages);
+        assert!(
+            harness
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|message| matches!(
+                    message,
+                    ChatMessage::System { text, .. }
+                        if text == "Conversation summarized (Ctrl+O for history)"
+                )),
+            "{:?}",
+            harness.state.transcript.messages
+        );
+        assert!(
+            !harness
+                .state
+                .transcript
+                .messages
+                .iter()
+                .any(|message| matches!(
+                    message,
+                    ChatMessage::System { text, .. } if text.contains("Rewound to message #")
+                )),
+            "a summarize must not cut the rendered history: {:?}",
+            harness.state.transcript.messages
+        );
+
+        // The durable audit record carries the summary the model returned.
+        let logs = recorded_session_logs(home);
+        assert!(logs.contains("\"session.rewind\""), "{logs}");
+        assert!(logs.contains("summarize_from"), "{logs}");
+        assert!(
+            logs.contains("Mock runtime completed the headless harness contract."),
+            "the recorded summary is the provider's: {logs}"
+        );
+    });
+}
+
+#[test]
+fn a_rewind_summarize_mode_applies_without_cutting_the_view() {
+    let (mut state, action_rx) = test_state();
+    state.push_message(ChatMessage::User("first".to_string()));
+    state.push_message(ChatMessage::Assistant("answer one".to_string()));
+    state.push_message(ChatMessage::User("second".to_string()));
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        1, false,
+    )]));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    for _ in 0..3 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    }
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert_eq!(state.status, AppStatus::Compacting);
+    assert!(state.command_surface.is_none());
+    assert!(state.rewind.is_none());
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: deepanvil_core::rewind::RewindMode::SummarizeFrom,
+            dry_run: false,
+            ..
+        })
+    ));
+
+    let mut outcome = rewind_outcome(deepanvil_core::rewind::RewindMode::SummarizeFrom, 0, false);
+    outcome.prompt = Some("second".to_string());
+    state.update(TuiEvent::RewindCompleted(outcome));
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(state.rewind.is_none());
+    // The visible history is untouched; only a notice says what happened.
+    let users = state
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| matches!(message, ChatMessage::User(_)))
+        .count();
+    assert_eq!(users, 2, "{:?}", state.transcript.messages);
+    assert!(
+        state.transcript.messages.iter().any(|message| matches!(
+            message,
+            ChatMessage::System { text, .. } if text == "Conversation summarized (Ctrl+O for history)"
+        )),
+        "{:?}",
+        state.transcript.messages
+    );
+}
+
+#[test]
+fn a_failed_rewind_summarize_returns_to_idle() {
+    let (mut state, _) = test_state();
+    state.set_status(AppStatus::Compacting);
+    state.update(TuiEvent::RewindFailed("summarizer unavailable".to_string()));
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(
+        matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "summarizer unavailable")
+    );
+}
+
+#[test]
+fn a_confirm_preview_renders_the_dry_run_diffs() {
+    let (mut state, _rx) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        1, true,
+    )]));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let mut outcome = rewind_outcome(deepanvil_core::rewind::RewindMode::Both, 1, true);
+    outcome.report.previews = vec![deepanvil_core::rewind::RewindFilePreview {
+        path: "src/main.rs".to_string(),
+        diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n"
+            .to_string(),
+        truncated: true,
+        binary: false,
+        insertions: 1,
+        deletions: 1,
+    }];
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    // The confirm page opens with the dry-run's diffs expanded.
+    let frame = crate::test_support::frame_string(&mut state, 120, 40);
+    assert!(frame.contains("Diff preview"), "{frame}");
+    assert!(frame.contains("fn old() {}"), "{frame}");
+    assert!(frame.contains("fn new() {}"), "{frame}");
+    assert!(frame.contains("truncated"), "{frame}");
