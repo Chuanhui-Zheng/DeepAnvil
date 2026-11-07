@@ -4720,3 +4720,790 @@ fn hosted_tui_fork_preserves_source_and_projects_copied_history() {
         });
         let TuiEvent::SurfaceProjectionSynced(fork_projection) = fork_projection else {
             unreachable!()
+        };
+        assert_eq!(fork_projection.title, "Auth experiment");
+        let fork_id = fork_projection
+            .session_id
+            .expect("forked recorded session id");
+
+        assert_ne!(fork_id, source_id);
+        let source = history::load_session(&source_id).expect("source remains loadable");
+        let fork = history::load_session(&fork_id).expect("fork remains loadable");
+        assert_eq!(fork.meta.parent_id.as_deref(), Some(source_id.as_str()));
+        assert_eq!(fork.meta.title, "Auth experiment");
+        assert!(fork.messages.iter().any(|message| {
+            matches!(message, Message::User { content, .. } if content == "investigate auth")
+        }));
+        assert!(source.meta.parent_id.is_none());
+        assert!(matches!(
+            harness.config.lock().unwrap().history_mode,
+            HistoryMode::Fork(ref selector) if selector == &source_id
+        ));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn picker_fork_replaces_source_transcript() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "source-only prompt".to_string(),
+            Default::default(),
+        ));
+        let source_id =
+            match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => {
+                    thread.session_id().expect("source session id").to_string()
+                }
+                _ => unreachable!(),
+            };
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let source_title = history::load_session(&source_id)
+            .expect("source transcript")
+            .meta
+            .title;
+
+        harness.send(UserAction::NewSession);
+        let mut current_id = None;
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("new-session event")
+            {
+                TuiEvent::SessionProjectionReset(projection) => {
+                    current_id = projection.session_id;
+                }
+                TuiEvent::NewSessionStarted => break,
+                _ => {}
+            }
+        }
+        let current_id = current_id.expect("current recorded session id");
+        harness.send(UserAction::Submit(
+            "current-only prompt".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        harness.send(UserAction::ForkSavedSession {
+            session_id: source_id.clone(),
+        });
+        let reset =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionProjectionReset(_)));
+        let reset_session_id = match reset {
+            TuiEvent::SessionProjectionReset(projection) => {
+                assert_eq!(projection.title, format!("Fork of {source_title}"));
+                projection.session_id.expect("saved fork reset identity")
+            }
+            _ => unreachable!(),
+        };
+        let history = harness.recv_until(|event| matches!(event, TuiEvent::HistoryLoaded { .. }));
+        let TuiEvent::HistoryLoaded { messages, .. } = history else {
+            unreachable!();
+        };
+        assert!(
+            messages.iter().any(|message| {
+                matches!(message, ChatMessage::User(prompt) if prompt == "source-only prompt")
+            }),
+            "fork history messages: {messages:?}"
+        );
+        assert!(!messages.iter().any(|message| {
+            matches!(message, ChatMessage::User(prompt) if prompt == "current-only prompt")
+        }));
+
+        let fork_projection = harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.session_presentation
+                        == Some(SessionProjectionPresentation::Forked)
+            )
+        });
+        let TuiEvent::SurfaceProjectionSynced(fork_projection) = fork_projection else {
+            unreachable!()
+        };
+        let fork_id = fork_projection
+            .session_id
+            .expect("saved fork projection identity");
+        assert_ne!(fork_id, source_id);
+        assert_ne!(fork_id, current_id);
+        assert_eq!(fork_id, reset_session_id);
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn a_new_conversation_takes_its_title_from_its_first_prompt() {
+    // `/new` saved the conversation as "New conversation", and it kept that
+    // title in /resume whatever was asked in it.
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "first conversation".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        harness.send(UserAction::NewSession);
+        let mut current_id = None;
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("new-session event")
+            {
+                TuiEvent::SessionProjectionReset(projection) => {
+                    current_id = projection.session_id;
+                }
+                TuiEvent::NewSessionStarted => break,
+                _ => {}
+            }
+        }
+        let current_id = current_id.expect("new conversation id");
+        harness.send(UserAction::Submit(
+            "  explain   the retry\nloop in the provider  ".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        let title = history::load_session(&current_id)
+            .expect("new conversation transcript")
+            .meta
+            .title;
+        assert_eq!(title, "explain the retry loop in the provider");
+
+        // Only the first prompt names it.
+        harness.send(UserAction::Submit(
+            "and the backoff?".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let title = history::load_session(&current_id)
+            .expect("new conversation transcript")
+            .meta
+            .title;
+        assert_eq!(title, "explain the retry loop in the provider");
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn picker_resume_requires_authoritative_session_reset() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "resume-source prompt".to_string(),
+            Default::default(),
+        ));
+        let source_id =
+            match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => {
+                    thread.session_id().expect("source session id").to_string()
+                }
+                _ => unreachable!(),
+            };
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let source_title = history::load_session(&source_id)
+            .expect("source transcript")
+            .meta
+            .title;
+
+        harness.send(UserAction::NewSession);
+        harness.recv_until(|event| matches!(event, TuiEvent::NewSessionStarted));
+        harness.send(UserAction::Submit(
+            "current-only prompt".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        harness.send(UserAction::ResumeSavedSession {
+            session_id: source_id.clone(),
+        });
+        let reset =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionProjectionReset(_)));
+        assert!(matches!(
+            reset,
+            TuiEvent::SessionProjectionReset(projection)
+                if projection.session_id.as_deref() == Some(source_id.as_str())
+                    && projection.title == source_title
+        ));
+        let history = harness.recv_until(|event| matches!(event, TuiEvent::HistoryLoaded { .. }));
+        let TuiEvent::HistoryLoaded { messages, .. } = history else {
+            unreachable!();
+        };
+        assert!(messages.iter().any(|message| {
+            matches!(message, ChatMessage::User(prompt) if prompt == "resume-source prompt")
+        }));
+        assert!(!messages.iter().any(|message| {
+            matches!(message, ChatMessage::User(prompt) if prompt == "current-only prompt")
+        }));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn startup_yolo_is_consumed_before_later_picker_session_switches() {
+    with_deepanvil_home(|_| {
+        let mut source = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        source.send(UserAction::Submit(
+            "saved suggest session".to_string(),
+            Default::default(),
+        ));
+        let source_id =
+            match source.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => thread.session_id().unwrap().to_string(),
+                _ => unreachable!(),
+            };
+        source.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+        );
+        source.send(UserAction::SetModel(
+            deepanvil_core::model::FLASH_MODEL.to_string(),
+        ));
+        source.recv_until(|event| {
+            if let TuiEvent::Error(message) | TuiEvent::OperationRejected(message) = event {
+                panic!("source settings: {message}");
+            }
+            matches!(event, TuiEvent::SettingsUpdated { model, .. }
+                if model == deepanvil_core::model::FLASH_MODEL)
+        });
+        source.shutdown();
+
+        let mut cfg = test_config(HistoryMode::Record);
+        cfg.approval_mode = ApprovalMode::FullAuto;
+        cfg.execution_profile = deepanvil_core::capability::ExecutionProfile::TrustedHost;
+        cfg.startup_approval_mode = Some(ApprovalMode::FullAuto);
+        let mut harness = HostedTuiHarness::start(cfg, None);
+        harness.send(UserAction::Submit(
+            "first yolo task".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+        harness.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+        );
+        assert_eq!(
+            harness.config.lock().unwrap().startup_approval_mode,
+            None,
+            "the first hosted start must consume the shared launch intent"
+        );
+        harness.send(UserAction::ResumeSavedSession {
+            session_id: source_id.clone(),
+        });
+        harness.recv_until(|event| {
+            if let TuiEvent::Error(message) | TuiEvent::OperationRejected(message) = event {
+                panic!("picker switch: {message}");
+            }
+            matches!(event, TuiEvent::SessionProjectionReset(projection)
+            if projection.session_id.as_deref() == Some(source_id.as_str()))
+        });
+        assert_eq!(
+            harness.config.lock().unwrap().approval_mode,
+            ApprovalMode::Suggest
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn picker_resume_restores_runtime_settings_before_next_submit() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "seed settings session".to_string(),
+            Default::default(),
+        ));
+        let source_id =
+            match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => {
+                    thread.session_id().expect("source session id").to_string()
+                }
+                _ => unreachable!(),
+            };
+        harness.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+        );
+        harness.send(UserAction::SetModel(
+            deepanvil_core::model::FLASH_MODEL.to_string(),
+        ));
+        harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::SettingsUpdated { model, .. }
+                    if model == deepanvil_core::model::FLASH_MODEL
+            )
+        });
+
+        harness.send(UserAction::NewSession);
+        harness.recv_until(|event| matches!(event, TuiEvent::NewSessionStarted));
+        harness.send(UserAction::SetModel(
+            deepanvil_core::model::PRO_MODEL.to_string(),
+        ));
+        harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::SettingsUpdated { model, .. }
+                    if model == deepanvil_core::model::PRO_MODEL
+            )
+        });
+
+        harness.send(UserAction::ResumeSavedSession {
+            session_id: source_id.clone(),
+        });
+        harness.recv_until(|event| {
+            matches!(
+                event,
+                TuiEvent::SessionProjectionReset(projection)
+                    if projection.session_id.as_deref() == Some(source_id.as_str())
+            )
+        });
+
+        assert_eq!(
+            harness
+                .config
+                .lock()
+                .expect("shared TUI config")
+                .model
+                .display_name(),
+            deepanvil_core::model::FLASH_MODEL
+        );
+        harness.send(UserAction::Submit(
+            "continue restored session".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_rename_updates_durable_title_and_projection_event() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "release notes".to_string(),
+            Default::default(),
+        ));
+        let (session_id, surface) =
+            match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => (
+                    thread
+                        .session_id()
+                        .expect("recorded session id")
+                        .to_string(),
+                    thread,
+                ),
+                _ => unreachable!(),
+            };
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let stale_revision = TuiSurfaceActions::new(surface.clone())
+            .read_snapshot()
+            .expect("initial typed surface")
+            .thread
+            .metadata_revision;
+
+        harness.send(UserAction::RenameCurrentSession {
+            title: "Release triage".to_string(),
+        });
+        let renamed = loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("rename projection event")
+            {
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.session_id.as_deref() == Some(session_id.as_str())
+                        && projection.title == "Release triage" =>
+                {
+                    break projection;
+                }
+                _ => {}
+            }
+        };
+
+        assert_eq!(renamed.session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(renamed.title, "Release triage");
+        assert_eq!(
+            renamed.session_presentation,
+            Some(SessionProjectionPresentation::Renamed)
+        );
+        assert_eq!(
+            history::load_session(&session_id)
+                .expect("renamed session")
+                .meta
+                .title,
+            "Release triage"
+        );
+        assert_eq!(
+            TuiSurfaceActions::new(surface.clone())
+                .read_snapshot()
+                .expect("renamed typed surface")
+                .thread
+                .title
+                .as_str(),
+            "Release triage"
+        );
+        assert!(
+            crate::surface_client::update_session_metadata(
+                &surface,
+                stale_revision,
+                deepanvil_runtime::surface::SessionMetadataPatch::SetTitle {
+                    title: deepanvil_runtime::surface::DisplayText::new("stale title"),
+                },
+            )
+            .is_err_and(|error| error.is_stale())
+        );
+        assert_eq!(
+            TuiSurfaceActions::new(surface)
+                .read_snapshot()
+                .expect("typed surface after stale patch")
+                .thread
+                .title
+                .as_str(),
+            "Release triage"
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_rename_restores_runtime_projection_when_durable_write_fails() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "original title".to_string(),
+            Default::default(),
+        ));
+        let (session_id, surface) =
+            match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
+                TuiEvent::MentionRuntimeReady(thread) => (
+                    thread
+                        .session_id()
+                        .expect("recorded session id")
+                        .to_string(),
+                    thread,
+                ),
+                _ => unreachable!(),
+            };
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let original_title = TuiSurfaceActions::new(surface.clone())
+            .read_snapshot()
+            .expect("original typed surface")
+            .thread
+            .title
+            .as_str()
+            .to_string();
+
+        crate::surface_actions::inject_rename_saved_session_failure_once(&session_id);
+        harness.send(UserAction::RenameCurrentSession {
+            title: "must not stick".to_string(),
+        });
+        let rejected = harness
+                .recv_until(|event| matches!(event, TuiEvent::OperationRejected(message) if message.contains("failed to persist conversation rename")));
+
+        assert!(matches!(rejected, TuiEvent::OperationRejected(_)));
+        assert_eq!(
+            history::load_session(&session_id)
+                .expect("unchanged durable session")
+                .meta
+                .title,
+            original_title
+        );
+        assert_eq!(
+            TuiSurfaceActions::new(surface)
+                .read_snapshot()
+                .expect("compensated typed surface")
+                .thread
+                .title
+                .as_str(),
+            original_title
+        );
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_new_session_rejects_active_background_work() {
+    with_deepanvil_home(|home| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        let release_marker = home.join("release-new-session-background-work");
+        harness.send(UserAction::Submit(
+            format!("mock_stream_release_marker {}", release_marker.display()),
+            Default::default(),
+        ));
+        assert!(
+            harness
+                .runtime
+                .controller()
+                .wait_for_surface_active(Duration::from_secs(10)),
+            "backgrounded turn must install the TUI controller"
+        );
+
+        harness.send(UserAction::BackgroundCurrentTurn);
+        let task = loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backgrounded task update");
+            if let Some(task) = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                    && task.status == deepanvil_core::task_types::TaskStatus::Running
+                    && task.is_backgrounded
+            }) {
+                break task;
+            }
+        };
+
+        harness.send(UserAction::NewSession);
+        let rejected = harness.recv_until(|event| {
+                matches!(event, TuiEvent::OperationRejected(message) if message.contains("active work"))
+            });
+        assert!(matches!(rejected, TuiEvent::OperationRejected(_)));
+
+        harness.send(UserAction::stop_task(task.id.clone()));
+        harness.recv_until(|event| {
+            matching_task_update(event.clone(), |candidate| {
+                candidate.id == task.id
+                    && candidate.status == deepanvil_core::task_types::TaskStatus::Cancelled
+            })
+            .is_some()
+        });
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_background_handoff_without_capacity_completes_successfully() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start_with_background_capacity(
+            test_config(HistoryMode::Record),
+            None,
+            0,
+        );
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 1000".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| {
+                matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started."))
+            });
+
+        harness.send(UserAction::BackgroundCurrentTurn);
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        // With no background capacity the handoff auto-queues the turn
+        // instead of failing the session; the queued turn then runs to
+        // completion, so the session terminal reports success.
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "success"
+        ));
+        assert_eq!(harness.runtime.controller().current_id(), None);
+        harness.shutdown();
+    });
+}
+
+/// The background key on a turn whose subagent runs shows why the turn
+/// stays, once, and the turn is shown running on to its end in the
+/// foreground.
+#[test]
+fn hosted_tui_background_key_on_a_turn_with_a_running_subagent_shows_why_it_stays() {
+    const STAYS: &str = "This turn cannot move to the background while its subagents are running.";
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        // The agent's own turn streams for 3 s; the main turn waits for it.
+        harness.send(UserAction::Submit(
+            "subagent async mock_stream_delay_ms 3000".to_string(),
+            Default::default(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the agent is shown running");
+            // In suggest the person approves the call that starts the agent.
+            if let TuiEvent::ApprovalNeeded { key, .. } = event {
+                harness.send(UserAction::RespondToInteraction {
+                    key,
+                    response: TuiInteractionResponse::Approval(true),
+                });
+                continue;
+            }
+            let running = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::Subagent
+                    && task.status.is_active()
+                    && task.subagent_turn.is_some()
+            });
+            if running.is_some() {
+                break;
+            }
+        }
+
+        // The key is pressed as the renderer handles it, on the state it
+        // keeps of a running turn, and what follows is shown on that state.
+        let (mut state, _actions) = test_state();
+        state.set_status(AppStatus::Running);
+        crate::running_actions::handle_running_shortcut(
+            crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+            &mut state,
+            &harness.action_tx,
+        );
+        let shown = |state: &AppState| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .filter(
+                    |message| matches!(message, ChatMessage::System { text, .. } if text == STAYS),
+                )
+                .count()
+        };
+        let terminal = loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the turn ends");
+            let terminal = match &event {
+                TuiEvent::SessionCompleted { status } => Some(status.clone()),
+                TuiEvent::Error(message) => panic!("the turn failed: {message}"),
+                _ => None,
+            };
+            let before = shown(&state);
+            state.update(event.clone());
+            if shown(&state) > before {
+                assert_eq!(
+                    state.status,
+                    AppStatus::Running,
+                    "the turn is shown running after the line"
+                );
+            }
+            if let Some(status) = terminal {
+                break status;
+            }
+            let backgrounded = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                    && task.is_backgrounded
+            });
+            assert_eq!(backgrounded, None, "the turn moved to the background");
+        };
+        assert_eq!(shown(&state), 1, "the line is shown once");
+        assert_eq!(terminal, "success");
+        assert_eq!(state.status, AppStatus::Idle);
+        assert_eq!(harness.runtime.controller().current_id(), None);
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
+    with_deepanvil_home(|home| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        let release_marker = home.join("release-stop-backgrounded-provider");
+        harness.send(UserAction::Submit(
+            format!("mock_stream_release_marker {}", release_marker.display()),
+            Default::default(),
+        ));
+        harness.recv_until(|event| {
+                matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock release-marker stream started."))
+            });
+
+        harness.send(UserAction::BackgroundCurrentTurn);
+        let task = loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backgrounded task update");
+            if let Some(task) = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                    && task.status == deepanvil_core::task_types::TaskStatus::Running
+                    && task.is_backgrounded
+            }) {
+                break task;
+            }
+        };
+
+        // Exercise a stop after the old fixed-duration stream would have finished.
+        std::thread::sleep(Duration::from_millis(1200));
+        harness.send(UserAction::stop_task(task.id.clone()));
+        let stopped = loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("stopped task update");
+            if let Some(task) = matching_task_update(event, |candidate| {
+                candidate.id == task.id
+                    && candidate.status == deepanvil_core::task_types::TaskStatus::Cancelled
+            }) {
+                break task;
+            }
+        };
+        assert!(stopped.is_backgrounded);
+
+        harness.send(UserAction::stop_task(task.id.clone()));
+        let duplicate_stop = harness.recv_until(
+                |event| matches!(event, TuiEvent::Error(message) if message.contains("already cancelled")),
+            );
+        assert!(matches!(duplicate_stop, TuiEvent::Error(_)));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_backgrounded_canonical_provider_can_be_foregrounded_once() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 3000".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| {
+                matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started."))
+            });
+
+        harness.send(UserAction::BackgroundCurrentTurn);
+        let task = loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backgrounded task update");
+            if let Some(task) = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                    && task.status == deepanvil_core::task_types::TaskStatus::Running
+                    && task.is_backgrounded
+            }) {
+                break task;
+            }
+        };
+
+        harness.send(UserAction::ForegroundTask {
+            task_id: task.id.clone(),
+        });
+        harness.recv_until(|event| {
+            matching_task_update(event.clone(), |candidate| {
+                candidate.id == task.id
+                    && candidate.status == deepanvil_core::task_types::TaskStatus::Running
+                    && !candidate.is_backgrounded
+            })
+            .is_some()
+        });
+
+        let mut saw_completed_delta = false;
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("foregrounded provider completion")
+            {
+                TuiEvent::MessageDelta(text) if text.contains("Mock slow stream completed.") => {
+                    saw_completed_delta = true;
+                }
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "success");
+                    break;
+                }
+                _ => {}
