@@ -2359,3 +2359,790 @@ fn attachment_relay_preserves_source_generation_after_rotation() {
 
     let activated_a = receive_attached();
     assert_eq!(activated_a.attachment, Some(SessionAttachmentId::new(1)));
+    assert!(matches!(
+        activated_a.event,
+        TuiEvent::SessionAttachmentActivated
+    ));
+
+    let stale_event_tx = event_tx.clone();
+    rotate_attached_event_sender(&root_event_tx, &mut attachment, &mut event_tx, None);
+    let activated_b = receive_attached();
+    assert_eq!(activated_b.attachment, Some(SessionAttachmentId::new(2)));
+    assert!(matches!(
+        activated_b.event,
+        TuiEvent::SessionAttachmentActivated
+    ));
+
+    stale_event_tx
+        .send(TuiEvent::MessageDelta("from-a".to_string()))
+        .unwrap();
+    event_tx
+        .send(TuiEvent::MessageDelta("from-b".to_string()))
+        .unwrap();
+
+    let delivered = [receive_attached(), receive_attached()];
+    assert!(delivered.iter().any(|attached| {
+        attached.attachment == Some(SessionAttachmentId::new(1))
+            && matches!(
+                &attached.event,
+                TuiEvent::MessageDelta(text) if text == "from-a"
+            )
+    }));
+    assert!(delivered.iter().any(|attached| {
+        attached.attachment == Some(SessionAttachmentId::new(2))
+            && matches!(
+                &attached.event,
+                TuiEvent::MessageDelta(text) if text == "from-b"
+            )
+    }));
+}
+
+#[test]
+fn routed_rotation_replays_hidden_parent_interaction_after_side_return() {
+    let (root_event_tx, root_event_rx) = mpsc::unbounded();
+    let mut parent_attachment = SessionAttachmentId::new(1);
+    let routing = Arc::new(Mutex::new(AttachmentRouting::new(parent_attachment)));
+    let mut parent_event_tx = spawn_attached_event_sender_with_routing(
+        root_event_tx.clone(),
+        parent_attachment,
+        Some(routing.clone()),
+    );
+    AttachmentRouting::switch_attachment(&routing, &root_event_tx, parent_attachment, None, false);
+    let _ = root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    rotate_attached_event_sender(
+        &root_event_tx,
+        &mut parent_attachment,
+        &mut parent_event_tx,
+        Some(&routing),
+    );
+    let _ = root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let side_attachment = parent_attachment.next();
+    let _side_event_tx = spawn_attached_event_sender_with_routing(
+        root_event_tx.clone(),
+        side_attachment,
+        Some(routing.clone()),
+    );
+    AttachmentRouting::switch_attachment(
+        &routing,
+        &root_event_tx,
+        side_attachment,
+        Some(parent_attachment),
+        false,
+    );
+    let _ = root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    parent_event_tx
+        .send(TuiEvent::ApprovalNeeded {
+            key: interaction_key(TuiInteractionKind::Approval, "rotated-parent"),
+            tool: "bash".to_string(),
+            target: None,
+            preview: None,
+            mcp_definition_changed: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        TuiEvent::SideParentStatusChanged(SideParentStatus::NeedsApproval)
+    ));
+
+    AttachmentRouting::switch_attachment(
+        &routing,
+        &root_event_tx,
+        parent_attachment,
+        Some(parent_attachment),
+        true,
+    );
+    let _ = root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(matches!(
+        root_event_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        TuiEvent::Attached(attached)
+            if attached.attachment == Some(parent_attachment)
+                && matches!(
+                    &attached.event,
+                    TuiEvent::ApprovalNeeded { key, .. }
+                        if key.request_id == "rotated-parent"
+                )
+    ));
+}
+
+#[test]
+fn goal_workflows_and_scripts_open_tabs_of_one_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    for (command, tab) in [("/goal", 0), ("/workflows", 1), ("/scripts", 2)] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &tx);
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("Goals & workflows surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::GoalsWorkflows
+        );
+        assert_eq!(surface.tab, tab);
+    }
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn saved_workflow_enter_prefills_its_command() {
+    let cwd = tempfile::tempdir().unwrap();
+    let workflows = cwd.path().join(".deepanvil/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("audit.js"), "").unwrap();
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    handle_slash_command("/workflows", &mut config, &shared, &mut state, &tx);
+    let prefill = crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(prefill.as_deref(), Some("/workflow:audit "));
+    assert!(state.command_surface.is_none());
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn every_workflow_panel_action_is_reachable_from_the_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let cwd = tempfile::tempdir().unwrap();
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    let mut parent = workflow_task("run", "audit run");
+    parent.task_type = deepanvil_core::task_types::TaskType::MainSession;
+    parent.status = deepanvil_core::task_types::TaskStatus::Running;
+    parent.is_backgrounded = true;
+    let mut child = workflow_task("child", "audit step");
+    child.task_type = deepanvil_core::task_types::TaskType::Subagent;
+    child.parent_task_id = Some("run".into());
+    child.publication_revision = Some(42);
+    state.replace_workflow_tasks_for_test(vec![parent.clone(), child.clone()]);
+    let open = |state: &mut AppState, config: &mut RunConfig| {
+        handle_slash_command("/workflows", config, &shared, state, &tx);
+        crate::command_surface_actions::paste_into_command_surface(state, "audit");
+    };
+    let press = |state: &mut AppState, code, modifiers| {
+        crate::command_surface_actions::handle_command_surface_key(
+            state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    };
+    let shortcut =
+        |state: &mut AppState, key| press(state, KeyCode::Char(key), KeyModifiers::CONTROL);
+    open(&mut state, &mut config);
+    assert!(state.command_surface.is_some());
+    shortcut(&mut state, 's');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "run")
+    );
+    shortcut(&mut state, 'x');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    shortcut(&mut state, 'z');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+    shortcut(&mut state, 'z');
+    let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
+    assert!(
+        !view
+            .items
+            .iter()
+            .any(|item| item.title.contains("audit step"))
+    );
+    shortcut(&mut state, 'x');
+    shortcut(&mut state, 'r');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ReadTaskTranscript(TaskTranscriptRequest { task_id, expected_revision: 42 })) if task_id == "child")
+    );
+    assert!(state.task_transcript().is_some());
+    open(&mut state, &mut config);
+    shortcut(&mut state, 'f');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ForegroundTask { task_id }) if task_id == "run")
+    );
+    child.status = deepanvil_core::task_types::TaskStatus::ApprovalRequired;
+    child.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "awaiting".into(),
+        name: "task_list".into(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        arguments: "{}".into(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    open(&mut state, &mut config);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    shortcut(&mut state, 'r');
+    assert!(actions.try_recv().is_err());
+    shortcut(&mut state, 'a');
+    assert_eq!(
+        state
+            .approval_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.background_task_id.as_deref()),
+        Some("child")
+    );
+}
+
+#[test]
+fn workflow_search_selects_a_matching_child_of_a_collapsed_run() {
+    let (mut state, actions) = test_state();
+    let parent = workflow_task("run", "audit");
+    let mut child = workflow_task("step", "verify");
+    child.parent_task_id = Some("run".into());
+    child.status = deepanvil_core::task_types::TaskStatus::Running;
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    crate::command_surface_actions::paste_into_command_surface(&mut state, "verify");
+    let tx = state.event_tx.clone();
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("audit")
+            && frame
+                .lines()
+                .any(|line| line.trim_start().starts_with("verify")),
+        "{frame}"
+    );
+    for (code, modifiers) in [
+        (KeyCode::Down, KeyModifiers::NONE),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL),
+    ] {
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    }
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "step")
+    );
+}
+
+#[test]
+fn workflow_actions_keep_the_selected_run_across_a_task_update() {
+    let (mut state, actions) = test_state();
+    let mut run = workflow_task("selected", "Selected run");
+    run.status = deepanvil_core::task_types::TaskStatus::Running;
+    run.sequence = 2;
+    state.replace_workflow_tasks_for_test(vec![run.clone()]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    let mut earlier = workflow_task("earlier", "Earlier run");
+    earlier.status = run.status;
+    earlier.sequence = 1;
+    state.apply_workflow_tasks_for_test(vec![earlier, run]);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "selected")
+    );
+}
+
+#[test]
+fn goal_detail_shows_exact_token_budget_and_elapsed_time() {
+    let (mut state, _) = test_state();
+    state.replace_current_goal_for_test(Some(deepanvil_core::goal_types::ThreadGoal {
+        session_id: "test".into(),
+        objective: "Add a parser regression test".into(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(5_000),
+        tokens_used: 3_000,
+        time_used_seconds: 12 * 60,
+        created_at: 0,
+        updated_at: 0,
+    }));
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("3,000 / 5,000 tokens · 12 min"), "{frame}");
+}
+
+#[test]
+fn goal_detail_uses_the_singular_for_one_token() {
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    for (token_budget, expected) in [(None, "1 token ·"), (Some(1), "1 / 1 token ·")] {
+        state.replace_current_goal_for_test(Some(deepanvil_core::goal_types::ThreadGoal {
+            session_id: "test".into(),
+            objective: "Check the count label".into(),
+            status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+            token_budget,
+            tokens_used: 1,
+            time_used_seconds: 0,
+            created_at: 0,
+            updated_at: 0,
+        }));
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(frame.contains(expected), "{frame}");
+    }
+}
+
+#[test]
+fn golden_workflow_and_scripts_tabs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    let mut task = workflow_task("run", "Audit the parser");
+    task.task_type = deepanvil_core::task_types::TaskType::MainSession;
+    task.status = deepanvil_core::task_types::TaskStatus::Running;
+    task.is_backgrounded = true;
+    task.completed_at_ms = Some(13_000);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    for (command, golden) in [
+        ("/workflows", "surface-workflow-run"),
+        ("/scripts", "surface-scripts"),
+    ] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+        crate::test_support::assert_golden(
+            golden,
+            &crate::test_support::frame_string(&mut state, 120, 34),
+        );
+        state.clear_command_surface();
+    }
+}
+
+#[test]
+fn golden_goals_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            state.replace_current_goal_for_test(Some(deepanvil_core::goal_types::ThreadGoal {
+                session_id: "test".into(),
+                objective: "Add a parser regression test".into(),
+                status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 0,
+                time_used_seconds: 0,
+                created_at: 0,
+                updated_at: 0,
+            }));
+            let mut config = test_config(HistoryMode::Record);
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let tx = state.event_tx.clone();
+            handle_slash_command("/goal", &mut config, &shared, &mut state, &tx);
+            crate::test_support::assert_golden(
+                &format!("surface-goals-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
+}
+
+#[test]
+fn background_approval_resolution_sends_request_scoped_action() {
+    let (mut state, rx) = test_state();
+    let action_tx = state.event_tx.clone();
+    state.approval_dialog = Some(crate::types::ApprovalDialog {
+        id: "approval-background".to_string(),
+        interaction: None,
+        tool: "task_list".to_string(),
+        target: None,
+        permission_kind: None,
+        background_task_id: Some("task-approval".to_string()),
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: vec![ApprovalOption::Once, ApprovalOption::Deny],
+        diff: None,
+        diff_scroll: 0,
+    });
+    state.set_status(AppStatus::WaitingApproval);
+
+    resolve_approval_option(&mut state, &action_tx, ApprovalOption::Once);
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None, kept_rule: None, .. })
+            if id == "approval-background" && approved
+    ));
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(state.approval_dialog.is_none());
+}
+
+#[test]
+fn foreground_approval_resolution_sends_runtime_interaction_id() {
+    let (mut state, rx) = test_state();
+    let action_tx = state.event_tx.clone();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-foreground"),
+        tool: "bash".to_string(),
+        target: Some("cargo test".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+
+    resolve_approval_option(&mut state, &action_tx, ApprovalOption::Once);
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            key,
+            response: TuiInteractionResponse::Approval(true),
+        }) if key.request_id == "approval-foreground"
+    ));
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(state.approval_dialog.is_none());
+}
+
+#[test]
+fn registry_only_background_approval_is_not_presented_as_typed_recoverable() {
+    let _home = crate::test_support::isolate_deepanvil_home();
+    let (host, thread, actions) = test_task_surface();
+    let registry = thread.task_registry();
+    let task = registry.create_main_session("Needs approval".to_string());
+    registry.mark_running(&task.id).unwrap();
+    registry.mark_backgrounded(&task.id).unwrap();
+    registry
+        .approval_required_for_pending_tool(
+            &task.id,
+            "approval_required".to_string(),
+            Some(deepanvil_core::task_types::PendingToolCallSummary {
+                id: "mock-tool-1".to_string(),
+                name: "task_list".to_string(),
+                action: deepanvil_core::approval_types::ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+        )
+        .unwrap();
+    let (event_tx, event_rx) = mpsc::unbounded();
+
+    assert_eq!(
+        notify_recovered_background_approvals_for_tui(&actions, &event_tx),
+        0
+    );
+    assert!(event_rx.try_recv().is_err());
+    host.shutdown().expect("runtime host shutdown");
+}
+
+#[test]
+fn resumed_registry_only_approval_is_not_advertised_as_actionable() {
+    with_deepanvil_home(|home| {
+        let session_id = "resume-background-approval-session";
+        let registry = deepanvil_runtime::tasks::TaskRegistry::new_persistent(
+            session_id.to_string(),
+            home.join("task-sessions"),
+        )
+        .unwrap();
+        let task = registry.create_main_session("Needs approval".to_string());
+        let task_id = task.id.clone();
+        registry.mark_running(&task.id).unwrap();
+        registry.mark_backgrounded(&task.id).unwrap();
+        registry
+            .approval_required_for_pending_tool(
+                &task.id,
+                "approval_required".to_string(),
+                Some(deepanvil_core::task_types::PendingToolCallSummary {
+                    id: "mock-tool-1".to_string(),
+                    name: "task_list".to_string(),
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    target: None,
+                    arguments: "{}".to_string(),
+                    mcp_definition_changed: false,
+                    mcp_definition_change: None,
+                    mcp_definition_digest: None,
+                }),
+            )
+            .unwrap();
+        drop(registry);
+
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Resume(
+            session_id.to_string(),
+        ))));
+        let fixture = transcript(session_id);
+        let mut writer = history::SessionWriter::start_from_meta(fixture.meta)
+            .expect("create resumable approval transcript");
+        writer.complete("approval_required").unwrap();
+        let transcript =
+            history::load_session(session_id).expect("load resumable approval transcript");
+        let preloaded = Arc::new(Mutex::new(Some(transcript)));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::Submit("hello".to_string(), Default::default()))
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            match event_rx.recv_timeout(Duration::from_millis(100)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("hosted TUI event channel disconnected")
+                }
+                Ok(TuiEvent::Notice(message))
+                    if message.contains("Recovered background session")
+                        && message.contains("task_list") =>
+                {
+                    panic!("registry-only approval was advertised as actionable");
+                }
+                Ok(TuiEvent::SurfaceProjectionSynced(projection))
+                    if projection
+                        .workflow_tasks
+                        .iter()
+                        .any(|task| task.id == task_id) =>
+                {
+                    panic!("registry-only approval leaked into typed task projection");
+                }
+                Ok(TuiEvent::TurnStarted { .. }) => break,
+                Ok(event) => seen.push(format!("{event:?}")),
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            seen.iter()
+                .all(|event| !event.contains("Recovered background session")),
+            "registry-only approval was advertised; saw {seen:?}"
+        );
+    });
+}
+
+#[test]
+fn resumed_tui_projects_reconciled_terminal_legacy_task_as_non_actionable() {
+    with_deepanvil_home(|home| {
+        let session_id = "019c6f42-9a21-7e30-8c4d-5e6f708192a3";
+        let fixture = transcript(session_id);
+        let mut writer = history::SessionWriter::start_from_meta(fixture.meta)
+            .expect("create resumable terminal-task transcript");
+        writer.complete("completed").unwrap();
+        let preloaded =
+            history::load_session(session_id).expect("load resumable terminal-task transcript");
+
+        let registry = deepanvil_runtime::tasks::TaskRegistry::new_persistent(
+            session_id.to_string(),
+            home.join("task-sessions"),
+        )
+        .expect("open persistent terminal-task registry");
+        let task = registry.create_main_session("completed before typed recovery".to_string());
+        let task_id = task.id.clone();
+        registry
+            .complete(&task.id, "durable terminal result".to_string())
+            .expect("complete registry-only terminal task");
+        drop(registry);
+
+        let mut harness = HostedTuiHarness::start(
+            test_config(HistoryMode::Resume(session_id.to_string())),
+            Some(preloaded),
+        );
+        let projection = match harness.recv_until(|event| {
+            matches!(event, TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.workflow_tasks.iter().any(|task| task.id == task_id))
+        }) {
+            TuiEvent::SurfaceProjectionSynced(projection) => projection,
+            _ => unreachable!(),
+        };
+        let projected = projection
+            .workflow_tasks
+            .iter()
+            .filter(|task| task.id == task_id)
+            .collect::<Vec<_>>();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(
+            projected[0].task_type,
+            deepanvil_core::task_types::TaskType::MainSession
+        );
+        assert_eq!(
+            projected[0].status,
+            deepanvil_core::task_types::TaskStatus::Completed
+        );
+        assert!(!projected[0].is_backgrounded);
+        assert!(projected[0].pending_tool_call.is_none());
+        assert_eq!(
+            projected[0].result.as_deref(),
+            Some("durable terminal result")
+        );
+        let accepted_cursor = projection.cursor.clone();
+
+        harness.send(UserAction::stop_task(task_id.clone()));
+        harness.send(UserAction::ForegroundTask {
+            task_id: task_id.clone(),
+        });
+        let mut errors = 0;
+        while errors < 2 {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("terminal task action rejection")
+            {
+                TuiEvent::Error(_) => errors += 1,
+                TuiEvent::Notice(message)
+                    if message.starts_with("Stopping ")
+                        || message.contains("back to the foreground") =>
+                {
+                    panic!("terminal task action fabricated success notice: {message}");
+                }
+                TuiEvent::SurfaceProjectionSynced(next)
+                    if next.cursor != accepted_cursor
+                        && next.workflow_tasks.iter().any(|task| task.id == task_id) =>
+                {
+                    panic!("terminal task action fabricated a new success projection");
+                }
+                _ => {}
+            }
+        }
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn background_approval_action_denial_stops_task_and_refreshes_tasks() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+        let approval_id = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id
+                    && task.status == deepanvil_core::task_types::TaskStatus::ApprovalRequired
+            }) {
+                break task.pending_tool_call.expect("pending background tool").id;
+            }
+        };
+        action_tx
+            .send(UserAction::ResolveBackgroundApproval {
+                id: approval_id,
+                approved: false,
+                confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
+            })
+            .unwrap();
+        let mut stopped = false;
+        let mut denied_notice = false;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            match event {
+                TuiEvent::SurfaceProjectionSynced(projection) => {
+                    stopped |= projection.workflow_tasks.iter().any(|task| {
+                        task.id == task_id
+                            && matches!(
+                                task.status,
+                                deepanvil_core::task_types::TaskStatus::Stopped
+                                    | deepanvil_core::task_types::TaskStatus::Cancelled
+                            )
+                            && task.pending_tool_call.is_none()
+                    });
+                }
+                TuiEvent::Notice(message) if message.starts_with("Denied; ") => {
+                    denied_notice = true;
+                }
+                event => seen.push(format!("{event:?}")),
+            }
+            if stopped && denied_notice {
+                break;
+            }
+        }
+        assert!(
+            stopped,
+            "denied background task was not stopped; saw {seen:?}"
+        );
+        assert!(
+            denied_notice,
+            "denied background approval notice was not emitted; saw {seen:?}"
+        );
+
+        action_tx.send(UserAction::Interrupt).unwrap();
+        action_tx
+            .send(UserAction::Submit(
+                "turn after denied background approval".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+        let mut next_turn_started = false;
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::TurnStarted { .. } => next_turn_started = true,
+                TuiEvent::SessionCompleted { status } if next_turn_started => {
+                    assert_eq!(status, "success");
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+    });
+}
+
+fn transcript(session_id: &str) -> history::SessionTranscript {
+    history::SessionTranscript {
+        meta: history::SessionMeta {
+            schema_version: 1,
+            session_id: session_id.to_string(),
+            cwd: "/tmp".to_string(),
+            provider: "mock".to_string(),
+            model: Some("auto".to_string()),
+            title: "resumed goal".to_string(),
+            created_at: chrono::Utc::now(),
+            parent_id: None,
+            agent_scope: None,
