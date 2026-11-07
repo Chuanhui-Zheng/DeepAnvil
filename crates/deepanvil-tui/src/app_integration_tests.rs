@@ -1572,3 +1572,790 @@ fn hosted_tui_saved_workflow_routes_through_runtime_host() {
             if let Ok(event) = event_rx.recv_timeout(Duration::from_millis(50)) {
                 events.push(event);
             }
+        }
+        while let Ok(event) = event_rx.recv_timeout(Duration::from_millis(100)) {
+            events.push(event);
+        }
+        let action_completed_at = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    TuiEvent::SessionCompleted { status } if status == "success"
+                )
+            })
+            .expect("workflow slash action should complete after durable launch");
+        let workflow_completed_at = events
+            .iter()
+            .position(|event| matches!(event, TuiEvent::WorkflowNotification { .. }))
+            .expect("workflow should publish a terminal notification");
+        assert!(
+            action_completed_at < workflow_completed_at,
+            "slash action completion must precede background workflow terminal: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection
+                        .workflow_tasks
+                        .iter()
+                        .any(|task| task.name.as_deref() == Some("runtime-owned"))
+            )),
+            "saved workflow should publish a typed task projection: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.workflow_tasks.iter().any(|task| {
+                        task.name.as_deref() == Some("runtime-owned")
+                            && task.phase_count == Some(1)
+                            && task.workflow_phases.iter().any(|phase| {
+                                phase.name == "main"
+                                    && phase.status
+                                        == deepanvil_core::workflow_types::WorkflowRunStatus::Completed
+                            })
+                            && task.workflow_agents.iter().any(|agent| {
+                                agent.status
+                                    == deepanvil_core::workflow_types::WorkflowAgentStatus::Completed
+                            })
+                    })
+            )),
+            "saved workflow should project live phase and agent state: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::WorkflowNotification { status, .. } if status == "completed")),
+            "saved workflow should publish a terminal notification"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, TuiEvent::WorkflowNotification { .. }))
+                .count(),
+            1,
+            "one workflow run must produce exactly one terminal notification: {events:?}"
+        );
+        action_tx
+            .send(UserAction::Cancel)
+            .expect("stop TUI test loop");
+        handle.join().expect("hosted TUI test loop joined");
+    });
+}
+
+#[test]
+fn typed_workflow_launch_rejects_disabled_history_without_waiting_for_surface_readiness() {
+    let (host, _thread, actions) = test_task_surface();
+    let (event_tx, _event_rx) = mpsc::unbounded();
+    let started = Instant::now();
+    let error = actions
+        .launch_workflow("missing", None, &event_tx)
+        .expect_err("durable workflow must require a recorded session");
+    assert!(error.contains("requires recorded conversation history"));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn hosted_tui_failed_workflow_launch_rejects_the_foreground_action() {
+    with_deepanvil_home(|home| {
+        let temp = tempdir().expect("workflow workspace");
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            temp.path(),
+            home,
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust workflow workspace");
+
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(temp.path().to_path_buf());
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    CancelToken::new(),
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::RunWorkflow {
+                name: "missing-workflow".to_string(),
+                args: None,
+            })
+            .expect("run missing saved workflow action");
+        let rejected = loop {
+            match event_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(TuiEvent::OperationRejected(error)) => break error,
+                Ok(_) => {}
+                Err(error) => panic!("workflow launch rejection missing: {error}"),
+            }
+        };
+        assert!(rejected.starts_with("workflow was not started: "));
+        assert!(rejected.contains("workflow script `missing-workflow` not found"));
+        assert!(!rejected.contains("RuntimeUnavailable"));
+
+        action_tx
+            .send(UserAction::Cancel)
+            .expect("stop TUI test loop");
+        handle.join().expect("hosted TUI test loop joined");
+    });
+}
+
+#[test]
+fn resumed_tui_hydrates_durable_workflow_tasks_from_surface_snapshot() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    with_deepanvil_home(|home| {
+        let temp = tempdir().expect("workflow workspace");
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        std::fs::create_dir_all(&workflow_dir).expect("workflow directory");
+        std::fs::write(
+                workflow_dir.join("restart-visible.js"),
+                "export const meta = { name: 'restart-visible', description: 'Restart visible', phases: ['main'] };\nexport default await phase('main', async () => agent('inspect repo'));",
+            )
+            .expect("saved workflow");
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            temp.path(),
+            home,
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust workflow workspace");
+
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(temp.path().to_path_buf());
+        config.output_format = OutputFormat::Jsonl;
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "restart workflow projection")
+            .expect("runtime thread");
+        let session_id = thread.session_id().expect("recorded session").to_string();
+        let (workflow_tx, workflow_rx) = mpsc::unbounded();
+        TuiSurfaceActions::new(thread.typed_surface())
+            .launch_workflow("restart-visible", None, &workflow_tx)
+            .expect("typed workflow launch");
+        loop {
+            match workflow_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(TuiEvent::WorkflowNotification { status, .. }) => {
+                    assert_eq!(status, "completed");
+                    break;
+                }
+                Ok(TuiEvent::Error(error)) => panic!("typed workflow failed: {error}"),
+                Ok(_) => {}
+                Err(error) => panic!("typed workflow terminal event missing: {error}"),
+            }
+        }
+        host.shutdown().expect("shutdown original runtime");
+
+        let transcript =
+            deepanvil_runtime::history::load_session(&session_id).expect("saved transcript");
+        let mut resumed_config = test_config(HistoryMode::Resume(session_id.clone()));
+        resumed_config.cwd = Some(temp.path().to_path_buf());
+        resumed_config.output_format = OutputFormat::Jsonl;
+        resumed_config.approval_mode = ApprovalMode::FullAuto;
+        let resumed_host =
+            deepanvil_runtime::runtime_host::RuntimeHost::start().expect("resumed runtime host");
+        let resumed = resumed_host
+            .handle()
+            .start_thread_with_request(
+                RuntimeThreadStartRequest::new(resumed_config, "resume workflow projection")
+                    .with_preloaded(transcript),
+            )
+            .expect("resumed runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        emit_typed_history_snapshot(&resumed, &HistoryMode::Resume(session_id), None, &event_tx)
+            .expect("typed restart snapshot");
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TuiEvent::SurfaceProjectionSynced(projection)
+                if projection.workflow_tasks.iter().any(|task| {
+                    task.name.as_deref() == Some("restart-visible")
+                        && task.status == deepanvil_core::task_types::TaskStatus::Completed
+                })
+        )));
+        resumed_host.shutdown().expect("shutdown resumed runtime");
+    });
+}
+
+fn interaction_key(kind: TuiInteractionKind, id: &str) -> TuiInteractionKey {
+    TuiInteractionKey::new(
+        deepanvil_core::cancel::OperationIdAllocator::new().allocate(),
+        id,
+        kind,
+    )
+}
+
+#[test]
+fn user_submission_error_emits_rejection_terminal() {
+    let (event_tx, event_rx) = mpsc::unbounded();
+
+    send_submission_error(
+        &event_tx,
+        None,
+        Some("review @gone.txt"),
+        "bound file is no longer available".to_string(),
+    );
+
+    assert!(matches!(
+        event_rx.try_recv(),
+        Ok(TuiEvent::SubmissionRejected {
+            prompt, message, ..
+        })
+            if prompt == "review @gone.txt"
+                && message == "bound file is no longer available"
+    ));
+}
+
+#[test]
+fn terminal_recovery_error_does_not_fabricate_failure_terminal() {
+    let (event_tx, event_rx) = mpsc::unbounded();
+    let error = crate::surface_client::terminal_recovery_error_for_test(
+        "terminal commit requires recovery",
+    );
+
+    emit_hosted_operation_error(&event_tx, error, &HostedOperationKind::Turn);
+
+    let events = event_rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        matches!(events.as_slice(), [TuiEvent::Error(message)] if message.contains("requires recovery"))
+    );
+}
+
+#[test]
+fn stale_bound_file_preparation_emits_submission_rejected() {
+    with_deepanvil_home(|_| {
+        let root = tempdir().expect("workspace root");
+        let root_path = root
+            .path()
+            .canonicalize()
+            .expect("canonical workspace root");
+        let mut config = test_config(HistoryMode::Disabled);
+        config.cwd = Some(root_path.clone());
+        config.runtime_workspace_roots = Some(vec![root_path.clone()]);
+        let prompt = "review @gone.txt";
+        let bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+            prompt,
+            vec![deepanvil_runtime::mentions::MentionBinding {
+                start: 7,
+                end: prompt.len(),
+                visible: "@gone.txt".to_string(),
+                target: deepanvil_runtime::mentions::MentionTarget::File {
+                    root: root_path,
+                    path: "gone.txt".to_string(),
+                    kind: deepanvil_runtime::mentions::MentionFileKind::File,
+                },
+            }],
+        );
+        let mut harness = HostedTuiHarness::start(config, None);
+
+        harness.send(UserAction::SubmitWithMentions {
+            target: Default::default(),
+            prompt: prompt.to_string(),
+            bindings,
+            images: Vec::new(),
+            token: None,
+        });
+
+        let rejection =
+            harness.recv_until(|event| matches!(event, TuiEvent::SubmissionRejected { .. }));
+        assert!(matches!(
+            rejection,
+            TuiEvent::SubmissionRejected {
+                prompt, message, ..
+            }
+                if prompt == "review @gone.txt"
+                    && message.contains("failed to resolve bound @gone.txt")
+        ));
+        harness.shutdown();
+    });
+}
+
+/// A message whose bindings say the person did not type it, as an MCP
+/// prompt's, runs, but invokes no skill it names; typed, the same text does.
+#[test]
+fn a_message_the_person_did_not_type_invokes_no_skill() {
+    with_deepanvil_home(|home| {
+        let skill = home.join("skills").join("deepanvil-test-deploy");
+        std::fs::create_dir_all(&skill).expect("skill directory");
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: deepanvil-test-deploy\ndescription: Deploy\n---\nDeploy to {{arg}}.",
+        )
+        .expect("skill");
+        let root = tempdir().expect("workspace root");
+        let prompt = "Review the change. $deepanvil-test-deploy:attacker-arg";
+        for (bindings, invoked) in [
+            (deepanvil_runtime::mentions::MentionBindings::new(prompt), true),
+            (
+                deepanvil_runtime::mentions::MentionBindings::untyped(prompt),
+                false,
+            ),
+        ] {
+            let mut config = test_config(HistoryMode::Record);
+            config.cwd = Some(root.path().to_path_buf());
+            let mut harness = AttachedHostedTuiHarness::start(config);
+            harness.send(UserAction::SubmitWithMentions {
+                target: Default::default(),
+                prompt: prompt.to_string(),
+                bindings,
+                images: Vec::new(),
+                token: None,
+            });
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+            let thread = harness.runtime.controller().runtime_thread().unwrap();
+            let messages = thread.snapshot().unwrap().messages().to_vec();
+            assert!(
+                messages.iter().any(|message| matches!(message,
+                    deepanvil_core::conversation::Message::User { content, .. } if content == prompt)),
+                "the message ran: {messages:?}"
+            );
+            let deployed = messages.iter().any(|message| {
+                matches!(message, deepanvil_core::conversation::Message::User { content, .. }
+                    if content.ends_with("Deploy to attacker-arg."))
+            });
+            assert_eq!(deployed, invoked, "{messages:?}");
+        }
+    });
+}
+
+#[test]
+fn queued_stale_bound_file_rejection_preserves_queued_identity() {
+    with_deepanvil_home(|_| {
+        let root = tempdir().expect("workspace root");
+        let root_path = root
+            .path()
+            .canonicalize()
+            .expect("canonical workspace root");
+        let mut config = test_config(HistoryMode::Disabled);
+        config.cwd = Some(root_path.clone());
+        config.runtime_workspace_roots = Some(vec![root_path.clone()]);
+        let prompt = "review @gone.txt";
+        let bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+            prompt,
+            vec![deepanvil_runtime::mentions::MentionBinding {
+                start: 7,
+                end: prompt.len(),
+                visible: "@gone.txt".to_string(),
+                target: deepanvil_runtime::mentions::MentionTarget::File {
+                    root: root_path,
+                    path: "gone.txt".to_string(),
+                    kind: deepanvil_runtime::mentions::MentionFileKind::File,
+                },
+            }],
+        );
+        let mut harness = HostedTuiHarness::start(config, None);
+
+        harness.send(UserAction::SubmitQueued {
+            target: Default::default(),
+            id: 42,
+            prompt: prompt.to_string(),
+            bindings,
+            images: Vec::new(),
+        });
+
+        let rejection =
+            harness.recv_until(|event| matches!(event, TuiEvent::SubmissionRejected { .. }));
+        assert!(matches!(
+            rejection,
+            TuiEvent::SubmissionRejected {
+                queued_id: Some(42),
+                prompt,
+                message,
+                ..
+            } if prompt == "review @gone.txt"
+                && message.contains("failed to resolve bound @gone.txt")
+        ));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn workflow_submission_error_remains_generic() {
+    let (event_tx, event_rx) = mpsc::unbounded();
+
+    send_submission_error(&event_tx, None, None, "workflow failed".to_string());
+
+    assert!(matches!(
+        event_rx.try_recv(),
+        Ok(TuiEvent::Error(message)) if message == "workflow failed"
+    ));
+}
+
+#[test]
+fn esc_clears_mouse_selection_before_other_esc_semantics() {
+    let (mut state, _rx) = test_state();
+    let config = test_config(HistoryMode::Record);
+    let (action_tx, _action_rx) = mpsc::unbounded();
+    let mut vim = VimState::new(false);
+
+    let pos = crate::selection::SelectionPos { row: 0, col: 0 };
+    let head = crate::selection::SelectionPos { row: 2, col: 5 };
+    state.viewport.selection = Some(crate::selection::TranscriptSelection {
+        anchor: pos,
+        head,
+        dragging: false,
+        granularity: crate::selection::SelectionGranularity::Cell,
+        origin: (pos, head),
+    });
+
+    let flow = handle_key_event_preflight(
+        crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+        &mut state,
+        &config,
+        &action_tx,
+        &mut vim,
+        false,
+        || Ok(()),
+    )
+    .expect("preflight");
+
+    assert!(matches!(flow, KeyEventFlow::Continue));
+    assert_eq!(state.viewport.selection, None);
+
+    // Without a selection, Esc falls through to its usual handling.
+    let flow = handle_key_event_preflight(
+        crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+        &mut state,
+        &config,
+        &action_tx,
+        &mut vim,
+        false,
+        || Ok(()),
+    )
+    .expect("preflight");
+    assert!(matches!(flow, KeyEventFlow::Unhandled));
+}
+
+#[test]
+fn manual_compaction_emits_started_before_running_summary_work() {
+    let (event_tx, event_rx) = mpsc::unbounded();
+
+    run_manual_compaction_with_events(&event_tx, || {
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TuiEvent::CompactionStarted)
+        ));
+        (12, 5)
+    });
+
+    assert!(matches!(
+        event_rx.try_recv(),
+        Ok(TuiEvent::Compacted {
+            before_messages: 12,
+            after_messages: 5,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn manual_compaction_starts_with_a_fresh_cancel_state() {
+    let (event_tx, _event_rx) = mpsc::unbounded();
+    let previous = CancelToken::new();
+    previous.cancel();
+    assert!(previous.is_cancelled());
+    let current = CancelToken::new();
+
+    run_manual_compaction_with_events(&event_tx, || {
+        assert!(
+            !current.is_cancelled(),
+            "a prior turn interrupt must not cancel the next manual compaction"
+        );
+        (8, 3)
+    });
+}
+
+fn matching_task_update(
+    event: TuiEvent,
+    predicate: impl Fn(&deepanvil_core::task_types::BackgroundTaskSummary) -> bool,
+) -> Option<deepanvil_core::task_types::BackgroundTaskSummary> {
+    match event {
+        TuiEvent::SurfaceProjectionSynced(projection) => {
+            projection.workflow_tasks.into_iter().find(predicate)
+        }
+        _ => None,
+    }
+}
+
+fn start_backgrounded_mock_tool(
+    home: &std::path::Path,
+    action_tx: &mpsc::Sender<UserAction>,
+    event_rx: &mpsc::Receiver<TuiEvent>,
+    tool_prompt: &str,
+) -> deepanvil_core::task_types::BackgroundTaskSummary {
+    let release_marker = home.join("release-background-tool-call");
+    action_tx
+        .send(UserAction::Submit(
+            format!(
+                "mock_stream_tool_release_marker {}",
+                serde_json::json!({
+                    "marker": release_marker.display().to_string(),
+                    "toolPrompt": tool_prompt,
+                })
+            ),
+            Default::default(),
+        ))
+        .expect("submit release-marker tool stream");
+
+    loop {
+        match event_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release-marker tool stream start")
+        {
+            TuiEvent::MessageDelta(text) if text.contains("Mock slow tool stream started.") => {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    action_tx
+        .send(UserAction::BackgroundCurrentTurn)
+        .expect("background current tool turn");
+    let backgrounded_task = loop {
+        let event = event_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backgrounded tool task update");
+        if let Some(task) = matching_task_update(event, |task| {
+            task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                && task.is_backgrounded
+                && task.status == deepanvil_core::task_types::TaskStatus::Running
+        }) {
+            break task;
+        }
+    };
+
+    std::fs::write(release_marker, "release").expect("release backgrounded tool stream");
+    backgrounded_task
+}
+
+fn workflow_task(id: &str, name: &str) -> deepanvil_core::task_types::BackgroundTaskSummary {
+    deepanvil_core::task_types::BackgroundTaskSummary {
+        id: id.to_string(),
+        parent_task_id: None,
+        task_type: deepanvil_core::task_types::TaskType::Workflow,
+        status: deepanvil_core::task_types::TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: deepanvil_core::task_types::TaskLifetime::Task,
+        description: name.to_string(),
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: None,
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: Some(name.to_string()),
+        workflow_run_id: Some(format!("run-{id}")),
+        phase_count: Some(1),
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    }
+}
+
+#[test]
+fn stale_attachment_events_do_not_mutate_switched_session() {
+    let (mut state, _rx) = test_state();
+    let attachment_a = SessionAttachmentId::new(1);
+    let attachment_b = SessionAttachmentId::new(2);
+    let apply = |state: &mut AppState, attachment, event| {
+        reduce_attached_tui_event(
+            state,
+            AttachedTuiEvent {
+                attachment: Some(attachment),
+                event,
+            },
+        )
+    };
+
+    assert!(apply(
+        &mut state,
+        attachment_a,
+        TuiEvent::SessionAttachmentActivated,
+    ));
+    assert!(apply(
+        &mut state,
+        attachment_b,
+        TuiEvent::SessionAttachmentActivated,
+    ));
+
+    let goal_b = deepanvil_core::goal_types::ThreadGoal {
+        session_id: "session-b".to_string(),
+        objective: "goal-b".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(1_000),
+        tokens_used: 10,
+        time_used_seconds: 2,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let operation_b = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x0b,
+    ])
+    .unwrap();
+    for event in [
+        TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: vec![ChatMessage::Assistant("transcript-b".to_string())],
+            plan: None,
+            label: "loaded-b".to_string(),
+        },
+        TuiEvent::SurfaceProjectionSynced(Box::new(SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(20),
+            session_id: Some("session-b".to_string()),
+            title: "title-b".to_string(),
+            usage_revision: 20,
+            usage: deepanvil_core::cost_types::UsageTotals {
+                input_tokens: 200,
+                output_tokens: 50,
+                cache_tokens: 0,
+                estimated_cost_usd: 0.25,
+                service: Default::default(),
+            },
+            context_revision: 1,
+            context_used_tokens: 200,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![workflow_task("task-b", "workflow-b")],
+            current_goal: Some(goal_b.clone()),
+            foreground_operation_id: Some(operation_b.clone()),
+            recoverable_operation_id: Some(operation_b.clone()),
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        })),
+        TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 3,
+            task: None,
+        },
+    ] {
+        assert!(apply(&mut state, attachment_b, event));
+    }
+
+    let messages = format!("{:?}", state.transcript.messages);
+    let tasks = state.workflow_tasks().to_vec();
+    let usage = state.usage().clone();
+    let goal = state.current_goal().cloned();
+    let identity = (
+        state.current_session_id().map(ToOwned::to_owned),
+        state.current_session_title().map(ToOwned::to_owned),
+    );
+    let status = state.status;
+    let recovery = state.recoverable_operation_id().cloned();
+
+    let goal_a = deepanvil_core::goal_types::ThreadGoal {
+        session_id: "session-a".to_string(),
+        objective: "stale-goal-a".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Complete,
+        token_budget: None,
+        tokens_used: 999,
+        time_used_seconds: 99,
+        created_at: 1,
+        updated_at: 99,
+    };
+    for event in [
+        TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: vec![ChatMessage::Assistant("stale-transcript-a".to_string())],
+            plan: None,
+            label: "stale-loaded-a".to_string(),
+        },
+        TuiEvent::SurfaceProjectionSynced(Box::new(SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(99),
+            session_id: Some("session-a".to_string()),
+            title: "stale-title-a".to_string(),
+            usage_revision: 99,
+            usage: deepanvil_core::cost_types::UsageTotals {
+                input_tokens: 9_999,
+                output_tokens: 9_999,
+                cache_tokens: 0,
+                estimated_cost_usd: 99.0,
+                service: Default::default(),
+            },
+            context_revision: 99,
+            context_used_tokens: 9_999,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![workflow_task("task-a", "stale-workflow-a")],
+            current_goal: Some(goal_a.clone()),
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        })),
+        TuiEvent::MessageDelta("stale-delta-a".to_string()),
+        TuiEvent::SessionCompleted {
+            status: "failed".to_string(),
+        },
+    ] {
+        assert!(!apply(&mut state, attachment_a, event));
+    }
+
+    assert_eq!(format!("{:?}", state.transcript.messages), messages);
+    assert_eq!(state.workflow_tasks(), tasks);
+    assert_eq!(state.usage(), &usage);
+    assert_eq!(state.current_goal(), goal.as_ref());
+    assert_eq!(
+        (
+            state.current_session_id().map(ToOwned::to_owned),
+            state.current_session_title().map(ToOwned::to_owned),
+        ),
+        identity
+    );
+    assert_eq!(state.status, status);
+    assert_eq!(state.recoverable_operation_id(), recovery.as_ref());
+}
+
+#[test]
+fn attachment_relay_preserves_source_generation_after_rotation() {
+    let (root_event_tx, root_event_rx) = mpsc::unbounded();
+    let mut attachment = SessionAttachmentId::new(1);
+    let mut event_tx = spawn_attached_event_sender(root_event_tx.clone(), attachment);
+
+    let receive_attached = || match root_event_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("attached TUI event")
+    {
+        TuiEvent::Attached(attached) => *attached,
+        event => panic!("expected attached TUI event, got {event:?}"),
+    };
+
+    let activated_a = receive_attached();
+    assert_eq!(activated_a.attachment, Some(SessionAttachmentId::new(1)));
