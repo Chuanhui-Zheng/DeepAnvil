@@ -9442,3 +9442,790 @@ fn waiting_user_input_submit_sends_typed_user_input_response() {
         &action_tx,
         None,
     ));
+
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            key: actual_key,
+            response: TuiInteractionResponse::UserInput(answer),
+        }) if actual_key == key && answer == "continue"
+    ));
+    assert!(state.interaction.pending_input.is_none());
+    assert_eq!(state.status, AppStatus::Running);
+}
+
+#[test]
+fn waiting_mcp_elicitation_submit_sends_typed_mcp_response() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let mut textarea = make_textarea_with_text(
+        r#"{"repository":"Chuanhui-Zheng/Chuanhui Zheng"}"#,
+        &vim_state,
+        &theme,
+    );
+    let key = interaction_key(TuiInteractionKind::McpElicitation, "mcp-1");
+    state.set_status(AppStatus::WaitingUserInput);
+    state.interaction.pending_input = Some(PendingTuiInput::McpElicitation(key.clone()));
+
+    assert!(handle_idle_submit(
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        None,
+    ));
+
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            key: actual_key,
+            response: TuiInteractionResponse::McpElicitation {
+                accepted: true,
+                content_json: Some(content),
+            },
+        }) if actual_key == key && content == r#"{"repository":"Chuanhui-Zheng/Chuanhui Zheng"}"#
+    ));
+    assert!(state.interaction.pending_input.is_none());
+    assert_eq!(state.status, AppStatus::Running);
+}
+
+#[test]
+fn repaired_indeterminate_history_tool_renders_state_inspection_warning() {
+    let request = deepanvil_core::tool_types::ToolRequest {
+        id: "legacy-call".to_string(),
+        name: deepanvil_core::tool_types::ToolName::Bash,
+        action: deepanvil_core::approval_types::ActionKind::Shell,
+        target: Some("deploy".to_string()),
+        raw_arguments: None,
+    };
+    let result = deepanvil_core::tool_types::ToolResult::indeterminate(
+        &request,
+        "legacy tool call has no terminal result",
+    )
+    .with_terminal_source(deepanvil_core::tool_types::ToolTerminalSource::CompatibilityRepair);
+
+    let message = chat_message_from_history(Message::Tool {
+        tool_call_id: request.id,
+        content: "legacy missing result".to_string(),
+        images: Vec::new(),
+        terminal: Some(result.terminal().clone()),
+        pinned: false,
+    })
+    .expect("history tool message");
+
+    let ChatMessage::ToolCall {
+        status,
+        output,
+        kind,
+        ..
+    } = message
+    else {
+        panic!("expected tool row")
+    };
+    assert_eq!(status, "indeterminate");
+    assert_eq!(kind.as_deref(), Some("indeterminate"));
+    assert!(
+        output
+            .as_deref()
+            .is_some_and(|output| output.contains("Inspect external state before retrying"))
+    );
+}
+
+#[test]
+fn idle_submit_carries_atomic_mention_bindings() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let prompt = "review @same.txt";
+    let mut textarea = make_textarea_with_text(prompt, &vim_state, &theme);
+    state.mention_bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+        prompt,
+        vec![deepanvil_runtime::mentions::MentionBinding {
+            start: 7,
+            end: prompt.len(),
+            visible: "@same.txt".to_string(),
+            target: deepanvil_runtime::mentions::MentionTarget::File {
+                root: PathBuf::from("/workspace/backend"),
+                path: "same.txt".to_string(),
+                kind: deepanvil_runtime::mentions::MentionFileKind::File,
+            },
+        }],
+    );
+
+    assert!(handle_idle_submit(
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        None,
+    ));
+
+    let action = action_rx.try_recv().expect("submit action");
+    let UserAction::SubmitWithMentions {
+        prompt, bindings, ..
+    } = action
+    else {
+        panic!("expected mention-aware submit");
+    };
+    assert_eq!(prompt, "review @same.txt");
+    assert_eq!(bindings.bindings().len(), 1);
+    assert_eq!(
+        bindings.bindings()[0].target,
+        deepanvil_runtime::mentions::MentionTarget::File {
+            root: PathBuf::from("/workspace/backend"),
+            path: "same.txt".to_string(),
+            kind: deepanvil_runtime::mentions::MentionFileKind::File,
+        }
+    );
+}
+
+#[test]
+fn idle_submit_with_open_empty_mention_popup_keeps_unbound_at_literal() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let prompt = "@oai/sky还能逆向吗";
+    let mut textarea = make_textarea_with_text(prompt, &vim_state, &theme);
+    state.mention.phase = Some(deepanvil_file_search::SearchPhase::Scanning);
+    assert!(state.mention.candidates.is_empty());
+    let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+    crate::idle_key_actions::handle_idle_key(
+        &Event::Key(key),
+        &key,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+    );
+
+    let action = action_rx.try_recv().expect("literal submit action");
+    let UserAction::SubmitWithMentions {
+        prompt, bindings, ..
+    } = action
+    else {
+        panic!("expected mention-aware submit boundary");
+    };
+    assert_eq!(prompt, "@oai/sky还能逆向吗");
+    assert!(bindings.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// `/rewind`
+// ---------------------------------------------------------------------------
+
+fn rewind_checkpoint_view(
+    ordinal: u32,
+    files_available: bool,
+) -> deepanvil_core::rewind::RewindCheckpointView {
+    deepanvil_core::rewind::RewindCheckpointView {
+        message_id: format!("item_{ordinal}"),
+        ordinal,
+        prompt_preview: format!("prompt {ordinal}"),
+        recorded_at: None,
+        files_changed: 2,
+        insertions: 10,
+        deletions: 3,
+        has_snapshot: files_available,
+        snapshot_evicted: false,
+        conversation_available: true,
+        files_available,
+        unavailable_reasons: Vec::new(),
+        before_compaction: false,
+    }
+}
+
+fn rewind_outcome(
+    mode: deepanvil_core::rewind::RewindMode,
+    user_ordinal: u32,
+    dry_run: bool,
+) -> deepanvil_core::rewind::RewindOutcome {
+    let conversation_rewound = mode.includes_conversation();
+    let conversation_kind = match mode {
+        deepanvil_core::rewind::RewindMode::SummarizeFrom => "summarize_from",
+        deepanvil_core::rewind::RewindMode::SummarizeUpTo => "summarize_up_to",
+        _ => "truncate",
+    };
+    let files_touched = mode.includes_files();
+    deepanvil_core::rewind::RewindOutcome {
+        report: deepanvil_core::rewind::RewindReport {
+            target_message_id: format!("item_{user_ordinal}"),
+            ordinal: user_ordinal,
+            mode: mode.as_str().to_string(),
+            dry_run,
+            files: deepanvil_core::rewind::RewindFilesReport {
+                changed: if files_touched { 2 } else { 0 },
+                deleted: u64::from(files_touched),
+                unchanged: if files_touched { 4 } else { 0 },
+                skipped: Vec::new(),
+            },
+            stats: deepanvil_core::rewind::RewindStats {
+                insertions: 10,
+                deletions: 3,
+                omitted: false,
+            },
+            warnings: Vec::new(),
+            conversation: conversation_rewound.then_some(
+                deepanvil_core::rewind::ConversationRewindReport {
+                    kind: conversation_kind.to_string(),
+                    kept_messages: user_ordinal,
+                },
+            ),
+            rewind_id: (!dry_run).then(|| "rw_test".to_string()),
+            op_id: None,
+            previews: Vec::new(),
+        },
+        prompt: conversation_rewound.then(|| format!("prompt {user_ordinal}")),
+        prompt_untyped: false,
+        user_ordinal,
+    }
+}
+
+#[test]
+fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
+    let (mut state, action_rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+
+    state.enter_running();
+    handle_slash_command(
+        "/rewind",
+        &mut config,
+        &shared_config,
+        &mut state,
+        &action_tx,
+    );
+    assert!(action_rx.try_recv().is_err());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("Rewind is available when the turn finishes."),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("Runtime error") && !frame.contains("runtime.failed"),
+        "{frame}"
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(state.command_surface.is_some());
+    state.set_status(AppStatus::Idle);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::ListRewindCheckpoints)
+    ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("Loading checkpoints") && !frame.contains("No checkpoints yet"),
+        "{frame}"
+    );
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("prompt 0"), "{frame}");
+    state.clear_command_surface();
+
+    handle_slash_command(
+        "/rewind",
+        &mut config,
+        &shared_config,
+        &mut state,
+        &action_tx,
+    );
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::ListRewindCheckpoints)
+    ));
+    // The `/checkpoint` spelling is the same command.
+    handle_slash_command(
+        "/checkpoint",
+        &mut config,
+        &shared_config,
+        &mut state,
+        &action_tx,
+    );
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::ListRewindCheckpoints)
+    ));
+    assert!(action_rx.try_recv().is_err());
+}
+
+#[test]
+fn empty_rewind_shows_a_sentence_not_a_runtime_error() {
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(Vec::new()));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("No checkpoints yet. They appear after DeepAnvil edits files."),
+        "{frame}"
+    );
+    assert!(!frame.contains("Runtime error"));
+    assert!(!frame.contains("runtime.failed"));
+    assert!(state.transcript.messages.is_empty());
+}
+
+#[test]
+fn disabled_rewind_shows_the_settings_sentence() {
+    with_deepanvil_home(|home| {
+        std::fs::write(home.join("config.toml"), "[rewind]\nenabled = false\n").unwrap();
+        let harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::ListRewindCheckpoints);
+        let event = harness.recv_until_timeout(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                TuiEvent::RewindDisabled | TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_)
+            )
+        });
+        let (mut state, _) = test_state();
+        state.update(event);
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(
+            frame.contains("Rewind is off in this session's settings."),
+            "{frame}"
+        );
+        assert!(!frame.contains("Runtime error"));
+        assert!(!frame.contains("runtime.failed"));
+        assert!(state.transcript.messages.is_empty());
+    });
+}
+
+fn rewind_surface_preview() -> deepanvil_core::rewind::RewindOutcome {
+    let mut outcome = rewind_outcome(deepanvil_core::rewind::RewindMode::Code, 0, true);
+    outcome.report.previews = vec![deepanvil_core::rewind::RewindFilePreview {
+        path: "src/main.rs".into(),
+        diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old();\n+new();\n".into(),
+        truncated: false,
+        binary: false,
+        insertions: 1,
+        deletions: 1,
+    }];
+    outcome
+}
+
+#[test]
+fn rewind_lists_checkpoints_with_a_diff_preview() {
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in [
+        "Search checkpoints",
+        "prompt 0",
+        "files changed",
+        "old();",
+        "new();",
+    ] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn rewind_uses_the_singular_for_one_changed_file() {
+    let (mut state, _) = test_state();
+    let mut checkpoint = rewind_checkpoint_view(0, true);
+    checkpoint.files_changed = 1;
+    state.update(TuiEvent::RewindCheckpoints(vec![checkpoint]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("1 file changed"), "{frame}");
+}
+
+#[test]
+fn rewind_surface_preserves_indentation_and_diff_flags() {
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let mut outcome = rewind_surface_preview();
+    outcome.report.previews[0].diff =
+        "@@ -1,3 +1,3 @@\n-    run()\n+        run()\n     \n     done()\n".into();
+    outcome.report.previews[0].truncated = true;
+    outcome
+        .report
+        .previews
+        .push(deepanvil_core::rewind::RewindFilePreview {
+            path: "assets/logo.png".into(),
+            diff: String::new(),
+            truncated: false,
+            binary: true,
+            insertions: 0,
+            deletions: 0,
+        });
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in ["-     run()", "+         run()", "truncated", "binary file"] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn console_slash_command_shares_shortcut_availability_and_notice() {
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (mut state, _) = test_state();
+    let action_tx = state.event_tx.clone();
+    let submit = |state: &mut AppState, config: &mut RunConfig| {
+        assert!(
+            handle_slash_command("/console", config, &shared_config, state, &action_tx).is_some()
+        );
+    };
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 120, 34));
+    state.viewport.total_lines = 100;
+    state.viewport.visible_height = 30;
+    state.scroll_to_top();
+    submit(&mut state, &mut config);
+    assert!(state.console.is_some());
+    assert_eq!(state.viewport.scroll_offset, 0);
+    assert!(!state.viewport.auto_scroll);
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+
+    crate::surfaces::sessions::open(&mut state, "");
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    state.clear_command_surface();
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 80, 30));
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { text, .. }] if text == crate::console::CONSOLE_TOO_SMALL
+    ));
+}
+
+#[test]
+fn a_small_console_notice_preserves_the_pending_restore_notice() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    for key in [KeyCode::Enter, KeyCode::Enter] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
+    crate::test_support::frame_string(&mut state, 90, 30);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    let frame = crate::test_support::frame_string(&mut state, 90, 30);
+    assert!(
+        frame.contains(
+            "Preparing the restore preview… · The console needs at least 100 columns and 24 rows."
+        ),
+        "{frame}"
+    );
+    let frame = crate::test_support::frame_string(&mut state, 80, 30);
+    assert!(frame.contains("Preparing the restore preview…"), "{frame}");
+    assert!(frame.contains(crate::console::CONSOLE_TOO_SMALL), "{frame}");
+}
+
+#[test]
+fn pending_rewind_confirmation_keeps_the_submitted_choice_when_expanding_console() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Down] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: deepanvil_core::rewind::RewindMode::Both,
+            dry_run: true,
+            ..
+        })
+    ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("Preparing the restore preview…"));
+    assert!(frame.contains("Ctrl+O to expand"));
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.console.is_some());
+    let form = state
+        .command_surface
+        .as_ref()
+        .unwrap()
+        .form
+        .as_ref()
+        .unwrap();
+    assert!(matches!(
+        &form.fields[0].kind,
+        crate::command_surface::FormFieldKind::Choice { selected: 0, .. }
+    ));
+    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
+        deepanvil_core::rewind::RewindMode::Both,
+        0,
+        true,
+    )));
+    assert_eq!(
+        state.rewind.as_ref().unwrap().mode,
+        deepanvil_core::rewind::RewindMode::Both
+    );
+}
+
+#[test]
+fn restoring_code_still_asks_in_the_centered_dialog() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    assert!(state.command_surface.is_some());
+    while actions.try_recv().is_ok() {}
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
+        deepanvil_core::rewind::RewindMode::Both,
+        0,
+        true,
+    )));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.starts_with(' ') && line.contains("Rewind · confirm")),
+        "{frame}"
+    );
+    assert!(actions.try_recv().is_err());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
+    ));
+}
+
+#[test]
+fn rewind_arms_after_painting_apply_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    for _ in 0..2 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    }
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    let mut outcome = rewind_outcome(deepanvil_core::rewind::RewindMode::Both, 0, true);
+    outcome.report.previews = rewind_surface_preview().report.previews;
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(
+        actions.try_recv().is_err(),
+        "applied before the confirmation frame"
+    );
+
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(frame.contains("y  Apply"), "{frame}");
+    assert!(frame.contains("Restore code and conversation"), "{frame}");
+    assert!(frame.contains("y/Enter"), "{frame}");
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
+    ));
+}
+
+#[test]
+fn golden_rewind_restore_flow() {
+    for (width, height) in [(80, 12), (120, 34)] {
+        let (mut state, actions) = test_state();
+        let mut config = test_config(HistoryMode::Record);
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let tx = state.event_tx.clone();
+        handle_slash_command("/rewind", &mut config, &shared, &mut state, &tx);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::ListRewindCheckpoints)
+        ));
+        state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+            0, true,
+        )]));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: deepanvil_core::rewind::RewindMode::Code,
+                dry_run: true,
+                ..
+            })
+        ));
+        state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+        let list = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        let form = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: deepanvil_core::rewind::RewindMode::Both,
+                dry_run: true,
+                ..
+            })
+        ));
+        let dry_run = crate::test_support::frame_string(&mut state, width, height);
+        let mut outcome = rewind_outcome(deepanvil_core::rewind::RewindMode::Both, 0, true);
+        outcome.report.previews = rewind_surface_preview().report.previews;
+        state.update(TuiEvent::RewindPreviewed(outcome));
+        let confirm = crate::test_support::frame_string(&mut state, width, height);
+        assert!(!confirm.contains("Ctrl+O to expand"), "{confirm}");
+        for (step, frame) in [
+            ("list", list),
+            ("form", form),
+            ("dry-run", dry_run),
+            ("confirm", confirm),
+        ] {
+            crate::test_support::assert_golden(
+                &format!("rewind-restore-{step}-{width}x{height}"),
+                &frame,
+            );
+        }
+    }
+}
+
+#[test]
+fn golden_rewind_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            let mut single_file = rewind_checkpoint_view(1, false);
+            single_file.files_changed = 1;
+            single_file.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::hours(3));
+            let mut latest = rewind_checkpoint_view(0, true);
+            latest.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::minutes(25));
+            state.update(TuiEvent::RewindCheckpoints(vec![latest, single_file]));
+            state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+            crate::test_support::assert_golden(
+                &format!("surface-rewind-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(Vec::new()));
+    crate::test_support::assert_golden(
+        "surface-rewind-empty-120x34",
+        &crate::test_support::frame_string(&mut state, 120, 34),
+    );
+}
+
+#[test]
+fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![
+        rewind_checkpoint_view(0, true),
+        rewind_checkpoint_view(1, false),
+    ]));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let surface = state.command_surface.as_ref().unwrap();
+    assert_eq!(surface.selected, 1);
+    assert!(surface.form.is_some());
+    assert!(
+        surface
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.contains("no file snapshot"))
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(actions.try_recv().is_err());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.as_ref().unwrap().form.is_none());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.is_none());
+}
+
+#[test]
+fn rewind_action_form_shows_and_dispatches_the_selected_action() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for label in [
+        "Restore code and conversation",
+        "Rewind conversation only",
+        "Restore code only",
+        "Summarize from here",
+        "Summarize up to here",
+    ] {
+        assert!(frame.contains(label), "missing {label} in {frame}");
+    }
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code and conversation")),
+        "{frame}"
+    );
+    assert!(frame.contains("Rewind to #1 · prompt 0"), "{frame}");
+
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: deepanvil_core::rewind::RewindMode::Conversation,
+            dry_run: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rewind_action_form_marks_restore_code_only_after_two_moves_at_120_by_34() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
