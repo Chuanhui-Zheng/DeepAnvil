@@ -8655,3 +8655,790 @@ fn settled_messages_remain_in_fullscreen_transcript_after_turn_end() {
         tx,
         "0.0.0-test".to_string(),
         "auto".to_string(),
+        "/tmp".to_string(),
+    );
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("hi".to_string()));
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant("answer".to_string()));
+    state.transcript.finalized_count = state.transcript.messages.len();
+    state.status = AppStatus::Idle;
+
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).expect("test backend");
+
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &TextArea::default(), &theme))
+        .expect("draw");
+
+    assert_eq!(state.transcript.flushed_count, 0);
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("hi"));
+    assert!(rendered.contains("answer"));
+}
+
+#[test]
+#[ignore = "superseded by runtime-owned prompt queue integration tests"]
+fn running_queue_preview_restore_and_terminal_dispatch_frames_are_consistent() {
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let mut state = AppState::new(
+        action_tx.clone(),
+        "test".to_string(),
+        "mock".to_string(),
+        "/tmp".to_string(),
+    );
+    state.enter_running();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let preloaded = Arc::new(Mutex::new(None));
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim = VimState::new(false);
+    let mut textarea = TextArea::default();
+
+    for code in [KeyCode::Char('f'), KeyCode::Char('o'), KeyCode::Char('o')] {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        handle_status_key(
+            &Event::Key(key),
+            &key,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            &preloaded,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+    }
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    handle_status_key(
+        &Event::Key(enter),
+        &enter,
+        &mut state,
+        &mut config,
+        &shared,
+        &action_tx,
+        &preloaded,
+        &mut textarea,
+        &mut vim,
+        &theme,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(state.queued_pending_visible_text().len(), 1);
+    assert!(action_rx.try_recv().is_err());
+    assert!(
+        !state
+            .transcript
+            .messages
+            .iter()
+            .any(|message| matches!(message, ChatMessage::User(text) if text == "foo"))
+    );
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    assert!(format!("{:?}", terminal.backend().buffer()).contains("Queued 1"));
+
+    let restore = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    handle_status_key(
+        &Event::Key(restore),
+        &restore,
+        &mut state,
+        &mut config,
+        &shared,
+        &action_tx,
+        &preloaded,
+        &mut textarea,
+        &mut vim,
+        &theme,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(state.queued_pending_visible_text().is_empty());
+    assert_eq!(textarea_text(&textarea), "foo");
+
+    textarea.insert_char('!');
+    handle_status_key(
+        &Event::Key(enter),
+        &enter,
+        &mut state,
+        &mut config,
+        &shared,
+        &action_tx,
+        &preloaded,
+        &mut textarea,
+        &mut vim,
+        &theme,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(action_rx.try_recv().is_err());
+
+    let pending = test_pending_workflow_notifications();
+    let mut presentation = TerminalPresentation::new(
+        false,
+        TerminalPresentationProfile {
+            osc9_supported: false,
+            tmux_passthrough: false,
+        },
+    );
+    handle_runtime_event(
+        TuiEvent::SessionCompleted {
+            status: "success".to_string(),
+        },
+        &mut state,
+        &action_tx,
+        &pending,
+        &mut textarea,
+        &mut vim,
+        &theme,
+        &mut presentation,
+    );
+
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::SubmitQueued { prompt, .. }) if prompt == "foo!"
+    ));
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::User(text)) if text == "foo!"
+    ));
+    assert!(state.queued_pending_visible_text().is_empty());
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    assert!(!format!("{:?}", terminal.backend().buffer()).contains("Queued 1"));
+}
+
+#[test]
+#[ignore = "superseded by runtime-owned prompt queue integration tests"]
+fn hosted_tui_runs_app_state_queued_follow_ups_one_at_a_time_in_fifo_order() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 100".to_string(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
+        let first_terminal = harness.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
+        );
+
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        for _ in 0..2 {
+            state
+                .enqueue_user_message(
+                    crate::queued_input::QueuedUserMessage::from_composer(
+                        "mock_history_echo".to_string(),
+                        Vec::new(),
+                        deepanvil_runtime::mentions::MentionBindings::default(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        state.enter_running();
+        let pending = test_pending_workflow_notifications();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut textarea = TextArea::default();
+        let mut vim = VimState::new(false);
+        let mut presentation = TerminalPresentation::new(
+            false,
+            TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+
+        let mut terminal_event = first_terminal;
+        for expected_count in [2usize, 3usize] {
+            handle_runtime_event(
+                terminal_event,
+                &mut state,
+                &harness.action_tx,
+                &pending,
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut presentation,
+            );
+            let queued_started = harness
+                .recv_until(|event| matches!(event, TuiEvent::QueuedSubmissionStarted { .. }));
+            state.update(queued_started);
+            let turn_started =
+                harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
+            state.update(turn_started);
+            let delta = harness.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::MessageDelta(text)
+                        if text.contains("Mock history users:")
+                )
+            });
+            let TuiEvent::MessageDelta(text) = delta else {
+                unreachable!()
+            };
+            let expected = format!(
+                "Mock history users: {}",
+                std::iter::once("mock_stream_delay_ms 100")
+                    .chain(std::iter::repeat_n("mock_history_echo", expected_count - 1,))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            assert_eq!(text, expected);
+            terminal_event = harness.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::SessionCompleted { status }
+                        if status == "success"
+                )
+            });
+            if expected_count == 2 {
+                assert_eq!(state.queued_pending_visible_text().len(), 1);
+                state.set_status(AppStatus::Running);
+            }
+        }
+
+        assert!(state.queued_pending_visible_text().is_empty());
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn search_keyboard_frames_move_active_match_without_composer_mutation() {
+    let (mut state, _rx) = test_state();
+    for index in 0..30 {
+        state.push_message(ChatMessage::System {
+            text: format!("row {index:02} alpha"),
+            expanded: false,
+        });
+    }
+    state.viewport.auto_scroll = false;
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::from(["composer draft"]);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).expect("test backend");
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("initial draw");
+
+    state.open_transcript_search();
+    state.replace_transcript_search_query("alpha");
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("search draw");
+    let first = state.transcript.search.active_ordinal();
+    assert!(format!("{:?}", terminal.backend().buffer()).contains("1/30"));
+
+    handle_transcript_search_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+    );
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("next draw");
+    assert_ne!(state.transcript.search.active_ordinal(), first);
+    assert!(!state.viewport.auto_scroll);
+    assert_eq!(textarea.lines(), &["composer draft".to_string()]);
+
+    handle_transcript_search_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        &mut state,
+    );
+    assert_eq!(state.transcript.search.active_ordinal(), first);
+}
+
+#[test]
+fn running_search_esc_closes_before_interrupt_and_paste_never_touches_composer() {
+    let (mut state, _state_action_rx) = test_state();
+    state.enter_running();
+    state.open_transcript_search();
+    let mut textarea = TextArea::from(["composer"]);
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let mut vim = VimState::new(false);
+
+    assert!(handle_paste_event(
+        &Event::Paste("alpha\r\nbeta".to_string()),
+        &mut state,
+        &config,
+        &action_tx,
+        &mut textarea,
+    ));
+    assert_eq!(state.transcript.search.query(), "alpha beta");
+    assert_eq!(textarea.lines(), &["composer".to_string()]);
+    assert!(state.pending_pastes.is_empty());
+
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    handle_key_event_preflight(
+        esc,
+        &mut state,
+        &mut config,
+        &action_tx,
+        &mut vim,
+        true,
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(!state.transcript.search.open);
+
+    let preloaded = Arc::new(Mutex::new(None));
+    let theme = Theme::named(ThemeName::Dark);
+    handle_status_key(
+        &Event::Key(esc),
+        &esc,
+        &mut state,
+        &mut config,
+        &shared,
+        &action_tx,
+        &preloaded,
+        &mut textarea,
+        &mut vim,
+        &theme,
+        None,
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(matches!(action_rx.try_recv(), Ok(UserAction::Interrupt)));
+}
+
+#[test]
+fn mouse_selection_over_search_match_wins_and_copy_stays_exact() {
+    let (mut state, _rx) = test_state();
+    state.push_message(ChatMessage::System {
+        text: "alpha beta".to_string(),
+        expanded: false,
+    });
+    state.open_transcript_search();
+    state.replace_transcript_search_query("alpha");
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).expect("test backend");
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("search draw");
+
+    // Row 0 now reads "    ℹ alpha beta": a 4-cell gutter plus the "ℹ " info
+    // glyph precede the message text, so "lph" (of "alpha") starts 6 columns
+    // later than it used to.
+    state.viewport.selection = Some(TranscriptSelection::unit(
+        SelectionGranularity::Cell,
+        SelectionPos { row: 0, col: 7 },
+        SelectionPos { row: 0, col: 9 },
+    ));
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("selection draw");
+    assert_eq!(
+        state
+            .transcript
+            .render_cache
+            .extract_text(state.viewport.selection.as_ref().unwrap()),
+        "lph"
+    );
+    let selected_cells = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter(|cell| cell.style().bg == theme.selection_style().bg)
+        .count();
+    assert!(selected_cells >= 3);
+}
+
+#[test]
+fn streaming_and_resize_refresh_matches_without_stealing_active_identity() {
+    let (mut state, _rx) = test_state();
+    state.update(TuiEvent::MessageDelta(
+        "prefix long words before alpha\n\nhidden alpha".to_string(),
+    ));
+    state.open_transcript_search();
+    state.replace_transcript_search_query("alpha");
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 8)).expect("test backend");
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("held draw");
+    assert_eq!(state.transcript.search.match_count(), 1);
+    let identity = state
+        .transcript
+        .search
+        .active_match()
+        .unwrap()
+        .line_identity;
+
+    state.update(TuiEvent::MessageDelta("\n".to_string()));
+    terminal
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("released draw");
+    assert_eq!(state.transcript.search.match_count(), 2);
+    assert_eq!(
+        state
+            .transcript
+            .search
+            .active_match()
+            .unwrap()
+            .line_identity,
+        identity
+    );
+    let before = state.transcript.search.active_match().unwrap().start;
+
+    let mut resized =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 8)).expect("resized backend");
+    resized
+        .draw(|frame| ui::render(frame, &mut state, &textarea, &theme))
+        .expect("resized draw");
+    assert_eq!(
+        state
+            .transcript
+            .search
+            .active_match()
+            .unwrap()
+            .line_identity,
+        identity
+    );
+    assert_ne!(
+        state.transcript.search.active_match().unwrap().start,
+        before
+    );
+}
+
+#[test]
+#[ignore = "legacy local queue admission shim removed"]
+fn slash_menu_tab_opens_resume_picker_like_enter() {
+    with_deepanvil_home(|home| {
+        deepanvil_runtime::history::SessionWriter::start(
+            home,
+            "mock",
+            Some("auto".to_string()),
+            "history tab test",
+        )
+        .unwrap();
+
+        let (mut state, _rx) = test_state();
+        state
+            .enqueue_user_message(
+                crate::queued_input::QueuedUserMessage::from_composer(
+                    "in flight".to_string(),
+                    Vec::new(),
+                    deepanvil_runtime::mentions::MentionBindings::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.set_status(AppStatus::Idle);
+        state
+            .begin_next_queued_message()
+            .expect("seed in-flight queued submission");
+        state
+            .enqueue_user_message(
+                crate::queued_input::QueuedUserMessage::from_composer(
+                    "queued".to_string(),
+                    Vec::new(),
+                    deepanvil_runtime::mentions::MentionBindings::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.report_queued_input_error("error".to_string());
+        state.suspend_queued_follow_up_autosend();
+        state.set_status(AppStatus::Idle);
+        state.slash_menu = Some(SlashMenu {
+            items: commands::all_commands()
+                .iter()
+                .map(|(command, description)| SlashMenuItem {
+                    command: (*command).to_string(),
+                    description: (*description).to_string(),
+                })
+                .collect(),
+            selected: commands::all_commands()
+                .iter()
+                .position(|(command, _)| *command == "/resume")
+                .unwrap(),
+        });
+        let mut config = test_config(HistoryMode::Record);
+        let shared_config = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut textarea = make_textarea_with_text("", &VimState::new(false), &theme);
+        let vim_state = VimState::new(false);
+        let event = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let key = match &event {
+            Event::Key(key) => key,
+            _ => unreachable!(),
+        };
+
+        assert!(crate::slash_menu_actions::handle_slash_menu_key(
+            &event,
+            key,
+            &mut state,
+            &mut config,
+            &shared_config,
+            &action_tx,
+            &mut textarea,
+            &vim_state,
+            &theme,
+        ));
+
+        assert!(
+            state.command_surface.as_ref().is_some_and(
+                |surface| surface.kind == crate::command_surface::SurfaceKind::Sessions
+            )
+        );
+        assert!(state.slash_menu.is_none());
+        assert!(state.queued_pending_visible_text().is_empty());
+        assert!(!state.queued_submission_in_flight());
+        assert!(state.queued_input_error().is_none());
+        assert!(state.queued_autosend_enabled());
+    });
+}
+
+#[test]
+fn slash_menu_tab_completes_goal_objective_prefix_without_dispatching() {
+    let (mut state, _rx) = test_state();
+    state.status = AppStatus::Idle;
+    state.slash_menu = Some(SlashMenu {
+        items: commands::all_commands()
+            .iter()
+            .map(|(command, description)| SlashMenuItem {
+                command: (*command).to_string(),
+                description: (*description).to_string(),
+            })
+            .collect(),
+        selected: commands::all_commands()
+            .iter()
+            .position(|(command, _)| *command == "/goal")
+            .unwrap(),
+    });
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut textarea = make_textarea(&VimState::new(false), &theme);
+    let vim_state = VimState::new(false);
+    let event = Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let key = match &event {
+        Event::Key(key) => key,
+        _ => unreachable!(),
+    };
+
+    assert!(crate::slash_menu_actions::handle_slash_menu_key(
+        &event,
+        key,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        &mut textarea,
+        &vim_state,
+        &theme,
+    ));
+
+    assert_eq!(textarea_text(&textarea), "/goal ");
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(state.slash_menu.is_none());
+    assert!(action_rx.try_recv().is_err());
+}
+
+#[test]
+fn workflow_slash_command_dispatches_structured_run_action() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+
+    handle_slash_command(
+        "/workflow:security-audit target=src maxAgents=8",
+        &mut config,
+        &shared_config,
+        &mut state,
+        &action_tx,
+    );
+
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RunWorkflow { name, args })
+            if name == "security-audit" && args.as_deref() == Some("target=src maxAgents=8")
+    ));
+}
+
+#[test]
+fn bracketed_paste_inserts_multiline_text_without_submitting() {
+    let (_state, _rx) = test_state();
+    let (_action_tx, action_rx) = mpsc::unbounded::<UserAction>();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut textarea = make_textarea(&VimState::new(false), &theme);
+
+    assert!(insert_pasted_text(&mut textarea, "alpha\nbravo\ncharlie"));
+
+    assert_eq!(textarea_text(&textarea), "alpha\nbravo\ncharlie");
+    assert!(action_rx.try_recv().is_err());
+}
+
+#[test]
+fn bracketed_paste_can_insert_newline_after_existing_text() {
+    let theme = Theme::named(ThemeName::Dark);
+    let mut textarea = make_textarea_with_text("prefix", &VimState::new(false), &theme);
+
+    assert!(insert_pasted_text(&mut textarea, "\nnext"));
+
+    assert_eq!(textarea_text(&textarea), "prefix\nnext");
+}
+
+#[test]
+fn large_paste_submits_full_content_and_clears_pending_payload() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let mut textarea = make_textarea(&vim_state, &theme);
+    let pasted = "long line\n".repeat(120);
+
+    assert!(insert_composer_paste(
+        &mut textarea,
+        &mut state.pending_pastes,
+        &pasted,
+    ));
+    assert!(textarea_text(&textarea).starts_with("[Pasted Content "));
+
+    assert!(handle_idle_submit(
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        None,
+    ));
+
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::SubmitWithMentions {
+            prompt, bindings, ..
+        })
+            if prompt == pasted.trim() && bindings.is_empty()
+    ));
+    assert!(state.pending_pastes.is_empty());
+    assert!(textarea_text(&textarea).is_empty());
+    assert_eq!(state.input_history, vec![pasted.trim().to_string()]);
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::User(display)) if display.starts_with("[Pasted Content ")
+    ));
+}
+
+#[test]
+fn large_paste_rebases_atomic_mention_binding_before_submit() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let mut textarea = make_textarea(&vim_state, &theme);
+    let pasted = "long line\n".repeat(120);
+    let mention = "@same.txt";
+
+    assert!(insert_composer_paste(
+        &mut textarea,
+        &mut state.pending_pastes,
+        &pasted,
+    ));
+    assert!(textarea.insert_str(&format!(" review {mention}")));
+
+    let visible_prompt = textarea_text(&textarea);
+    let mention_start = visible_prompt.find(mention).expect("visible mention");
+    state.mention_bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+        &visible_prompt,
+        vec![deepanvil_runtime::mentions::MentionBinding {
+            start: mention_start,
+            end: mention_start + mention.len(),
+            visible: mention.to_string(),
+            target: deepanvil_runtime::mentions::MentionTarget::File {
+                root: PathBuf::from("/workspace/backend"),
+                path: "same.txt".to_string(),
+                kind: deepanvil_runtime::mentions::MentionFileKind::File,
+            },
+        }],
+    );
+
+    assert!(handle_idle_submit(
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        None,
+    ));
+
+    let action = action_rx.try_recv().expect("submit action");
+    let UserAction::SubmitWithMentions {
+        prompt, bindings, ..
+    } = action
+    else {
+        panic!("expected mention-aware submit");
+    };
+    assert_eq!(prompt, format!("{pasted} review {mention}"));
+    assert_eq!(bindings.bindings().len(), 1);
+    let binding = &bindings.bindings()[0];
+    let rebased_start = prompt.find(mention).expect("expanded mention");
+    assert_eq!(binding.start, rebased_start);
+    assert_eq!(binding.end, rebased_start + mention.len());
+    assert_eq!(binding.visible, mention);
+}
+
+#[test]
+fn waiting_user_input_submit_sends_typed_user_input_response() {
+    let (mut state, _rx) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let theme = Theme::named(ThemeName::Dark);
+    let mut vim_state = VimState::new(false);
+    let mut textarea = make_textarea_with_text("continue", &vim_state, &theme);
+    let key = interaction_key(TuiInteractionKind::UserInput, "ask-1");
+    state.set_status(AppStatus::WaitingUserInput);
+    state.interaction.pending_input = Some(PendingTuiInput::UserInput(key.clone()));
+
+    assert!(handle_idle_submit(
+        &mut textarea,
+        &mut vim_state,
+        &theme,
+        &mut state,
+        &mut config,
+        &shared_config,
+        &action_tx,
+        None,
+    ));
