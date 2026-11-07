@@ -7081,3 +7081,790 @@ fn goal_resume_ignores_legacy_json_temp_directory() {
             other => panic!("expected resumed Goal projection, got {other:?}"),
         }
         assert!(matches!(
+            &harness.config.lock().unwrap().history_mode,
+            HistoryMode::Resume(session_id) if session_id == &old_session_id
+        ));
+        assert!(harness.preloaded.lock().unwrap().is_none());
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn preloaded_goal_resume_projects_elapsed_before_first_turn_started() {
+    with_deepanvil_home(|_| {
+        let session_id = "019f8a00-0000-7000-8000-000000000001";
+        let goal_store = deepanvil_runtime::goal_store::GoalStore::load_default().unwrap();
+        let created = goal_store
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.to_string(),
+                objective: "resume with elapsed time".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        goal_store
+            .record_usage_once(deepanvil_runtime::goal_store::GoalUsageEvent {
+                usage_event_id: format!("test:{session_id}:elapsed"),
+                goal_id: created.goal_id,
+                source: "test".to_string(),
+                usage: deepanvil_core::goal_runtime::GoalUsage {
+                    charged_input_tokens: 23_456,
+                    elapsed_seconds: 13 * 60,
+                    ..Default::default()
+                },
+                created_at: 2,
+            })
+            .unwrap();
+        let persisted = goal_store.project_thread_goal(session_id).unwrap().unwrap();
+        assert_eq!(persisted.time_used_seconds, 13 * 60);
+
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Resume(
+            session_id.to_string(),
+        ))));
+        let fixture = transcript(session_id);
+        history::SessionWriter::start_from_meta(fixture.meta)
+            .expect("create resumable goal transcript");
+        let restored = history::load_session(session_id).expect("load resumable goal transcript");
+        let preloaded = Arc::new(Mutex::new(Some(restored)));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::Submit(
+                "mock_stream_delay_ms 250".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+        let mut projected_goal = None;
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::GoalStatus(Some(goal)) if goal.session_id == session_id => {
+                    projected_goal = Some(goal);
+                }
+                TuiEvent::TurnStarted { .. } => break,
+                TuiEvent::Error(message) => panic!("unexpected resume error: {message}"),
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::Interrupt).unwrap();
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        let projected_goal =
+            projected_goal.expect("active GoalStatus with elapsed time must precede TurnStarted");
+        assert_eq!(projected_goal.time_used_seconds, 13 * 60);
+    });
+}
+
+#[test]
+fn preloaded_resume_goal_pause_updates_persisted_goal_before_live_session_exists() {
+    with_deepanvil_home(|_| {
+        let session_id = "019f8a00-0000-7000-8000-000000000002";
+        deepanvil_runtime::goal_store::GoalStore::load_default()
+            .unwrap()
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.to_string(),
+                objective: "resumed objective".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Resume(
+            session_id.to_string(),
+        ))));
+        let fixture = transcript(session_id);
+        history::SessionWriter::start_from_meta(fixture.meta)
+            .expect("create resumable paused Goal transcript");
+        let restored =
+            history::load_session(session_id).expect("load resumable paused Goal transcript");
+        let preloaded = Arc::new(Mutex::new(Some(restored)));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx.send(UserAction::GoalPause).unwrap();
+        let event = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(&event, TuiEvent::SurfaceProjectionSynced(projection)
+            if projection.current_goal.as_ref().is_some_and(|goal| {
+                goal.status == deepanvil_core::goal_types::ThreadGoalStatus::Paused
+            })) {
+                break event;
+            }
+            if let TuiEvent::Error(message) = event {
+                panic!("unexpected Goal pause error: {message}");
+            }
+        };
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        match event {
+            TuiEvent::SurfaceProjectionSynced(projection) => {
+                let goal = projection.current_goal.expect("paused Goal projection");
+                assert_eq!(goal.session_id, session_id);
+                assert_eq!(goal.status, deepanvil_core::goal_types::ThreadGoalStatus::Paused);
+            }
+            other => panic!("expected paused Goal projection, got {other:?}"),
+        }
+        let reloaded = deepanvil_runtime::goal_store::GoalStore::load_default()
+            .unwrap()
+            .project_thread_goal(session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.status,
+            deepanvil_core::goal_types::ThreadGoalStatus::Paused
+        );
+    });
+}
+
+#[test]
+fn preloaded_goal_edit_and_clear_restore_the_runtime_surface_before_mutation() {
+    with_deepanvil_home(|_| {
+        let session_id = "019f8a00-0000-7000-8000-000000000003";
+        deepanvil_runtime::goal_store::GoalStore::load_default()
+            .unwrap()
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.to_string(),
+                objective: "original objective".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let fixture = transcript(session_id);
+        history::SessionWriter::start_from_meta(fixture.meta)
+            .expect("create resumable editable Goal transcript");
+        let restored =
+            history::load_session(session_id).expect("load resumable editable Goal transcript");
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Resume(
+            session_id.to_string(),
+        ))));
+        let preloaded = Arc::new(Mutex::new(Some(restored)));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::GoalEdit("edited objective".to_string().into()))
+            .unwrap();
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection
+                        .current_goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.objective == "edited objective")
+                        && projection.goal_presentation
+                            == Some(
+                                crate::surface_projection::GoalProjectionPresentation::Updated,
+                            ) =>
+                {
+                    break;
+                }
+                TuiEvent::Error(message) => panic!("unexpected Goal edit error: {message}"),
+                _ => {}
+            }
+        }
+        action_tx.send(UserAction::GoalClear).unwrap();
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.current_goal.is_none()
+                        && projection.goal_presentation
+                            == Some(
+                                crate::surface_projection::GoalProjectionPresentation::Cleared,
+                            ) =>
+                {
+                    break;
+                }
+                TuiEvent::Error(message) => panic!("unexpected Goal clear error: {message}"),
+                _ => {}
+            }
+        }
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            deepanvil_runtime::goal_store::GoalStore::load_default()
+                .unwrap()
+                .project_thread_goal(session_id)
+                .unwrap()
+                .is_none(),
+            "typed clear must persist the Goal tombstone"
+        );
+    });
+}
+
+#[test]
+fn active_goal_pause_bypasses_command_backlog_and_cancels_goal_run() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::GoalSet(
+            "mock_stream_delay_ms 5000".to_string().into(),
+        ));
+        harness.recv_until(|event| {
+                matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started."))
+            });
+
+        harness.send(UserAction::GoalPause);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let paused = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "active /goal pause stayed behind the running operation"
+            );
+            let event = harness
+                .event_rx
+                .recv_timeout(remaining)
+                .expect("active goal pause update");
+            match &event {
+                TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.current_goal.as_ref().is_some_and(|goal| {
+                        goal.status == deepanvil_core::goal_types::ThreadGoalStatus::Paused
+                    }) && projection.goal_presentation
+                        == Some(crate::surface_projection::GoalProjectionPresentation::Updated) =>
+                {
+                    break event;
+                }
+                TuiEvent::Error(message) => {
+                    panic!("unexpected active Goal pause error: {message}")
+                }
+                _ => {}
+            }
+        };
+
+        assert!(matches!(paused, TuiEvent::SurfaceProjectionSynced(_)));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn typed_goal_projection_creation_and_removal_use_committed_snapshots() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::GoalSet(
+            "mock_stream_delay_ms 5000".to_string().into(),
+        ));
+        let created = harness.recv_until(|event| {
+            matches!(event, TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.current_goal.is_some()
+                        && projection.goal_presentation
+                            == Some(crate::surface_projection::GoalProjectionPresentation::Updated))
+        });
+        let TuiEvent::SurfaceProjectionSynced(created) = created else {
+            unreachable!("predicate accepted only a surface projection")
+        };
+        let created_cursor = created.cursor.clone();
+        assert_eq!(
+            created
+                .current_goal
+                .as_ref()
+                .map(|goal| goal.objective.as_str()),
+            Some("mock_stream_delay_ms 5000")
+        );
+
+        harness.send(UserAction::GoalPause);
+        harness.recv_until(|event| {
+            matches!(event, TuiEvent::SurfaceProjectionSynced(projection)
+            if projection.current_goal.as_ref().is_some_and(|goal| {
+                goal.status == deepanvil_core::goal_types::ThreadGoalStatus::Paused
+            }))
+        });
+        harness.send(UserAction::GoalClear);
+        let removed = harness.recv_until(|event| {
+            matches!(event, TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.current_goal.is_none()
+                        && projection.goal_presentation
+                            == Some(crate::surface_projection::GoalProjectionPresentation::Cleared))
+        });
+        let TuiEvent::SurfaceProjectionSynced(removed) = removed else {
+            unreachable!("predicate accepted only a surface projection")
+        };
+        assert_eq!(removed.cursor.thread_id, created_cursor.thread_id);
+        assert_eq!(removed.cursor.incarnation, created_cursor.incarnation);
+        assert!(removed.cursor.next_seq > created_cursor.next_seq);
+
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_goal_set_materializes_active_paste_and_retains_file() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        let placeholder = "[Pasted Content 1001 chars]".to_string();
+        let pasted = "x".repeat(1001);
+        harness.send(UserAction::GoalSet(crate::protocol::GoalDraft {
+            objective: format!("Use {placeholder}"),
+            pending_pastes: vec![(placeholder, pasted.clone())],
+        }));
+
+        let created = harness.recv_until(|event| {
+            matches!(event, TuiEvent::SurfaceProjectionSynced(projection)
+                    if projection.current_goal.is_some())
+        });
+        let TuiEvent::SurfaceProjectionSynced(created) = created else {
+            unreachable!("predicate accepted only a surface projection")
+        };
+        let objective = &created.current_goal.expect("created Goal").objective;
+        let path = objective
+            .strip_prefix("Use pasted text file: ")
+            .and_then(|value| value.strip_suffix(". Read this file before continuing."))
+            .expect("materialized paste reference");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), pasted);
+
+        harness.shutdown();
+        assert!(std::path::Path::new(path).exists());
+    });
+}
+
+#[test]
+fn queued_goal_set_preserves_immediate_interrupt_until_typed_operation_binds() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::GoalSet(
+            "mock_stream_delay_ms 5000".to_string().into(),
+        ));
+        harness.send(UserAction::Interrupt);
+
+        let terminal = harness.recv_until(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "cancelled"),
+        );
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "cancelled"
+        ));
+        assert_eq!(harness.runtime.controller().current_id(), None);
+        assert!(!harness.runtime.controller().has_surface_active());
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn preloaded_resume_goal_show_reads_persisted_goal_before_live_session_exists() {
+    with_deepanvil_home(|_| {
+        let session_id = "resume-goal-show-session";
+        deepanvil_runtime::goal_store::GoalStore::load_default()
+            .unwrap()
+            .create_goal(deepanvil_runtime::goal_store::CreateGoalInput {
+                session_id: session_id.to_string(),
+                objective: "show resumed objective".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Resume(
+            session_id.to_string(),
+        ))));
+        let preloaded = Arc::new(Mutex::new(Some(transcript(session_id))));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx.send(UserAction::GoalShow).unwrap();
+        let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        match event {
+            TuiEvent::GoalStatus(Some(goal)) => {
+                assert_eq!(goal.session_id, session_id);
+                assert_eq!(goal.objective, "show resumed objective");
+                assert_eq!(goal.status, deepanvil_core::goal_types::ThreadGoalStatus::Active);
+            }
+            other => panic!("expected resumed goal status, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn disabled_history_goal_show_still_reports_recorded_history_requirement() {
+    let config = Arc::new(Mutex::new(test_config(HistoryMode::Disabled)));
+    let preloaded = Arc::new(Mutex::new(None));
+    let (event_tx, event_rx) = mpsc::unbounded();
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let cancel = CancelToken::new();
+
+    let handle = std::thread::spawn({
+        let config = Arc::clone(&config);
+        let preloaded = Arc::clone(&preloaded);
+        let cancel = cancel.clone();
+        move || {
+            run_hosted_tui_controller_for_test(
+                config,
+                preloaded,
+                event_tx,
+                action_rx,
+                cancel,
+                test_pending_workflow_notifications(),
+            )
+        }
+    });
+
+    action_tx.send(UserAction::GoalShow).unwrap();
+    let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    action_tx.send(UserAction::Cancel).unwrap();
+    handle.join().unwrap();
+
+    match event {
+        TuiEvent::Error(message) => {
+            assert_eq!(
+                message,
+                "persistent goals require recorded history; enable history before using /goal"
+            );
+        }
+        other => panic!("expected recorded-history error, got {other:?}"),
+    }
+}
+
+#[test]
+fn backgrounded_hosted_tui_accepts_next_submit_before_first_turn_completes() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+        let release_marker = home.join("release-backgrounded-turn");
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::Submit(
+                format!("mock_stream_release_marker {}", release_marker.display()),
+                Default::default(),
+            ))
+            .unwrap();
+
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::MessageDelta(text)
+                    if text.contains("Mock release-marker stream started.") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::BackgroundCurrentTurn).unwrap();
+        let backgrounded_task = loop {
+            let event = event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backgrounded task update");
+            if let Some(task) = matching_task_update(event, |task| {
+                task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                    && task.status == deepanvil_core::task_types::TaskStatus::Running
+                    && task.is_backgrounded
+            }) {
+                break task;
+            }
+        };
+        action_tx
+            .send(UserAction::Submit(
+                "mock_history_echo".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+
+        let first_followup = loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::MessageDelta(text) if text.contains("Mock history users:") => {
+                    break "next-submit";
+                }
+                TuiEvent::MessageDelta(text)
+                    if text.contains("Mock release-marker stream completed.") =>
+                {
+                    break "first-turn-completed";
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(
+            first_followup, "next-submit",
+            "backgrounding must let the next foreground submit run before the backgrounded turn finishes"
+        );
+        std::fs::write(&release_marker, "release").expect("release backgrounded turn");
+        loop {
+            let event = event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("backgrounded task completion");
+            if matching_task_update(event, |task| {
+                task.id == backgrounded_task.id
+                    && task.status == deepanvil_core::task_types::TaskStatus::Completed
+            })
+            .is_some()
+            {
+                break;
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+    });
+}
+
+#[test]
+fn cancelled_hosted_tui_turn_does_not_cancel_next_submit() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 1000".to_string(),
+            Default::default(),
+        ));
+
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+            {
+                TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started.") => {
+                    assert!(harness.runtime.controller().has_surface_active());
+                    break;
+                }
+                TuiEvent::Error(message) => panic!("unexpected first-turn error: {message}"),
+                _ => {}
+            }
+        }
+
+        harness.send(UserAction::Interrupt);
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+            {
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "cancelled");
+                    assert!(!harness.runtime.controller().has_surface_active());
+                    break;
+                }
+                TuiEvent::Error(message) => panic!("unexpected cancellation error: {message}"),
+                _ => {}
+            }
+        }
+
+        harness.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
+
+        let mut saw_second_start = false;
+        let mut saw_second_output = false;
+        loop {
+            match harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+            {
+                TuiEvent::TurnStarted { .. } => {
+                    assert!(harness.runtime.controller().has_surface_active());
+                    saw_second_start = true;
+                }
+                TuiEvent::MessageDelta(text) if text.contains("Mock history users:") => {
+                    saw_second_output = true;
+                }
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "success");
+                    break;
+                }
+                TuiEvent::Error(message) => panic!("unexpected second-turn error: {message}"),
+                _ => {}
+            }
+        }
+
+        harness.shutdown();
+
+        assert!(saw_second_start, "second turn must start a fresh operation");
+        assert!(saw_second_output, "second turn must run to provider output");
+    });
+}
+
+#[test]
+fn workflow_notification_submit_bypasses_user_file_mention_expansion() {
+    with_deepanvil_home(|_| {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(temp.path().join("outside.txt"), "outside-only-text").unwrap();
+
+        let mut cfg = test_config(HistoryMode::Record);
+        cfg.cwd = Some(workspace);
+        let config = Arc::new(Mutex::new(cfg));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::SubmitWorkflowNotification(
+                crate::protocol::PendingWorkflowNotification {
+                    id: "notification-1".to_string(),
+                    notice: crate::test_support::workflow_result("read @../outside.txt"),
+                },
+            ))
+            .unwrap();
+
+        let mut unexpected_error = None;
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::Error(message) => {
+                    unexpected_error = Some(message);
+                    break;
+                }
+                TuiEvent::SessionCompleted { .. } => break,
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(unexpected_error, None);
+        let transcript = history::load_session("latest").expect("latest session");
+        let texts = transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                deepanvil_core::conversation::Message::User { content, .. }
+                | deepanvil_core::conversation::Message::System { content, .. } => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("<summary>read @../outside.txt</summary>")),
+            "the result reaches the conversation as a notice: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("outside-only-text")),
+            "workflow results are not expanded as a person's @file mentions: {texts:?}"
+        );
+    });
+}
+
+#[test]
+fn workflow_notification_submit_uses_one_typed_turn_with_notification_label() {
+    with_deepanvil_home(|_| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
