@@ -3146,3 +3146,790 @@ fn transcript(session_id: &str) -> history::SessionTranscript {
             created_at: chrono::Utc::now(),
             parent_id: None,
             agent_scope: None,
+            forked: false,
+            approval_mode: None,
+            active_permission_profile: None,
+            runtime_workspace_roots: Vec::new(),
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            metadata_writable_directories: Vec::new(),
+            network_domain_permissions: Default::default(),
+            additional_fields: Default::default(),
+        },
+        messages: Vec::new(),
+        deliveries: Vec::new(),
+        repeat_tool_streak: None,
+        compactions: Vec::new(),
+        summaries: Vec::new(),
+        usage: None,
+        plan: None,
+        completion_status: None,
+        completion_error: None,
+        next_event_seq: 0,
+        semantic_events: Vec::new(),
+        nested_instructions: Vec::new(),
+        written_instruction_sources: Vec::new(),
+        path: std::env::temp_dir().join("resumed-goal.jsonl"),
+    }
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let home = crate::test_support::isolate_deepanvil_home();
+    f(home.path())
+}
+
+#[test]
+fn saved_history_fallback_reports_load_failure() {
+    with_deepanvil_home(|_| {
+        let error = load_saved_history_fallback("missing-session")
+            .expect_err("missing session must not produce an empty resumed transcript");
+        assert!(error.contains("failed to load saved conversation missing-session"));
+    });
+}
+
+struct HostedTuiHarness {
+    action_tx: mpsc::Sender<UserAction>,
+    event_rx: mpsc::Receiver<TuiEvent>,
+    runtime: TuiAgentRuntime,
+    config: Arc<Mutex<RunConfig>>,
+    preloaded: Arc<Mutex<Option<history::SessionTranscript>>>,
+}
+
+impl HostedTuiHarness {
+    fn start(config: RunConfig, preloaded: Option<history::SessionTranscript>) -> Self {
+        Self::start_with_background_capacity(config, preloaded, 8)
+    }
+
+    fn start_with_background_capacity(
+        config: RunConfig,
+        preloaded: Option<history::SessionTranscript>,
+        background_capacity: usize,
+    ) -> Self {
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(preloaded));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let runtime = spawn_hosted_tui_test_runtime_with_background_capacity(
+            Arc::clone(&config),
+            Arc::clone(&preloaded),
+            event_tx,
+            action_rx,
+            background_capacity,
+        );
+        Self {
+            action_tx,
+            event_rx,
+            runtime,
+            config,
+            preloaded,
+        }
+    }
+
+    fn send(&self, action: UserAction) {
+        self.action_tx.send(action).expect("hosted TUI action");
+    }
+
+    fn recv_until(&self, predicate: impl FnMut(&TuiEvent) -> bool) -> TuiEvent {
+        self.recv_until_timeout(Duration::from_secs(10), predicate)
+    }
+
+    fn recv_until_timeout(
+        &self,
+        timeout: Duration,
+        mut predicate: impl FnMut(&TuiEvent) -> bool,
+    ) -> TuiEvent {
+        loop {
+            let event = self
+                .event_rx
+                .recv_timeout(timeout)
+                .expect("hosted TUI event");
+            if predicate(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.runtime.shutdown().expect("hosted TUI shutdown");
+    }
+}
+
+struct AttachedHostedTuiHarness {
+    action_tx: mpsc::Sender<UserAction>,
+    event_rx: mpsc::Receiver<TuiEvent>,
+    runtime: TuiAgentRuntime,
+    state: AppState,
+}
+
+impl AttachedHostedTuiHarness {
+    fn start(config: RunConfig) -> Self {
+        let controller =
+            TuiSurfaceTaskControl::for_folder_for_test(&syntax_workspace_root(&config));
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let agent_config = Arc::clone(&config);
+        let agent_preloaded = Arc::clone(&preloaded);
+        let agent_events = event_tx.clone();
+        let agent_pending = pending.clone();
+        let runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx,
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    agent_config,
+                    agent_preloaded,
+                    agent_events,
+                    commands,
+                    controller,
+                    agent_pending,
+                    host,
+                );
+            },
+        )
+        .expect("attached hosted TUI runtime");
+        let (state, _actions) = test_state();
+        Self {
+            action_tx,
+            event_rx,
+            runtime,
+            state,
+        }
+    }
+
+    fn send(&self, action: UserAction) {
+        self.action_tx
+            .send(action)
+            .expect("attached hosted TUI action");
+    }
+
+    fn recv_until(&mut self, predicate: impl FnMut(&TuiEvent) -> bool) -> TuiEvent {
+        self.recv_until_timeout(Duration::from_secs(10), predicate)
+    }
+
+    fn recv_until_timeout(
+        &mut self,
+        timeout: Duration,
+        mut predicate: impl FnMut(&TuiEvent) -> bool,
+    ) -> TuiEvent {
+        loop {
+            let event = self
+                .event_rx
+                .recv_timeout(timeout)
+                .expect("attached hosted TUI event");
+            let event = match accept_attached_tui_event(&mut self.state, event) {
+                Ok(Some(event)) => event,
+                Ok(None) | Err(()) => continue,
+            };
+            self.state.update(event.clone());
+            if predicate(&event) {
+                return event;
+            }
+        }
+    }
+}
+
+impl Drop for AttachedHostedTuiHarness {
+    fn drop(&mut self) {
+        let _ = self.runtime.shutdown();
+    }
+}
+
+fn focus_mains_running_agent(
+    harness: &mut AttachedHostedTuiHarness,
+) -> deepanvil_runtime::runtime_host::RuntimeThreadHandle {
+    let main = harness.runtime.controller().main_runtime().unwrap();
+    let actions = crate::surface_actions::TuiSurfaceActions::new(main.typed_surface());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let task = loop {
+        let snapshot = actions.read_snapshot().unwrap();
+        if let Some(task) = snapshot.tasks.into_iter().find(|task| {
+            task.task_type == deepanvil_runtime::surface::SurfaceTaskType::Subagent
+                && task.status == deepanvil_runtime::surface::SurfaceTaskStatus::Running
+                && snapshot.subagents.iter().any(|agent| {
+                    Some(&agent.subagent_id) == task.subagent_id.as_ref()
+                        && agent.child_thread_id.is_some()
+                })
+        }) {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "no live child on main");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    harness.send(UserAction::FocusChildThread {
+        task_id: task.task_id.as_str().into(),
+        expected_revision: task.revision.get(),
+    });
+    harness.recv_until(|event| matches!(event, TuiEvent::ChildProjectionReset { .. }));
+    main
+}
+
+#[test]
+fn visiting_goal_pause_reaches_mains_active_goal() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut harness = AttachedHostedTuiHarness::start(config);
+        harness.send(UserAction::GoalSet(
+            format!(
+                "subagent async mock_stream_release_marker {}",
+                home.join("goal-agent").display()
+            )
+            .into(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+        let main = focus_mains_running_agent(&mut harness);
+        harness.send(UserAction::GoalPause);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !crate::surface_client::read_goal(&main.typed_surface())
+            .unwrap()
+            .is_some_and(|goal| goal.status == deepanvil_core::goal_types::ThreadGoalStatus::Paused)
+        {
+            assert!(Instant::now() < deadline, "main goal was not paused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn visiting_background_approval_denies_mains_request() {
+    with_deepanvil_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.into());
+        let mut harness = AttachedHostedTuiHarness::start(config);
+        let marker = home.join("ask-edit");
+        let witness = home.join("witness.txt");
+        std::fs::write(&witness, "before").unwrap();
+        harness.send(UserAction::Submit(format!(
+            "mock_stream_tool_release_marker {}",
+            serde_json::json!({"marker":marker,"toolPrompt":"edit witness.txt :: before => after"})
+        ), Default::default()));
+        harness.recv_until(|event|matches!(event,TuiEvent::MessageDelta(text) if text.contains("slow tool stream started")));
+        harness.send(UserAction::BackgroundCurrentTurn);
+        harness.recv_until(|event| {
+            matching_task_update(event.clone(), |row| {
+                row.task_type == deepanvil_core::task_types::TaskType::MainSession && row.is_backgrounded
+            })
+            .is_some()
+        });
+        std::fs::write(marker, "").unwrap();
+        let request = |row: &deepanvil_core::task_types::BackgroundTaskSummary| {
+            row.is_backgrounded && row.pending_tool_call.is_some()
+        };
+        let event =
+            harness.recv_until(|event| matching_task_update(event.clone(), request).is_some());
+        let row = matching_task_update(event, request).unwrap();
+        let hold_agent = home.join("hold-agent");
+        let finish_parent = home.join("finish-parent");
+        harness.send(UserAction::Submit(
+            format!(
+                "mock_stage3_textless_parent {} mock_stream_release_marker {}",
+                finish_parent.display(),
+                hold_agent.display()
+            ),
+            Default::default(),
+        ));
+        let TuiEvent::ApprovalNeeded { key, .. } =
+            harness.recv_until(|event| matches!(event, TuiEvent::ApprovalNeeded { .. }))
+        else {
+            unreachable!()
+        };
+        harness.send(UserAction::RespondToInteraction {
+            key,
+            response: TuiInteractionResponse::Approval(true),
+        });
+        let main = focus_mains_running_agent(&mut harness);
+        assert_eq!(
+            harness.state.child_input.as_ref().unwrap().owner,
+            main.thread_id()
+        );
+        assert_eq!(
+            harness
+                .runtime
+                .controller()
+                .runtime_thread()
+                .unwrap()
+                .thread_id(),
+            main.thread_id()
+        );
+        harness.send(UserAction::ForegroundTask {
+            task_id: row.id.clone(),
+        });
+        assert!(
+            matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused { .. } | TuiEvent::Error(_))), TuiEvent::CommandRefused { text, .. } if text=="this command is unavailable in an agent's conversation; return to main first")
+        );
+        // Let the controller finish main's foreground turn without closing
+        // the visited agent or settling the earlier background approval.
+        std::fs::write(finish_parent, "").unwrap();
+        assert!(
+            harness
+                .runtime
+                .controller()
+                .wait_for_surface_inactive(Duration::from_secs(5))
+        );
+        harness.send(UserAction::ResolveBackgroundApproval {
+            id: row.pending_tool_call.unwrap().id,
+            approved: false,
+            confirmed_mcp_definition_digest: None,
+            kept_rule: None,
+            by_the_mode: false,
+        });
+        let answer = harness.recv_until(|event| {
+            matches!(event, TuiEvent::Notice(text) if text.starts_with("Denied;"))
+                || matches!(event, TuiEvent::Error(_))
+        });
+        assert!(
+            matches!(answer, TuiEvent::Notice(ref text) if text.ends_with("stops.")),
+            "{answer:?}"
+        );
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(main.typed_surface())
+            .read_snapshot()
+            .unwrap();
+        let projection =
+            crate::surface_projection::SurfaceProjectionState::from_surface_snapshot(&snapshot);
+        assert!(
+            projection
+                .workflow_tasks
+                .iter()
+                .any(|task| task.id == row.id
+                    && matches!(
+                        task.status,
+                        deepanvil_core::task_types::TaskStatus::Stopped
+                            | deepanvil_core::task_types::TaskStatus::Cancelled
+                    )
+                    && task.pending_tool_call.is_none())
+        );
+        assert_eq!(std::fs::read_to_string(witness).unwrap(), "before");
+        std::fs::write(hold_agent, "").unwrap();
+    });
+}
+
+#[test]
+fn visiting_mcp_catalog_follows_main_until_return() {
+    with_deepanvil_home(|home| {
+        use crate::surface_projection::McpServerStatusView;
+        let mut config = test_config(HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        for name in ["archive", "after-return"] {
+            config
+                .mcp_servers
+                .push(deepanvil_core::mcp_types::McpServerConfig {
+                    name: name.into(),
+                    command: Some(home.join("absent-server").display().to_string()),
+                    ..Default::default()
+                });
+        }
+        let mut harness = AttachedHostedTuiHarness::start(config);
+        harness.send(UserAction::Submit(
+            format!(
+                "subagent async mock_stream_release_marker {}",
+                home.join("hold").display()
+            ),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+        let main = focus_mains_running_agent(&mut harness);
+        let registry = main.mcp_registry();
+        harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.len()==2 && catalog.servers.iter().all(|server| matches!(server.status,McpServerStatusView::Failed(_)))));
+        crate::surfaces::mcp::open(&mut harness.state, None, vec![]);
+        assert!(registry.reconnect_server("archive").is_err());
+        harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().any(|server|server.name=="archive" && server.status==McpServerStatusView::Starting)));
+        let frame = crate::test_support::frame_string(&mut harness.state, 120, 40);
+        assert!(
+            frame.lines().any(|line| line.contains("starting")) && frame.contains("archive"),
+            "{frame}"
+        );
+        harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().all(|server|matches!(server.status,McpServerStatusView::Failed(_)))));
+        harness.send(UserAction::ReturnToParentThread);
+        harness.recv_until(|event| matches!(event, TuiEvent::ChildFocusChanged { task_id: None }));
+        assert!(!harness.runtime.controller().view().unwrap().has_focus());
+        assert!(registry.reconnect_server("after-return").is_err());
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while let Ok(event) = harness.event_rx.recv_deadline(deadline) {
+            assert!(
+                !matches!(event,TuiEvent::Attached(item) if matches!(item.event,TuiEvent::MainMcpCatalogWhileVisiting(ref catalog) if catalog.servers.iter().any(|server|server.name=="after-return" && server.status==McpServerStatusView::Starting)))
+            );
+        }
+    });
+}
+
+#[test]
+fn hosted_tui_submit_clears_actor_operation_before_terminal_ui_event() {
+    with_deepanvil_home(|_| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = test_pending_workflow_notifications();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let event_tx = spawn_unwrapped_tui_test_event_sender(event_tx);
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::new();
+        let agent_config = Arc::clone(&config);
+        let agent_preloaded = Arc::clone(&preloaded);
+        let agent_events = event_tx.clone();
+        let agent_pending = pending.clone();
+        let mut runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx,
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    agent_config,
+                    agent_preloaded,
+                    agent_events,
+                    commands,
+                    controller,
+                    agent_pending,
+                    host,
+                );
+            },
+        )
+        .expect("hosted TUI runtime");
+
+        action_tx
+            .send(UserAction::Submit(
+                "hello from hosted TUI".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+        loop {
+            if let TuiEvent::SessionCompleted { status } =
+                event_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            {
+                assert_eq!(status, "success");
+                assert_eq!(runtime.controller().current_id(), None);
+                break;
+            }
+        }
+        action_tx.send(UserAction::Compact).unwrap();
+        let mut saw_compaction_start = false;
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::CompactionStarted => saw_compaction_start = true,
+                TuiEvent::Compacted { .. } => {
+                    assert!(saw_compaction_start);
+                    assert_eq!(runtime.controller().current_id(), None);
+                    break;
+                }
+                TuiEvent::OperationRejected(message) | TuiEvent::Error(message) => {
+                    panic!("manual compaction failed: {message}");
+                }
+                _ => {}
+            }
+        }
+        runtime.shutdown().expect("hosted runtime shutdown");
+    });
+}
+
+/// Regression: the hosted runtime reports provider usage on the generation
+/// stop, and the TUI's typed-surface projection must carry the cumulative
+/// totals into `AppState`-visible metrics. The context meter already worked
+/// from the same response, so zero tokens here means the usage channel, not
+/// the whole projection, was dropped.
+#[test]
+fn hosted_tui_projects_provider_usage_into_cumulative_metrics() {
+    with_deepanvil_home(|_| {
+        let mut config = test_config(HistoryMode::Record);
+        config.model =
+            ModelSelection::from_unchecked(Some(deepanvil_core::model::FLASH_MODEL.to_string()));
+        let config = Arc::new(Mutex::new(config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = test_pending_workflow_notifications();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let event_tx = spawn_unwrapped_tui_test_event_sender(event_tx);
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let controller = TuiSurfaceTaskControl::new();
+        let agent_config = Arc::clone(&config);
+        let agent_preloaded = Arc::clone(&preloaded);
+        let agent_events = event_tx.clone();
+        let agent_pending = pending.clone();
+        let mut runtime = TuiAgentRuntime::spawn_hosted(
+            action_rx,
+            event_tx,
+            8,
+            controller,
+            move |controller, commands, host| {
+                hosted_tui_controller_loop(
+                    agent_config,
+                    agent_preloaded,
+                    agent_events,
+                    commands,
+                    controller,
+                    agent_pending,
+                    host,
+                );
+            },
+        )
+        .expect("hosted TUI runtime");
+
+        action_tx
+            .send(UserAction::Submit(
+                "mock_usage".to_string(),
+                Default::default(),
+            ))
+            .unwrap();
+        let (mut state, _state_actions) = test_state();
+        let mut latest_usage = None;
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                TuiEvent::SurfaceProjectionSynced(projection) => {
+                    latest_usage = Some(projection.usage.clone());
+                    state.update(TuiEvent::SurfaceProjectionSynced(projection));
+                }
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "success");
+                    break;
+                }
+                TuiEvent::OperationRejected(message) | TuiEvent::Error(message) => {
+                    panic!("hosted usage turn failed: {message}");
+                }
+                _ => {}
+            }
+        }
+        let usage = latest_usage.expect("turn committed a typed surface projection");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.cache_tokens, 10);
+        assert!(
+            usage.estimated_cost_usd > 0.0,
+            "priced turn reported zero cost"
+        );
+        assert_eq!(
+            state.usage().total_tokens(),
+            150,
+            "the TUI metrics did not apply the committed usage"
+        );
+
+        runtime.shutdown().expect("hosted runtime shutdown");
+    });
+}
+
+#[test]
+fn ordinary_tui_dispatch_commits_user_and_provider_items_to_typed_surface() {
+    with_deepanvil_home(|_| {
+        let config = test_config(HistoryMode::Record);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "typed ordinary turn ingress")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::new();
+        let control = controller.clone();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        run_hosted_ordinary_turn(
+            &config,
+            &thread,
+            hosted_turn_request(
+                &SubmittedTurn::user("typed app dispatch".to_string()),
+                false,
+            ),
+            &event_tx,
+            &control,
+        )
+        .expect("typed ordinary turn");
+
+        let snapshot = TuiSurfaceActions::new(thread.typed_surface())
+            .read_snapshot()
+            .expect("typed snapshot");
+        let (user, user_is_pinned) = snapshot
+            .items
+            .iter()
+            .find_map(|item| match item {
+                deepanvil_runtime::surface::SurfaceItem::UserMessage {
+                    turn_id,
+                    input: deepanvil_runtime::surface::SurfaceUserInputState::Resolved { .. },
+                    pinned,
+                    ..
+                } => Some((turn_id.clone(), *pinned)),
+                _ => None,
+            })
+            .expect("resolved typed user item");
+        let assistant = snapshot
+            .items
+            .iter()
+            .find_map(|item| match item {
+                deepanvil_runtime::surface::SurfaceItem::AssistantMessage { turn_id, text, .. }
+                    if text.as_str() == "Mock runtime completed the headless harness contract." =>
+                {
+                    Some(turn_id.clone())
+                }
+                _ => None,
+            })
+            .expect("typed assistant item");
+        let reasoning = snapshot
+            .items
+            .iter()
+            .find_map(|item| match item {
+                deepanvil_runtime::surface::SurfaceItem::AssistantReasoning {
+                    turn_id, content, ..
+                } if content.as_str()
+                    == "Mock runtime is preserving the DeepSeek reasoning channel." =>
+                {
+                    Some(turn_id.clone())
+                }
+                _ => None,
+            })
+            .expect("typed reasoning item");
+
+        assert_eq!(assistant, user);
+        assert_eq!(reasoning, user);
+        assert!(
+            !user_is_pinned,
+            "ordinary TUI input must stay unpinned so it remains backtrackable"
+        );
+        assert!(snapshot.foreground_operation.is_none());
+        assert!(snapshot.operation_history.iter().any(|operation| {
+            matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(deepanvil_runtime::surface::OperationTerminal::Succeeded { .. })
+            )
+        }));
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    });
+}
+
+#[test]
+fn ordinary_tui_turn_runs_with_only_typed_surface_task_control() {
+    with_deepanvil_home(|_| {
+        let config = test_config(HistoryMode::Record);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "typed ordinary turn isolated control")
+            .expect("runtime thread");
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        run_hosted_ordinary_turn(
+            &config,
+            &thread,
+            hosted_turn_request(
+                &SubmittedTurn::user("typed isolated control".to_string()),
+                false,
+            ),
+            &event_tx,
+            &control,
+        )
+        .expect("typed ordinary turn without legacy operation owner");
+
+        assert!(event_rx.try_iter().any(
+            |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
+        ));
+        assert!(control.current_id().is_none());
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    });
+}
+
+#[test]
+fn ordinary_tui_typed_submit_can_manual_compact_the_same_durable_conversation() {
+    with_deepanvil_home(|_| {
+        let config = test_config(HistoryMode::Record);
+        let host = deepanvil_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "typed ordinary turn compaction")
+            .expect("runtime thread");
+        let controller = TuiSurfaceTaskControl::new();
+        let control = controller.clone();
+        let (event_tx, event_rx) = mpsc::unbounded();
+
+        run_hosted_ordinary_turn(
+            &config,
+            &thread,
+            hosted_turn_request(
+                &SubmittedTurn::user("typed app dispatch before compaction".to_string()),
+                false,
+            ),
+            &event_tx,
+            &control,
+        )
+        .expect("typed ordinary turn");
+        let outcome = match TuiSurfaceActions::new(thread.typed_surface())
+            .manual_compact(&controller.clone(), &event_tx)
+        {
+            Ok(outcome) => outcome,
+            Err(error) => panic!(
+                "typed manual compaction after ordinary turn: {error}; events={:?}",
+                event_rx.try_iter().collect::<Vec<_>>()
+            ),
+        };
+
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::ManualCompaction
+        ));
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::CompactionStarted))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TuiEvent::Compacted { .. }))
+        );
+        assert!(
+            TuiSurfaceActions::new(thread.typed_surface())
+                .read_snapshot()
+                .expect("typed snapshot after compaction")
+                .foreground_operation
+                .is_none()
+        );
+
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+    });
+}
+
+#[test]
+fn hosted_tui_foreground_turn_uses_canonical_verifier_terminal() {
+    with_deepanvil_home(|_| {
+        let mut config = test_config(HistoryMode::Record);
+        config.verifier = Some("false".to_string());
+        let mut harness = HostedTuiHarness::start(config, None);
+
+        harness.send(UserAction::Submit(
+            "verify canonical TUI turn".to_string(),
+            Default::default(),
+        ));
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+
+        assert!(matches!(
+            terminal,
+            TuiEvent::SessionCompleted { status } if status == "verification_failed"
+        ));
+        harness.shutdown();
+    });
+}
+
+#[test]
+fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
+    with_deepanvil_home(|_| {
+        let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+
+        harness.send(UserAction::Submit(
+            "mock_provider_error".to_string(),
+            Default::default(),
+        ));
+        let error = harness.recv_until_timeout(Duration::from_secs(30), |event| {
+            matches!(event, TuiEvent::Diagnostic(_))
+        });
+        assert!(matches!(
+            error,
+            TuiEvent::Diagnostic(diagnostic)
+                if diagnostic.code() == "provider.failed"
+                    && diagnostic.detail() == "mock provider error: api_key=<redacted>"
