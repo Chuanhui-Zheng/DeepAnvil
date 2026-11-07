@@ -7868,3 +7868,790 @@ fn workflow_notification_submit_uses_one_typed_turn_with_notification_label() {
                     test_pending_workflow_notifications(),
                 )
             }
+        });
+
+        action_tx
+            .send(UserAction::SubmitWorkflowNotification(
+                crate::protocol::PendingWorkflowNotification {
+                    id: "notification-1".to_string(),
+                    notice: crate::test_support::workflow_result("mock_history_echo"),
+                },
+            ))
+            .unwrap();
+
+        let mut task_id = None;
+        let mut title = None;
+        loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            match event {
+                TuiEvent::TurnStarted {
+                    task: Some(task), ..
+                } => {
+                    task_id = Some(task.id);
+                }
+                TuiEvent::SurfaceProjectionSynced(projection) => title = Some(projection.title),
+                TuiEvent::SessionCompleted { .. } => break,
+                _ => {}
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            task_id.is_some(),
+            "typed surface must publish the turn task"
+        );
+        assert_eq!(
+            title.as_deref(),
+            Some("Workflow notification notification-1")
+        );
+    });
+}
+
+#[test]
+fn workflow_notification_first_turn_uses_notification_label_for_session_title() {
+    with_deepanvil_home(|_| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        action_tx
+            .send(UserAction::SubmitWorkflowNotification(
+                crate::protocol::PendingWorkflowNotification {
+                    id: "notification-1".to_string(),
+                    notice: crate::test_support::workflow_result("mock_history_echo"),
+                },
+            ))
+            .unwrap();
+
+        loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(
+                event,
+                TuiEvent::SurfaceProjectionSynced(ref projection)
+                    if projection.title == "Workflow notification notification-1"
+            ) {
+                break;
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        let transcript = history::load_session("latest").expect("latest session");
+        assert_eq!(
+            transcript.meta.title,
+            "Workflow notification notification-1"
+        );
+        assert!(!transcript.meta.title.contains("<task-notification>"));
+    });
+}
+
+#[test]
+fn hosted_user_turn_request_opts_into_task_tracking_without_goal_tools() {
+    let submitted = SubmittedTurn::user("inspect the runtime".to_string());
+
+    let request = hosted_turn_request(&submitted, false);
+
+    assert!(!request.allows_goal_tools());
+    assert!(!request.tracks_goal_usage());
+    assert!(request.is_backtrack_target());
+    assert_eq!(request.task_description(), Some("inspect the runtime"));
+}
+
+#[test]
+fn hosted_goal_notification_request_preserves_pinned_task_semantics() {
+    let submitted =
+        SubmittedTurn::workflow_notification(crate::protocol::PendingWorkflowNotification {
+            id: "notification-42".to_string(),
+            notice: crate::test_support::workflow_result("done"),
+        });
+
+    let request = hosted_turn_request(&submitted, true);
+
+    assert!(request.allows_goal_tools());
+    assert!(request.tracks_goal_usage());
+    assert!(!request.is_backtrack_target());
+    assert_eq!(
+        request.task_description(),
+        Some("Workflow notification notification-42")
+    );
+}
+
+#[test]
+fn backgrounded_hosted_tui_does_not_complete_unexecuted_tool_calls() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+
+        let status = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id && task.status != deepanvil_core::task_types::TaskStatus::Running
+            }) {
+                break task.status;
+            }
+        };
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert_ne!(
+            status,
+            deepanvil_core::task_types::TaskStatus::Completed,
+            "background completion must not report success for tool calls that were not executed"
+        );
+    });
+}
+
+#[test]
+fn backgrounded_hosted_tui_marks_unexecuted_tool_calls_approval_required() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+
+        let status = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id && task.status != deepanvil_core::task_types::TaskStatus::Running
+            }) {
+                break task.status;
+            }
+        };
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!("approval_required"),
+            "backgrounded turns that stop before executing tool calls must be actionable"
+        );
+    });
+}
+
+#[test]
+fn backgrounded_hosted_tui_reports_pending_tool_name() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+
+        let pending_tool = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id
+                    && task.status == deepanvil_core::task_types::TaskStatus::ApprovalRequired
+            }) {
+                break task.pending_tool_call;
+            }
+        };
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        let pending_tool = pending_tool.expect("pending tool call");
+        assert_eq!(pending_tool.id, "mock-tool-1");
+        assert_eq!(pending_tool.name, "task_list");
+        assert_eq!(
+            pending_tool.action,
+            deepanvil_core::approval_types::ActionKind::Read
+        );
+        assert_eq!(pending_tool.arguments, "{}");
+    });
+}
+
+#[test]
+fn backgrounded_hosted_tui_notifies_approval_required_in_user_language() {
+    with_deepanvil_home(|home| {
+        let mut cfg = test_config(HistoryMode::Record);
+        cfg.cwd = Some(home.to_path_buf());
+        let config = Arc::new(Mutex::new(cfg));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+
+        let mut notice = None;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                event @ TuiEvent::BackgroundApprovalNeeded { .. } => {
+                    notice = Some(event);
+                    break;
+                }
+                TuiEvent::Notice(message) => {
+                    seen.push(format!("notice: {message}"));
+                }
+                TuiEvent::SurfaceProjectionSynced(projection) => {
+                    let statuses = projection
+                        .workflow_tasks
+                        .into_iter()
+                        .filter(|task| task.id == task_id)
+                        .map(|task| format!("{:?}", task.status))
+                        .collect::<Vec<_>>();
+                    seen.push(format!("tasks: {}", statuses.join(",")));
+                }
+                event => seen.push(format!("{event:?}")),
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        let notice = notice.unwrap_or_else(|| panic!("missing background notice; saw {seen:?}"));
+        assert!(matches!(
+            &notice,
+            TuiEvent::BackgroundApprovalNeeded {
+                call_id: Some(_),
+                ..
+            }
+        ));
+        let (tx, _rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+        state.update(notice);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "Background session needs approval for task_list before it can continue."
+        ));
+    });
+}
+
+#[test]
+fn approved_background_tool_call_executes_and_completes_session() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded = start_backgrounded_mock_tool(home, &action_tx, &event_rx, "task_list");
+        let task_id = backgrounded.id;
+
+        let approval_id = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id
+                    && task.status == deepanvil_core::task_types::TaskStatus::ApprovalRequired
+            }) {
+                let approval_id = task
+                    .pending_tool_call
+                    .as_ref()
+                    .expect("pending tool call")
+                    .id
+                    .clone();
+                break approval_id;
+            }
+        };
+
+        action_tx
+            .send(UserAction::ResolveBackgroundApproval {
+                id: approval_id,
+                approved: true,
+                confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
+            })
+            .unwrap();
+
+        let mut saw_completion_message = false;
+        let mut saw_completed_task = false;
+        let mut saw_output_handoff = false;
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            match event_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(TuiEvent::MessageDelta(text)) => {
+                    if text.contains("Mock completed after tool execution.") {
+                        saw_completion_message = true;
+                    }
+                    seen.push(format!("delta: {text}"));
+                }
+                Ok(TuiEvent::SurfaceProjectionSynced(projection)) => {
+                    saw_completed_task |= projection.workflow_tasks.into_iter().any(|task| {
+                        task.id == task_id
+                            && task.status == deepanvil_core::task_types::TaskStatus::Completed
+                    });
+                }
+                Ok(TuiEvent::BackgroundTaskOutputAttached { task_id: attached })
+                    if attached == task_id =>
+                {
+                    saw_output_handoff = true;
+                }
+                Ok(event) => seen.push(format!("{event:?}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    seen.push("timeout".to_string());
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("agent event channel disconnected before background continuation")
+                }
+            }
+            if saw_completion_message && saw_completed_task && saw_output_handoff {
+                break;
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            saw_completion_message,
+            "approved background tool call should continue the model loop; saw {seen:?}"
+        );
+        assert!(
+            saw_completed_task,
+            "approved background tool call should complete the background task; saw {seen:?}"
+        );
+        assert!(
+            saw_output_handoff,
+            "approved background tool call should hydrate its durable background output; saw {seen:?}"
+        );
+    });
+}
+
+#[test]
+fn approved_background_tool_call_does_not_prompt_again_for_same_tool() {
+    with_deepanvil_home(|home| {
+        let config = Arc::new(Mutex::new(test_config(HistoryMode::Record)));
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+
+        let handle = std::thread::spawn({
+            let config = Arc::clone(&config);
+            let preloaded = Arc::clone(&preloaded);
+            let cancel = cancel.clone();
+            move || {
+                run_hosted_tui_controller_for_test(
+                    config,
+                    preloaded,
+                    event_tx,
+                    action_rx,
+                    cancel,
+                    test_pending_workflow_notifications(),
+                )
+            }
+        });
+
+        let backgrounded =
+            start_backgrounded_mock_tool(home, &action_tx, &event_rx, "mcp__broken__tool");
+        let task_id = backgrounded.id;
+
+        let approval_id = loop {
+            let event = event_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(task) = matching_task_update(event, |task| {
+                task.id == task_id
+                    && task.status == deepanvil_core::task_types::TaskStatus::ApprovalRequired
+                    && task
+                        .pending_tool_call
+                        .as_ref()
+                        .is_some_and(|tool| tool.name == "mcp__broken__tool")
+            }) {
+                break task
+                    .pending_tool_call
+                    .as_ref()
+                    .expect("pending tool call")
+                    .id
+                    .clone();
+            }
+        };
+
+        action_tx
+            .send(UserAction::ResolveBackgroundApproval {
+                id: approval_id,
+                approved: true,
+                confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
+            })
+            .unwrap();
+
+        let mut saw_tool_execution = false;
+        let mut saw_second_approval = false;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            match event_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(TuiEvent::ToolRequested { name, .. }) if name == "mcp__broken__tool" => {
+                    saw_tool_execution = true;
+                    break;
+                }
+                Ok(TuiEvent::ToolCompleted { name, .. }) if name == "mcp__broken__tool" => {
+                    saw_tool_execution = true;
+                    break;
+                }
+                Ok(TuiEvent::ApprovalNeeded { key, tool, .. }) => {
+                    saw_second_approval = true;
+                    seen.push(format!("approval: {tool}"));
+                    action_tx
+                        .send(UserAction::RespondToInteraction {
+                            key,
+                            response: TuiInteractionResponse::Approval(false),
+                        })
+                        .unwrap();
+                    break;
+                }
+                Ok(event) => seen.push(format!("{event:?}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    seen.push("timeout".to_string());
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("agent event channel disconnected before background tool execution")
+                }
+            }
+        }
+
+        action_tx.send(UserAction::Cancel).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            saw_tool_execution,
+            "approved background tool should execute without a second approval; saw {seen:?}"
+        );
+        assert!(
+            !saw_second_approval,
+            "approved background tool should not prompt again for the same call"
+        );
+    });
+}
+
+#[test]
+fn idle_app_submits_pending_workflow_notification() {
+    let (mut state, _rx) = test_state();
+    let (action_tx, action_rx) = mpsc::unbounded();
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "notification-1".to_string(),
+            notice: crate::test_support::workflow_result("done"),
+        });
+
+    submit_pending_workflow_notification(&mut state, &action_tx, true);
+
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::SubmitWorkflowNotification(notification))
+            if notification.id == "notification-1"
+                && notification.notice.summary == "done"
+    ));
+}
+
+#[test]
+fn tool_completion_is_not_a_workflow_notification_turn_boundary() {
+    assert!(!is_workflow_notification_turn_boundary(
+        &TuiEvent::ToolCompleted {
+            id: "tool-1".to_string(),
+            name: "bash".to_string(),
+            status: "completed".to_string(),
+            output: String::new(),
+            diff: None,
+            kind: None,
+        }
+    ));
+}
+
+#[test]
+fn session_completion_submits_pending_workflow_notification() {
+    let (mut state, _rx) = test_state();
+    let (action_tx, action_rx) = mpsc::unbounded();
+    state.status = AppStatus::Running;
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "notification-1".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
+        });
+
+    assert!(is_workflow_notification_turn_boundary(
+        &TuiEvent::SessionCompleted {
+            status: "success".to_string(),
+        }
+    ));
+    submit_pending_workflow_notification(&mut state, &action_tx, false);
+
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::SubmitWorkflowNotification(notification))
+            if notification.id == "notification-1"
+                && notification.notice.summary == "failed"
+    ));
+}
+
+#[test]
+fn session_completion_drains_batch_boundary_queue_before_submitting_notification() {
+    let (mut state, _rx) = test_state();
+    let (action_tx, action_rx) = mpsc::unbounded();
+    let queue = test_pending_workflow_notifications();
+    assert!(
+        queue.push_unique(crate::protocol::PendingWorkflowNotification {
+            id: "notification-1".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
+        })
+    );
+    state.status = AppStatus::Running;
+
+    drain_pending_workflow_notifications(&mut state, &queue);
+    submit_pending_workflow_notification(&mut state, &action_tx, false);
+
+    assert!(queue.is_empty());
+    assert!(state.pending_workflow_notifications.is_empty());
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::SubmitWorkflowNotification(notification))
+            if notification.id == "notification-1"
+                && notification.notice.summary == "failed"
+    ));
+}
+
+#[test]
+fn terminal_workflow_notifications_enter_batch_boundary_queue() {
+    let queue = test_pending_workflow_notifications();
+    let queued = queue_workflow_terminal_notification(
+        &TuiEvent::WorkflowNotification {
+            id: "notification-1".to_string(),
+            notice: crate::test_support::workflow_result("done"),
+            status: "completed".to_string(),
+            summary: "done".to_string(),
+        },
+        &queue,
+        true,
+    );
+    assert_eq!(queued.as_deref(), Some("notification-1"));
+    let notification = queue.pop_front().expect("notification");
+    assert_eq!(notification.id, "notification-1");
+    assert_eq!(notification.notice.summary, "done");
+
+    let queued = queue_workflow_terminal_notification(
+        &TuiEvent::WorkflowNotification {
+            id: "notification-2".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
+            status: "failed".to_string(),
+            summary: "failed".to_string(),
+        },
+        &queue,
+        true,
+    );
+    assert_eq!(queued.as_deref(), Some("notification-2"));
+    let notification = queue.pop_front().expect("notification");
+    assert_eq!(notification.id, "notification-2");
+    assert_eq!(notification.notice.summary, "failed");
+
+    let queued = queue_workflow_terminal_notification(
+        &TuiEvent::WorkflowNotification {
+            id: "notification-3".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
+            status: "failed".to_string(),
+            summary: "failed".to_string(),
+        },
+        &queue,
+        false,
+    );
+    assert!(queued.is_none());
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn terminal_workflow_notifications_skip_duplicate_batch_queue_id() {
+    let queue = test_pending_workflow_notifications();
+    let event = TuiEvent::WorkflowNotification {
+        id: "notification-1".to_string(),
+        notice: crate::test_support::workflow_result("done"),
+        status: "completed".to_string(),
+        summary: "done".to_string(),
+    };
+
+    assert_eq!(
+        queue_workflow_terminal_notification(&event, &queue, true).as_deref(),
+        Some("notification-1")
+    );
+    assert!(queue_workflow_terminal_notification(&event, &queue, true).is_none());
+    assert_eq!(queue.len(), 1);
+}
+
+#[test]
+fn batch_queued_workflow_notification_is_removed_from_ui_pending_queue_by_id() {
+    let (mut state, _rx) = test_state();
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "notification-1".to_string(),
+            notice: crate::test_support::workflow_result("completed"),
+        });
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "notification-2".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
+        });
+
+    remove_pending_workflow_notification_by_id(&mut state, "notification-2");
+
+    assert_eq!(
+        state
+            .pending_workflow_notifications
+            .iter()
+            .map(|notification| notification.notice.summary.as_str())
+            .collect::<Vec<_>>(),
+        vec!["completed"]
+    );
+}
+
+#[test]
+fn batch_queued_workflow_notification_removal_uses_notification_id() {
+    let (mut state, _rx) = test_state();
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "workflow-run-1:tool-use-1".to_string(),
+            notice: crate::test_support::workflow_result("same"),
+        });
+    state
+        .pending_workflow_notifications
+        .push_back(crate::protocol::PendingWorkflowNotification {
+            id: "workflow-run-2:tool-use-2".to_string(),
+            notice: crate::test_support::workflow_result("same"),
+        });
+
+    remove_pending_workflow_notification_by_id(&mut state, "workflow-run-2:tool-use-2");
+
+    let pending = state
+        .pending_workflow_notifications
+        .iter()
+        .map(|notification| notification.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(pending, vec!["workflow-run-1:tool-use-1"]);
+}
+
+#[test]
+fn settled_messages_remain_in_fullscreen_transcript_after_turn_end() {
+    let theme = Theme::named(ThemeName::Dark);
+    let (tx, _rx) = mpsc::unbounded();
+    let mut state = AppState::new(
+        tx,
+        "0.0.0-test".to_string(),
+        "auto".to_string(),
