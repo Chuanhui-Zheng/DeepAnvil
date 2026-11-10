@@ -1,0 +1,24 @@
+ ›  Find a saved session
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Sessions  Workspace  All
+⌕ Search sessions
+Workspace                                                                               Preview for 0
+› ● First thread
+  Today
+
+  ● Session 01
+  Today
+
+  ● Session 02
+  Today
+
+Enter to select · Esc to close · Ctrl+O to expand
+ auto-edit  Console · Ctrl+T                                   /Users/dev/Documents/GitHub/Chuanhui Zheng                                   deepseek-flash · max
