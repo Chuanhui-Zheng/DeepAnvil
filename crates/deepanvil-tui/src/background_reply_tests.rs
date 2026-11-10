@@ -2215,3 +2215,742 @@ fn stopping_a_turn_brought_back_and_parked_ends_it() {
     request.say("Nothing.", 150);
     tui.until_event("the next turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, whose reply holds calls
+/// the mode runs, runs them without a card.
+#[test]
+fn a_reply_to_a_turn_brought_back_that_the_mode_runs_runs_without_a_card() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+            ("read_file", serde_json::json!({"path": "b.txt"})),
+        ],
+        120,
+    );
+    tui.until("the TUI to let the call go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    assert!(tui.state.approval_dialog.is_none());
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Whether the conversation's turn is back in the foreground and the card
+/// of its call to `tool` is open.
+fn back_and_asking(state: &AppState, tool: &str) -> bool {
+    state
+        .workflow_tasks()
+        .iter()
+        .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        && state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == tool)
+}
+
+/// The person brings a turn back with `f` while another turn runs in the
+/// foreground: the action waits for that turn, and meanwhile the first
+/// turn parks. Brought back once it parked, the turn's call asks in the
+/// conversation, and the answer reaches it.
+#[test]
+fn a_turn_brought_back_after_it_parked_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(&tui.state, &[("call-1", "echo first", "completed")]);
+    tui.quit();
+}
+
+/// The turn parks after the TUI looked at it and before it brings it
+/// back: the TUI looks again and brings it back, and the call asks in the
+/// conversation, with no error.
+#[test]
+fn a_turn_that_parks_while_it_is_brought_back_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !crate::surface_client::read_snapshot(&thread)
+            .unwrap()
+            .interactions
+            .iter()
+            .any(|interaction| {
+                matches!(
+                    interaction.request,
+                    deepanvil_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+                ) && matches!(
+                    interaction.lifecycle,
+                    deepanvil_runtime::surface::SurfaceInteractionLifecycle::Requested
+                )
+            })
+        {
+            assert!(std::time::Instant::now() < deadline, "the turn parks");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("did not commit")),
+        "no error: {:?}",
+        notices(&tui.state)
+    );
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// The result the request `body` gives the model for the call `id`.
+fn result_of(body: &serde_json::Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// A config that denies `git push` with a rule.
+fn deny_git_push(config: &mut deepanvil_core::config::RunConfig) {
+    config
+        .permission_rules
+        .rules
+        .push(deepanvil_core::approval_rules::PermissionRule::new(
+            "bash",
+            "git push*",
+            deepanvil_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// Checks the parked call `call-1`, which the policy denies for `why`, is
+/// denied as in the foreground: no card waits for it and no line says it
+/// runs; its row says it was denied and why, and the turn ends as a
+/// foreground turn does on a call the policy denies. The model hears it
+/// with the next message, whose request this returns.
+fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) -> serde_json::Value {
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    assert!(tui.state.approval_dialog.is_none(), "no card waits for it");
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("runs it without asking")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(
+        tui.state.transcript.messages.iter().any(|message| matches!(
+            message,
+            crate::transcript_state::ChatMessage::ToolCall { id, status, output: Some(output), .. }
+                if id == "call-1" && status == "denied" && output.contains(why)
+        )),
+        "the call's row says it was denied: {:?}",
+        tui.state.transcript.messages
+    );
+
+    tui.send("What now?");
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    let result = result_of(&request.body, "call-1");
+    assert!(result.contains(why), "the model hears why: {result}");
+    let body = request.body.clone();
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    body
+}
+
+/// A rule denies the parked call, and its tool is allowed for this
+/// session: the rule wins, as in the foreground, and the call does not
+/// run.
+#[test]
+fn a_call_a_rule_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// In plan, a parked call that would write does not run, as in the
+/// foreground, also with its tool allowed for this session.
+#[test]
+fn a_call_plan_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+
+    denied_as_in_the_foreground(&mut tui, &model, "plan denies");
+    tui.quit();
+}
+
+/// A person allows, on its card, a parked call a rule denies, as one may
+/// before the conversation's settings reach the view: the rule wins, as
+/// in the foreground, and the call does not run.
+#[test]
+fn allowing_a_parked_call_a_rule_denies_does_not_run_it() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    // Until the settings are in view, nothing goes on by itself.
+    tui.state.conversation_settings_in_view = false;
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// What the file a rule denies holds; nothing of it may reach the model.
+const SECRET: &str = "the launch code is 4242";
+
+/// A config whose rule denies reading `secret*`, in a workspace whose
+/// `secret.txt` holds [`SECRET`].
+fn deny_reading_the_secret(config: &mut deepanvil_core::config::RunConfig) {
+    let workspace = config.cwd.clone().expect("the workspace");
+    std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+    config
+        .permission_rules
+        .rules
+        .push(deepanvil_core::approval_rules::PermissionRule::new(
+            "read_file",
+            "secret*",
+            deepanvil_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// A parked read of a file a rule denies does not run, however the model
+/// writes its path, as a bash call a rule denies does not: the line says
+/// so, the row says denied, and nothing of the file reaches the model.
+#[test]
+fn a_parked_read_a_rule_denies_does_not_run() {
+    for path in ["secret.txt", "./secret.txt"] {
+        let (_home, model, request, mut tui) =
+            a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_reading_the_secret);
+
+        request.call("read_file", serde_json::json!({ "path": path }), 120);
+
+        let next = denied_as_in_the_foreground(
+            &mut tui,
+            &model,
+            "permission deny rule matches read_file secret.txt",
+        );
+        assert!(!next.to_string().contains(SECRET), "{path}: {next}");
+        assert!(
+            notices(&tui.state)
+                .iter()
+                .any(|notice| notice.starts_with("Background session does not run read_file")),
+            "{path}: {:?}",
+            notices(&tui.state)
+        );
+        tui.quit();
+    }
+}
+
+/// A parked write of a file a rule denies does not run however the model
+/// writes its path, and a parked write a prompt rule names once its path
+/// is resolved waits for the person, in full-auto too: the gate would ask,
+/// so nothing may let it go on by itself.
+#[test]
+fn a_parked_write_meets_the_rules_for_the_file_it_writes() {
+    let rules = |config: &mut deepanvil_core::config::RunConfig| {
+        let workspace = config.cwd.clone().expect("the workspace");
+        std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+        std::fs::write(workspace.join("todo.txt"), "plain todo").unwrap();
+        for (pattern, decision) in [
+            ("secret*", deepanvil_core::approval_types::Decision::Deny),
+            ("todo.txt", deepanvil_core::approval_types::Decision::Prompt),
+        ] {
+            config
+                .permission_rules
+                .rules
+                .push(deepanvil_core::approval_rules::PermissionRule::new(
+                    "write_file",
+                    pattern,
+                    decision,
+                ));
+        }
+    };
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./secret.txt", "content": "overwritten"}),
+        120,
+    );
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches write_file secret.txt",
+    );
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("secret.txt")).unwrap(),
+        SECRET
+    );
+    tui.quit();
+    drop(home);
+
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./todo.txt", "content": "new todo"}),
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::FullAuto
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("todo.txt")).unwrap(),
+        "plain todo"
+    );
+    tui.quit();
+}
+
+/// A `request_permissions` call that asks to write `elsewhere`.
+fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
+    request.call(
+        "request_permissions",
+        serde_json::json!({
+            "reason": "write elsewhere",
+            "permissions": {"fileSystem": {"write": [elsewhere.display().to_string()]}}
+        }),
+        120,
+    );
+}
+
+/// In full-auto, which grants a `request_permissions` call by itself, a
+/// parked one a rule denies is not granted: the gate denies it, as the
+/// line says.
+#[test]
+fn a_parked_request_for_permissions_a_rule_denies_is_not_granted_in_full_auto() {
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, |config| {
+            config.permission_rules.rules.push(
+                deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                    "request_permissions",
+                    deepanvil_core::approval_types::Decision::Deny,
+                ),
+            );
+        });
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches request_permissions",
+    );
+    tui.quit();
+}
+
+/// In plan, a parked `request_permissions` no rule denies waits for the
+/// person, as it did before calls went on by themselves: plan denies a call
+/// of its kind, but the gate leaves the call to ask for itself, so nothing
+/// may say it does not run.
+#[test]
+fn a_parked_request_for_permissions_waits_for_the_person_in_plan() {
+    let (home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::Plan
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    tui.quit();
+}
+
+/// A conversation in `mode` whose turn in the background parked on a
+/// bash call, quit and resumed with `config_mode` in the config and
+/// `command_line_mode` given on the command line. Returns the home, the
+/// model and the resumed TUI.
+fn a_parked_bash_call_resumed_with(
+    mode: ApprovalMode,
+    config_mode: ApprovalMode,
+    command_line_mode: Option<ApprovalMode>,
+) -> (DeepAnvilHomeGuard, HeldModel, Tui) {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(mode);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    let session = tui
+        .control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved");
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    config.approval_mode = command_line_mode.unwrap_or(config_mode);
+    config.startup_approval_mode = command_line_mode;
+    let mut tui = Tui::start(config);
+    tui.until("the dock to count the call", parked);
+    (home, model, tui)
+}
+
+/// A call parked in a conversation in `suggest` still waits for the person
+/// after a resume whose config says `full-auto`: the conversation's own
+/// mode decides, not the config's.
+#[test]
+fn a_call_parked_in_suggest_waits_after_a_resume_with_full_auto_in_the_config() {
+    let (_home, _model, mut tui) =
+        a_parked_bash_call_resumed_with(ApprovalMode::Suggest, ApprovalMode::FullAuto, None);
+    tui.until("the conversation's settings", |state| {
+        state.approval_mode == ApprovalMode::Suggest
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "the call went on under the config's mode"
+    );
+    assert!(parked(&tui.state));
+    tui.quit();
+}
+
+/// A mode given on the command line at a resume wins over the
+/// conversation's, as for its turns in the foreground: a call parked in
+/// `suggest` goes on under `full-auto`.
+#[test]
+fn a_call_parked_in_suggest_goes_on_after_a_resume_with_full_auto_on_the_command_line() {
+    let (_home, model, mut tui) = a_parked_bash_call_resumed_with(
+        ApprovalMode::Suggest,
+        ApprovalMode::Suggest,
+        Some(ApprovalMode::FullAuto),
+    );
+    tui.until("the call to go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// The session of the conversation `tui` shows.
+fn session_of(tui: &Tui) -> String {
+    tui.control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved")
+}
+
+/// The lines the conversation `state` shows from `deepanvil` itself.
+fn notices(state: &AppState) -> Vec<String> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::transcript_state::ChatMessage::System { text, .. } => Some(text.clone()),
+            crate::transcript_state::ChatMessage::Diagnostic(diagnostic) => {
+                Some(format!("{}: {}", diagnostic.title(), diagnostic.detail()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn whose call cannot wait for approval, because the runtime refuses
+/// to record it as waiting, as a rule that never changes its mind would:
+/// the turn ends as failed and its task says so in one line, instead of running for
+/// good. `deepanvil` quits at once, and the conversation opens again, valid for
+/// the model.
+#[test]
+fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        deepanvil_runtime::background_turn::refuse_parking_for_test,
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply too large to be recorded with its calls waiting can never
+/// park: its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_too_large_to_park_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| {
+            let calls = (1..=1_100)
+                .map(|file| {
+                    (
+                        "read_file",
+                        serde_json::json!({"path": format!("{file}.txt")}),
+                    )
+                })
+                .collect::<Vec<_>>();
+            request.calls(&calls, 120);
+        },
+    );
+}
+
+/// A reply whose call has no name cannot be recorded, and never will be:
+/// its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_with_a_call_of_no_name_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| request.call("", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply the surface takes for an invalid one when its call parks, and
+/// always will: its turn ends as failed, as a turn whose call is refused
+/// does.
+#[test]
+fn a_turn_whose_parked_reply_is_invalid_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |session| {
+            deepanvil_runtime::background_turn::refuse_parking_as_for_test(
+                session,
+                deepanvil_runtime::background_turn::ParkingRefusalForTest::Invalid,
+                None,
+            );
+        },
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// The thread's owner, lost for a moment while a call parks, is waited
+/// for: the call parks once it is back, and runs once allowed.
+#[test]
+fn a_call_parks_once_the_owner_lost_for_a_moment_is_back() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    deepanvil_runtime::background_turn::refuse_parking_as_for_test(
+        &session_of(&tui),
+        deepanvil_runtime::background_turn::ParkingRefusalForTest::OwnerLost,
+        Some(3),
+    );
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// A turn in the background, whose reply `answer` gives and whose call
+/// cannot park after `refuse` is given the session: the turn ends as failed
+/// and its task says so in one line, instead of running for good, and
+/// without the reply, which could not be recorded either. `deepanvil` quits at
+/// once, and the conversation opens again, valid for the model.
+fn a_turn_that_cannot_park(refuse: impl FnOnce(&str), answer: impl FnOnce(HeldRequest)) {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let session = session_of(&tui);
+    refuse(&session);
+    answer(request);
+    tui.until("the turn to end as failed", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    let errors: Vec<_> = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .filter(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.error.clone())
+        .collect();
+    assert_eq!(
+        errors,
+        [Some(
+            "The background turn ended: its tool call could not wait for approval.".to_string()
+        )]
+    );
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let snapshot = crate::surface_client::read_snapshot(&thread).expect("thread snapshot");
+    assert!(
+        snapshot.tools.is_empty(),
+        "the reply is left out: {:?}",
+        snapshot
+            .tools
+            .iter()
+            .map(|tool| tool.request.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("SurfaceOperationId") || line.contains("deferred")),
+        "{said:?}"
+    );
+
+    let mut config = tui.run_config().clone();
+    let quitting = std::time::Instant::now();
+    tui.quit();
+    assert!(
+        quitting.elapsed() < std::time::Duration::from_secs(5),
+        "quitting took {:?}",
+        quitting.elapsed()
+    );
+
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to open", |state| {
+        state.status == crate::types::AppStatus::Idle && state.conversation_settings_in_view
+    });
+    tui.send("Go on.");
+    let next = model.next();
+    no_call_lacks_its_result(&next.body);
+    next.say("Done.", 10);
+    tui.until("the turn to end", |state| {
+        state.status == crate::types::AppStatus::Idle
+    });
+    tui.quit();
+}
+
+/// A call parks, and the conversation goes on in the foreground, reading
+/// more of it: allowing the call later keeps the newest count of the
+/// context, not the older one its parked reply read.
+#[test]
+fn allowing_a_call_parked_before_a_later_turn_keeps_the_newest_context_count() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo parked"}), 120);
+    tui.until("the call to park", parked);
+    tui.send("Meanwhile, hello.");
+    model.next().say("Hello.", 900);
+    tui.until("the later turn to count the context", |state| {
+        state.status == crate::types::AppStatus::Idle && state.context_used_tokens() == 900
+    });
+
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let next = model.next();
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert_eq!(
+        tui.state.context_used_tokens(),
+        900,
+        "the parked reply set the count back"
+    );
+    next.say("Done.", 950);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.until("the count of the last reply", |state| {
+        state.context_used_tokens() == 950
+    });
+    tui.quit();
+}
+
+/// A call the mode lets go on says so in one line: no second line says it
+/// was approved, as for a call a person allows.
+#[test]
+fn a_call_the_mode_lets_go_on_says_so_once() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    model.next().say("Read.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    let said = notices(&tui.state);
+    assert_eq!(
+        said.iter()
+            .filter(|line| line.starts_with("Background session continues with read_file"))
+            .count(),
+        1,
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|line| line.starts_with("Approved;")),
+        "{said:?}"
+    );
+    tui.quit();
+}
+
+/// A person allows a parked call: the turn comes back to the conversation
