@@ -1476,3 +1476,742 @@ fn background_reply_preserves_reading_position(streaming: bool, following: bool)
             );
         }
     } else {
+        assert_eq!(after[0], before[0]);
+        assert_eq!(
+            tui.state.viewport.unseen_messages - unseen,
+            tui.state.transcript.messages.len() - rows
+        );
+    }
+    if let Some(request) = held {
+        finish_later_turn(&mut tui, request, "Foreground ends.");
+    }
+}
+
+#[test]
+fn appended_background_reply_keeps_the_readers_place() {
+    background_reply_preserves_reading_position(false, false);
+}
+
+#[test]
+fn inserted_background_reply_keeps_the_readers_place() {
+    background_reply_preserves_reading_position(true, false);
+}
+
+#[test]
+fn appended_background_reply_keeps_following_the_bottom() {
+    background_reply_preserves_reading_position(false, true);
+}
+
+#[test]
+fn inserted_background_reply_keeps_following_the_bottom() {
+    background_reply_preserves_reading_position(true, true);
+}
+
+fn handoff_replacement_preserves_the_view(reading_partial_reply: bool) {
+    let home = crate::test_support::isolate_deepanvil_home();
+    let mut run = config(home.path(), Vec::new());
+    run.approval_mode = ApprovalMode::Suggest;
+    let model = HeldModel::serve(&mut run);
+    let mut tui = Tui::start(run);
+    tui.send("First question.");
+    let mut first = model.next();
+    let partial = (0..12)
+        .map(|n| format!("First line {n}.\n\n"))
+        .collect::<String>();
+    first.start_text(&partial);
+    tui.until("partial reply above the reader", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "First line 10.")
+    });
+    move_the_turn_to_the_background(&mut tui);
+    tui.send("Second question.");
+    let second = (0..12)
+        .map(|n| format!("Second line {n}.\n\n"))
+        .collect::<String>();
+    finish_later_turn(&mut tui, model.next(), &second);
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut render_top = |state: &mut AppState| {
+        terminal
+            .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+    };
+    render_top(&mut tui.state);
+    tui.state.scroll_to_top();
+    let line = if reading_partial_reply {
+        "First line 3."
+    } else {
+        "Second line 3."
+    };
+    for _ in 0..tui.state.viewport.total_lines {
+        if render_top(&mut tui.state).contains(line) {
+            break;
+        }
+        tui.state.scroll_down(1usize);
+    }
+    assert!(
+        render_top(&mut tui.state).contains(line),
+        "fixture must scroll to {line}"
+    );
+    let unseen = tui.state.viewport.unseen_messages;
+    first.say("First reply ends.", 120);
+    tui.until("the replacement reply", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row.contains("First reply ends."))
+    });
+    let top = render_top(&mut tui.state);
+    assert!(
+        top.contains(line),
+        "expected {line} at the top after replacing the partial reply, got {top:?}"
+    );
+    assert!(tui.state.viewport.unseen_messages > unseen);
+}
+
+#[test]
+fn replacing_handed_off_rows_above_the_view_keeps_the_readers_place() {
+    handoff_replacement_preserves_the_view(false);
+}
+
+#[test]
+fn replacing_handed_off_rows_in_the_view_keeps_the_readers_place() {
+    handoff_replacement_preserves_the_view(true);
+}
+
+#[test]
+fn a_failed_background_turn_discards_unsaved_partial_rows() {
+    use crate::transcript_state::ChatMessage;
+    let home = crate::test_support::isolate_deepanvil_home();
+    let mut failures = Vec::new();
+    for background in [true, false] {
+        let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |_| {});
+        tui.send("A turn that fails.");
+        let mut request = model.next();
+        request.start_text("Partial reply discarded.\n\n");
+        tui.until("a visible partial reply", |state| {
+            reply_rows(&state.transcript.messages)
+                .iter()
+                .any(|row| row == "Partial reply discarded.")
+        });
+        if background {
+            move_the_turn_to_the_background(&mut tui);
+        }
+        request.fail_stream();
+        if background {
+            tui.until_event(
+                "the failed background turn to replace its partial text",
+                |event| matches!(event, TuiEvent::BackgroundTurnDiagnostic(_)),
+            );
+            tui.until("the failed task in the dock", |state| {
+                the_turn_is(state, TaskStatus::Failed)
+            });
+            assert_eq!(
+                reply_rows(&tui.state.transcript.messages),
+                ["A turn that fails."]
+            );
+        } else {
+            tui.until_event_serving_model(
+                "the failed foreground terminal",
+                &model,
+                |mut retry| {
+                    retry.start_text("Partial reply discarded.\n\n");
+                    retry.fail_stream();
+                },
+                |event| matches!(event, TuiEvent::SessionCompleted { .. }),
+            );
+        }
+        let diagnostics = tui
+            .state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|row| match row {
+                ChatMessage::Diagnostic(diagnostic) => Some(diagnostic.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "the failed turn must explain why it ended"
+        );
+        assert!(diagnostics[0].detail().contains("Scripted stream failure"));
+        failures.push(diagnostics);
+        let session = session_of(&tui);
+        tui.quit();
+        drop(model);
+        let (_model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |run| {
+            run.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+        });
+        tui.until_event("the failed turn's conversation on reopen", |event| {
+            matches!(event, TuiEvent::HistoryLoaded { .. })
+        });
+        assert!(
+            tui.state
+                .transcript
+                .messages
+                .iter()
+                .all(|row| !matches!(row, ChatMessage::Diagnostic(_)))
+        );
+        assert_eq!(
+            reply_rows(&tui.state.transcript.messages),
+            ["A turn that fails."]
+        );
+    }
+    assert_eq!(
+        failures[0], failures[1],
+        "a background failure must show the same diagnostic as a foreground failure"
+    );
+}
+
+#[test]
+fn a_separated_background_failure_keeps_the_readers_place_and_stays_off_the_next_request() {
+    use crate::transcript_state::ChatMessage;
+    let home = crate::test_support::isolate_deepanvil_home();
+    let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |_| {});
+    tui.send("First question.\nMore details.");
+    let mut background = model.next();
+    background.start_text(&"Discarded paragraph.\n\n".repeat(10));
+    tui.until("the background prefix to stream", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row.contains("Discarded paragraph."))
+    });
+    move_the_turn_to_the_background(&mut tui);
+    tui.send("Second question.");
+    let mut foreground = model.next();
+    let text = (0..12)
+        .map(|n| format!("Second line {n}.\n\n"))
+        .collect::<String>();
+    foreground.start_text(&text);
+    tui.until("the foreground prefix to stream", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row.contains("Second line 8."))
+    });
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut render_top = |state: &mut AppState| {
+        terminal
+            .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+    };
+    render_top(&mut tui.state);
+    tui.state.scroll_to_top();
+    for _ in 0..tui.state.viewport.total_lines {
+        if render_top(&mut tui.state).contains("Second line 3.") {
+            break;
+        }
+        tui.state.scroll_down(1usize);
+    }
+    assert!(render_top(&mut tui.state).contains("Second line 3."));
+    let unseen = tui.state.viewport.unseen_messages;
+    background.fail_stream();
+    tui.until_event("the separated background diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    assert!(render_top(&mut tui.state).contains("Second line 3."));
+    assert!(tui.state.viewport.unseen_messages > unseen);
+    let rows = &tui.state.transcript.messages;
+    let diagnostic = rows
+        .iter()
+        .position(|row| matches!(row, ChatMessage::Diagnostic(_)))
+        .unwrap();
+    assert!(
+        matches!(&rows[diagnostic - 1], ChatMessage::System { text, .. } if text == "── Reply to “First question.” ──")
+    );
+    assert!(
+        reply_rows(&rows[diagnostic + 1..])
+            .iter()
+            .any(|row| row.contains("Second line 3."))
+    );
+    assert!(
+        !reply_rows(rows)
+            .iter()
+            .any(|row| row.contains("Discarded paragraph."))
+    );
+
+    finish_later_turn(&mut tui, foreground, "Second reply ends.");
+    tui.send("Third question.");
+    let next = model.next();
+    let messages = next.body["messages"].to_string();
+    assert!(!messages.contains("Scripted stream failure"));
+    assert!(!messages.contains("Discarded paragraph."));
+    finish_later_turn(&mut tui, next, "Third reply.");
+}
+
+#[test]
+fn a_background_plan_is_folded_into_the_reply_and_does_not_open_approval() {
+    use crate::transcript_state::ChatMessage;
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    let text =
+        "Before the plan.\n<proposed_plan>\n1. Read the file.\n</proposed_plan>\nAfter the plan.";
+    request.say_with_reasoning(text, "I should read the file.", "stop");
+    tui.until("the background plan to land", |state| {
+        state.transcript.messages.iter().any(|row| {
+            matches!(row,
+        ChatMessage::ProposedPlan(plan) if plan.contains("1. Read the file."))
+        })
+    });
+    let rows: Vec<_> = tui
+        .state
+        .transcript
+        .messages
+        .iter()
+        .filter(|row| {
+            matches!(
+                row,
+                ChatMessage::Reasoning { .. }
+                    | ChatMessage::Assistant(_)
+                    | ChatMessage::ProposedPlan(_)
+            )
+        })
+        .collect();
+    assert!(
+        matches!(rows.as_slice(), [
+        ChatMessage::Reasoning { text, expanded: false }, ChatMessage::Assistant(before),
+        ChatMessage::ProposedPlan(_), ChatMessage::Assistant(after),
+    ] if text == "I should read the file." && before.trim() == "Before the plan." && after.trim() == "After the plan."),
+        "{rows:?}"
+    );
+    assert!(tui.state.plan_approval_dialog.is_none());
+    tui.send("Next question.");
+    let next = model.next();
+    let reply = next.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["content"] == text)
+        .unwrap();
+    assert_eq!(reply["role"], "assistant");
+    assert!(reply["reasoning_content"].is_null());
+    next.say("Next answer.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    assert!(tui.state.plan_approval_dialog.is_none());
+}
+
+#[test]
+fn a_cut_short_background_reply_reaches_the_screen_and_the_next_request() {
+    use crate::transcript_state::ChatMessage;
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.say_with_reasoning(BACKGROUND_ANSWER, "Thinking.", "length");
+    tui.until_event("the retained reply's diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    assert!(matches!(tui.state.transcript.messages.as_slice(), [..,
+        ChatMessage::AssistantCutShort(deepanvil_core::conversation::CutShort::OutputLimit),
+        ChatMessage::Diagnostic(diagnostic),
+    ] if diagnostic.detail().contains("finish_reason=length")));
+    assert!(background_answer_is_visible(&tui.state));
+    tui.send("Next question.");
+    let next = model.next();
+    assert!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == BACKGROUND_ANSWER)
+    );
+    next.say("Next answer.", 150);
+}
+
+#[test]
+fn a_background_reply_keeps_its_text_when_the_provider_spend_exhausts_the_budget() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.budget.max_cost_usd_micros = Some(1)
+        });
+    request.say(BACKGROUND_ANSWER, 10_000);
+    tui.until_event("the exhausted budget diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    assert!(the_turn_is(&tui.state, TaskStatus::Stopped));
+    assert!(
+        matches!(tui.state.transcript.messages.last(), Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic)) if diagnostic.code() == "budget.cost")
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        ["Look at the files.", BACKGROUND_ANSWER]
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    assert_eq!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"] == BACKGROUND_ANSWER)
+            .count(),
+        1
+    );
+    finish_later_turn(&mut tui, next, "Next answer.");
+}
+
+#[test]
+fn foregrounding_a_finished_background_task_delivers_its_kept_reply_and_diagnostic() {
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.budget.max_cost_usd_micros = Some(1);
+        });
+    let task_id = the_turn_id(&tui.state);
+    request.say(BACKGROUND_ANSWER, 10_000);
+    tui.until_event("the stopped background terminal", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    let thread = tui.control().runtime_thread().unwrap();
+    let controller = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    crate::surface_client::foreground_task(&thread.typed_surface(), &task_id, &controller, &tx)
+        .unwrap();
+    let events = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        matches!(events.as_slice(), [TuiEvent::BackgroundReplyLanded(reply), TuiEvent::BackgroundTurnDiagnostic(ending)]
+        if ending.reply_position == Some(reply.position) && ending.diagnostic.code() == "budget.cost"),
+        "expected the kept reply followed by the budget diagnostic, got {events:?}"
+    );
+    assert!(
+        crate::surface_client::foreground_task(&thread.typed_surface(), &task_id, &controller, &tx)
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_reply_to_a_turn_brought_back_before_it_came_appears_once() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !task.is_backgrounded)
+    });
+    request.say(BACKGROUND_ANSWER, 120);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        ["Look at the files.", BACKGROUND_ANSWER]
+    );
+}
+
+/// The first call needs nobody, the second does: the person is still
+/// asked for the second, in the conversation.
+#[test]
+fn a_later_call_that_needs_the_person_asks_after_the_first_goes_on() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "one.txt"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    let card = a_card_in_the_conversation(&tui.state).unwrap();
+    assert_eq!(card.tool, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Allowing the parked first call approves that call only: the second
+/// asks, in the conversation, and once allowed both have run.
+#[test]
+fn allowing_the_parked_call_leaves_the_next_call_to_ask() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    let card = a_card_in_the_conversation(&tui.state).unwrap();
+    assert_eq!(card.tool, "bash");
+    assert!(
+        card.target
+            .as_deref()
+            .is_some_and(|target| target.contains("echo second")),
+        "the card asks for the second call: {:?}",
+        card.target
+    );
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Three calls, two of them reads that run as one batch: the parked
+/// first call is allowed, and the reads run without asking.
+#[test]
+fn a_reply_with_a_batch_of_reads_after_the_parked_call_runs_them_all() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "one.txt"})),
+            ("read_file", serde_json::json!({"path": "two.txt"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2", "call-3"]);
+    assert!(a_card_in_the_conversation(&tui.state).is_none());
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Denying the parked first call ends the turn without running any call
+/// of the reply, and the conversation the model hears next is valid: no
+/// call lacks its result.
+#[test]
+fn denying_the_parked_call_ends_the_turn_and_runs_no_call() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    assert!(a_card_in_the_conversation(&tui.state).is_none());
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Stopping a turn parked on the first of two calls ends it, and the
+/// conversation the model hears next is whole.
+#[test]
+fn stopping_a_turn_parked_on_one_of_two_calls_ends_it() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    let task_id = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.id.clone())
+        .expect("the turn in the background");
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn parked on the first of two calls survives a quit: after the
+/// conversation is resumed, the card opens, and allowing it leaves the
+/// second call to ask.
+#[test]
+fn a_reply_with_two_calls_parked_before_a_quit_goes_on_after_a_resume() {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    let session = tui
+        .control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved");
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+    drop(home);
+}
+
+/// The id of the conversation's turn in the dock.
+fn the_turn_id(state: &AppState) -> String {
+    state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.id.clone())
+        .expect("the conversation's turn")
+}
+
+/// A turn brought back to the foreground before the model answers goes on
+/// as a foreground turn: its call asks in the conversation, and runs once
+/// allowed.
+#[test]
+fn a_reply_to_a_turn_brought_back_before_it_came_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, and parked on the
+/// reply's call, ends on a stop, and the conversation goes on.
+#[test]
+fn stopping_a_turn_brought_back_and_parked_ends_it() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask {
+            task_id: task_id.clone(),
+        })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    tui.state.approval_dialog = None;
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
