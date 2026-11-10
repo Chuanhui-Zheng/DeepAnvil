@@ -2954,3 +2954,742 @@ fn a_call_the_mode_lets_go_on_says_so_once() {
 }
 
 /// A person allows a parked call: the turn comes back to the conversation
+/// and runs there, after the answer and before any line could follow it,
+/// and its rows show what happens. No line says it continues in the
+/// background.
+#[test]
+fn allowing_a_parked_call_says_nothing_about_the_background() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.until("the approved turn's answer", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "Done.")
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages)
+            .iter()
+            .filter(|row| row.as_str() == "Done.")
+            .count(),
+        1
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    each_call_has_one_result(&next.body, &["call-1"]);
+    assert_eq!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"] == "Done.")
+            .count(),
+        1
+    );
+    finish_later_turn(&mut tui, next, "Next answer.");
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("continues in the background")),
+        "{said:?}"
+    );
+    tui.quit();
+}
+
+/// A parked reply with two calls is allowed: each call has exactly one
+/// row, which names its command, running before it runs and completed
+/// once it ran, as in a turn that ran in the foreground all along.
+#[test]
+fn an_allowed_reply_shows_each_call_once_with_its_command() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    tui.until("the calls to show, running", |state| {
+        one_row(state, "call-1", "echo first", "running")
+            || one_row(state, "call-1", "echo first", "completed")
+                && one_row(state, "call-2", "echo second", "running")
+    });
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    assert!(one_row(&tui.state, "call-2", "echo second", "running"));
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            ("call-2", "echo second", "completed"),
+        ],
+    );
+    tui.quit();
+}
+
+/// Starts a new conversation in `tui` with `/new`, sends a message whose
+/// turn moves to the background before `model` answers, and returns the
+/// model's request, held.
+fn a_turn_in_the_background_of_a_new_conversation(tui: &mut Tui, model: &HeldModel) -> HeldRequest {
+    tui.command("/new");
+    tui.until_event("the new conversation", |event| {
+        matches!(event, TuiEvent::NewSessionStarted)
+    });
+    tui.until("the new conversation's settings", |state| {
+        state.conversation_settings_in_view
+    });
+    tui.send("Look again.");
+    let request = model.next();
+    move_the_turn_to_the_background(tui);
+    request
+}
+
+/// The model names its calls `call-1`, `call-2` and so on in every
+/// conversation, as some providers do. A call the mode let go on in an
+/// earlier conversation does not stand for the call of the same id in the
+/// next one: that call goes on too, and says so.
+#[test]
+fn a_call_the_mode_let_go_on_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+    model.next().say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    request.call("read_file", serde_json::json!({"path": "two.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .any(|line| line.starts_with("Background session continues with read_file two.txt")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A call whose card opened by itself in an earlier conversation does not
+/// keep the card of the call of the same id in the next one from opening.
+#[test]
+fn a_card_opened_for_a_call_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let bring_back = |tui: &mut Tui| {
+        let task_id = the_turn_id(&tui.state);
+        tui.state
+            .event_tx
+            .send(UserAction::ForegroundTask { task_id })
+            .unwrap();
+        tui.until("the turn to come back", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        });
+    };
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo again"}), 120);
+    tui.until("the call to ask", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo again"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// The mode lets a call go on just as another terminal denies it: the
+/// person gave no answer, and is told nothing of one, only what became of
+/// the call.
+#[test]
+fn a_call_the_mode_let_go_on_as_another_terminal_denied_it_says_nothing_of_an_answer() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-denied-elsewhere";
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_answer_is_sent_for_test(id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("what became of the call", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.starts_with("This call was already denied"))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("answer")), "{said:?}");
+    tui.quit();
+}
+
+/// The mode lets a call go on, and letting it go fails: the call still
+/// waits, for the person now, who is told so and can answer it, and the
+/// mode does not try again by itself.
+#[test]
+fn a_call_the_mode_failed_to_let_go_on_waits_for_the_person() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-not-let-go";
+    crate::surface_client::the_next_answer_fails_for_test(id);
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the release to fail", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.contains("failed, as a test asked"))
+    });
+    tui.until("the call to wait for the person", |state| {
+        !state.continued_background_approvals.contains(id)
+            && notices(state).iter().any(|line| {
+                line == "Background session needs approval for read_file before it can continue."
+            })
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert!(parked(&tui.state), "the call still waits");
+    assert!(
+        !tui.state.continued_background_approvals.contains(id),
+        "the mode does not let it go on again"
+    );
+    open_the_parked_card(&mut tui, "read_file");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &[id]);
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Another terminal denies a parked call just as the person allows it
+/// here, before the turn could come back to the foreground: the answer here
+/// is not used, the person is told so as when the other answer came first,
+/// and the turn stops.
+#[test]
+fn allowing_a_call_denied_elsewhere_as_its_turn_comes_back_says_the_answer_was_not_used() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            "call-1",
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    tui.until_event("what became of the answer", |event| {
+        matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied; your answer was not used."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("commit")), "{said:?}");
+    tui.until("the turn to stop", |state| {
+        the_turn_is(state, TaskStatus::Cancelled)
+    });
+    tui.quit();
+}
+
+/// A turn brought back to the foreground before the model answered, and
+/// parked on the reply's first call there, survives a quit: after the
+/// conversation is resumed, the call's card opens by itself, and allowing
+/// it runs each call of the reply once, each with one row.
+#[test]
+fn a_turn_brought_back_and_parked_before_a_quit_asks_again_after_a_resume() {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the call to ask again", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo first"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
+    tui.quit();
+    drop(home);
+}
+
+/// The two calls of the reply the tests of how rows end give the model.
+fn two_calls(request: HeldRequest) {
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+}
+
+/// Brings the turn of `tui` back to the foreground once its call is
+/// parked, and waits for the call to ask in the conversation.
+fn bring_back_the_parked_turn(tui: &mut Tui) {
+    tui.until("the dock to count the call", parked);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+}
+
+/// Checks that each call of `calls`, as (id, command, status), has one row
+/// that says how it ended: once the turn ended, after the next turn, when
+/// nothing of the conversation is kept out of the scrollback, and in the
+/// conversation resumed after a quit, as in the live one.
+fn the_rows_end_as(mut tui: Tui, model: &HeldModel, calls: &[(&str, &str, &str)]) {
+    tui.until("the rows to end", |state| {
+        calls
+            .iter()
+            .all(|(id, command, status)| one_row(state, id, command, status))
+    });
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(&tui.state, calls);
+    assert_eq!(
+        tui.state.flushable_prefix_end(true),
+        tui.state.transcript.messages.len(),
+        "the whole conversation can go to the scrollback: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        state.transcript.messages.iter().any(|message| {
+            matches!(message, crate::transcript_state::ChatMessage::Assistant(text) if text.contains("Nothing."))
+        })
+    });
+    one_row_per_call(&tui.state, calls);
+    tui.quit();
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person denies the call: its row says denied, the other call's row says
+/// cancelled, and both stay so.
+#[test]
+fn denying_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person stops it. A stop ends a turn that waits on a card as a deny of
+/// the waiting call does, and the conversation's record has it so: the
+/// rows end as for a deny, here and after a resume.
+#[test]
+fn stopping_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    tui.state.approval_dialog = None;
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: deepanvil_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and
+/// another terminal denies the call: the rows end here as if the person
+/// had denied it here.
+#[test]
+fn a_turn_brought_back_whose_call_another_terminal_denies_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    // Another terminal denies the call, as a TUI answers one.
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let (other_terminal, _) = crossbeam_channel::unbounded();
+    crate::surface_client::resolve_background_approval(
+        &thread,
+        "call-1",
+        false,
+        None,
+        &crate::operation_controller::TuiSurfaceTaskControl::new(),
+        &other_terminal,
+    )
+    .expect("the other terminal answers");
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.state.approval_dialog = None;
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn brought back before its model answered parks on the first of
+/// the reply's two calls in the conversation, and the person denies it:
+/// the rows end as for a turn brought back after it parked.
+#[test]
+fn denying_a_reply_to_a_turn_brought_back_before_it_came_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    two_calls(request);
+    tui.until("the call to ask", |state| back_and_asking(state, "bash"));
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// How the person takes back the message they gave while a turn ran.
+#[derive(Clone, Copy, Debug)]
+enum TakeBack {
+    /// `/rewind` to the message, in the conversation only.
+    Rewind,
+    /// Esc, which takes back the person's last message.
+    Esc,
+}
+
+/// The rows of `id` a switch back to the conversation of `tui` shows.
+fn switched_back_rows_of(tui: &Tui, id: &str) -> Vec<(Option<String>, String)> {
+    let thread = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation has a thread");
+    let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
+        &thread,
+        crate::hosted_session::HistoryTarget::Conversation,
+    )
+    .unwrap();
+    let mut state = crate::test_support::test_state();
+    state.update(conversation.into_event(None));
+    rows_of(&state, id)
+}
+
+/// Whether `state` shows the person's message `text`.
+fn shows_the_message(state: &AppState, text: &str) -> bool {
+    state.transcript.messages.iter().any(|message| {
+        matches!(message, crate::transcript_state::ChatMessage::User(shown) if shown == text)
+    })
+}
+
+/// Takes back the person's message `steer` of `tui` as `how` says, and
+/// shows what comes after.
+fn take_back(tui: &mut Tui, steer: &str, how: TakeBack) {
+    match how {
+        TakeBack::Rewind => {
+            let checkpoints = std::cell::RefCell::new(None);
+            tui.state
+                .event_tx
+                .send(UserAction::ListRewindCheckpoints)
+                .unwrap();
+            tui.until_event("the checkpoints", |event| match event {
+                TuiEvent::RewindCheckpoints(listed) => {
+                    *checkpoints.borrow_mut() = Some(listed.clone());
+                    true
+                }
+                TuiEvent::RewindDisabled | TuiEvent::Error(_) => {
+                    panic!("no checkpoints: {event:?}")
+                }
+                _ => false,
+            });
+            let checkpoints = checkpoints.into_inner().unwrap();
+            let target = checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.prompt_preview.starts_with(steer))
+                .unwrap_or_else(|| panic!("no checkpoint for the steer: {checkpoints:?}"));
+            tui.state
+                .event_tx
+                .send(UserAction::RewindToCheckpoint {
+                    target: target.message_id.clone(),
+                    mode: deepanvil_core::rewind::RewindMode::Conversation,
+                    dry_run: false,
+                })
+                .unwrap();
+            tui.until_event("the rewind", |event| match event {
+                TuiEvent::RewindCompleted(_) => true,
+                TuiEvent::RewindFailed(_) => panic!("the rewind failed: {event:?}"),
+                _ => false,
+            });
+        }
+        TakeBack::Esc => {
+            tui.state.event_tx.send(UserAction::Backtrack).unwrap();
+            tui.until_event("Esc", |event| match event {
+                TuiEvent::Backtracked { prompt, .. } => {
+                    assert_eq!(prompt, steer, "Esc takes back the steer");
+                    true
+                }
+                TuiEvent::NothingToBacktrack | TuiEvent::Error(_) => {
+                    panic!("Esc took nothing back: {event:?}")
+                }
+                _ => false,
+            });
+        }
+    }
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+}
+
+/// A message the person gives while a turn runs (a steer), then Ctrl+B:
+/// the reply to the steer parks on the first of two calls, the person
+/// brings the turn back and denies the call, and takes the steer back as
+/// `how` says. The kept first part of the turn has its turn id, but the
+/// rows of the two calls go with the steer and the reply that made them:
+/// live, on a switch back and after a resume.
+fn the_rows_of_the_calls_of_a_steer_go_with_it(how: TakeBack) {
+    let home = crate::test_support::isolate_deepanvil_home();
+    let mut config = config(home.path(), Vec::new());
+    config.approval_mode = ApprovalMode::Suggest;
+    let model = HeldModel::serve(&mut config);
+
+    let mut tui = Tui::start(config);
+    tui.send("Look at the files.");
+    let first = model.next();
+    let steer = "Look at the tests too.";
+    tui.state
+        .event_tx
+        .send(UserAction::SubmitNow {
+            target: Default::default(),
+            prompt: steer.to_string(),
+            bindings: Default::default(),
+            images: Default::default(),
+        })
+        .unwrap();
+    tui.until_event("the steer to be taken", |event| {
+        matches!(event, TuiEvent::PromptSteered { .. })
+    });
+    first.say("A first look.", 100);
+    let second = model.next();
+    assert!(
+        second.body.to_string().contains(steer),
+        "the reply answers the steer: {}",
+        second.body
+    );
+    move_the_turn_to_the_background(&mut tui);
+    two_calls(second);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.until("the rows to end", |state| {
+        one_row(state, "call-1", "echo first", "denied")
+            && one_row(state, "call-2", "echo second", "cancelled")
+    });
+
+    take_back(&mut tui, steer, how);
+
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, live: {id}");
+        assert_eq!(
+            switched_back_rows_of(&tui, id),
+            [],
+            "{how:?}, a switch back: {id}"
+        );
+    }
+    assert!(
+        !shows_the_message(&tui.state, steer),
+        "{how:?}: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        shows_the_message(state, "Look at the files.")
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, resumed: {id}");
+    }
+    tui.quit();
+    drop(home);
+}
+
+#[test]
+fn a_rewind_to_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Rewind);
+}
+
+#[test]
+fn esc_after_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Esc);
+}
