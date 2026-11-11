@@ -1,0 +1,12 @@
+
+                               DeepAnvil  v0.0.0-test
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+› prompt 0
+  2 files changed
+Enter to choose a restore action · Space to preview · Esc to close
+ auto-edit                       /tmp                       deepseek-flash · max
