@@ -1,0 +1,40 @@
+deepanvil  worktree wt-1207-abcd ▾                                                                                Idle · deepseek-flash · $0 · Off-peak · half price
+Threads                           │                                                                             │Overview
+  + New thread                    │                                                                             │  Review · No changes
+⌕ Search threads                  │                                                                             │  Usage · $0 · cache 0%
+  ▾ /dev/deepanvil                    │                                         ▄▄▀▀▀▀▀                             │
+  ● Current conversation          │                                      ▄▀▀▀▀▀▀▀▀                              │
+  auto                            │                          ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀                                │
+  Goals & workflows               │                        ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                │
+  Skills                          │                       ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                               │
+  MCP                             │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                              │
+  Settings                        │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                            │
+  Usage                           │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                           │
+                                  │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                          │
+                                  │                       ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                      ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                        │
+                                  │                    ▀▀▀▀▀▀     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                        │
+                                  │                    ▀▀▀▀                 ▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                                           ▀▀▀▀▀▀▀▀▀                         │
+                                  │                                           ▄▄▀▀▀▀▀▀▄                         │
+                                  │                                         ▄▀▀▀▀▀▀▀▀▀▀▀▄                       │
+                                  │                                         ▀▀      ▀▀▀▀▀                       │
+                                  │                                                    ▀▀                       │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                             DeepAnvil  v0.6.0-rc.1                              │
+                                  │                                                                             │
+                                  │                      deepseek-flash · max · auto-edit                       │
+                                  │      /dev/deepanvil/.deepanvil/worktrees/wt-1207-abcd · git:deepanvil/wt-1207-abcd      │
+                                  │                                                                             │
+                                  │                  /resume to continue a saved conversation                   │
+                                  │                  ? keys   / commands   @ files   $ skills                   │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │─────────────────────────────────────────────────────────────────────────────│
+                                  │ ›  Message DeepAnvil…  / commands · @ files · $ skills                          │
+                                  │─────────────────────────────────────────────────────────────────────────────│
+                                  │deepseek-flash · max · ⇧Tab auto-edit · worktree wt-1207-abcd                │
