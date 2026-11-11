@@ -1,0 +1,34 @@
+╭ Goal ────────────────────────────────────────────────────────────────────────╮
+│ Add a parser regression test  ● active  · auto-continue                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+                               DeepAnvil  v0.0.0-test
+
+                        deepseek-flash · max · auto-edit
+                                      /tmp
+
+                    /resume to continue a saved conversation
+                    ? keys   / commands   @ files   $ skills
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+Goals & workflows  goal  workflows  scripts
+⌕ Search goals
+› ● Add a parser regression test
+  active
+Ctrl+E to edit the goal · Ctrl+T to pause the goal · Ctrl+D to clear the goal
+Tab to switch tabs · Space to preview · Esc to close
+ auto-edit                       /tmp                       deepseek-flash · max
