@@ -1,0 +1,34 @@
+
+
+
+                                                               ▄▀▀▀▄
+                                                   ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                                                 ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                    ▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+
+                                                      DeepAnvil  vtest
+
+                                                 mock · max · auto-edit
+                                                          /tmp
+
+                                        /resume to continue a saved conversation
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+MCP  servers  tools  prompts
+⌕ Search MCP
+› ● docs                                                          docs
+  not attached · saved: enabled · stdio · 0 tools · all tools     /mcp__docs__summarize
+
+  + Add a server
+
+Tab to switch tabs · Esc to close · Ctrl+O to expand
+ auto-edit  Console · Ctrl+T                                       /tmp                                       mock · max
