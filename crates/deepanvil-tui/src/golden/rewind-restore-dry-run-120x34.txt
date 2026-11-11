@@ -1,0 +1,34 @@
+
+
+
+
+                                                   DeepAnvil  v0.0.0-test
+
+                                            deepseek-flash · max · auto-edit
+                                                          /tmp
+
+                                        /resume to continue a saved conversation
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+Rewind to #1 · prompt 0
+› Restore code and conversation
+  Restore files and rewind the conversation
+  Rewind conversation only
+  Rewind the conversation without changing files
+  Restore code only
+  Restore files without changing the conversation
+  Summarize from here
+  Summarize the conversation from this point
+  Summarize up to here
+  Summarize the conversation up to this point
+Preparing the restore preview…
+↑↓ to choose an action · Enter to continue · Esc to close · Ctrl+O to expand
+ auto-edit  Console · Ctrl+T                                  /tmp                                  deepseek-flash · max
