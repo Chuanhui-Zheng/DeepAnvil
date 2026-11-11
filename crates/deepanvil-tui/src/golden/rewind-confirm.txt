@@ -1,0 +1,30 @@
+
+
+
+                                                     ▄▀▀▀▄
+                                         ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                                       ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+               ╭ Rewind · confirm ──────────────────────────────────────────────────╮
+               │ #1  fix the parser                                                 │
+               │ Mode  Restore code and conversation                                │
+               │                                                                    │
+               │ File plan                                                          │
+               │ 3 to restore · 1 to delete · 5 unchanged                           │
+               │ +41 −7                                                             │
+               │ Skip  assets/logo.bin (blob_unreadable: gone)                      │
+               │ Warnings                                                           │
+               │ files changed since the snapshot (overwritten): docs/x.md          │
+               │ Conversation: truncate · keeps 12 messages                         │
+               │                                                                    │
+               │ › y  Apply   rewind now                                            │
+               │   n  Cancel  go back                                               │
+               │ y/Enter apply · n/Esc back · Tab diff                              │
+               ╰────────────────────────────────────────────────────────────────────╯
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ›  Message DeepAnvil…  / commands · @ files · $ skills
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⇧Tab auto-edit      /Users/dev/Documents/GitHub/Chuanhui Zheng       deepseek-flash · max · ? help
