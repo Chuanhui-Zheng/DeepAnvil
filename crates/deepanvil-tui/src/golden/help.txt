@@ -1,0 +1,40 @@
+
+
+
+                                                DeepAnvil  v0.4.32
+
+                                       deepseek-flash · max · auto-edit
+                                  /Users/dev/Documents/GitHub/Chuanhui Zheng
+
+                                   /resume to continue a saved conversation
+                          ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Help  keys  commands
+⌕ Search shortcuts
+Global
+› ctrl+/
+  open or return from side conversation
+
+  ctrl+t
+  open or close the console
+
+  ctrl+f
+  find in transcript when input is empty
+
+  ctrl+s
+  search conversations
+
+  ? / F1 / ctrl+k
+  show this help (input must be empty)
+
+  ctrl+c
+  cancel and quit
+
+
+Tab to switch tabs · Esc to close · Ctrl+O to expand
+ auto-edit  Console · Ctrl+T          /Users/dev/Documents/GitHub/Chuanhui Zheng          deepseek-flash · max
