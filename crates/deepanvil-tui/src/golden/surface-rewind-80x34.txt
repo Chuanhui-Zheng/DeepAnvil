@@ -1,0 +1,34 @@
+
+
+
+                                           ▄▀▀▀▄
+                               ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                             ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                            ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                            ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                ▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+
+                               DeepAnvil  v0.0.0-test
+
+                        deepseek-flash · max · auto-edit
+                                      /tmp
+
+                    /resume to continue a saved conversation
+                    ? keys   / commands   @ files   $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+› prompt 0
+  25 min ago · 2 files changed
+
+  prompt 1
+  3 h ago · 1 file changed
+Enter to choose a restore action · Space to preview · Esc to close
+ auto-edit                       /tmp                       deepseek-flash · max
