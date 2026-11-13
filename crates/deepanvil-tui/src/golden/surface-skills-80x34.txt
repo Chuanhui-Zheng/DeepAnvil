@@ -1,0 +1,34 @@
+
+
+
+                                           ▄▀▀▀▄
+                               ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                             ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                            ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                           ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                            ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                ▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+
+                                  DeepAnvil  vtest
+
+                             mock · max · auto-edit
+                                      /tmp
+
+                    /resume to continue a saved conversation
+                    ? keys   / commands   @ files   $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Skills
+⌕ fixture-
+› fixture-review
+  Review a change with evidence · user
+
+  fixture-tests
+  Run the smallest check first · user
+Enter to use · Esc to close
+ auto-edit                            /tmp                            mock · max
