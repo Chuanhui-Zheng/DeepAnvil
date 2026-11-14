@@ -1,0 +1,34 @@
+
+
+
+                                                               ▄▀▀▀▄
+                                                   ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                                                 ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                 ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                                    ▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+
+                                                   DeepAnvil  v0.0.0-test
+
+                                            deepseek-flash · max · auto-edit
+                                                          /tmp
+
+                                        /resume to continue a saved conversation
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+
+ ● 1 background task running
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Goals & workflows  goal  workflows  scripts
+⌕ Search workflows
+Runs                                                              backgrounded • elapsed 12s
+› Audit the parser                                                run run-run
+  running · session · backgrounded • elapsed 12s
+Ctrl+S to stop the run · Ctrl+F to bring the run to the foreground · Tab to switch tabs · Esc to close
+ auto-edit  Console · Ctrl+T                                  /tmp                                  deepseek-flash · max
