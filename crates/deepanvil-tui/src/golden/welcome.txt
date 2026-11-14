@@ -1,0 +1,34 @@
+
+
+
+
+
+                                                     ▄▀▀▀▄
+                                         ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                                       ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+                                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                       ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                          ▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+
+                                           DeepAnvil  v0.4.32
+
+                                  deepseek-flash · max · auto-edit
+                             /Users/dev/Documents/GitHub/Chuanhui Zheng
+
+                              /resume to continue a saved conversation
+                     ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ›  Message DeepAnvil…  / commands · @ files · $ skills
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ⇧Tab auto-edit      /Users/dev/Documents/GitHub/Chuanhui Zheng       deepseek-flash · max · ? help
