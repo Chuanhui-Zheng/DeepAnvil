@@ -5504,3 +5504,789 @@ fn a_reused_call_id_starts_a_new_script_run() {
             "running".to_string(),
             Some("Script\n 1 │ return 2;".to_string())
         )
+    );
+    let outputs: Vec<(Option<String>, Option<String>)> = state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::ToolCall { target, output, .. } => Some((target.clone(), output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            (
+                Some("1 tool call · 2ms".to_string()),
+                Some(
+                    "Script\n 1 │ return 1;\nCalls\n  1   one {} · ok · 1ms · 1 B\nReturned to the model · 1 B\n 1"
+                        .to_string()
+                ),
+            ),
+            (
+                Some("1 tool call · 4ms".to_string()),
+                Some(
+                    "Script\n 1 │ return 2;\nCalls\n  1   two {} · ok · 3ms · 2 B\nReturned to the model · 2 B\n 22"
+                        .to_string()
+                ),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_reused_call_id_received_before_its_request_starts_a_new_script_run() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_chunk(&mut state, "s1", "  1   one {} · ok · 1ms · 1 B\n");
+    script_chunk(&mut state, "s1", "1 tool call · 2ms\n");
+    script_end(&mut state, "s1", "completed", "1");
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "s1".to_string(),
+        name: Some("run_script".to_string()),
+        arguments_bytes: 30,
+    });
+    script_request(&mut state, "s1", Some("return 2;"));
+    script_chunk(&mut state, "s1", "  1   two {} · ok · 3ms · 2 B\n");
+    script_chunk(&mut state, "s1", "1 tool call · 4ms\n");
+    script_end(&mut state, "s1", "completed", "22");
+
+    assert_eq!(
+        script_row(&state),
+        (
+            Some("1 tool call · 4ms".to_string()),
+            "completed".to_string(),
+            Some(
+                "Script\n 1 │ return 2;\nCalls\n  1   two {} · ok · 3ms · 2 B\nReturned to the model · 2 B\n 22"
+                    .to_string()
+            ),
+        )
+    );
+}
+
+#[test]
+fn clearing_the_transcript_forgets_script_runs() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    assert_eq!(state.transcript.script_runs.len(), 1);
+
+    state.clear_messages();
+    assert!(state.transcript.script_runs.is_empty());
+
+    script_request(&mut state, "s2", Some("return 2;"));
+    state.replace_messages(Vec::new());
+    assert!(state.transcript.script_runs.is_empty());
+}
+
+#[test]
+fn completed_tool_event_replaces_live_preview_with_canonical_output() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "bash-preview".to_string(),
+        name: "bash".to_string(),
+        target: Some("printf output".to_string()),
+    });
+    state.update(TuiEvent::ToolOutputDelta {
+        id: "bash-preview".to_string(),
+        chunk: "live preview".to_string(),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "bash-preview".to_string(),
+        name: "bash".to_string(),
+        status: "completed".to_string(),
+        output: "canonical bounded output".to_string(),
+        diff: None,
+        kind: None,
+    });
+
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall { output, .. } => {
+            assert_eq!(output.as_deref(), Some("canonical bounded output"));
+        }
+        other => panic!("expected tool call, got {other:?}"),
+    }
+}
+
+#[test]
+fn tool_call_progress_creates_and_updates_running_row() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "call_1".to_string(),
+        name: Some("write_file".to_string()),
+        arguments_bytes: 12_345,
+    });
+    state.update(TuiEvent::ToolCallProgress {
+        id: "call_1".to_string(),
+        name: Some("write_file".to_string()),
+        arguments_bytes: 24_690,
+    });
+    state.update(TuiEvent::ToolRequested {
+        id: "call_1".to_string(),
+        name: "write_file".to_string(),
+        target: Some("big.js".to_string()),
+    });
+
+    assert_eq!(state.transcript.messages.len(), 1);
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall {
+            name,
+            target,
+            status,
+            output,
+            ..
+        } => {
+            assert_eq!(name, "write_file");
+            assert_eq!(target.as_deref(), Some("big.js"));
+            assert_eq!(status, "running");
+            assert_eq!(output.as_deref(), Some("receiving arguments... 24.1 KB"));
+        }
+        other => panic!("expected tool progress row, got {other:?}"),
+    }
+}
+
+#[test]
+fn tool_call_progress_ignores_panel_owned_tools() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "plan-1".to_string(),
+        name: Some("update_plan".to_string()),
+        arguments_bytes: 1024,
+    });
+    state.update(TuiEvent::ToolCallProgress {
+        id: "subagent-1".to_string(),
+        name: Some("subagent".to_string()),
+        arguments_bytes: 2048,
+    });
+
+    assert!(state.transcript.messages.is_empty());
+}
+
+#[test]
+fn terminal_events_remove_orphan_receiving_tool_progress() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "call_1".to_string(),
+        name: Some("write_file".to_string()),
+        arguments_bytes: 12_345,
+    });
+    state.update(TuiEvent::Error("failed to parse tool call".to_string()));
+
+    assert!(
+        state.transcript.messages.iter().all(|message| {
+            !matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving")
+        }),
+        "error should clear orphan receiving rows: {:?}",
+        state.transcript.messages
+    );
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "call_2".to_string(),
+        name: Some("write_file".to_string()),
+        arguments_bytes: 24_690,
+    });
+    state.update(TuiEvent::SessionCompleted {
+        status: "cancelled".to_string(),
+    });
+
+    assert!(
+        state.transcript.messages.iter().all(|message| {
+            !matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving")
+        }),
+        "completion should clear orphan receiving rows: {:?}",
+        state.transcript.messages
+    );
+}
+
+#[test]
+fn clearing_receiving_progress_preserves_finalized_prefix_boundaries() {
+    let mut state = state();
+    state.transcript.messages.push(ChatMessage::ToolCall {
+        id: "frozen".to_string(),
+        name: "write_file".to_string(),
+        target: None,
+        status: "receiving".to_string(),
+        output: Some("receiving arguments... 1 KB".to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+    state.transcript.finalized_count = 1;
+    state.transcript.flushed_count = 1;
+
+    state.update(TuiEvent::ToolCallProgress {
+        id: "live".to_string(),
+        name: Some("write_file".to_string()),
+        arguments_bytes: 24_690,
+    });
+    state.update(TuiEvent::Error("failed".to_string()));
+
+    assert_eq!(state.transcript.finalized_count, 1);
+    assert_eq!(state.transcript.flushed_count, 1);
+    assert_eq!(state.transcript.messages.len(), 2);
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall { id, status, .. } => {
+            assert_eq!(id, "frozen");
+            assert_eq!(status, "receiving");
+        }
+        other => panic!("finalized prefix should be preserved, got {other:?}"),
+    }
+    assert!(matches!(
+        state.transcript.messages[1],
+        ChatMessage::Diagnostic(_)
+    ));
+}
+
+fn expanded_at(state: &AppState, index: usize) -> bool {
+    match &state.transcript.messages[index] {
+        ChatMessage::ToolCall { expanded, .. }
+        | ChatMessage::Reasoning { expanded, .. }
+        | ChatMessage::System { expanded, .. } => *expanded,
+        other => panic!("not a collapsible message: {other:?}"),
+    }
+}
+
+#[test]
+fn e_expands_the_tool_output_behind_a_one_line_thinking_row() {
+    let mut state = state();
+    state.push_message(tool_call(
+        "bash",
+        Some("ls -la"),
+        "completed",
+        Some("total 8\n.\n..\n.git\nREADME.md\ndone"),
+        false,
+    ));
+    state.push_message(ChatMessage::Reasoning {
+        text: "Mock reasoning.".to_string(),
+        expanded: false,
+    });
+    state.push_message(ChatMessage::Assistant("done".to_string()));
+
+    assert!(state.toggle_latest_expandable());
+    assert!(
+        expanded_at(&state, 0),
+        "the output its hint offers to expand"
+    );
+    assert!(
+        !expanded_at(&state, 1),
+        "a thinking row with nothing hidden"
+    );
+}
+
+#[test]
+fn e_passes_over_a_later_tool_output_that_has_nothing_hidden() {
+    let mut state = state();
+    state.push_message(tool_call(
+        "bash",
+        Some("ls"),
+        "completed",
+        Some("a\nb\nc\nd\ne"),
+        false,
+    ));
+    state.push_message(tool_call(
+        "bash",
+        Some("true"),
+        "completed",
+        Some("ok"),
+        false,
+    ));
+
+    assert!(state.toggle_latest_expandable());
+    assert!(expanded_at(&state, 0));
+    assert!(!expanded_at(&state, 1));
+}
+
+#[test]
+fn e_opens_long_thinking_when_no_tool_output_can_change() {
+    let mut state = state();
+    state.push_message(tool_call(
+        "bash",
+        Some("true"),
+        "completed",
+        Some("ok"),
+        false,
+    ));
+    state.push_message(ChatMessage::Reasoning {
+        text: "first thought\nsecond thought\nthird thought".to_string(),
+        expanded: false,
+    });
+
+    assert!(state.toggle_latest_expandable());
+    assert!(!expanded_at(&state, 0));
+    assert!(expanded_at(&state, 1));
+}
+
+#[test]
+fn e_does_nothing_when_nothing_can_change() {
+    let mut state = state();
+    state.push_message(tool_call(
+        "bash",
+        Some("true"),
+        "completed",
+        Some("ok"),
+        false,
+    ));
+    state.push_message(ChatMessage::Reasoning {
+        text: "Mock reasoning.".to_string(),
+        expanded: false,
+    });
+
+    assert!(!state.toggle_latest_expandable());
+    assert!(!expanded_at(&state, 0) && !expanded_at(&state, 1));
+}
+
+#[test]
+fn toggle_latest_expandable_flips_expanded_state() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "tool-1".to_string(),
+        name: "grep".to_string(),
+        target: None,
+    });
+
+    assert!(state.toggle_latest_expandable());
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall { expanded, .. } => assert!(*expanded),
+        other => panic!("expected tool call, got {other:?}"),
+    }
+}
+
+#[test]
+fn toggle_expandable_at_flips_the_message_at_that_index_and_reports_the_change() {
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a\nb"), false));
+
+    assert!(state.toggle_expandable_at(0));
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+
+    assert!(state.toggle_expandable_at(0));
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall {
+            expanded: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn toggle_expandable_at_refuses_a_message_already_flushed_to_scrollback() {
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a"), false));
+    state.push_message(tool_call("bash", None, "completed", Some("b"), false));
+    // Simulate the render loop flushing the first tool into scrollback.
+    state.transcript.flushed_count = 1;
+
+    assert!(
+        !state.toggle_expandable_at(0),
+        "a flushed message must stay frozen"
+    );
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall {
+            expanded: false,
+            ..
+        }
+    ));
+
+    assert!(
+        state.toggle_expandable_at(1),
+        "a live message beyond flushed_count can still toggle"
+    );
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn toggle_expandable_at_ignores_out_of_range_and_non_collapsible_messages() {
+    let mut state = state();
+    state.push_message(ChatMessage::Assistant("hi".into()));
+
+    assert!(
+        !state.toggle_expandable_at(0),
+        "Assistant is not collapsible"
+    );
+    assert!(!state.toggle_expandable_at(5), "index is out of range");
+}
+
+#[test]
+fn shift_e_toggles_every_collapsible_message_in_the_live_pane() {
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a\nb\nc"), false));
+    state.push_message(ChatMessage::Reasoning {
+        text: "x\ny".into(),
+        expanded: false,
+    });
+
+    assert!(state.toggle_all_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::Reasoning { expanded: true, .. }
+    ));
+
+    assert!(state.toggle_all_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall {
+            expanded: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::Reasoning {
+            expanded: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn toggle_all_expandable_treats_a_mixed_pane_as_not_fully_expanded() {
+    // If even one collapsible message is closed, the whole pane counts as
+    // "not fully expanded", so the first press must expand everything —
+    // not, say, collapse the one message that already happened to be open.
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a"), true));
+    state.push_message(tool_call("bash", None, "completed", Some("b"), false));
+
+    assert!(state.toggle_all_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn toggle_all_expandable_only_affects_the_live_pane() {
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a"), false));
+    state.push_message(tool_call("bash", None, "completed", Some("b"), false));
+    state.transcript.flushed_count = 1;
+
+    assert!(state.toggle_all_expandable());
+    assert!(
+        matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall {
+                expanded: false,
+                ..
+            }
+        ),
+        "flushed tool must stay collapsed"
+    );
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+}
+
+// A steered message that holds marked text, as a queued message taken back
+// from before the queue kept the composer's own text does, shows without the
+// marker lines.
+#[test]
+fn a_steered_message_shows_without_its_marker_lines() {
+    let mut state = state();
+    state.enter_running();
+    let source = deepanvil_core::external_content::ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://notes from MCP server docs"),
+    );
+    state.update(TuiEvent::PromptSteered {
+        prompt: format!(
+            "check @memo\n\n{}",
+            deepanvil_core::external_content::mark(&source, "Memo.")
+        ),
+    });
+    assert!(
+        matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::User(text)) if text == "check @memo\n\nMemo."
+        ),
+        "{:?}",
+        state.transcript.messages.last()
+    );
+}
+
+// `Ctrl+Enter` steers a follow-up into the running turn. Once the runtime
+// accepts it, it joins the transcript where the user sent it: the reply
+// streamed so far stays above it, and what the model writes next lands
+// below, where it can answer the follow-up.
+#[test]
+fn a_steered_follow_up_joins_the_running_turn_as_the_users_message() {
+    let mut state = state();
+    state.enter_running();
+    // Whole lines: the streaming assembler holds a partial line back until it
+    // ends or the stream is finished.
+    state.update(TuiEvent::MessageDelta("Reading the crate\n".into()));
+
+    state.update(TuiEvent::PromptSteered {
+        prompt: "also check the tests".into(),
+    });
+    state.update(TuiEvent::MessageDelta("Checking the tests too\n".into()));
+
+    let texts = state
+        .transcript
+        .messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::User(text) => format!("user: {text}"),
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                format!("assistant: {}", text.trim_end())
+            }
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        [
+            "assistant: Reading the crate",
+            "user: also check the tests",
+            "assistant: Checking the tests too",
+        ]
+    );
+    assert_eq!(
+        state.status,
+        AppStatus::Running,
+        "steering does not end the turn"
+    );
+}
+
+#[test]
+fn toggle_all_expandable_returns_false_when_nothing_is_collapsible() {
+    let mut state = state();
+    state.push_message(ChatMessage::Assistant("hi".into()));
+
+    assert!(!state.toggle_all_expandable());
+}
+
+// A notice written as one long line only becomes several rows once the
+// transcript wraps it, so whether `e` can expand it follows the width the
+// transcript last drew at — the width that decided whether the renderer drew
+// its `└ +N lines` row.
+#[test]
+fn e_expands_a_one_line_notice_only_where_the_transcript_wraps_it() {
+    let mut state = state();
+    state.push_message(ChatMessage::System {
+        text: "word ".repeat(40),
+        expanded: false,
+    });
+
+    state.viewport.transcript_area = Some(ratatui::layout::Rect::new(0, 0, 400, 20));
+    assert!(
+        !state.toggle_latest_expandable(),
+        "one row at 400 columns has nothing to expand"
+    );
+
+    state.viewport.transcript_area = Some(ratatui::layout::Rect::new(0, 0, 60, 20));
+    assert!(state.toggle_latest_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::System { expanded: true, .. }
+    ));
+}
+
+// A long system notice (more than two lines) is collapsible through the same
+// `transcript_hit::is_collapsible` predicate as a tool call or a reasoning
+// block, so it must flip through all three entry points: the `e` key
+// (`toggle_latest_expandable`), a mouse click (`toggle_expandable_at`, what
+// `input_event_actions` calls when a `collapsible_hit_areas` rect is hit),
+// and `Shift+E` (`toggle_all_expandable`). A short (<=2 line) notice must
+// refuse all three, exactly like a message that isn't collapsible at all.
+
+#[test]
+fn e_toggles_a_long_system_notice() {
+    let mut state = state();
+    state.push_message(ChatMessage::System {
+        text: "one\ntwo\nthree".to_string(),
+        expanded: false,
+    });
+
+    assert!(state.toggle_latest_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::System { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn a_click_toggles_a_long_system_notice_but_not_a_short_one() {
+    let mut state = state();
+    state.push_message(ChatMessage::System {
+        text: "one line only".to_string(),
+        expanded: false,
+    });
+    state.push_message(ChatMessage::System {
+        text: "one\ntwo\nthree".to_string(),
+        expanded: false,
+    });
+
+    assert!(
+        !state.toggle_expandable_at(0),
+        "a one-line notice has nothing to expand"
+    );
+    assert!(state.toggle_expandable_at(1));
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::System { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn shift_e_toggles_a_long_system_notice_alongside_a_tool_call() {
+    let mut state = state();
+    state.push_message(tool_call("bash", None, "completed", Some("a\nb\nc"), false));
+    state.push_message(ChatMessage::System {
+        text: "one\ntwo\nthree".to_string(),
+        expanded: false,
+    });
+
+    assert!(state.toggle_all_expandable());
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall { expanded: true, .. }
+    ));
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::System { expanded: true, .. }
+    ));
+
+    assert!(state.toggle_all_expandable());
+    assert!(matches!(
+        &state.transcript.messages[1],
+        ChatMessage::System {
+            expanded: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn workflow_panel_state_defaults_to_empty() {
+    let state = state();
+
+    assert_eq!(state.panel_mode, PanelMode::Conversation);
+    assert_eq!(state.workflow_selected_index(), 0);
+    assert!(state.workflow_tasks().is_empty());
+}
+
+#[test]
+fn show_workflows_preserves_available_selection() {
+    let mut state = state();
+    state.replace_workflow_tasks_for_test(vec![
+        BackgroundTaskSummary {
+            id: "task-1".to_string(),
+            parent_task_id: None,
+            task_type: TaskType::Workflow,
+            status: TaskStatus::Running,
+            is_backgrounded: false,
+            lifetime: TaskLifetime::Task,
+            description: "demo".to_string(),
+            created_at_ms: 1_000,
+            sequence: 0,
+            started_at_ms: Some(1_000),
+            completed_at_ms: None,
+            command: None,
+            agent_type: None,
+            server: None,
+            tool: None,
+            pending_tool_call: None,
+            name: Some("audit".to_string()),
+            workflow_run_id: Some("workflow-run-1".to_string()),
+            phase_count: Some(2),
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: None,
+        },
+        workflow_task_summary("task-2", "repair"),
+    ]);
+    state.select_workflow_index_for_test(1);
+
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    assert_eq!(state.workflow_selected_index(), 1);
+}
+
+#[test]
+fn workflow_panel_selection_moves_within_available_tasks() {
+    let mut state = state();
+    state.replace_workflow_tasks_for_test(vec![
+        workflow_task_summary("task-1", "audit"),
+        workflow_task_summary("task-2", "repair"),
+    ]);
+
+    state.select_next_workflow_task();
+    assert_eq!(state.workflow_selected_index(), 1);
+
+    state.select_next_workflow_task();
+    assert_eq!(state.workflow_selected_index(), 1);
+
+    state.select_previous_workflow_task();
+    assert_eq!(state.workflow_selected_index(), 0);
+
+    state.replace_workflow_tasks_for_test(Vec::new());
+    state.select_next_workflow_task();
+    assert_eq!(state.workflow_selected_index(), 0);
+}
+
+#[test]
+fn selected_background_approval_task_opens_approval_dialog() {
+    let mut state = state();
+    let mut task = workflow_task_summary("task-approval", "approval");
+    task.task_type = TaskType::MainSession;
+    task.status = TaskStatus::ApprovalRequired;
+    task.is_backgrounded = true;
+    task.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "mock-tool-1".to_string(),
+        name: "task_list".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: Some("background task".to_string()),
+        arguments: "{\"limit\":1}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    state.replace_workflow_tasks_for_test(vec![task]);
+
+    assert!(state.open_selected_background_approval_dialog());
+
+    assert_eq!(state.status, AppStatus::WaitingApproval);
