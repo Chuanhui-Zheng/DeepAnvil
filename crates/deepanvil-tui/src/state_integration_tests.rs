@@ -6290,3 +6290,789 @@ fn selected_background_approval_task_opens_approval_dialog() {
     assert!(state.open_selected_background_approval_dialog());
 
     assert_eq!(state.status, AppStatus::WaitingApproval);
+    let dialog = state.approval_dialog.as_ref().expect("approval dialog");
+    assert_eq!(dialog.tool, "task_list");
+    assert_eq!(dialog.target.as_deref(), Some("background task"));
+    assert_eq!(dialog.background_task_id.as_deref(), Some("task-approval"));
+    assert_eq!(dialog.diff.as_deref(), Some("{\"limit\":1}"));
+}
+
+#[test]
+fn foreground_claimed_background_approval_can_reopen_dialog() {
+    let mut state = state();
+    let mut task = workflow_task_summary("task-approval", "approval");
+    task.task_type = TaskType::MainSession;
+    task.status = TaskStatus::ApprovalRequired;
+    task.is_backgrounded = false;
+    task.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "mock-tool-1".to_string(),
+        name: "task_list".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: Some("foreground claimed task".to_string()),
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    state.replace_workflow_tasks_for_test(vec![task]);
+
+    assert!(state.open_selected_background_approval_dialog());
+    assert_eq!(
+        state
+            .approval_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.background_task_id.as_deref()),
+        Some("task-approval")
+    );
+}
+
+#[test]
+fn show_agents_uses_dedicated_panel_mode() {
+    let mut state = state();
+    state.show_agents();
+
+    assert_eq!(state.panel_mode, PanelMode::Agents);
+    assert_eq!(state.agent_selected_index(), 0);
+}
+
+#[test]
+fn agent_workspace_selection_tracks_identity_across_task_refresh() {
+    let mut state = state();
+    let mut first = workflow_task_summary("agent-first", "first");
+    first.task_type = TaskType::Subagent;
+    first.created_at_ms = 1_000;
+    first.started_at_ms = Some(1_000);
+    let mut second = workflow_task_summary("agent-second", "second");
+    second.task_type = TaskType::Subagent;
+    second.created_at_ms = 2_000;
+    second.started_at_ms = Some(2_000);
+    state.replace_workflow_tasks_for_test(vec![second.clone(), first.clone()]);
+    state.show_agents();
+    state.select_next_agent();
+
+    assert_eq!(
+        state.selected_agent_row().map(|row| row.identity()),
+        Some(crate::agent_workspace::AgentWorkspaceIdentity::Task(
+            "agent-second".to_string()
+        ))
+    );
+
+    first.last_activity_at_ms = Some(9_000);
+    second.last_activity_at_ms = Some(3_000);
+    state.apply_workflow_tasks_for_test(vec![first, second]);
+
+    assert_eq!(state.agent_selected_index(), 1);
+    assert_eq!(
+        state.selected_agent_row().map(|row| row.identity()),
+        Some(crate::agent_workspace::AgentWorkspaceIdentity::Task(
+            "agent-second".to_string()
+        ))
+    );
+}
+
+#[test]
+fn terminal_surface_task_is_not_selectable_in_conversation_dock() {
+    let mut state = state();
+    let mut task = workflow_task_summary("agent-child", "child");
+    task.task_type = TaskType::Subagent;
+    task.status = TaskStatus::Completed;
+    task.completed_at_ms = Some(2_000);
+    task.publication_revision = Some(3);
+    state.apply_workflow_tasks_for_test(vec![task]);
+
+    state.agent_dock_selected_task_id = Some("agent-child".to_string());
+    assert!(state.selected_agent_dock_task().is_none());
+    assert!(matches!(
+        state.selected_agent_row(),
+        Some(crate::agent_workspace::AgentWorkspaceRow::Subagent { task, .. })
+            if task.status == TaskStatus::Completed
+    ));
+}
+
+#[test]
+fn main_turn_usage_is_recorded_while_reading_an_agent_transcript() {
+    use deepanvil_runtime::surface::{SurfaceTaskId, TaskRevision, TaskTranscriptSnapshot};
+
+    for open_before_turn in [false, true] {
+        let mut state = state();
+        let actions = state.event_tx.clone();
+        let mut task = workflow_task_summary("agent-child", "child");
+        task.task_type = TaskType::Subagent;
+        task.publication_revision = Some(7);
+        state.replace_workflow_tasks_for_test(vec![task]);
+
+        let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let deliver = |state: &mut AppState, seq, event: TuiEvent| {
+            state.update(event.at_operation_cursor(
+                true,
+                &crate::surface_projection::test_surface_cursor(seq),
+                &owner,
+            ));
+        };
+        let open_transcript = |state: &mut AppState| {
+            assert!(crate::agent_workspace_actions::open_agent_task(
+                state,
+                &actions,
+                "agent-child",
+            ));
+            let request = state.task_transcript().unwrap().request.clone();
+            state.update(TuiEvent::TaskTranscriptResult {
+                request,
+                result: crate::protocol::TaskTranscriptResult::Found(TaskTranscriptSnapshot {
+                    task_id: SurfaceTaskId::try_new("agent-child").unwrap(),
+                    task_revision: TaskRevision::try_new(7).unwrap(),
+                    checkpoint_revision: 1,
+                    turn: 1,
+                    usage: Default::default(),
+                    complete: false,
+                    items: vec![],
+                }),
+            });
+        };
+        if open_before_turn {
+            open_transcript(&mut state);
+        }
+        deliver(
+            &mut state,
+            1,
+            TuiEvent::TurnStarted {
+                started_at_ms: None,
+                turn: 1,
+                task: None,
+            },
+        );
+        if !open_before_turn {
+            open_transcript(&mut state);
+        }
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(state.task_transcript().is_some());
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+        deliver(
+            &mut state,
+            2,
+            TuiEvent::OperationUsageFinalized(UsageTotals {
+                input_tokens: 120,
+                output_tokens: 35,
+                cache_tokens: 70,
+                estimated_cost_usd: 0.125,
+                ..Default::default()
+            }),
+        );
+        deliver(
+            &mut state,
+            2,
+            TuiEvent::SessionCompleted {
+                status: "success".to_string(),
+            },
+        );
+
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        let turns = state.surface_metrics.turns();
+        assert_eq!(turns.len(), 1, "opened before turn: {open_before_turn}");
+        let turn = &turns[0];
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens, turn.cache_tokens),
+            (120, 35, 70)
+        );
+        assert!((turn.cost_usd - 0.125).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn open_agent_transcript_refreshes_on_new_publication_and_ignores_stale_reply() {
+    let (tx, rx) = mpsc::unbounded();
+    let mut state = AppState::new(
+        tx,
+        "0.0.0-test".to_string(),
+        "mock".to_string(),
+        "/tmp".to_string(),
+    );
+    let mut task = workflow_task_summary("agent-child", "child");
+    task.task_type = TaskType::Subagent;
+    task.publication_revision = Some(7);
+    state.replace_workflow_tasks_for_test(vec![task.clone()]);
+    let initial_request = crate::protocol::TaskTranscriptRequest {
+        task_id: "agent-child".to_string(),
+        expected_revision: 7,
+    };
+    state.begin_task_transcript_request(initial_request.clone());
+    state.update(TuiEvent::TaskTranscriptResult {
+        request: initial_request,
+        result: crate::protocol::TaskTranscriptResult::unavailable("checkpoint 7"),
+    });
+
+    task.publication_revision = Some(8);
+    state.apply_workflow_tasks_for_test(vec![task]);
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::ReadTaskTranscript(crate::protocol::TaskTranscriptRequest {
+            task_id,
+            expected_revision: 8,
+        })) if task_id == "agent-child"
+    ));
+    assert_eq!(
+        state
+            .task_transcript()
+            .map(|view| view.request.expected_revision),
+        Some(8)
+    );
+
+    state.update(TuiEvent::TaskTranscriptResult {
+        request: crate::protocol::TaskTranscriptRequest {
+            task_id: "agent-child".to_string(),
+            expected_revision: 7,
+        },
+        result: crate::protocol::TaskTranscriptResult::unavailable("late checkpoint 7"),
+    });
+
+    assert_eq!(
+        state
+            .task_transcript()
+            .map(|view| view.request.expected_revision),
+        Some(8)
+    );
+}
+
+#[test]
+fn a_transcript_read_that_loses_to_the_agents_progress_asks_again_and_keeps_its_place() {
+    let (tx, rx) = mpsc::unbounded();
+    let mut state = AppState::new(
+        tx,
+        "0.0.0-test".to_string(),
+        "mock".to_string(),
+        "/tmp".to_string(),
+    );
+    let mut task = workflow_task_summary("agent-child", "child");
+    task.task_type = TaskType::Subagent;
+    task.publication_revision = Some(7);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    let request = crate::protocol::TaskTranscriptRequest {
+        task_id: "agent-child".to_string(),
+        expected_revision: 7,
+    };
+    state.begin_task_transcript_request(request.clone());
+    state.update(TuiEvent::TaskTranscriptResult {
+        request: request.clone(),
+        result: crate::protocol::TaskTranscriptResult::unavailable("no checkpoint yet"),
+    });
+    state.scroll_task_transcript_down();
+    state.scroll_task_transcript_down();
+
+    // The agent committed progress between the request and the read.
+    state.update(TuiEvent::TaskTranscriptResult {
+        request,
+        result: crate::protocol::TaskTranscriptResult::Stale(
+            crate::protocol::TaskTranscriptError {
+                code: deepanvil_runtime::surface::SurfaceReadErrorCode::StaleRevision,
+                message: "task transcript revision is stale".to_string(),
+                current_revision: Some(9),
+            },
+        ),
+    });
+
+    let retry = crate::protocol::TaskTranscriptRequest {
+        task_id: "agent-child".to_string(),
+        expected_revision: 9,
+    };
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::ReadTaskTranscript(request)) if request == retry
+    ));
+    let view = state.task_transcript().expect("the transcript stays open");
+    assert!(
+        matches!(
+            view.result,
+            Some(crate::protocol::TaskTranscriptResult::Unavailable(_))
+        ),
+        "what was on screen stays until the retry answers"
+    );
+
+    state.update(TuiEvent::TaskTranscriptResult {
+        request: retry,
+        result: crate::protocol::TaskTranscriptResult::unavailable("still no checkpoint"),
+    });
+    assert_eq!(
+        state.task_transcript_scroll(),
+        2,
+        "a refresh keeps the reader's place"
+    );
+}
+
+#[test]
+fn workflow_events_update_panel_and_queue_model_notification() {
+    let mut state = state();
+    state.apply_workflow_tasks_for_test(vec![BackgroundTaskSummary {
+        id: "task-1".to_string(),
+        parent_task_id: None,
+        task_type: TaskType::Workflow,
+        status: TaskStatus::Completed,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: "demo".to_string(),
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: Some(2_000),
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: Some("audit".to_string()),
+        workflow_run_id: Some("workflow-run-1".to_string()),
+        phase_count: Some(2),
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    }]);
+    state.update(TuiEvent::WorkflowNotification {
+        id: "notification-1".to_string(),
+        notice: crate::test_support::workflow_result("done"),
+        status: "completed".to_string(),
+        summary: "audit: done".to_string(),
+    });
+
+    assert_eq!(state.workflow_tasks().len(), 1);
+    assert_eq!(state.workflow_selected_index(), 0);
+    let notification = state
+        .pending_workflow_notifications
+        .pop_front()
+        .expect("pending workflow notification");
+    assert_eq!(notification.id, "notification-1");
+    assert_eq!(notification.notice.summary, "done");
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::System { text: message, .. }) if message.contains("Workflow completed. audit: done")
+    ));
+}
+
+#[test]
+fn duplicate_workflow_notification_id_is_not_queued_twice() {
+    let mut state = state();
+
+    state.update(TuiEvent::WorkflowNotification {
+        id: "workflow-run-1:task-1:tool-1".to_string(),
+        notice: crate::test_support::workflow_result("done"),
+        status: "completed".to_string(),
+        summary: "audit: done".to_string(),
+    });
+    state.update(TuiEvent::WorkflowNotification {
+        id: "workflow-run-1:task-1:tool-1".to_string(),
+        notice: crate::test_support::workflow_result("done again"),
+        status: "completed".to_string(),
+        summary: "audit: done again".to_string(),
+    });
+
+    assert_eq!(state.pending_workflow_notifications.len(), 1);
+    assert_eq!(
+        state.pending_workflow_notifications[0].notice.summary,
+        "done"
+    );
+    let workflow_messages = state
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                ChatMessage::System { text, .. } if text.starts_with("Workflow completed.")
+            )
+        })
+        .count();
+    assert_eq!(workflow_messages, 1);
+}
+
+#[test]
+fn pending_workflow_notification_queue_owns_unique_drain_and_notification_pop() {
+    let queue = PendingWorkflowNotificationQueue::new();
+    assert!(queue.push_unique(PendingWorkflowNotification {
+        id: "notification-1".to_string(),
+        notice: crate::test_support::workflow_result("one"),
+    }));
+    assert!(!queue.push_unique(PendingWorkflowNotification {
+        id: "notification-1".to_string(),
+        notice: crate::test_support::workflow_result("duplicate"),
+    }));
+
+    let mut pending = VecDeque::new();
+    queue.drain_into(&mut pending);
+    assert!(queue.is_empty());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "notification-1");
+
+    assert!(queue.push_unique(PendingWorkflowNotification {
+        id: "stale-notification".to_string(),
+        notice: crate::test_support::workflow_result("stale"),
+    }));
+    queue.clear();
+    assert!(queue.is_empty());
+
+    assert!(queue.push_unique(PendingWorkflowNotification {
+        id: "notification-2".to_string(),
+        notice: crate::test_support::workflow_result("two"),
+    }));
+    assert_eq!(
+        queue.pop_notification().as_ref().map(|notification| (
+            notification.id.as_str(),
+            notification.notice.summary.as_str()
+        )),
+        Some(("notification-2", "two"))
+    );
+    assert!(queue.pop_notification().is_none());
+}
+
+#[test]
+fn workflow_task_updates_keep_the_order_tasks_were_started_in() {
+    let mut state = state();
+    let mut completed = workflow_task_summary("task-completed", "completed");
+    completed.sequence = 1;
+    completed.status = TaskStatus::Completed;
+    completed.completed_at_ms = Some(9_000);
+    completed.last_activity_at_ms = Some(9_000);
+
+    let mut running = workflow_task_summary("task-running", "running");
+    running.status = TaskStatus::Running;
+    running.last_activity_at_ms = Some(5_000);
+    running.sequence = 2;
+
+    let mut approval = workflow_task_summary("task-approval", "approval");
+    approval.sequence = 3;
+    approval.task_type = TaskType::MainSession;
+    approval.status = TaskStatus::ApprovalRequired;
+    approval.is_backgrounded = true;
+    approval.last_activity_at_ms = Some(1_000);
+
+    state.apply_workflow_tasks_for_test(vec![completed, running, approval]);
+
+    assert_eq!(
+        state
+            .workflow_tasks()
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["task-completed", "task-running", "task-approval"]
+    );
+}
+
+#[test]
+fn workflow_task_updates_preserve_selected_task_id_after_sorting() {
+    let mut state = state();
+    let mut running = workflow_task_summary("task-running", "running");
+    running.sequence = 1;
+    running.status = TaskStatus::Running;
+    running.last_activity_at_ms = Some(5_000);
+    let mut completed = workflow_task_summary("task-completed", "completed");
+    completed.sequence = 2;
+    completed.status = TaskStatus::Completed;
+    completed.completed_at_ms = Some(9_000);
+    completed.last_activity_at_ms = Some(9_000);
+    state.replace_workflow_tasks_for_test(vec![running.clone(), completed.clone()]);
+    state.select_workflow_index_for_test(1);
+
+    running.last_activity_at_ms = Some(10_000);
+    state.apply_workflow_tasks_for_test(vec![completed, running]);
+
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-completed")
+    );
+}
+
+#[test]
+fn workflow_task_update_preserves_owner_selection() {
+    let mut state = state();
+    let mut running = workflow_task_summary("task-running", "running");
+    running.sequence = 1;
+    running.status = TaskStatus::Running;
+    running.last_activity_at_ms = Some(5_000);
+    let mut completed = workflow_task_summary("task-completed", "completed");
+    completed.sequence = 2;
+    completed.status = TaskStatus::Completed;
+    completed.completed_at_ms = Some(9_000);
+    completed.last_activity_at_ms = Some(9_000);
+    state.apply_workflow_tasks_for_test(vec![running.clone(), completed.clone()]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    state.select_next_workflow_task();
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-completed")
+    );
+
+    completed.status = TaskStatus::Failed;
+    completed.last_activity_at_ms = Some(10_000);
+    state.apply_workflow_tasks_for_test(vec![running.clone(), completed]);
+
+    assert_eq!(
+        state
+            .workflow_tasks()
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["task-running", "task-completed"]
+    );
+    assert_eq!(
+        state
+            .selected_workflow_task()
+            .map(|task| (task.id.as_str(), task.status)),
+        Some(("task-completed", TaskStatus::Failed))
+    );
+}
+
+#[test]
+fn backgrounded_main_session_update_expands_the_dock_and_selects_the_task_once() {
+    let mut state = state();
+    let mut backgrounded = workflow_task_summary("task-main", "backgrounded");
+    backgrounded.task_type = TaskType::MainSession;
+    backgrounded.status = TaskStatus::Running;
+    backgrounded.is_backgrounded = true;
+    backgrounded.last_activity_at_ms = Some(8_000);
+    let mut workflow = workflow_task_summary("task-workflow", "workflow");
+    workflow.status = TaskStatus::Running;
+    workflow.last_activity_at_ms = Some(9_000);
+
+    state.apply_workflow_tasks_for_test(vec![workflow.clone(), backgrounded.clone()]);
+
+    assert!(state.tasks_dock_expanded, "the reveal expands the dock");
+    assert_eq!(
+        state.panel_mode,
+        PanelMode::Conversation,
+        "the transcript is not replaced"
+    );
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-main")
+    );
+
+    let selected = state
+        .workflow_tasks()
+        .iter()
+        .position(|task| task.id == "task-workflow")
+        .expect("workflow task remains visible");
+    state.select_workflow_index_for_test(selected);
+    backgrounded.last_activity_at_ms = Some(10_000);
+    state.apply_workflow_tasks_for_test(vec![workflow, backgrounded]);
+
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-workflow")
+    );
+}
+
+#[test]
+fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
+    let mut state = state();
+    let mut approval = workflow_task_summary("task-approval", "approval");
+    approval.task_type = TaskType::MainSession;
+    approval.status = TaskStatus::ApprovalRequired;
+    approval.is_backgrounded = true;
+    approval.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "approval-1".to_string(),
+        name: "task_list".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    approval.last_activity_at_ms = Some(8_000);
+    let mut workflow = workflow_task_summary("task-workflow", "workflow");
+    workflow.status = TaskStatus::Running;
+    workflow.last_activity_at_ms = Some(9_000);
+
+    state.apply_workflow_tasks_for_test(vec![workflow.clone(), approval.clone()]);
+
+    assert!(state.tasks_dock_expanded, "the reveal expands the dock");
+    assert_eq!(
+        state.panel_mode,
+        PanelMode::Conversation,
+        "the transcript is not replaced"
+    );
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-approval")
+    );
+
+    let selected = state
+        .workflow_tasks()
+        .iter()
+        .position(|task| task.id == "task-workflow")
+        .expect("workflow task remains visible");
+    state.select_workflow_index_for_test(selected);
+    approval.last_activity_at_ms = Some(10_000);
+    state.apply_workflow_tasks_for_test(vec![workflow, approval]);
+
+    assert_eq!(
+        state.selected_workflow_task().map(|task| task.id.as_str()),
+        Some("task-workflow")
+    );
+}
+
+#[test]
+fn foregrounding_a_task_shows_its_replayed_delta_in_the_conversation() {
+    let mut state = state();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+
+    state.update(TuiEvent::BackgroundTaskOutputAttached {
+        task_id: "task-main".to_string(),
+    });
+    state.update(TuiEvent::MessageDelta(
+        "missing foreground suffix\n".to_string(),
+    ));
+
+    assert_eq!(state.panel_mode, PanelMode::Conversation);
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Assistant(text)) if text == "missing foreground suffix\n"
+    ));
+}
+
+#[test]
+fn foregrounded_selected_main_session_collapses_the_dock() {
+    let mut state = state();
+    state.tasks_dock_expanded = true;
+
+    let mut selected = workflow_task_summary("task-main", "selected");
+    selected.task_type = TaskType::MainSession;
+    selected.status = TaskStatus::Running;
+    selected.is_backgrounded = true;
+    let mut other = workflow_task_summary("task-other", "other");
+    other.status = TaskStatus::Running;
+    state.replace_workflow_tasks_for_test(vec![selected.clone(), other.clone()]);
+    state.select_workflow_index_for_test(0);
+
+    selected.is_backgrounded = false;
+    state.apply_workflow_tasks_for_test(vec![selected, other]);
+
+    assert!(!state.tasks_dock_expanded);
+    assert_eq!(
+        state.panel_mode,
+        PanelMode::Conversation,
+        "the transcript is not replaced"
+    );
+}
+
+#[test]
+fn a_foreground_delta_starts_a_new_row_after_a_background_reply() {
+    use crate::surface_projection::BackgroundReply;
+    use deepanvil_runtime::surface::SurfaceItemId;
+
+    for (row, delta, background, foreground) in [
+        (
+            ChatMessage::Reasoning {
+                text: "Background reasoning.".into(),
+                expanded: false,
+            },
+            TuiEvent::ReasoningDelta("Foreground reasoning.".into()),
+            "Background reasoning.",
+            "Foreground reasoning.",
+        ),
+        (
+            ChatMessage::ProposedPlan("Background plan.".into()),
+            TuiEvent::ProposedPlanDelta("Foreground plan.".into()),
+            "Background plan.",
+            "Foreground plan.",
+        ),
+    ] {
+        let mut state = state();
+        state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        let landing = |position, rows| {
+            TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+                operation: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .unwrap(),
+                id: SurfaceItemId::new(),
+                position,
+                label: None,
+                rows,
+            }))
+        };
+        state.update(landing(1, vec![row]));
+        state.update(delta);
+        state.update(landing(
+            2,
+            vec![ChatMessage::Assistant("Second background answer.".into())],
+        ));
+        let rows = state
+            .transcript
+            .messages
+            .iter()
+            .map(|row| match row {
+                ChatMessage::Assistant(text)
+                | ChatMessage::ProposedPlan(text)
+                | ChatMessage::Reasoning { text, .. } => text.as_str(),
+                row => panic!("unexpected row {row:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [background, "Second background answer.", foreground]);
+    }
+}
+
+#[test]
+fn background_replies_from_separate_observers_follow_surface_order() {
+    use crate::surface_projection::BackgroundReply;
+    use deepanvil_runtime::surface::SurfaceItemId;
+
+    let mut state = state();
+    state.push_message(ChatMessage::User("Foreground question.".into()));
+    state.update(TuiEvent::MessageDelta("Foreground answer.\n\n".into()));
+    for (position, prompt, answer) in [
+        (3, "Second question.", "Second answer."),
+        (2, "First question.", "First answer."),
+    ] {
+        state.update(TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+            operation: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap(),
+            id: SurfaceItemId::new(),
+            position,
+            label: Some(crate::surface_projection::background_reply_label(Some(
+                prompt,
+            ))),
+            rows: vec![ChatMessage::Assistant(answer.into())],
+        })));
+    }
+    assert_eq!(
+        transcript_lines(&state),
+        [
+            "user: Foreground question.",
+            "notice: ── Reply to “First question.” ──",
+            "assistant: First answer.",
+            "notice: ── Reply to “Second question.” ──",
+            "assistant: Second answer.",
+            "assistant: Foreground answer.",
+        ]
+    );
+}
+
+#[test]
+fn two_background_landings_in_one_frame_keep_the_reading_line() {
+    use crate::surface_projection::BackgroundReply;
+    use deepanvil_runtime::surface::SurfaceItemId;
+
+    let operation =
+        || SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    for first_lands_first in [true, false] {
+        let mut state = state();
+        let first = operation();
