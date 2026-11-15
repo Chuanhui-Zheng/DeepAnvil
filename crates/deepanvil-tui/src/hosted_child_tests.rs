@@ -3905,3 +3905,784 @@ fn failed_and_blocked_agent_end_lines_name_the_agent_live_and_after_resume() {
 #[test]
 fn a_uuid_sync_batch_has_no_launch_item_live_or_rebuilt() {
     use crate::transcript_state::ChatMessage;
+    let child = ChildThread::configured(|config| {
+        config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto
+    });
+    child.host.handle().keep_subagents_in_process();
+    let (sender, events) = crossbeam_channel::unbounded();
+    run_child_turn(
+        &child.thread,
+        child.config.clone(),
+        "subagent batch schema_fail",
+        &sender,
+    );
+    let snapshot = super::read_parent_snapshot(&child.thread).unwrap();
+    let requests: Vec<_> = snapshot
+        .tools
+        .iter()
+        .filter(|tool| tool.request.name.as_str() == "subagent")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|tool| tool.result.is_none()));
+    assert!(!snapshot.items.iter().any(|item| matches!(
+        item,
+        deepanvil_runtime::surface::SurfaceItem::ToolResultMessage { .. }
+    )));
+    assert_eq!(snapshot.subagents.len(), 2);
+    let batch = &snapshot.subagents[0].batch_id;
+    uuid::Uuid::parse_str(batch.as_str()).unwrap();
+    assert!(
+        snapshot
+            .subagents
+            .iter()
+            .all(|agent| &agent.batch_id == batch && agent.batch_size == 2)
+    );
+    let mut state = crate::types::AppState::new(
+        crossbeam_channel::unbounded().0,
+        "test".into(),
+        "mock".into(),
+        "/tmp".into(),
+    );
+    for event in events.try_iter() {
+        state.update(event.into_test_payload());
+    }
+    let rows = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::System { text, .. } if text.starts_with("Delegating") => {
+                    Some("launch")
+                }
+                ChatMessage::System { text, .. } if text.starts_with("Agent completed:") => {
+                    Some("success")
+                }
+                ChatMessage::System { text, .. } if text.starts_with("Agent failed:") => {
+                    Some("failure")
+                }
+                ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. }
+                    if text.contains("Mock completed after tool execution.") =>
+                {
+                    Some("reply")
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = rows(&state.transcript.messages);
+    let rebuilt =
+        rows(&crate::surface_projection::history_messages_from_surface_snapshot(&snapshot));
+    assert_eq!(live.len(), 4, "{live:?}");
+    assert_eq!((live[0], live[3]), ("launch", "reply"));
+    let saved =
+        crate::hosted_session::load_saved_history_fallback(child.thread.thread_id()).unwrap();
+    let records = std::fs::read_to_string(saved.path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let mut launches = Vec::new();
+    let mut ends = Vec::new();
+    let mut replies = Vec::new();
+    for pair in records.windows(2) {
+        let [prepared, committed] = pair else {
+            unreachable!()
+        };
+        if prepared["type"] != "runtime.surface_commit.prepared"
+            || committed["type"] != "runtime.surface_commit.committed"
+            || prepared["commit_id"] != committed["commit_id"]
+            || prepared["batch_digest"] != committed["batch_digest"]
+        {
+            continue;
+        }
+        for envelope in prepared["batch"]["events"].as_array().unwrap() {
+            let seq = prepared["cursor_before"].as_u64().unwrap()
+                + envelope["ordinal"].as_u64().unwrap();
+            let event = &envelope["event"];
+            if event["Subagent"]["Started"].is_object() {
+                launches.push(seq);
+            }
+            if event["Subagent"]["Completed"].is_object() {
+                ends.push(seq);
+            }
+            if event["Assistant"]["ResponseCompleted"]["response"]["message_item"]["text"]
+                == "Mock completed after tool execution."
+            {
+                replies.push(seq);
+            }
+        }
+    }
+    assert_eq!((launches.len(), ends.len(), replies.len()), (2, 2, 1));
+    assert!(launches[1] < ends[0] && ends[1] < replies[0]);
+
+    let (returned, cold) = returned_and_resumed_main(child, &state);
+    assert_eq!(
+        [&rebuilt, &rows(&returned), &rows(&cold)],
+        [&live, &live, &live],
+        "main commit positions: launches={launches:?}, ends={ends:?}, reply={replies:?}"
+    );
+    for ends in [&live[1..3], &rebuilt[1..3]] {
+        assert_eq!(ends.len(), 2);
+        assert!(ends.contains(&"success") && ends.contains(&"failure"));
+    }
+}
+
+fn attach_schedule_controls(parent: &ChildThread, now_ms: i64) {
+    use deepanvil_runtime::prompt_queue::PromptQueueAction;
+    parent
+        .thread
+        .schedules()
+        .unwrap()
+        .set_clock(super::Arc::new(move || now_ms));
+    parent.host.handle().keep_subagents_in_process();
+    parent.thread.prompt_queue(PromptQueueAction::List).unwrap();
+    parent
+        .thread
+        .set_prompt_queue_event_observer(super::Arc::new(
+            |_: &deepanvil_core::event_schema::EventEnvelope| Ok(()),
+        ));
+}
+
+struct HoldRun {
+    release: crossbeam_channel::Receiver<()>,
+}
+
+impl deepanvil_runtime::runtime_host::ThreadOperationExecutor for HoldRun {
+    fn run_turn(
+        &self,
+        thread: &mut deepanvil_runtime::thread::RuntimeThread,
+        request: &deepanvil_runtime::runtime_host::HostedTurnRequest,
+        generation: &deepanvil_runtime::runtime_host::GenerationContext,
+        events: &mut deepanvil_core::event_schema::EventFactory,
+        writer: &mut (dyn std::io::Write + Send),
+        cancel: &deepanvil_core::cancel::CancelToken,
+    ) -> std::io::Result<deepanvil_runtime::runtime_host::ThreadOperationOutcome> {
+        if request.prompt().starts_with("<scheduled-run ") {
+            let _ = self.release.recv_timeout(super::Duration::from_secs(15));
+        }
+        deepanvil_runtime::runtime_host::RuntimeHost::default_executor_for_test()
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+fn held_schedule_parent() -> (ChildThread, crossbeam_channel::Sender<()>) {
+    held_schedule_parent_with(0, |_| {})
+}
+
+fn held_schedule_parent_with(
+    now_ms: i64,
+    configure: impl FnOnce(&mut deepanvil_core::config::RunConfig),
+) -> (ChildThread, crossbeam_channel::Sender<()>) {
+    use deepanvil_runtime::runtime_host::RuntimeHost;
+    let (release, wait) = crossbeam_channel::bounded(1);
+    let parent = ChildThread::with_host(
+        || {
+            RuntimeHost::start_with_executor(super::Arc::new(HoldRun { release: wait }))
+                .unwrap()
+        },
+        |config| {
+            config.alarms.interactive = true;
+            configure(config);
+        },
+    );
+    attach_schedule_controls(&parent, now_ms);
+    (parent, release)
+}
+
+fn wait_for_schedule(predicate: impl FnMut() -> bool) {
+    wait_for_schedule_value({
+        let mut predicate = predicate;
+        move || predicate().then_some(())
+    });
+}
+
+fn wait_for_schedule_value<T>(mut read: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+    loop {
+        if let Some(value) = read() {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "schedule effect did not arrive"
+        );
+        std::thread::sleep(super::Duration::from_millis(10));
+    }
+}
+
+fn start_held_run(
+    parent: &ChildThread,
+    task: &deepanvil_runtime::schedules::Task,
+) -> deepanvil_runtime::schedules::LiveRun {
+    parent
+        .thread
+        .schedule_control(deepanvil_runtime::runtime_host::ScheduleControl::RunNow {
+            id: task.id.clone(),
+        })
+        .unwrap();
+    let store = parent.thread.schedules().unwrap();
+    wait_for_schedule_value(|| {
+        store
+            .view()
+            .live
+            .into_iter()
+            .find(|run| run.thread_id.is_some())
+    })
+}
+
+fn schedule_key(
+    state: &mut AppState,
+    config: &deepanvil_core::config::RunConfig,
+    actions: &crossbeam_channel::Sender<crate::protocol::UserAction>,
+    input: &[crossterm::event::KeyCode],
+) {
+    use crate::input_event_actions::BatchedInputEvent;
+    use crate::terminal_presentation::{TerminalPresentation, TerminalPresentationProfile};
+    use crossterm::event::{Event, KeyEvent, KeyModifiers};
+    let mut config = config.clone();
+    let shared = super::Arc::new(super::Mutex::new(config.clone()));
+    let preloaded = super::Arc::new(super::Mutex::new(None));
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut vim = crate::vim::VimState::new(false);
+    let mut textarea = crate::composer_textarea::make_textarea(&vim, &theme);
+    let mut terminal = TerminalPresentation::new(
+        false,
+        TerminalPresentationProfile {
+            osc9_supported: false,
+            tmux_passthrough: false,
+        },
+    );
+    for &key in input {
+        crate::renderer_input_router::RendererInputRouter::new(
+            state,
+            &mut config,
+            &shared,
+            actions,
+            &preloaded,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut terminal,
+            &None,
+        )
+        .route(
+            BatchedInputEvent::Event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))),
+            std::time::Instant::now(),
+            || Ok(()),
+        )
+        .unwrap();
+    }
+}
+
+fn publish_main_schedule(visit: &mut AgentVisit, parent: &ChildThread) {
+    let attachment = visit.state.active_session_attachment.unwrap();
+    let (sender, events) = crossbeam_channel::unbounded();
+    super::project_returned_main(
+        &parent.thread,
+        &super::read_parent_snapshot(&parent.thread).unwrap(),
+        attachment,
+        &sender,
+        &visit.control,
+        &super::Arc::new(super::Mutex::new(super::AttachmentRouting::new(attachment))),
+    )
+    .unwrap();
+    for event in events.try_iter() {
+        if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+            visit.state.update(payload);
+        }
+    }
+}
+
+#[test]
+fn recurring_run_workspace_opens_queues_and_stops_a_deleted_tasks_run() {
+    use crate::protocol::{TuiEvent, UserAction};
+    use crossterm::event::KeyCode;
+    use deepanvil_runtime::prompt_queue::PromptQueueAction;
+    let (parent, release) = held_schedule_parent();
+    let store = parent.thread.schedules().unwrap();
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+    let run = start_held_run(&parent, &task);
+    let child = parent
+        .host
+        .handle()
+        .resolve_live_thread(run.thread_id.as_deref().unwrap())
+        .unwrap();
+    let mut binding_in_flight = run.clone();
+    binding_in_flight.thread_id = None;
+    store.set_live(binding_in_flight);
+    assert_eq!(
+        super::scheduled_child_binding(&parent.thread, &run.agent_task_id)
+            .err()
+            .unwrap(),
+        "the selected child has no live conversation"
+    );
+    store.set_live(run.clone());
+    let mut visit = AgentVisit::new(&parent);
+    store.delete(&task.id).unwrap();
+    visit
+        .state
+        .update(crate::protocol::TuiEvent::SchedulesUpdated(Some(
+            store.view(),
+        )));
+    visit.state.show_agents();
+    let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+    assert!(frame.contains("Commit digest · scheduled"), "{frame}");
+    assert!(!frame.contains("No tasks yet"), "{frame}");
+    let (actions, sent) = crossbeam_channel::unbounded();
+    crate::agent_workspace_actions::handle_agent_workspace_key(
+        KeyCode::Enter,
+        &mut visit.state,
+        &actions,
+    );
+    let UserAction::FocusChildThread { task_id, .. } = sent.try_recv().unwrap() else {
+        panic!("focus action");
+    };
+    visit.view.handle(
+        super::HostedChildAction::Focus {
+            task_id,
+            expected_revision: u64::MAX,
+        },
+        &visit.control,
+    );
+    visit.apply();
+    assert_eq!(
+        visit.state.conversation_target().task_id(),
+        Some(run.agent_task_id.as_str())
+    );
+    assert!(visit.state.agent_display_tasks().is_empty());
+    visit.state.console = Some(Default::default());
+    let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+    assert!(
+        frame.contains("← Main · Commit digest · scheduled"),
+        "{frame}"
+    );
+    let target = visit.state.submission_target(false);
+    let queued = || UserAction::QueuePrompt {
+        target: target.clone(),
+        prompt: "only for the run".into(),
+        bindings: Default::default(),
+        images: Vec::new(),
+    };
+    let mut message: Vec<_> = "only for the run".chars().map(KeyCode::Char).collect();
+    message.push(KeyCode::Enter);
+    schedule_key(&mut visit.state, &parent.config, &actions, &message);
+    let action = sent.try_recv().expect("typed message action");
+    assert!(
+        matches!(&action, UserAction::QueuePrompt { prompt, .. } | UserAction::SubmitWithMentions { prompt, .. } if prompt == "only for the run")
+    );
+    visit
+        .view
+        .send_to_agent(&target, action)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(
+        child
+            .prompt_queue(PromptQueueAction::List)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert!(
+        parent
+            .thread
+            .prompt_queue(PromptQueueAction::List)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        super::read_parent_snapshot(&parent.thread)
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
+    let mut rebound = run.clone();
+    rebound.thread_id = Some(uuid::Uuid::new_v4().to_string());
+    store.set_live(rebound);
+    assert_eq!(
+        visit
+            .view
+            .send_to_agent(&target, queued())
+            .err()
+            .unwrap()
+            .message,
+        "the conversation is unavailable"
+    );
+    store.set_live(run.clone());
+
+    let (events, notices) = crossbeam_channel::unbounded();
+    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        sent,
+        events,
+        visit.control.clone(),
+        8,
+        8,
+    )
+    .unwrap();
+    let stop = [
+        KeyCode::Char('/'),
+        KeyCode::Char('s'),
+        KeyCode::Char('t'),
+        KeyCode::Char('o'),
+        KeyCode::Char('p'),
+        KeyCode::Enter,
+    ];
+    schedule_key(&mut visit.state, &parent.config, &actions, &stop);
+    assert!(
+        matches!(notices.recv_timeout(super::Duration::from_secs(10)).unwrap(),
+        TuiEvent::Notice(text) if text == "Stopping \"Commit digest · scheduled\".")
+    );
+    assert!(commands.is_empty());
+    release.send(()).unwrap();
+    wait_for_schedule(|| store.view().live.is_empty());
+    let record = store.runs(&task.id, 1).unwrap().pop().unwrap();
+    assert_eq!(
+        record.outcome,
+        deepanvil_runtime::schedules::Outcome::Interrupted
+    );
+    assert_eq!(record.reason.as_deref(), Some("Stopped by you"));
+    assert_eq!(
+        super::scheduled_child_binding(&parent.thread, &run.agent_task_id)
+            .err()
+            .unwrap(),
+        "the selected child is no longer running"
+    );
+    assert_eq!(
+        visit
+            .view
+            .send_to_agent(&target, queued())
+            .err()
+            .unwrap()
+            .message,
+        crate::hosted_view::FINISHED_AGENT
+    );
+    assert_eq!(
+        visit.state.conversation_target().task_id(),
+        Some(run.agent_task_id.as_str())
+    );
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    assert!(visit.state.conversation_target().task_id().is_none());
+    visit.state.show_agents();
+    let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+    assert!(frame.contains("No tasks yet"), "{frame}");
+    dispatcher.shutdown().unwrap();
+    drop(visit);
+    parent.shutdown();
+}
+
+#[test]
+fn schedule_records_replay_a_compressed_run_after_shutdown() {
+    use crate::protocol::UserAction;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use deepanvil_runtime::thread_store::{compress_session, delete_session};
+
+    let (parent, release) = held_schedule_parent();
+    let store = parent.thread.schedules().unwrap();
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+    let first = start_held_run(&parent, &task);
+    let session = first.thread_id.as_deref().unwrap();
+    release.send(()).unwrap();
+    wait_for_schedule(|| store.view().live.is_empty());
+    store.delivered(&first.run_id).unwrap();
+    let second = start_held_run(&parent, &task);
+    assert_ne!(second.run_id, first.run_id);
+    wait_for_schedule(|| parent.host.handle().resolve_live_thread(session).is_err());
+    // The host forgets a thread only after its actor has ended and released the lease.
+    let compressed = compress_session(session).unwrap();
+    let bytes = std::fs::read(&compressed).unwrap();
+
+    let mut visit = AgentVisit::new(&parent);
+    publish_main_schedule(&mut visit, &parent);
+    let (actions, sent) = crossbeam_channel::unbounded();
+    let key = |state: &mut AppState, code| {
+        crate::command_surface_actions::handle_command_surface_key(
+            state,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &actions,
+        );
+    };
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut vim = crate::vim::VimState::new(false);
+    let mut textarea = crate::composer_textarea::make_textarea_with_text_at_cursor(
+        "keep this main draft",
+        4,
+        &vim,
+        &theme,
+    );
+    let mut presentation = crate::terminal_presentation::TerminalPresentation::new(
+        false,
+        crate::terminal_presentation::TerminalPresentationProfile {
+            osc9_supported: false,
+            tmux_passthrough: false,
+        },
+    );
+    let pending = crate::bridge::PendingWorkflowNotifications::new();
+    let mut apply = |visit: &mut AgentVisit, textarea: &mut ratatui_textarea::TextArea| {
+        for event in visit.events.try_iter() {
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                crate::runtime_event_actions::handle_runtime_event(
+                    payload,
+                    &mut visit.state,
+                    &actions,
+                    &pending,
+                    textarea,
+                    &mut vim,
+                    &theme,
+                    &mut presentation,
+                );
+            }
+        }
+    };
+    crate::surfaces::schedule::open(&mut visit.state);
+    key(&mut visit.state, KeyCode::Enter);
+    let UserAction::ReadSchedule(read) = sent.try_recv().unwrap() else {
+        panic!("runs page read");
+    };
+    visit.state.update(crate::action_dispatcher::read_schedule(
+        Some(&parent.thread),
+        read,
+    ));
+    key(&mut visit.state, KeyCode::Enter);
+    let UserAction::FocusScheduleRun(request) = sent.try_recv().expect("live run focus") else {
+        panic!("live run focus");
+    };
+    visit.view.handle(
+        super::HostedChildAction::ScheduleRun(request),
+        &visit.control,
+    );
+    apply(&mut visit, &mut textarea);
+    assert!(textarea.is_empty());
+    textarea.insert_str("unsent run draft");
+    assert_eq!(
+        visit.state.conversation_target().task_id(),
+        Some(second.agent_task_id.as_str())
+    );
+    let target = visit.state.submission_target(false);
+    let message = |target| UserAction::QueuePrompt {
+        target,
+        prompt: "Only for the run".into(),
+        bindings: Default::default(),
+        images: Vec::new(),
+    };
+    visit
+        .view
+        .send_to_agent(&target, message(target.clone()))
+        .unwrap_or_else(|error| panic!("{}", error.message));
+
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    apply(&mut visit, &mut textarea);
+    assert_eq!(
+        crate::composer_textarea::textarea_text(&textarea),
+        "keep this main draft"
+    );
+    assert_eq!(textarea.cursor(), (0, 4));
+    key(&mut visit.state, KeyCode::Down);
+    assert_eq!(visit.state.command_surface.as_ref().unwrap().selected, 1);
+    let open_ended = |visit: &mut AgentVisit| {
+        key(&mut visit.state, KeyCode::Enter);
+        let UserAction::FocusScheduleRun(request) = sent.try_recv().expect("ended run focus")
+        else {
+            panic!("ended run focus");
+        };
+        visit.view.handle(
+            super::HostedChildAction::ScheduleRun(request),
+            &visit.control,
+        );
+        visit.apply();
+        assert!(visit.state.finished_child);
+    };
+    open_ended(&mut visit);
+    let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+    assert!(
+        frame.contains("Mock completed after tool execution."),
+        "{frame}"
+    );
+    let target = visit.state.submission_target(false);
+    let refusal = visit
+        .view
+        .send_to_agent(&target, message(target.clone()))
+        .unwrap_err();
+    assert!(
+        refusal.message.contains("This run has ended"),
+        "{}",
+        refusal.message
+    );
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    assert_eq!(visit.state.command_surface.as_ref().unwrap().selected, 1);
+    assert_eq!(
+        visit.state.surface_session.thread_id().as_deref(),
+        Some(parent.thread.thread_id())
+    );
+    assert_eq!(std::fs::read(&compressed).unwrap(), bytes);
+    assert!(parent.host.handle().resolve_live_thread(session).is_err());
+
+    delete_session(session).unwrap();
+    open_ended(&mut visit);
+    assert!(matches!(visit.state.transcript.messages.as_slice(),
+        [crate::transcript_state::ChatMessage::System { text, .. }]
+        if text == "This run's conversation was removed by deepanvil storage."));
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    let cleared = parent.thread.clear_schedule_history(&task.id).unwrap();
+    assert_eq!(
+        (cleared.records, cleared.conversations, cleared.stayed),
+        (1, 0, 0)
+    );
+    assert!(store.runs_page(&task.id, None, 20).unwrap().is_empty());
+    visit.state.clear_command_surface();
+    visit
+        .state
+        .update(super::TuiEvent::SchedulesUpdated(Some(store.view())));
+    visit.state.show_agents();
+    let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+    assert!(frame.contains("1 task · 1 active"), "{frame}");
+    assert!(
+        frame.contains("Commit digest · scheduled · running"),
+        "{frame}"
+    );
+    assert!(
+        visit
+            .state
+            .agent_display_tasks()
+            .iter()
+            .all(|row| row.id != first.agent_task_id)
+    );
+    assert!(
+        visit
+            .state
+            .agent_display_tasks()
+            .iter()
+            .any(|row| row.id == second.agent_task_id)
+    );
+    release.send(()).unwrap();
+    drop(visit);
+    parent.shutdown();
+}
+
+fn load_schedule_catalog(state: &mut AppState, parent: &ChildThread) -> Vec<String> {
+    let page = deepanvil_runtime::thread_store::list_session_page(0, 100, false, None).unwrap();
+    let owner = parent.thread.session_id().unwrap();
+    let saved_runs = page
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.parent_id.as_deref() == Some(owner) && session.is_scheduled_run().unwrap()
+        })
+        .map(|session| session.session_id.clone())
+        .collect::<Vec<_>>();
+    let catalog = crate::session_catalog::SessionCatalog::from_page(&state.project_path, page);
+    for session in catalog.children_of(owner) {
+        assert!(!saved_runs.contains(&session.session_id));
+    }
+    state
+        .console
+        .get_or_insert_with(Default::default)
+        .threads
+        .catalog = Some(catalog);
+    saved_runs
+}
+
+fn hosted_switch_events(
+    parent: &ChildThread,
+    state: &mut AppState,
+    current: &mut Option<super::RuntimeThreadHandle>,
+    action: crate::hosted_session_lifecycle::HostedSessionAction,
+) -> Vec<super::TuiEvent> {
+    use crate::protocol::TuiEvent;
+    let (root, events) = crossbeam_channel::unbounded();
+    let mut sender = root.clone();
+    let mut attachment = state
+        .active_session_attachment
+        .unwrap_or(SessionAttachmentId::new(1));
+    let routing = super::Arc::new(super::Mutex::new(super::AttachmentRouting::new(attachment)));
+    let control = super::TuiSurfaceTaskControl::isolated_for_test();
+    crate::hosted_session_lifecycle::handle_hosted_session_action(
+        action,
+        current,
+        &parent.host.handle(),
+        &super::Arc::new(super::Mutex::new(parent.config.clone())),
+        &Default::default(),
+        &crate::bridge::PendingWorkflowNotifications::new(),
+        &root,
+        &mut sender,
+        &mut attachment,
+        &routing,
+        &control,
+    );
+    sender
+        .send(TuiEvent::Notice("end of switch events".into()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+    let mut received = Vec::new();
+    loop {
+        let event = events.recv_deadline(deadline).unwrap();
+        if let Ok(Some(event)) = accept_attached_tui_event(state, event) {
+            if matches!(&event, TuiEvent::Notice(text) if text == "end of switch events") {
+                return received;
+            }
+            state.update(event.clone());
+            received.push(event);
+        }
+    }
+}
+
+fn assert_switch_notice(events: &[super::TuiEvent], expected: Option<&str>) {
+    use crate::protocol::TuiEvent;
+    let mut new_view = false;
+    let mut notices = Vec::new();
+    for event in events {
+        match event {
+            TuiEvent::NewSessionStarted | TuiEvent::HistoryLoaded { .. } => new_view = true,
+            TuiEvent::Notice(text) if text.starts_with("Stopped ") => {
+                assert!(
+                    new_view,
+                    "notice was sent before the new conversation was shown"
+                );
+                notices.push(text.as_str());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(notices, expected.into_iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
+    use crate::hosted_session_lifecycle::HostedSessionAction;
+    use deepanvil_runtime::schedules::{Days, Outcome, Rule, TaskDraft, TaskMode};
+    for switch in ["new", "fork", "resume"] {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (parent, release) = held_schedule_parent_with(now_ms, |_| {});
+        let saved = parent
+            .host
+            .start_thread(parent.config.clone(), "another conversation")
+            .unwrap();
+        let saved_id = saved.session_id().unwrap().to_owned();
+        saved.shutdown().unwrap();
+        let store = parent.thread.schedules().unwrap();
+        let task = store
+            .commit(
+                store
+                    .normalize(
+                        None,
+                        TaskDraft {
+                            name: "Commit digest".into(),
+                            prompt: "Report changes".into(),
+                            mode: TaskMode::AutoEdit,
+                            model: None,
+                            rule: Rule::At {
+                                hour: 9,
+                                minute: 0,
+                                days: Days::Every,
+                            },
+                            run_limit_secs: None,
+                            failure_limit: None,
