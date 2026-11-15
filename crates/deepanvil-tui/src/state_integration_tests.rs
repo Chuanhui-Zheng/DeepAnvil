@@ -3932,3 +3932,789 @@ fn a_disconnect_after_a_turn_ended_says_the_connection_was_lost() {
     state.update(TuiEvent::Error("could not load the goal".to_string()));
 
     state.update(TuiEvent::SessionCompleted {
+        status: "disconnected".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic)) if diagnostic.code() == "connection.disconnected"
+    ));
+}
+
+#[test]
+fn cancelled_terminal_without_an_error_explains_the_stop() {
+    let mut state = state();
+    state.push_message(ChatMessage::User("run it".to_string()));
+    state.enter_running();
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "cancelled".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.code() == "operation.cancelled"
+                && diagnostic.level() == crate::diagnostics::DiagnosticLevel::Info
+    ));
+}
+
+#[test]
+fn operation_rejection_reports_error_and_returns_idle() {
+    let mut state = state();
+    state.enter_running();
+
+    state.update(TuiEvent::OperationRejected(
+        "operation could not start".to_string(),
+    ));
+
+    assert_eq!(state.status, AppStatus::Idle);
+    assert_eq!(state.running_started_at, None);
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.detail() == "operation could not start"
+    ));
+}
+
+#[test]
+fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
+    let mut state = state();
+    crate::command_surface::open_surface(
+        &mut state,
+        crate::command_surface::SurfaceKind::Sessions,
+        0,
+        "",
+        crate::command_surface::SurfaceData::Fixture(vec![]),
+    );
+    state.confirm = Some(crate::command_surface::ConfirmRequest {
+        title: "Old action?".into(),
+        body: Vec::new(),
+        confirm_label: "Run".into(),
+        action: UserAction::GoalShow.into(),
+    });
+    let operation_id = SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
+    ])
+    .unwrap();
+
+    let projection = |next_seq: u64, recoverable_operation_id: Option<SurfaceOperationId>| {
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(next_seq),
+            session_id: Some("recovery-session".to_string()),
+            title: "Recovery session".to_string(),
+            usage_revision: next_seq,
+            usage: UsageTotals::default(),
+            context_revision: next_seq,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: Vec::new(),
+            current_goal: None,
+            foreground_operation_id: recoverable_operation_id.clone(),
+            recoverable_operation_id,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        }
+    };
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        1,
+        Some(operation_id.clone()),
+    ))));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_id));
+    assert!(state.recovery_prompt_visible);
+    assert!(state.command_surface.is_none());
+    assert!(state.confirm.is_none());
+    assert!(state.surface_geometry.is_none());
+
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 2,
+        task: None,
+    });
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_id));
+
+    state.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: Vec::new(),
+        plan: None,
+        label: "Resumed saved conversation.".to_string(),
+    });
+    state.update(TuiEvent::SessionCompleted {
+        status: "cancelled".to_string(),
+    });
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_id));
+    assert!(state.recovery_prompt_visible);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        2, None,
+    ))));
+    assert!(state.recoverable_operation_id().is_none());
+    assert!(!state.recovery_prompt_visible);
+}
+
+#[test]
+fn fix5_late_compacted_keeps_only_its_notice() {
+    let mut state = state();
+    let op = || SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let compact = op();
+    let next = op();
+    state.update(
+        TuiEvent::RuntimeTurnStarted {
+            turn_id: "next".into(),
+            wake: None,
+        }
+        .at_operation_cursor(
+            true,
+            &crate::surface_projection::test_surface_cursor(4),
+            &next,
+        ),
+    );
+    state.update(TuiEvent::OpenMessageRestored("still streaming".into()));
+    let tail = state.transcript.assistant_stream_tail.unwrap();
+    state.update(
+        TuiEvent::Compacted {
+            reason: "manual".into(),
+            strategy: "none".into(),
+            before_messages: 3,
+            after_messages: 3,
+            collapsed_messages: 0,
+            status_text: String::new(),
+        }
+        .at_operation_cursor(
+            true,
+            &crate::surface_projection::test_surface_cursor(3),
+            &compact,
+        ),
+    );
+    assert_eq!(state.status, AppStatus::Running);
+    assert_eq!(state.transcript.assistant_stream_tail, Some(tail));
+    assert_eq!(state.transcript.messages.iter().filter(|row| matches!(row, ChatMessage::System {text,..} if text.contains("3 messages unchanged"))).count(),1);
+}
+
+#[test]
+fn fix4_late_failure_keeps_its_line_without_finishing_the_new_stream() {
+    let mut state = state();
+    let op = || SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let first = op();
+    let second = op();
+    let send = |state: &mut AppState, seq, owner, event: TuiEvent| {
+        state.update(event.at_operation_cursor(
+            true,
+            &crate::surface_projection::test_surface_cursor(seq),
+            owner,
+        ))
+    };
+    send(
+        &mut state,
+        1,
+        &first,
+        TuiEvent::TurnStarted {
+            turn: 1,
+            started_at_ms: None,
+            task: None,
+        },
+    );
+    send(
+        &mut state,
+        3,
+        &second,
+        TuiEvent::RuntimeTurnStarted {
+            turn_id: "next".into(),
+            wake: None,
+        },
+    );
+    state.update(TuiEvent::OpenMessageRestored("not finished".into()));
+    let tail = state
+        .transcript
+        .assistant_stream_tail
+        .expect("second operation is streaming");
+    let failure = TuiDiagnostic::from_message(
+        crate::diagnostics::DiagnosticContext::Runtime,
+        "first provider failed",
+    );
+    send(&mut state, 2, &first, TuiEvent::Diagnostic(failure));
+    send(
+        &mut state,
+        2,
+        &first,
+        TuiEvent::SessionCompleted {
+            status: "failed".into(),
+        },
+    );
+    assert_eq!(state.transcript.assistant_stream_tail, Some(tail));
+    assert!(!state.current_turn_has_diagnostic());
+    assert!(state.last_completed_at.is_none());
+    assert_eq!(state.status, AppStatus::Running);
+    assert_eq!(state.transcript.messages.iter().filter(|row| matches!(row, ChatMessage::Diagnostic(diag) if diag.detail().contains("first provider failed"))).count(), 1);
+}
+
+#[test]
+fn fix4_recovery_closes_the_owners_approval() {
+    let mut state = state();
+    let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let cursor = crate::surface_projection::test_surface_cursor(3);
+    state.update(
+        TuiEvent::ApprovalNeeded {
+            key: interaction_key(TuiInteractionKind::Approval, "request"),
+            tool: "edit".into(),
+            target: None,
+            preview: None,
+            mcp_definition_changed: false,
+        }
+        .at_operation_cursor(true, &cursor, &owner),
+    );
+    assert!(state.approval_dialog.is_some());
+    state.update(
+        TuiEvent::TerminalRecoveryNeeded("typed TUI terminal commit requires recovery".into())
+            .at_operation_cursor(true, &cursor, &owner),
+    );
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(state.approval_dialog.is_none());
+}
+
+#[test]
+fn committed_lifecycle_keeps_the_newer_operations_dialog() {
+    for submitted in [false, true] {
+        let mut state = state();
+        let operation =
+            || SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let first = operation();
+        let second = operation();
+        let deliver = |state: &mut AppState, seq, owner, event: TuiEvent| {
+            state.update(event.at_operation_cursor(
+                true,
+                &crate::surface_projection::test_surface_cursor(seq),
+                owner,
+            ))
+        };
+        let queued_start = || TuiEvent::RuntimeTurnStarted {
+            turn_id: "B".into(),
+            wake: None,
+        };
+        deliver(
+            &mut state,
+            1,
+            &first,
+            if submitted {
+                TuiEvent::TurnStarted {
+                    started_at_ms: None,
+                    task: None,
+                    turn: 1,
+                }
+            } else {
+                TuiEvent::RuntimeTurnStarted {
+                    turn_id: "A".into(),
+                    wake: None,
+                }
+            },
+        );
+        deliver(&mut state, 3, &second, queued_start());
+        deliver(
+            &mut state,
+            2,
+            &first,
+            TuiEvent::SessionCompleted {
+                status: "success".into(),
+            },
+        );
+        assert_eq!(
+            state.status,
+            AppStatus::Running,
+            "late terminal after B started"
+        );
+        deliver(
+            &mut state,
+            4,
+            &second,
+            TuiEvent::ApprovalNeeded {
+                key: interaction_key(TuiInteractionKind::Approval, "B-request"),
+                tool: "edit".into(),
+                target: None,
+                preview: None,
+                mcp_definition_changed: false,
+            },
+        );
+        deliver(
+            &mut state,
+            2,
+            &first,
+            TuiEvent::SessionCompleted {
+                status: "success".into(),
+            },
+        );
+        assert_eq!(
+            state.status,
+            AppStatus::WaitingApproval,
+            "submitted A: {submitted}"
+        );
+        deliver(&mut state, 3, &second, queued_start());
+        assert_eq!(state.status, AppStatus::WaitingApproval);
+        assert_eq!(state.approval_dialog.unwrap().id, "B-request");
+        state.approval_dialog = None;
+        deliver(
+            &mut state,
+            5,
+            &second,
+            TuiEvent::UserInputRequested {
+                key: interaction_key(TuiInteractionKind::UserInput, "B-input"),
+                questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                    "choice?",
+                    vec!["yes".into()],
+                ),
+            },
+        );
+        deliver(&mut state, 6, &second, queued_start());
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+        assert!(state.user_input_dialog.is_some());
+    }
+}
+
+#[test]
+fn surface_operation_projection_fences_conflicts_and_resets() {
+    let mut state = state();
+    let operation_a = SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 4,
+    ])
+    .unwrap();
+    let operation_b = SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5,
+    ])
+    .unwrap();
+    let projection =
+        |next_seq: u64, operation: Option<SurfaceOperationId>| SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(next_seq),
+            session_id: Some("operation-session".to_string()),
+            title: "Operation session".to_string(),
+            usage_revision: next_seq,
+            usage: UsageTotals::default(),
+            context_revision: next_seq,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: Vec::new(),
+            current_goal: None,
+            foreground_operation_id: operation.clone(),
+            recoverable_operation_id: operation,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        };
+    let recovery_notice_count = |state: &AppState| {
+        state.transcript.messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, ChatMessage::System { text, .. } if text.starts_with("A recoverable operation is suspended."))
+                })
+                .count()
+    };
+
+    let accepted = projection(1, Some(operation_a.clone()));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        accepted.clone(),
+    )));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(accepted)));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_a));
+    assert_eq!(recovery_notice_count(&state), 1);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        1,
+        Some(operation_b.clone()),
+    ))));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_a));
+    assert_eq!(recovery_notice_count(&state), 1);
+
+    let mut mismatched = projection(2, Some(operation_b.clone()));
+    mismatched.foreground_operation_id = Some(operation_a.clone());
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(mismatched)));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_a));
+    assert_eq!(recovery_notice_count(&state), 1);
+
+    let mut mismatched_reset = projection(2, Some(operation_b.clone()));
+    mismatched_reset.foreground_operation_id = Some(operation_a.clone());
+    mismatched_reset.session_id = Some("invalid-reset-session".to_string());
+    state.update(TuiEvent::SessionProjectionReset(Box::new(mismatched_reset)));
+    assert_eq!(state.current_session_id(), Some("operation-session"));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_a));
+    assert_eq!(recovery_notice_count(&state), 1);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        2,
+        Some(operation_b.clone()),
+    ))));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_b));
+    assert_eq!(recovery_notice_count(&state), 2);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        3, None,
+    ))));
+    assert!(state.recoverable_operation_id().is_none());
+    assert!(!state.recovery_prompt_visible);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        2,
+        Some(operation_b.clone()),
+    ))));
+    assert!(state.recoverable_operation_id().is_none());
+
+    let mut other_session = projection(4, Some(operation_b.clone()));
+    other_session.cursor.incarnation = deepanvil_runtime::surface::SurfaceIncarnation::try_from_bytes([
+        0x02, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 6,
+    ])
+    .unwrap();
+    other_session.session_id = Some("other-operation-session".to_string());
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        other_session.clone(),
+    )));
+    assert!(state.recoverable_operation_id().is_none());
+
+    state.update(TuiEvent::SessionProjectionReset(Box::new(other_session)));
+    assert_eq!(state.current_session_id(), Some("other-operation-session"));
+    assert_eq!(state.recoverable_operation_id(), Some(&operation_b));
+    assert!(state.recovery_prompt_visible);
+}
+
+#[test]
+fn workflow_task_projection_fences_contradictory_equal_cursor() {
+    let mut state = state();
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child".into()),
+    });
+    let projection = |tasks| SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(1),
+        session_id: Some("workflow-task-session".to_string()),
+        title: "Workflow task session".to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: tasks,
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    let accepted = projection(vec![workflow_task_summary("task-a", "Accepted task")]);
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        accepted.clone(),
+    )));
+
+    let contradictory = projection(vec![workflow_task_summary("task-b", "Contradictory task")]);
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(contradictory)));
+
+    assert_eq!(state.workflow_tasks(), accepted.workflow_tasks);
+    assert_eq!(state.focused_workflow_tasks, accepted.workflow_tasks);
+}
+
+#[test]
+fn usage_projection_allows_compaction_drop_and_rejects_stale_revision() {
+    let mut state = state();
+    let before_compaction = UsageTotals {
+        input_tokens: 50_000,
+        output_tokens: 800,
+        cache_tokens: 400,
+        estimated_cost_usd: 0.03,
+        service: Default::default(),
+    };
+    let after_compaction = UsageTotals {
+        input_tokens: 8_000,
+        output_tokens: 900,
+        cache_tokens: 450,
+        estimated_cost_usd: 0.035,
+        service: Default::default(),
+    };
+    let stale = UsageTotals {
+        input_tokens: 60_000,
+        output_tokens: 700,
+        cache_tokens: 350,
+        estimated_cost_usd: 0.025,
+        service: Default::default(),
+    };
+
+    let projection = |usage_revision, usage| SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(usage_revision),
+        session_id: Some("usage-session".to_string()),
+        title: "Usage session".to_string(),
+        usage_revision,
+        usage,
+        context_revision: 1,
+        context_used_tokens: 8_000,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        10,
+        before_compaction,
+    ))));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        11,
+        after_compaction.clone(),
+    ))));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        9, stale,
+    ))));
+
+    assert_eq!(state.usage(), &after_compaction);
+}
+
+#[test]
+fn surface_session_projection_fences_stale_and_cross_thread_identity() {
+    let mut state = state();
+    let projection = |cursor, session_id: &str, title: &str| SurfaceProjectionState {
+        cursor,
+        session_id: Some(session_id.to_string()),
+        title: title.to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    let committed = projection(
+        crate::surface_projection::test_surface_cursor(2),
+        "session-1",
+        "Committed title",
+    );
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(committed)));
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(1),
+        "session-1",
+        "Stale title",
+    ))));
+    assert_eq!(
+        state.current_session_title(),
+        Some("Committed title"),
+        "an older cursor must not overwrite the accepted title"
+    );
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(2),
+        "session-1",
+        "Contradictory title",
+    ))));
+    assert_eq!(
+        state.current_session_title(),
+        Some("Committed title"),
+        "an equal cursor with contradictory identity must be rejected"
+    );
+
+    let mut different_cursor = crate::surface_projection::test_surface_cursor(1);
+    let mut thread_bytes = [9; 16];
+    thread_bytes[6] = 0x79;
+    thread_bytes[8] = 0x89;
+    different_cursor.thread_id =
+        deepanvil_runtime::surface::SurfaceThreadId::try_from_bytes(thread_bytes)
+            .expect("different test surface thread id");
+    let mut different_projection = projection(different_cursor, "session-2", "Different thread");
+    different_projection.usage.input_tokens = 99;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        different_projection.clone(),
+    )));
+    assert_eq!(
+        state.current_session_id(),
+        Some("session-1"),
+        "ordinary projection cannot switch threads"
+    );
+    assert_eq!(
+        state.usage().input_tokens,
+        0,
+        "rejected identity must reject the whole projection envelope"
+    );
+
+    state.update(TuiEvent::SessionProjectionReset(Box::new(
+        different_projection,
+    )));
+    assert_eq!(state.current_session_id(), Some("session-2"));
+    assert_eq!(state.current_session_title(), Some("Different thread"));
+    assert_eq!(state.usage().input_tokens, 99);
+    assert!(
+        !state.welcome_visible(),
+        "the new view is waiting for history"
+    );
+
+    state.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::User("Saved prompt".into())],
+        plan: None,
+        label: "Resumed saved conversation.".into(),
+    });
+    assert!(!state.welcome_visible());
+}
+
+#[test]
+fn surface_session_projection_presents_once_per_cursor() {
+    let mut state = state();
+    let projection = |next_seq, title: &str, session_presentation| SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(next_seq),
+        session_id: Some("session-1".to_string()),
+        title: title.to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation,
+        mcp_catalog: Default::default(),
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        1,
+        "Initial title",
+        None,
+    ))));
+    let renamed = projection(
+        2,
+        "Committed title",
+        Some(crate::surface_projection::SessionProjectionPresentation::Renamed),
+    );
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(renamed.clone())));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(renamed.clone())));
+    let duplicate_directive = SurfaceProjectionState {
+        session_presentation: Some(
+            crate::surface_projection::SessionProjectionPresentation::Forked,
+        ),
+        ..renamed
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        duplicate_directive,
+    )));
+
+    assert_eq!(state.current_session_title(), Some("Committed title"));
+    assert_eq!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ChatMessage::System { text, .. }
+                        if text == "Renamed conversation to Committed title."
+                )
+            })
+            .count(),
+        1
+    );
+    assert!(!state.transcript.messages.iter().any(|message| {
+        matches!(message, ChatMessage::System { text, .. } if text.starts_with("Forked conversation"))
+    }));
+}
+
+#[test]
+fn rejected_reset_preserves_existing_surface_state() {
+    let mut state = state();
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(1),
+            session_id: Some("session-1".to_string()),
+            title: "Existing title".to_string(),
+            usage_revision: 1,
+            usage: UsageTotals {
+                input_tokens: 7,
+                ..UsageTotals::default()
+            },
+            context_revision: 1,
+            context_used_tokens: 3,
+            context_limit_tokens: 100,
+            workflow_tasks: Vec::new(),
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        },
+    )));
+    state.push_message(ChatMessage::User("keep me".to_string()));
+
+    state.update(TuiEvent::SessionProjectionReset(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(2),
+            session_id: None,
+            title: "Invalid ephemeral rename".to_string(),
+            usage_revision: 2,
+            usage: UsageTotals::default(),
+            context_revision: 2,
+            context_used_tokens: 0,
+            context_limit_tokens: 0,
+            workflow_tasks: Vec::new(),
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: Some(
+                crate::surface_projection::SessionProjectionPresentation::Renamed,
+            ),
+            mcp_catalog: Default::default(),
+        },
+    )));
+
+    assert_eq!(state.current_session_id(), Some("session-1"));
+    assert_eq!(state.current_session_title(), Some("Existing title"));
+    assert_eq!(state.usage().input_tokens, 7);
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::User(prompt)] if prompt == "keep me"
+    ));
+}
+
+#[test]
+fn surface_goal_projection_rejects_equal_usage_stale_snapshot() {
+    let mut state = state();
+    let committed = ThreadGoal {
+        session_id: "goal-session".to_string(),
+        objective: "new objective".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Paused,
+        token_budget: Some(10_000),
+        tokens_used: 100,
+        time_used_seconds: 10,
+        created_at: 1,
+        updated_at: 3,
+    };
+    let stale = ThreadGoal {
+        objective: "old objective".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        tokens_used: 10,
+        time_used_seconds: 1,
+        updated_at: 2,
+        ..committed.clone()
+    };
+    let projection = |cursor, goal, goal_presentation| SurfaceProjectionState {
+        cursor,
+        session_id: Some("goal-session".to_string()),
+        title: "Goal session".to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: goal,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
