@@ -1572,3 +1572,790 @@ mod agent_visit {
         with_streaming_main(|thread, snapshot| {
             thread
                 .prompt_queue(deepanvil_runtime::prompt_queue::PromptQueueAction::Add {
+                    input: "later".into(),
+                })
+                .unwrap();
+            let mut state = state();
+            return_to_main(&mut state, thread, &snapshot);
+            let frame = crate::test_support::frame_string(&mut state, 120, 40);
+            assert!(frame.contains("Queued 1"), "{frame}");
+        });
+    }
+
+    #[test]
+    fn a_terminal_main_return_cannot_be_revived_by_its_queued_start() {
+        use deepanvil_runtime::surface::{
+            OperationTerminal, OperationTerminalRecord, SurfaceFinalizeIntentId,
+        };
+        with_streaming_main(|thread, mut snapshot| {
+            let operation = snapshot.foreground_operation.as_mut().unwrap();
+            let turn = operation
+                .generations
+                .last()
+                .unwrap()
+                .logical_turn_id
+                .clone();
+            operation.terminal = Some(OperationTerminalRecord {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id: SurfaceFinalizeIntentId::try_from_bytes(
+                    *operation.operation_id.as_bytes(),
+                )
+                .unwrap(),
+                terminal: OperationTerminal::Succeeded {
+                    usage: Default::default(),
+                },
+                usage: Default::default(),
+                source_diagnostic_digest: None,
+                settlement_receipts: vec![],
+                completion_proof: Default::default(),
+                committed_at: UnixMillis::new(1),
+            });
+            let mut state = state();
+            return_to_main(&mut state, thread, &snapshot);
+            let mut running = crate::test_support::runtime_queue_running_the_first(&["queued"]);
+            running.items[0].client_user_message_id =
+                deepanvil_runtime::prompt_queue::ClientUserMessageId::parse(
+                    turn.as_str().strip_prefix("turn_").unwrap(),
+                )
+                .unwrap();
+            state.update(TuiEvent::PromptQueueUpdated(running));
+            assert_eq!(state.status, AppStatus::Idle);
+        });
+    }
+
+    #[test]
+    fn restored_text_remains_visible_at_response_completion() {
+        let mut state = state();
+        state.enter_running();
+        state.update(TuiEvent::OpenMessageRestored("prefix".into()));
+        state.update(TuiEvent::AssistantResponseCompleted(
+            Some("prefix and tail".into()),
+            None,
+        ));
+        let frame = crate::test_support::frame_string(&mut state, 120, 40);
+        assert_eq!(frame.matches("prefix and tail").count(), 1, "{frame}");
+    }
+
+    #[test]
+    fn child_focus_does_not_invent_a_parent_status() {
+        let mut state = state();
+        state.enter_running();
+        state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("child".into()),
+        });
+        assert_eq!(state.main_behind_child, None);
+    }
+
+    #[test]
+    fn the_live_main_clock_uses_its_admitted_task_even_before_reconciliation() {
+        with_streaming_main(|thread, snapshot| {
+            let turn = &snapshot
+                .foreground_operation
+                .as_ref()
+                .unwrap()
+                .agent_loop_turns[0];
+            let admitted = turn.admitted_main_task_id.as_ref().unwrap();
+            assert_ne!(admitted, &turn.task_id);
+            assert!(!snapshot.tasks.iter().any(|row| &row.task_id == admitted));
+            let started = thread
+                .task_registry()
+                .get_cached(admitted.as_str())
+                .unwrap()
+                .started_at_ms
+                .unwrap();
+            let mut state = state();
+            let hydrated_start = return_to_main(&mut state, thread, &snapshot);
+            assert_eq!(state.status, AppStatus::Running);
+            assert_eq!(hydrated_start, Some(started.try_into().unwrap()));
+            let until_second = (started + 1000 - chrono::Utc::now().timestamp_millis()).max(0);
+            std::thread::sleep(std::time::Duration::from_millis(until_second as u64 + 1));
+            assert_running_seconds(&crate::test_support::frame_string(&mut state, 120, 40), 1);
+        });
+    }
+
+    #[test]
+    fn an_agents_view_has_no_inherited_context_line() {
+        let mut state = state();
+        focus(
+            &mut state,
+            "child",
+            &parent_of_child(),
+            &snapshot_with_child(1, 6),
+        );
+        assert_no_label(&state);
+    }
+
+    #[test]
+    fn opening_a_sibling_keeps_main_shown_as_running() {
+        with_streaming_main(|thread, snapshot| {
+            let mut state = state();
+            let mut main = parent_of_child();
+            main.foreground_operation = snapshot.foreground_operation.clone();
+            state.enter_running();
+            focus(&mut state, "child", &main, &snapshot);
+            return_to_main(&mut state, thread, &snapshot);
+            state.set_status(AppStatus::Idle);
+            let mut sibling = main.tasks[0].clone();
+            sibling.task_id = deepanvil_runtime::surface::SurfaceTaskId::try_new("sibling").unwrap();
+            main.tasks.push(sibling);
+            focus(&mut state, "sibling", &main, &snapshot);
+            assert_eq!(state.main_behind_child, Some(SideParentStatus::Running));
+            assert!(
+                crate::test_support::frame_string(&mut state, 120, 40)
+                    .contains("Main is running · Esc return")
+            );
+        });
+    }
+
+    #[test]
+    fn an_agents_timer_counts_from_its_start_however_often_it_is_opened() {
+        with_streaming_main(|thread, snapshot| {
+            let mut state = state();
+            let main = parent_of_child();
+            for _ in 0..2 {
+                focus(&mut state, "child", &main, &snapshot);
+                assert!(state.running_started_at.unwrap().elapsed().as_secs() >= 30);
+                assert_running_seconds(&crate::test_support::frame_string(&mut state, 120, 40), 30);
+                return_to_main(&mut state, thread, &snapshot);
+            }
+        });
+    }
+
+    #[test]
+    fn a_snapshot_clock_in_the_future_starts_now() {
+        let mut state = state();
+        let before = Instant::now();
+        state.update(TuiEvent::TurnStarted {
+            turn: 0,
+            task: None,
+            started_at_ms: Some(u64::MAX),
+        });
+        let start = state.running_started_at.unwrap();
+        assert!((before..=Instant::now()).contains(&start));
+    }
+
+    #[test]
+    fn a_child_view_reports_the_interaction_main_is_waiting_for() {
+        use deepanvil_runtime::surface::{
+            DisplayText, InteractionRevision, InteractionUnavailableDisposition, NonEmptyText,
+            ResponseRouteEpoch, SurfaceInteractionId, SurfaceInteractionKind,
+            SurfaceInteractionLifecycle, SurfaceInteractionRequest, SurfaceInteractionRoute,
+            SurfaceInteractionView, SurfaceMcpElicitationRequest,
+        };
+
+        with_streaming_main(|thread, mut main| {
+            let child = parent_of_child();
+            let mut state = state();
+            let question = NonEmptyText::try_new("Continue?").unwrap();
+            for (kind, request, status) in [
+                (
+                    SurfaceInteractionKind::McpElicitation,
+                    SurfaceInteractionRequest::McpElicitation {
+                        server_name: NonEmptyText::try_new("mock").unwrap(),
+                        server_request_id: NonEmptyText::try_new("1").unwrap(),
+                        message: DisplayText::new("Continue?"),
+                        request: SurfaceMcpElicitationRequest::Form {
+                            requested_schema: None,
+                            supported_schema: None,
+                        },
+                    },
+                    SideParentStatus::NeedsApproval,
+                ),
+                (
+                    SurfaceInteractionKind::UserInput,
+                    SurfaceInteractionRequest::UserInput {
+                        question,
+                        suggestions: vec![],
+                    },
+                    SideParentStatus::NeedsInput,
+                ),
+            ] {
+                main.interactions = vec![SurfaceInteractionView {
+                    interaction_id: SurfaceInteractionId::try_from_bytes([
+                        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
+                    ])
+                    .unwrap(),
+                    revision: InteractionRevision::try_new(1).unwrap(),
+                    fence: main
+                        .foreground_operation
+                        .as_ref()
+                        .unwrap()
+                        .generations
+                        .last()
+                        .unwrap()
+                        .fence
+                        .clone(),
+                    kind,
+                    request,
+                    route: SurfaceInteractionRoute::Unassigned {
+                        epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                    },
+                    lifecycle: SurfaceInteractionLifecycle::Requested,
+                    recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+                }];
+                focus(&mut state, "child", &main, &child);
+                assert_eq!(state.main_behind_child, Some(status));
+                use deepanvil_runtime::surface::{
+                    AttachResult, FreshAttachRequest, SurfaceAttachmentRole, SurfaceRequestId,
+                };
+                let control = crate::operation_controller::TuiSurfaceTaskControl::new();
+                let AttachResult::FreshAttached { attachment } =
+                    thread.surface().attach_fresh(FreshAttachRequest {
+                        request_id: SurfaceRequestId::new(),
+                        role: SurfaceAttachmentRole::Tui,
+                        requested_capabilities: [
+                            deepanvil_runtime::surface::SurfaceCapability::ReadSnapshot,
+                        ]
+                        .into(),
+                        interaction_capabilities: Default::default(),
+                    })
+                else {
+                    panic!("attach")
+                };
+                control
+                    .install_surface(
+                        attachment.client,
+                        main.interactions[0].fence.operation_id.clone(),
+                    )
+                    .unwrap();
+                let parent = crate::protocol::SessionAttachmentId::new(1);
+                let (sender, events) = mpsc::unbounded();
+                let routing = std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::attachment_routing::AttachmentRouting::new(parent),
+                ));
+                crate::attachment_routing::AttachmentRouting::switch_attachment_deferred(
+                    &routing, &sender, parent, None,
+                );
+                let duplicate = control
+                    .register_surface_interaction(&main.interactions[0])
+                    .unwrap();
+                crate::hosted_child::project_returned_main(
+                    thread, &main, parent, &sender, &control, &routing,
+                )
+                .unwrap();
+                apply_attached(&mut state, events.clone());
+                assert_eq!(state.status, AppStatus::WaitingUserInput);
+                assert!(
+                    crate::test_support::frame_string(&mut state, 120, 40).contains("Continue?")
+                );
+                routing.lock().unwrap().route(&sender, parent, duplicate);
+                crate::attachment_routing::AttachmentRouting::release_deferred_parent_events(
+                    &routing, &sender,
+                );
+                assert_eq!(events.try_iter().count(), 0, "request replayed twice");
+            }
+        });
+    }
+
+    #[test]
+    fn returning_to_an_idle_main_does_not_keep_the_child_running() {
+        with_streaming_main(|thread, child| {
+            let main = parent_of_child();
+            let mut state = state();
+            focus(&mut state, "child", &main, &child);
+            assert_eq!(state.status, AppStatus::Running);
+            return_to_main(&mut state, thread, &main);
+            assert_eq!(state.status, AppStatus::Idle);
+            assert!(state.running_started_at.is_none());
+            assert_no_label(&state);
+        });
+    }
+
+    #[test]
+    fn reprojection_replaces_the_plan_without_ending_the_turn() {
+        let mut state = state();
+        state.enter_running();
+        for explanation in [Some("current plan"), None] {
+            state.update(TuiEvent::ConversationReprojected {
+                agent_lines: Default::default(),
+                messages: vec![],
+                plan: explanation.map(|text| (Some(text.to_owned()), vec![])),
+            });
+            assert_eq!(
+                state.current_plan().and_then(|(text, _)| text.as_deref()),
+                explanation
+            );
+            assert_eq!(state.status, AppStatus::Running);
+            assert!(state.transcript.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_side_conversation_keeps_its_label() {
+        let mut state = state();
+        let (sender, events) = mpsc::unbounded();
+        crate::hosted_session::project_hosted_thread_attached(
+            SurfaceProjectionState::from_surface_snapshot(&parent_of_child()),
+            crate::hosted_session::HostedConversation {
+                agent_lines: Default::default(),
+                messages: vec![],
+                plan: None,
+            },
+            Some("Inherited conversation context."),
+            crate::protocol::SessionAttachmentId::new(3),
+            &sender,
+        )
+        .unwrap();
+        apply_attached(&mut state, events);
+        assert!(
+            matches!(state.transcript.messages.last(), Some(ChatMessage::System { text, .. }) if text == "Inherited conversation context.")
+        );
+        assert_eq!(state.status, AppStatus::Idle);
+    }
+
+    fn open_child_task_transcript(state: &mut AppState) {
+        let request = crate::protocol::TaskTranscriptRequest {
+            task_id: "child".into(),
+            expected_revision: 1,
+        };
+        state.begin_task_transcript_request(request.clone());
+        state.update(TuiEvent::TaskTranscriptResult {
+            request,
+            result: crate::protocol::TaskTranscriptResult::unavailable("no saved transcript"),
+        });
+    }
+
+    fn scroll_up_in_long_conversation(state: &mut AppState) {
+        state.update(TuiEvent::ConversationReprojected {
+            agent_lines: Default::default(),
+            messages: (0..40)
+                .map(|row| ChatMessage::Assistant(format!("Transcript row {row}")))
+                .collect(),
+            plan: None,
+        });
+        crate::test_support::frame_string(state, 100, 30);
+        assert!(state.viewport.scroll_offset > 3);
+        state.scroll_up(3);
+        assert!(!state.viewport.auto_scroll);
+    }
+
+    fn assert_conversation_at_end(state: &mut AppState) {
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        assert!(state.task_transcript().is_none());
+        assert!(state.viewport.auto_scroll);
+        crate::test_support::frame_string(state, 100, 30);
+        assert_eq!(
+            state.viewport.scroll_offset,
+            state
+                .viewport
+                .total_lines
+                .saturating_sub(state.viewport.visible_height)
+        );
+    }
+
+    fn show_returned_main(state: &mut AppState) {
+        let mut main = parent_of_child();
+        // An agent without a bound thread opens a transcript in the Agents panel.
+        main.subagents[0].child_thread_id = None;
+        state.update(TuiEvent::ReturnedMainProjection(
+            Box::new(SurfaceProjectionState::from_surface_snapshot(&main)),
+            None,
+        ));
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+    }
+
+    fn visiting_child() -> AppState {
+        let mut state = state();
+        let main = parent_of_child();
+        let mut child = main.clone();
+        child.tasks.clear();
+        child.subagents.clear();
+        focus(&mut state, "child", &main, &child);
+        state
+    }
+
+    #[test]
+    fn return_focus_keeps_the_agents_panel_opened_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        state.show_agents();
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(crate::test_support::frame_string(&mut state, 100, 30).contains("Tasks Workspace"));
+        assert!(state.main_behind_child.is_none());
+        assert!(state.agent_dock_selected_task_id.is_none());
+        assert!(state.focused_workflow_tasks.is_empty());
+    }
+
+    #[test]
+    fn return_focus_keeps_the_scroll_position_changed_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        scroll_up_in_long_conversation(&mut state);
+        let offset = state.viewport.scroll_offset;
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.viewport.scroll_offset, offset);
+        assert!(!state.viewport.auto_scroll);
+    }
+
+    #[test]
+    fn return_focus_keeps_the_task_transcript_opened_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        let actions = state.event_tx.clone();
+        assert!(crate::agent_workspace_actions::open_agent_task(
+            &mut state, &actions, "child"
+        ));
+        let request = state.task_transcript().unwrap().request.clone();
+        state.update(TuiEvent::TaskTranscriptResult {
+            request,
+            result: crate::protocol::TaskTranscriptResult::unavailable("no saved transcript"),
+        });
+        state.scroll_task_transcript_down();
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        let transcript = state
+            .task_transcript()
+            .expect("the task transcript stayed open");
+        assert_eq!(transcript.request.task_id, "child");
+        assert!(transcript.result.is_some());
+        assert_eq!(transcript.scroll, 1);
+    }
+
+    #[test]
+    fn return_focus_without_intervening_input_leaves_main_at_the_end() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        show_returned_main(&mut state);
+        assert_conversation_at_end(&mut state);
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_conversation_at_end(&mut state);
+    }
+
+    #[test]
+    fn entering_and_switching_agents_starts_each_conversation_at_the_end() {
+        let mut state = state();
+        let main = parent_of_child();
+        let mut child = main.clone();
+        child.tasks.clear();
+        child.subagents.clear();
+        for id in ["child", "sibling"] {
+            scroll_up_in_long_conversation(&mut state);
+            state.show_agents();
+            open_child_task_transcript(&mut state);
+
+            focus(&mut state, id, &main, &child);
+
+            assert_eq!(state.conversation_target().task_id(), Some(id));
+            assert_conversation_at_end(&mut state);
+        }
+    }
+
+    #[test]
+    fn retiring_a_finished_agent_starts_its_read_only_conversation_at_the_end() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        state.update(TuiEvent::FinishedChildProjection {
+            task_id: "child".into(),
+            main_status: crate::types::SideParentStatus::Idle,
+            projection: None,
+            closed_queue: None,
+        });
+
+        assert_eq!(state.conversation_target().task_id(), Some("child"));
+        assert!(state.finished_child);
+        assert_conversation_at_end(&mut state);
+    }
+
+    #[test]
+    fn return_focus_that_switches_to_main_still_resets_the_view() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+        assert_conversation_at_end(&mut state);
+    }
+
+    #[test]
+    fn return_focus_keeps_console_changes_made_after_the_main_projection() {
+        use crate::console::{ConsoleFocus, DetailsTab, overview, threads::RowIdentity};
+
+        for open_page in [false, true] {
+            let mut state = visiting_child();
+            state.set_frame_area(ratatui::layout::Rect::new(0, 0, 160, 40));
+            state.toggle_console().unwrap();
+            crate::surfaces::help::open(&mut state);
+
+            show_returned_main(&mut state);
+            assert!(state.command_surface.is_none());
+            scroll_up_in_long_conversation(&mut state);
+            let offset = state.viewport.scroll_offset;
+            let console = state.console.as_mut().unwrap();
+            console.threads.selected_id = Some(RowIdentity::NewThread);
+            console.focus = ConsoleFocus::Details;
+            assert_eq!(console.details_tab, DetailsTab::Overview);
+            // With no plan, Usage follows Review in the Overview.
+            overview::move_selection(&mut state, 1);
+            if open_page {
+                crate::surfaces::help::open(&mut state);
+            }
+
+            state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+            let console = state.console.as_ref().unwrap();
+            assert!(matches!(
+                console.threads.selected_id,
+                Some(RowIdentity::NewThread)
+            ));
+            let expected_focus = if open_page {
+                ConsoleFocus::Center
+            } else {
+                ConsoleFocus::Details
+            };
+            assert_eq!(console.focus, expected_focus);
+            assert_eq!(console.details_tab, DetailsTab::Overview);
+            assert_eq!(
+                state.command_surface.as_ref().map(|surface| surface.kind),
+                open_page.then_some(crate::command_surface::SurfaceKind::Help)
+            );
+            assert_eq!(state.viewport.scroll_offset, offset);
+            assert!(!state.viewport.auto_scroll);
+
+            state.command_surface = None;
+            let (actions, _) = mpsc::unbounded();
+            overview::open_selected(&mut state, &actions);
+            assert_eq!(
+                state.console.as_ref().unwrap().details_tab,
+                DetailsTab::Usage
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_notification_action_carries_notification_boundary() {
+    let expected = PendingWorkflowNotification {
+        id: "notice-1".to_string(),
+        notice: crate::test_support::workflow_result("continue the workflow"),
+    };
+    let action = UserAction::SubmitWorkflowNotification(expected.clone());
+
+    match action {
+        UserAction::SubmitWorkflowNotification(actual) => {
+            assert_eq!(actual, expected);
+        }
+        _ => unreachable!("constructed the workflow notification variant"),
+    }
+}
+
+#[test]
+fn task_snapshot_keeps_running_subagent_out_of_main_conversation() {
+    let mut state = state();
+    let mut task = workflow_task_summary("agent-1", "backend analysis");
+    task.task_type = TaskType::Subagent;
+    task.name = None;
+    task.subagent_current_activity = Some("bash: cargo test".to_string());
+    task.subagent_activity_history = vec![deepanvil_core::task_types::SubagentActivityEntry {
+        occurred_at_ms: 1_001,
+        activity: "bash: cargo test".to_string(),
+        turn: Some(1),
+    }];
+
+    state.apply_workflow_tasks_for_test(vec![task]);
+
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { text, .. }] if text == "Delegating to 1 agent"
+    ));
+}
+
+#[test]
+fn surface_projection_announces_group_once_without_inline_child_messages() {
+    let mut state = state();
+    let tasks = (1..=4)
+        .map(|index| {
+            let mut task =
+                workflow_task_summary(&format!("agent-{index}"), &format!("analysis {index}"));
+            task.task_type = TaskType::Subagent;
+            task.status = TaskStatus::Running;
+            task.subagent_batch_id = Some("batch-1".to_string());
+            task.subagent_batch_size = Some(4);
+            task
+        })
+        .collect::<Vec<_>>();
+    let projection = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(1),
+        session_id: Some("root".to_string()),
+        title: "Root".to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: tasks,
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        projection.clone(),
+    )));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+
+    assert_eq!(state.transcript.messages.len(), 1);
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::System { text, .. } if text == "Delegating to 4 agents in parallel"
+    ));
+    assert!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .all(|message| matches!(message, ChatMessage::System { .. }))
+    );
+    assert_eq!(state.workflow_tasks().len(), 4);
+}
+
+#[test]
+fn approval_options_have_numeric_primary_keys_and_legacy_shortcuts() {
+    assert_eq!(ApprovalOption::Once.key(), '1');
+    assert_eq!(ApprovalOption::AlwaysTarget.key(), '2');
+    assert_eq!(ApprovalOption::AlwaysTool.key(), '3');
+    assert_eq!(ApprovalOption::Deny.key(), '4');
+
+    assert!(ApprovalOption::Once.matches_key('1'));
+    assert!(ApprovalOption::Once.matches_key('y'));
+    assert!(ApprovalOption::AlwaysTarget.matches_key('2'));
+    assert!(ApprovalOption::AlwaysTarget.matches_key('A'));
+    assert!(ApprovalOption::AlwaysTool.matches_key('3'));
+    assert!(ApprovalOption::AlwaysTool.matches_key('a'));
+    assert!(ApprovalOption::Deny.matches_key('4'));
+    assert!(ApprovalOption::Deny.matches_key('n'));
+
+    assert!(!ApprovalOption::AlwaysTarget.matches_key('a'));
+    assert!(!ApprovalOption::AlwaysTool.matches_key('A'));
+}
+
+#[test]
+fn approval_dialog_resolves_numeric_and_legacy_keys_by_visible_options() {
+    let dialog = ApprovalDialog {
+        id: "approval-1".to_string(),
+        interaction: None,
+        tool: "edit".to_string(),
+        target: Some("src/main.rs".to_string()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("edit", Some("src/main.rs")),
+        diff: None,
+        diff_scroll: 0,
+    };
+
+    assert_eq!(dialog.option_for_key('1'), Some(ApprovalOption::Once));
+    assert_eq!(
+        dialog.option_for_key('2'),
+        Some(ApprovalOption::AlwaysTarget)
+    );
+    assert_eq!(dialog.option_for_key('3'), Some(ApprovalOption::AlwaysTool));
+    assert_eq!(dialog.option_for_key('4'), Some(ApprovalOption::Deny));
+    assert_eq!(dialog.option_for_key('y'), Some(ApprovalOption::Once));
+    assert_eq!(
+        dialog.option_for_key('A'),
+        Some(ApprovalOption::AlwaysTarget)
+    );
+    assert_eq!(dialog.option_for_key('a'), Some(ApprovalOption::AlwaysTool));
+    assert_eq!(dialog.option_for_key('n'), Some(ApprovalOption::Deny));
+
+    let dynamic = ApprovalDialog {
+        id: "approval-2".to_string(),
+        interaction: None,
+        tool: "web_search".to_string(),
+        target: Some("query".to_string()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("web_search", Some("query")),
+        diff: None,
+        diff_scroll: 0,
+    };
+    assert_eq!(dynamic.option_for_key('2'), None);
+    assert_eq!(
+        dynamic.option_for_key('3'),
+        Some(ApprovalOption::AlwaysTool)
+    );
+}
+
+#[test]
+fn a_computer_approval_without_an_app_cannot_grant_session_access() {
+    let dialog = ApprovalDialog {
+        id: "computer-no-app".into(),
+        interaction: None,
+        tool: "computer".into(),
+        target: None,
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("computer", None),
+        diff: None,
+        diff_scroll: 0,
+    };
+
+    assert_eq!(
+        dialog.options,
+        vec![ApprovalOption::Once, ApprovalOption::Deny]
+    );
+    for key in ['2', '3', '5', '6', '7', 'a', 'A'] {
+        assert_eq!(
+            dialog.option_for_key(key),
+            None,
+            "unexpected grant on {key}"
+        );
+    }
+    assert_eq!(dialog.option_for_key('1'), Some(ApprovalOption::Once));
+    assert_eq!(dialog.option_for_key('4'), Some(ApprovalOption::Deny));
+}
+
+#[test]
+fn command_running_app_approvals_only_offer_grants_for_that_app() {
+    for app in [
+        "com.apple.Terminal",
+        "com.microsoft.VSCode",
+        "COM.APPLE.TERMINAL",
+        "COM.JETBRAINS.INTELLIJ",
+        "com.todesktop.cursor",
+    ] {
+        assert_eq!(
+            ApprovalDialog::options_for("computer", Some(app)),
+            vec![
+                ApprovalOption::Once,
+                ApprovalOption::AlwaysTarget,
+                ApprovalOption::AlwaysTargetSaved,
+                ApprovalOption::Deny,
+            ],
+            "{app}"
+        );
+        assert_eq!(
+            ApprovalDialog::options_for("computer", Some(&format!("{app}#secure"))),
+            vec![ApprovalOption::Once, ApprovalOption::Deny]
+        );
+    }
+}
+
+#[test]
+fn a_computer_approval_offers_this_app_or_every_app_for_the_session_or_saved() {
+    assert_eq!(
+        ApprovalDialog::options_for("computer", Some("com.apple.Safari")),
