@@ -5467,3 +5467,784 @@ fn recurring_run_focused_transcript_survives_replacement_and_deletion() {
         let mut subscription = surface
             .claim_subscription(&attachment.subscription)
             .unwrap();
+        let mut visit = AgentVisit::new(&parent);
+        visit.open(&crate::surface_projection::scheduled_run_summary(&run));
+        release.send(()).unwrap();
+        wait_for_schedule(|| store.view().live.is_empty());
+        wait_for_schedule(|| {
+            visit.apply();
+            crate::test_support::frame_string(&mut visit.state, 120, 40)
+                .contains("Mock completed after tool execution.")
+        });
+        assert!(parent.host.handle().resolve_live_thread(thread_id).is_ok());
+        if replace {
+            parent
+                .thread
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            release.send(()).unwrap();
+        } else {
+            store.delete(&task.id).unwrap();
+        }
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "the run's surface did not seal");
+            match subscription.recv_timeout(remaining) {
+                Some(SurfaceSubscriptionItem::Sealed { .. }) => break,
+                Some(_) => {}
+                None => panic!("the run's surface disconnected before Sealed"),
+            }
+        }
+        visit.apply();
+        visit.state.console = Some(Default::default());
+        let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+        assert!(
+            frame.contains("← Main · Commit digest · scheduled · idle"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Mock completed after tool execution."),
+            "{frame}"
+        );
+        assert_eq!(
+            visit.state.conversation_target().task_id(),
+            Some(run.agent_task_id.as_str())
+        );
+        let target = visit.state.submission_target(false);
+        let refusal = visit
+            .view
+            .send_to_agent(
+                &target,
+                UserAction::QueuePrompt {
+                    target: target.clone(),
+                    prompt: "Do not send".into(),
+                    bindings: Default::default(),
+                    images: Vec::new(),
+                },
+            )
+            .err()
+            .expect("a finished run refuses input");
+        assert_eq!(refusal.message, crate::hosted_view::FINISHED_AGENT);
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        assert!(visit.state.conversation_target().task_id().is_none());
+        drop(visit);
+        parent.shutdown();
+    }
+}
+
+#[test]
+fn recurring_schedule_view_is_resent_on_return_to_main() {
+    use std::sync::{Arc, Mutex};
+
+    for enabled in [true, false] {
+        let parent = ChildThread::configured(|config| config.alarms.interactive = enabled);
+        let expected = parent.thread.schedules().map(|store| {
+            crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+            store.view()
+        });
+        assert_eq!(expected.is_some(), enabled);
+        let snapshot = super::read_parent_snapshot(&parent.thread).unwrap();
+        let mut visit = AgentVisit::new(&parent);
+        let attachment = visit.state.active_session_attachment.unwrap();
+        let (sender, events) = crossbeam_channel::unbounded();
+        super::project_returned_main(
+            &parent.thread,
+            &snapshot,
+            attachment,
+            &sender,
+            &visit.control,
+            &Arc::new(Mutex::new(super::AttachmentRouting::new(attachment))),
+        )
+        .unwrap();
+        let mut received = false;
+        for event in events.try_iter() {
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                received |= matches!(&payload, crate::protocol::TuiEvent::SchedulesUpdated(view) if *view == expected);
+                visit.state.update(payload);
+            }
+        }
+        assert!(received);
+        assert_eq!(visit.state.schedules, expected);
+        parent.shutdown();
+    }
+}
+
+#[test]
+fn the_alarm_view_is_sent_again_on_return_to_main() {
+    use std::sync::{Arc, Mutex};
+
+    let parent = ChildThread::configured(|config| config.alarms.interactive = true);
+    let store = parent.thread.alarms().unwrap();
+    store.set_clock(Arc::new(|| 0));
+    store.set(60_000, "check CI").unwrap();
+    let snapshot = super::read_parent_snapshot(&parent.thread).unwrap();
+    let visit = AgentVisit::new(&parent);
+    let attachment = visit.state.active_session_attachment.unwrap();
+    let (sender, events) = crossbeam_channel::unbounded();
+    super::project_returned_main(
+        &parent.thread,
+        &snapshot,
+        attachment,
+        &sender,
+        &visit.control,
+        &Arc::new(Mutex::new(super::AttachmentRouting::new(attachment))),
+    )
+    .unwrap();
+    let mut state = visit.state;
+    for event in events.try_iter() {
+        if let Ok(Some(payload)) = accept_attached_tui_event(&mut state, event) {
+            state.update(payload);
+        }
+    }
+    assert_eq!(state.alarms, Some(store.view()));
+    parent.shutdown();
+}
+
+fn returned_and_resumed_main(
+    main: ChildThread,
+    live: &AppState,
+) -> (
+    Vec<crate::transcript_state::ChatMessage>,
+    Vec<crate::transcript_state::ChatMessage>,
+) {
+    let agents = |state: &AppState| {
+        state
+            .workflow_tasks()
+            .iter()
+            .filter(|row| row.task_type == TaskType::Subagent)
+            .map(|row| (row.id.clone(), row.description.clone(), row.status))
+            .collect::<Vec<_>>()
+    };
+    let row = agent_row(&main);
+    let return_to_main = |main: &ChildThread| {
+        let mut visit = AgentVisit::new(main);
+        visit.open(&row);
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        (agents(&visit.state), visit.state.transcript.messages)
+    };
+    let (returned_agents, returned) = return_to_main(&main);
+    let resumed = resume_parent(main);
+    let (resumed_agents, cold) = return_to_main(&resumed);
+    resumed.shutdown();
+    assert_eq!(returned_agents, agents(live), "Agents after return");
+    assert_eq!(resumed_agents, returned_agents, "Agents after resume");
+    (returned, cold)
+}
+
+fn main_agent_line_order(messages: &[crate::transcript_state::ChatMessage]) -> Vec<&str> {
+    use crate::transcript_state::ChatMessage;
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::System { text, .. } if text.starts_with("Delegating") => {
+                Some("launch")
+            }
+            ChatMessage::System { text, .. } if text.starts_with("Agent completed:") => {
+                Some("end")
+            }
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. }
+                if text.contains("Mock completed after tool execution.")
+                    || text.contains("Mock release-marker stream completed.") =>
+            {
+                Some("reply")
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_kept_agents_end_after_mains_reply_keeps_its_committed_order() {
+    use crate::protocol::TuiEvent;
+    let main = parent_with_kept_agents();
+    let release = ReleaseOnDrop(main.home.path().join("release-late-agent"));
+    let (sender, events) = crossbeam_channel::unbounded();
+    let worker = {
+        let thread = main.thread.clone();
+        let config = main.config.clone();
+        let prompt = format!("subagent async mock_stage3 hold {}", release.display());
+        std::thread::spawn(move || run_child_turn(&thread, config, &prompt, &sender))
+    };
+    // Release only after the first main reply is a committed item.
+    wait_for_surface(&main.thread, |snapshot| {
+        snapshot
+            .items
+            .iter()
+            .any(|item| {
+                matches!(item,
+        deepanvil_runtime::surface::SurfaceItem::AssistantMessage { text, .. }
+            if text.as_str() == "Mock completed after tool execution." )
+            })
+            .then_some(())
+    });
+    std::fs::write(&*release, b"").unwrap();
+    worker.join().unwrap();
+    let mut state = AppState::new(
+        crossbeam_channel::unbounded().0,
+        "test".into(),
+        "mock".into(),
+        "/tmp".into(),
+    );
+    for event in events.try_iter() {
+        let event: TuiEvent = event.into_test_payload();
+        state.update(event);
+    }
+    let (returned, cold) = returned_and_resumed_main(main, &state);
+    let live = main_agent_line_order(&state.transcript.messages);
+    assert_eq!(live, ["launch", "reply", "end", "reply"], "live");
+    assert_eq!(main_agent_line_order(&returned), live, "return");
+    assert_eq!(main_agent_line_order(&cold), live, "resume");
+}
+
+#[test]
+fn a_kept_agents_end_committed_during_the_next_dated_turn_stays_there() {
+    use deepanvil_runtime::surface::{SurfaceAssistantStreamState, SurfaceSubagentStatus};
+    let main = parent_with_kept_agents();
+    let child_release = ReleaseOnDrop(main.home.path().join("release-agent-from-first-turn"));
+    let first_release = ReleaseOnDrop(main.home.path().join("release-first-turn"));
+    let release = ReleaseOnDrop(main.home.path().join("release-next-turn"));
+    let (sender, events) = crossbeam_channel::unbounded();
+    let spawn = |prompt: String| {
+        let thread = main.thread.clone();
+        let config = main.config.clone();
+        let sender = sender.clone();
+        std::thread::spawn(move || child_turn_status(&thread, config, &prompt, &sender))
+    };
+    let first_turn = spawn(format!(
+        "mock_stage3_textless_parent {} mock_stage3 hold {}",
+        first_release.display(),
+        child_release.display()
+    ));
+    let first = wait_for_surface(&main.thread, |snapshot| {
+        crate::surface_projection::workflow_task_summaries(snapshot)
+            .into_iter()
+            .find(|row| {
+                row.task_type == TaskType::Subagent
+                    && row.status == TaskStatus::Running
+                    && row.subagent_child_thread_id.is_some()
+            })
+    });
+    std::fs::write(&*first_release, b"").unwrap();
+    assert_eq!(
+        first_turn.join().unwrap(),
+        "failed",
+        "textless first turn leaves its kept child running"
+    );
+    assert!(!main.thread.is_busy());
+    let first_operation = super::read_parent_snapshot(&main.thread)
+        .unwrap()
+        .operation_history
+        .last()
+        .unwrap()
+        .operation_id
+        .clone();
+    let worker = spawn(format!("mock_stream_release_marker {}", release.display()));
+    let turn_tasks = wait_for_surface(&main.thread, |snapshot| {
+        snapshot
+            .assistant_streams
+            .iter()
+            .any(|stream| {
+                stream.state == SurfaceAssistantStreamState::Open
+                    && stream
+                        .text
+                        .as_str()
+                        .contains("Mock release-marker stream started.")
+            })
+            .then(|| {
+                snapshot
+                    .operation_history
+                    .iter()
+                    .chain(&snapshot.foreground_operation)
+                    .flat_map(|operation| &operation.agent_loop_turns)
+                    .filter_map(|turn| turn.admitted_main_task_id.clone())
+                    .collect::<Vec<_>>()
+            })
+    });
+    let registry = main.thread.task_registry();
+    let dates = turn_tasks
+        .iter()
+        .map(|id| {
+            let row = registry.get(id.as_str()).unwrap();
+            assert_eq!(row.task_type, TaskType::MainSession);
+            row.started_at_ms.unwrap()
+        })
+        .collect::<Vec<_>>();
+    std::fs::write(&*child_release, b"").unwrap();
+    let ended = wait_for_surface(&main.thread, |snapshot| {
+        snapshot
+            .subagents
+            .iter()
+            .any(|agent| {
+                agent.task_id.as_str() == first.id
+                    && agent.status == SurfaceSubagentStatus::Completed
+            })
+            .then_some(())?;
+        snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id.as_str() == first.id)?
+            .completed_at
+    });
+    std::fs::write(&*release, b"").unwrap();
+    assert_eq!(worker.join().unwrap(), "success");
+    let mut state = AppState::new(
+        crossbeam_channel::unbounded().0,
+        "test".into(),
+        "mock".into(),
+        "/tmp".into(),
+    );
+    for event in events.try_iter() {
+        state.update(event.into_test_payload());
+    }
+    let snapshot = super::read_parent_snapshot(&main.thread).unwrap();
+    assert_eq!(dates.len(), 2, "dated main turns: {dates:?}");
+    assert!(dates[0] < dates[1] && dates[1] <= ended.get());
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id.as_str() == first.id)
+        .unwrap();
+    assert_eq!(task.parent_operation.as_ref(), Some(&first_operation));
+    let (returned, cold) = returned_and_resumed_main(main, &state);
+    let live = main_agent_line_order(&state.transcript.messages);
+    assert_eq!(live, ["launch", "end", "reply"], "live");
+    assert_eq!(main_agent_line_order(&returned), live, "return");
+    assert_eq!(main_agent_line_order(&cold), live, "resume");
+}
+
+/// What the view was sent for one turn of the child.
+struct ViewedTurn {
+    started: bool,
+    reply: String,
+}
+
+/// Reads what the bridge sends up to the end of the child's next turn,
+/// keeping every event in `seen`. A turn that does not reach the view
+/// within ten seconds, or a bridge that ends first, fails the test.
+fn next_viewed_turn(
+    events: &crossbeam_channel::Receiver<crate::protocol::TuiEvent>,
+    seen: &mut Vec<crate::protocol::TuiEvent>,
+) -> ViewedTurn {
+    use crate::protocol::TuiEvent;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut turn = ViewedTurn {
+        started: false,
+        reply: String::new(),
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let event = match events.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                panic!("the child's turn did not reach its view; it was sent {seen:?}")
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                panic!("the child's view ended before its turn did; it was sent {seen:?}")
+            }
+        };
+        let ended = match &event {
+            TuiEvent::TurnStarted { .. } => {
+                turn.started = true;
+                None
+            }
+            TuiEvent::MessageDelta(text) => {
+                turn.reply.push_str(text);
+                None
+            }
+            // A completed response replaces what was streamed.
+            TuiEvent::AssistantResponseCompleted(Some(text), _) => {
+                turn.reply = text.clone();
+                None
+            }
+            TuiEvent::SessionCompleted { status } => Some(status.clone()),
+            _ => None,
+        };
+        seen.push(event);
+        if let Some(status) = ended {
+            assert_eq!(status, "success", "the child's turn ends as it did");
+            return turn;
+        }
+    }
+}
+
+#[test]
+fn a_child_opened_before_its_turn_starts_is_followed_once_it_does() {
+    let child = ChildThread::start();
+    let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+    let (mut bridge, projection, events) = child.open_view(&control);
+    assert!(
+        projection.foreground_operation_id.is_none(),
+        "the child has no operation when its view opens"
+    );
+
+    let (turn_tx, _turn_events) = crossbeam_channel::unbounded();
+    run_child_turn(
+        &child.thread,
+        child.config.clone(),
+        "hello\nmock_history_echo",
+        &turn_tx,
+    );
+    let mut seen = Vec::new();
+    let turn = next_viewed_turn(&events, &mut seen);
+
+    assert!(turn.started, "the view shows the turn starting: {seen:?}");
+    assert!(
+        turn.reply.contains("hello"),
+        "the view shows the child's reply, got {:?}",
+        turn.reply
+    );
+    bridge.stop();
+    child.shutdown();
+}
+
+#[test]
+fn the_view_goes_on_to_the_childs_next_turn() {
+    let child = ChildThread::start();
+    let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+    // The first turn streams its first words and then waits for the
+    // marker, so the view opens on it while it runs.
+    let marker = child.home.path().join("release-the-first-turn");
+    let (first_tx, first_events) = crossbeam_channel::unbounded();
+    let first_turn = {
+        let thread = child.thread.clone();
+        let config = child.config.clone();
+        let prompt = format!("mock_stream_release_marker {}", marker.display());
+        std::thread::spawn(move || run_child_turn(&thread, config, &prompt, &first_tx))
+    };
+    loop {
+        match first_events.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(crate::protocol::TuiEvent::MessageDelta(_)) => break,
+            Ok(_) => {}
+            Err(error) => panic!("the first turn did not start streaming: {error:?}"),
+        }
+    }
+    let (mut bridge, projection, events) = child.open_view(&control);
+    assert!(
+        projection.foreground_operation_id.is_some(),
+        "the view opens on the running first turn"
+    );
+
+    std::fs::write(&marker, b"").expect("release the first turn");
+    first_turn.join().expect("the first turn's client");
+    let mut seen = Vec::new();
+    let first = next_viewed_turn(&events, &mut seen);
+    let (second_tx, _second_events) = crossbeam_channel::unbounded();
+    run_child_turn(
+        &child.thread,
+        child.config.clone(),
+        "two\nmock_history_echo",
+        &second_tx,
+    );
+    let second = next_viewed_turn(&events, &mut seen);
+
+    assert!(first.started, "the view shows the first turn: {seen:?}");
+    assert_eq!(
+        first.reply,
+        "Mock release-marker stream started.Mock release-marker stream completed."
+    );
+    assert!(
+        second.started,
+        "the view shows the next turn starting: {seen:?}"
+    );
+    assert!(
+        second.reply.contains("two"),
+        "the view shows the next turn's reply after the first's, got {:?}",
+        second.reply
+    );
+
+    // The child's thread closes after its last turn: the view ends there
+    // on its own, and says nothing went wrong.
+    let ChildThread {
+        thread, host, home, ..
+    } = child;
+    thread.shutdown().expect("the child's thread closes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match events.recv_timeout(remaining) {
+            Ok(event) => seen.push(event),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                panic!("the view did not end with the child's thread; it was sent {seen:?}")
+            }
+        }
+    }
+    bridge.stop();
+    host.shutdown().expect("host shutdown");
+    drop(home);
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, crate::protocol::TuiEvent::Error(_))),
+        "the view reports no error: {seen:?}"
+    );
+}
+
+#[test]
+fn running_agent_can_use_the_slash_menu_and_stop_from_it() {
+    use crate::composer_textarea::{make_textarea, textarea_text};
+    use crate::protocol::UserAction;
+    use crate::theme::Theme;
+    use crate::types::AppStatus;
+    use crate::vim::VimState;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    let mut held = HeldAgent::start("hold", false, false);
+    let row = held.agents(1).pop().unwrap();
+    let child = held.child(&row);
+    wait_for_surface(&child, |snapshot| {
+        (!snapshot.assistant_streams.is_empty()).then_some(())
+    });
+    let mut visit = AgentVisit::new(&held.parent);
+    visit.open(&row);
+    let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+    while visit.state.status != AppStatus::Running {
+        let event = visit
+            .events
+            .recv_deadline(deadline)
+            .expect("agent's Running projection");
+        if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+            visit.state.update(payload);
+        }
+    }
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut config = held.parent.config.clone();
+    let shared = super::Arc::new(super::Mutex::new(config.clone()));
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut vim = VimState::new(false);
+    let mut press = |code, state: &mut AppState, textarea: &mut _, vim: &mut _| {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(crate::queued_input_actions::handle_running_key(
+            &Event::Key(key),
+            &key,
+            state,
+            &mut config,
+            &shared,
+            &tx,
+            textarea,
+            vim,
+            &theme,
+        ));
+    };
+    let mut textarea = make_textarea(&vim, &theme);
+    for ch in "/mo".chars() {
+        press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+    }
+    let highlight = |state: &AppState| {
+        let menu = state
+            .slash_menu
+            .as_ref()
+            .expect("running agent's slash menu");
+        menu.items[menu.selected].command.clone()
+    };
+    assert_eq!(highlight(&visit.state), "/model");
+    press(KeyCode::Down, &mut visit.state, &mut textarea, &mut vim);
+    assert_eq!(highlight(&visit.state), "/mode");
+    press(KeyCode::Up, &mut visit.state, &mut textarea, &mut vim);
+    assert_eq!(highlight(&visit.state), "/model");
+    press(KeyCode::Tab, &mut visit.state, &mut textarea, &mut vim);
+    assert_eq!(textarea_text(&textarea), "/model ");
+    assert!(visit.state.slash_menu.is_none());
+
+    textarea = make_textarea(&vim, &theme);
+    for ch in "/sta".chars() {
+        press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+    }
+    assert_eq!(highlight(&visit.state), "/status");
+    press(KeyCode::Enter, &mut visit.state, &mut textarea, &mut vim);
+    let surface = visit.state.command_surface.take().expect("status surface");
+    assert_eq!(
+        surface.kind,
+        crate::command_surface::SurfaceKind::UsageStatus
+    );
+    assert_eq!(surface.tab, 1);
+    assert!(rx.is_empty());
+
+    for ch in "/sto".chars() {
+        press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+    }
+    assert_eq!(highlight(&visit.state), "/stop");
+    press(KeyCode::Enter, &mut visit.state, &mut textarea, &mut vim);
+    let stop = rx
+        .try_recv()
+        .expect("highlighted /stop emits the stop intent");
+    assert!(
+        matches!(&stop, UserAction::StopTask { task_id, origin: deepanvil_runtime::surface::StopOrigin::AgentConversation, .. } if *task_id == row.id)
+    );
+    assert!(rx.is_empty());
+    let (actions, source) = crossbeam_channel::unbounded();
+    let (events, _received) = crossbeam_channel::unbounded();
+    let (mut dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        source,
+        events,
+        visit.control.clone(),
+        8,
+        8,
+    )
+    .unwrap();
+    actions.send(stop).unwrap();
+    let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+    assert_eq!(
+        closed.closed.unwrap().reason,
+        deepanvil_runtime::prompt_queue::QueueCloseReason::Stopped
+    );
+    dispatcher.shutdown().unwrap();
+    held.finish_main();
+    drop(visit);
+    held.parent.shutdown();
+}
+
+/// A prompt that attached an MCP resource shows the resource's text after a
+/// resume, from the surface or from the saved history, without the lines
+/// that mark it as read from outside; the saved session keeps them for the
+/// model.
+#[test]
+fn a_resumed_prompt_shows_an_attached_resource_without_its_marker_lines() {
+    use crate::transcript_state::ChatMessage;
+    use deepanvil_core::conversation::Message;
+    use deepanvil_core::external_content::{ExternalSource, mark};
+
+    let main = ChildThread::start();
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let resource = |text: &str| {
+        format!(
+            "summarize @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+        )
+    };
+    let sent = resource(&mark(&source, "Memo text."));
+    let shown = resource("Memo text.");
+    let (sender, _events) = crossbeam_channel::unbounded();
+    run_child_turn(&main.thread, main.config.clone(), &sent, &sender);
+    let resumed = resume_parent(main);
+
+    let snapshot = super::read_parent_snapshot(&resumed.thread).unwrap();
+    let from_surface = crate::surface_projection::history_messages_from_surface_snapshot(&snapshot);
+    let saved =
+        deepanvil_runtime::thread_store::load_session(resumed.thread.session_id().unwrap()).unwrap();
+    let from_saved =
+        crate::hosted_session::HistoryReplay::default().convert_all(saved.messages.clone());
+    for messages in [&from_surface, &from_saved] {
+        let users = messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, [shown.as_str()], "{messages:?}");
+    }
+    assert!(
+        saved.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if *content == sent
+        )),
+        "the saved session keeps the marked prompt"
+    );
+    resumed.shutdown();
+}
+
+/// The rows of an agent's conversation as a view of it reads them again:
+/// from its surface and its saved file.
+fn read_child_back(child: &super::RuntimeThreadHandle) -> Vec<String> {
+    let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
+        child,
+        crate::hosted_session::HistoryTarget::Conversation,
+    )
+    .expect("the agent's conversation read again");
+    crate::rewind_background_tests::rows_of(&conversation.messages)
+}
+
+/// The context DeepAnvil pins for an agent before its first turn is no row of
+/// the person's: the agent's conversation opens on its brief.
+#[test]
+fn an_agents_conversation_shows_no_row_for_the_context_deepanvil_pinned() {
+    let mut test = HeldAgent::start("hold", false, false);
+    let row = test.agents(1).pop().unwrap();
+    let child = test.child(&row);
+    let mut visit = AgentVisit::new(&test.parent);
+    visit.open(&row);
+    let view = |visit: &AgentVisit| {
+        crate::rewind_background_tests::rows_of(&visit.state.transcript.messages)
+    };
+    // The agent's turn runs: its brief is all that can be said yet, once the
+    // turn saved it.
+    let brief = format!("user: mock_stage3 hold {}", test.child_marker.display());
+    for (rows, read) in [
+        (view(&visit), "the agent's view"),
+        (read_child_back(&child), "read again"),
+    ] {
+        assert!(
+            rows.is_empty() || rows == [brief.clone()],
+            "{read}: {rows:?}"
+        );
+    }
+
+    std::fs::write(&*test.child_marker, b"").unwrap();
+    wait_for_surface(&child, |snapshot| {
+        (snapshot.foreground_operation.is_none()
+            && snapshot
+                .operation_history
+                .last()
+                .is_some_and(|operation| operation.terminal.is_some()))
+        .then_some(())
+    });
+    // The agent's brief and its answer.
+    let ended = vec![brief, "assistant: stage3 reply hold".to_string()];
+    assert_eq!(read_child_back(&child), ended, "read again once it ended");
+    test.finish_main();
+    drop(visit);
+    test.parent.shutdown();
+}
+
+/// A scheduled run's view shows no row for the context DeepAnvil pinned for it,
+/// a recurring task's among it.
+#[test]
+fn a_scheduled_runs_view_shows_no_row_for_the_context_deepanvil_pinned() {
+    let (parent, release) = held_schedule_parent();
+    let store = parent.thread.schedules().unwrap();
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+    let run = start_held_run(&parent, &task);
+    let thread_id = run.thread_id.clone().unwrap();
+    let mut visit = AgentVisit::new(&parent);
+    visit.open(&crate::surface_projection::scheduled_run_summary(&run));
+    release.send(()).unwrap();
+    wait_for_schedule(|| store.view().live.is_empty());
+    wait_for_schedule(|| {
+        visit.apply();
+        crate::test_support::frame_string(&mut visit.state, 120, 40)
+            .contains("Mock completed after tool execution.")
+    });
+    let shown = crate::rewind_background_tests::rows_of(&visit.state.transcript.messages);
+    // The run's prompt, which DeepAnvil wrote and the run shows, and its answer.
+    assert!(
+        matches!(
+            shown.as_slice(),
+            [prompt, answer]
+                if prompt.starts_with(
+                    "user: <scheduled-run task=\"s1\" name=\"Commit digest\">\n"
+                ) && prompt.ends_with("<task>\nCheck the repository\n</task>")
+                    && answer == "assistant: Mock completed after tool execution."
+        ),
+        "the run's view: {shown:?}"
+    );
+    let child = parent
+        .host
+        .handle()
+        .resolve_live_thread(&thread_id)
+        .unwrap();
+    assert_eq!(read_child_back(&child), shown, "read again");
+    drop(visit);
+    parent.shutdown();
+}
