@@ -2343,3 +2343,784 @@ fn a_delayed_agent_steer_queues_first_when_the_child_runs_a_later_operation() {
             input: format!("mock_stage3 second {}", second_marker.display()).into(),
         })
         .unwrap();
+    std::fs::write(&*test.child_marker, b"").unwrap();
+    wait_for_surface(&child, |snapshot| {
+        let operation = snapshot.foreground_operation.as_ref()?;
+        (operation.operation_id != first
+            && operation.terminal.is_none()
+            && snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started second")))
+        .then_some(())
+    });
+    let (actions, source) = crossbeam_channel::unbounded();
+    let (send, _events) = crossbeam_channel::unbounded();
+    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        source,
+        send,
+        visit.control.clone(),
+        1,
+        1,
+    )
+    .unwrap();
+    let ordinary = "ordinary queued follow-up";
+    enter(&mut visit, &actions, ordinary, false, false);
+    wait_for_queue(&child, |snapshot| {
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.input.text == ordinary)
+    });
+    actions.send(action).unwrap();
+    actions
+        .send(crate::protocol::UserAction::OpenToolImages {
+            call_id: "delayed steer barrier".into(),
+        })
+        .unwrap();
+    commands
+        .recv_timeout(super::Duration::from_secs(5))
+        .unwrap();
+    let queued = queue(&child);
+    let pending: Vec<_> = queued.items[usize::from(queued.running_item().is_some())..]
+        .iter()
+        .map(|item| item.input.text.as_str())
+        .collect();
+    assert_eq!(pending, [urgent, ordinary]);
+
+    std::fs::write(&*second_marker, b"").unwrap();
+    dispatcher.shutdown().unwrap();
+    test.finish_main();
+    drop(visit);
+    test.parent.shutdown();
+}
+
+#[test]
+fn ctrl_enter_in_a_running_agents_view_steers_its_operation() {
+    let mut test = HeldAgent::start("steer", false, false);
+    let row = test.agents(1).pop().unwrap();
+    let child = test.child(&row);
+    wait_for_surface(&child, |snapshot| {
+        snapshot
+            .assistant_streams
+            .iter()
+            .any(|stream| stream.text.as_str().contains("stage3 started steer"))
+            .then_some(())
+    });
+    let mut visit = AgentVisit::new(&test.parent);
+    visit.open(&row);
+    let (actions, source) = crossbeam_channel::unbounded();
+    let (send, events) = crossbeam_channel::unbounded();
+    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        source,
+        send,
+        visit.control.clone(),
+        1,
+        1,
+    )
+    .unwrap();
+    let before = queue(&test.parent.thread);
+    let prompt = "steer for A only\nmock_history_echo";
+    enter(&mut visit, &actions, prompt, false, true);
+    actions
+        .send(crate::protocol::UserAction::OpenToolImages {
+            call_id: "barrier".into(),
+        })
+        .unwrap();
+    commands
+        .recv_timeout(super::Duration::from_secs(5))
+        .unwrap();
+    let receipts: Vec<_> = events.try_iter().collect();
+    assert!(
+        !receipts.iter().any(|event| matches!(
+            event,
+            super::TuiEvent::RefusedElsewhere { .. }
+                | super::TuiEvent::SubmissionRejected { .. }
+        )),
+        "{receipts:?}"
+    );
+    assert!(queue(&child).items.is_empty());
+    let normal = "regular follow-up";
+    enter(&mut visit, &actions, normal, false, false);
+    wait_for_queue(&child, |snapshot| {
+        snapshot.items.iter().any(|item| item.input.text == normal)
+    });
+    let text = "Read @child.txt";
+    let bindings = deepanvil_runtime::mentions::MentionBindings::from_bindings(
+        text,
+        vec![deepanvil_runtime::mentions::MentionBinding {
+            start: "Read ".len(),
+            end: text.len(),
+            visible: "@child.txt".into(),
+            target: deepanvil_runtime::mentions::MentionTarget::File {
+                root: test.parent.home.path().to_path_buf(),
+                path: "child.txt".into(),
+                kind: deepanvil_runtime::mentions::MentionFileKind::File,
+            },
+        }],
+    );
+    std::fs::write(
+        test.parent.home.path().join("child.txt"),
+        "child workspace contents",
+    )
+    .unwrap();
+    visit.state.mention_bindings = bindings;
+    let (insertion, expected_images) = crate::action_dispatcher::tests::paste_test_image(
+        &mut visit.state.composer_images,
+        text,
+    );
+    let with_image = format!("{text}{insertion}");
+    enter(&mut visit, &actions, &with_image, false, true);
+    actions
+        .send(crate::protocol::UserAction::OpenToolImages {
+            call_id: "image barrier".into(),
+        })
+        .unwrap();
+    commands
+        .recv_timeout(super::Duration::from_secs(5))
+        .unwrap();
+    let queued = wait_for_queue(&child, |snapshot| {
+        snapshot
+            .items
+            .first()
+            .is_some_and(|item| !item.input.images.is_empty())
+    });
+    assert_eq!(queued.items.len(), 2);
+    assert_eq!(queued.items[0].input.text, text);
+    assert_eq!(
+        queued.items[0].input.images,
+        crate::composer_images::ComposerImageState::image_inputs(&expected_images)
+    );
+    assert!(!queued.items[0].input.mention_bindings.is_empty());
+    assert_eq!(queued.items[1].input.text, normal);
+    std::fs::write(&*test.child_marker, b"").unwrap();
+    let finished = wait_for_surface(&test.parent.thread, |snapshot| {
+        SurfaceProjectionState::from_surface_snapshot(snapshot)
+            .workflow_tasks
+            .into_iter()
+            .find(|task| task.id == row.id && task.status == TaskStatus::Completed)
+    });
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    visit.open(&finished);
+    assert!(visit.state.transcript.messages.iter().any(|row| matches!(row, crate::transcript_state::ChatMessage::Assistant(text) if text.starts_with("Mock history users:") && text.ends_with(prompt))), "{:?}", visit.state.transcript.messages);
+    let saved = deepanvil_runtime::thread_store::load_session(child.session_id().unwrap()).unwrap();
+    assert!(saved.messages.iter().any(|message| matches!(message, deepanvil_core::conversation::Message::User { content, .. } if content.contains("child workspace contents"))));
+    assert_eq!(queue(&test.parent.thread), before);
+    dispatcher.shutdown().unwrap();
+    test.finish_main();
+    let main =
+        deepanvil_runtime::thread_store::load_session(test.parent.thread.session_id().unwrap())
+            .unwrap();
+    assert!(!main.messages.iter().any(|message| matches!(message, deepanvil_core::conversation::Message::User { content, .. } if content.contains(prompt))));
+}
+
+#[test]
+fn a_held_message_keeps_its_target_across_a_return() {
+    let mut test = HeldAgent::start("hold", true, false);
+    let rows = test.agents(2);
+    let a = rows
+        .iter()
+        .find(|row| row.description.contains("release-child"))
+        .unwrap();
+    let b = rows
+        .iter()
+        .find(|row| row.description.contains("release-sibling"))
+        .unwrap();
+    let child = test.child(a);
+    let other = test.child(b);
+    for runtime in [&child, &other] {
+        wait_for_surface(runtime, |snapshot| {
+            (!snapshot.assistant_streams.is_empty()).then_some(())
+        });
+    }
+    let mut visit = AgentVisit::new(&test.parent);
+    crate::hosted_session::announce_runtime_ready(
+        &test.parent.thread,
+        &visit.view.main_sender(),
+        &visit.control,
+    );
+    visit.apply();
+    let (actions, source) = crossbeam_channel::unbounded();
+    let (send, events) = crossbeam_channel::unbounded();
+    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+        source,
+        send,
+        visit.control.clone(),
+        1,
+        1,
+    )
+    .unwrap();
+    let config = super::Arc::new(super::Mutex::new(test.parent.config.clone()));
+    let preloaded = super::Arc::new(super::Mutex::new(None));
+    let host = test.parent.host.handle();
+    let mut main = Some(test.parent.thread.clone());
+    for (from, to, prompt) in [
+        (Some(a), None, "child to main"),
+        (None, Some(a), "main to child"),
+        (Some(a), Some(b), "agent to sibling"),
+        (Some(a), Some(a), "agent ended"),
+    ] {
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        if let Some(from) = from {
+            visit.open(from);
+        }
+        actions
+            .send(crate::protocol::UserAction::OpenToolImages {
+                call_id: "barrier".into(),
+            })
+            .unwrap();
+        let token = visit.state.new_submit_token();
+        visit.state.awaited_turn = Some(token);
+        enter(&mut visit, &actions, prompt, false, false);
+        assert_eq!(visit.state.held_submissions.len(), 1);
+        if prompt == "agent ended" {
+            std::fs::write(&*test.child_marker, b"").unwrap();
+            wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+        } else if let Some(to) = to {
+            visit.open(to);
+        } else {
+            visit
+                .view
+                .handle(super::HostedChildAction::Return, &visit.control);
+            visit.apply();
+        }
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        while commands.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dispatcher never filled controller mailbox"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            commands.is_full(),
+            "controller command must still occupy its only mailbox slot"
+        );
+        crate::idle_submit_actions::release_held_submissions(
+            &mut visit.state,
+            &actions,
+            Some(token),
+        );
+        assert!(matches!(
+            commands.recv_timeout(super::Duration::from_secs(5)),
+            Ok(crate::protocol::UserAction::OpenToolImages { .. })
+        ));
+        if prompt == "agent ended" {
+            let event = events.recv_timeout(super::Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(event, super::TuiEvent::RefusedElsewhere { prompt: Some(text), message, .. } if text == prompt && message == "this agent has finished: return to the main conversation to send a message")
+            );
+            assert!(
+                test.parent
+                    .thread
+                    .task_registry()
+                    .list()
+                    .iter()
+                    .any(|record| record.id == b.id && record.status == TaskStatus::Running)
+            );
+            assert!(
+                super::read_parent_snapshot(&other)
+                    .unwrap()
+                    .foreground_operation
+                    .is_some()
+            );
+        } else {
+            if from.is_none() {
+                let crate::protocol::UserAction::QueuePrompt {
+                    target,
+                    prompt,
+                    bindings,
+                    images,
+                } = commands
+                    .recv_timeout(super::Duration::from_secs(5))
+                    .unwrap()
+                else {
+                    panic!("main follow-up did not reach controller")
+                };
+                assert_eq!(
+                    target.main_thread.as_deref(),
+                    Some(test.parent.thread.thread_id())
+                );
+                assert!(crate::hosted_view::HostedView::controller_accepts(
+                    &target,
+                    main.as_ref(),
+                    Some(SessionAttachmentId::new(1)),
+                    false
+                ));
+                crate::hosted_submission::handle_hosted_queued_prompt(
+                    prompt,
+                    bindings,
+                    images,
+                    &config,
+                    &preloaded,
+                    &mut main,
+                    &visit.view.main_sender(),
+                    &visit.control,
+                    &host,
+                );
+            }
+            let destination = if from.is_some() {
+                &child
+            } else {
+                &test.parent.thread
+            };
+            wait_for_queue(destination, |snapshot| {
+                snapshot.items.iter().any(|item| item.input.text == prompt)
+            });
+            assert!(
+                !queue(&other)
+                    .items
+                    .iter()
+                    .any(|item| item.input.text == prompt)
+            );
+            assert!(
+                !queue(if from.is_some() {
+                    &test.parent.thread
+                } else {
+                    &child
+                })
+                .items
+                .iter()
+                .any(|item| item.input.text == prompt)
+            );
+        }
+    }
+    dispatcher.shutdown().unwrap();
+    std::fs::write(&*test.other_marker, b"").unwrap();
+    test.finish_main();
+}
+
+#[test]
+fn the_controller_stays_on_main_while_an_agent_is_on_screen() {
+    use crate::protocol::UserAction;
+    use crate::test_support::hosted_tui::Tui;
+    let home = crate::test_support::isolate_deepanvil_home();
+    let a = ReleaseOnDrop(home.path().join("release-first"));
+    let b = ReleaseOnDrop(home.path().join("release-second"));
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(home.path().to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Record;
+    config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+    config.subagents.max_depth = 3;
+    let mut tui = Tui::start(config);
+    tui.send(&format!(
+        "subagent batch async mock_stage3 hold {}\nmock_second_child mock_stage3 hold {}",
+        a.display(),
+        b.display()
+    ));
+    tui.until("two bound agents", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .filter(|row| {
+                row.status == TaskStatus::Running && row.subagent_child_thread_id.is_some()
+            })
+            .count()
+            == 2
+    });
+    let control = tui.control();
+    let main = control.runtime_thread().unwrap();
+    let assert_main = || {
+        assert_eq!(
+            control.runtime_thread().unwrap().thread_id(),
+            main.thread_id()
+        )
+    };
+    assert!(tui.state.conversation_target().task_id().is_none());
+    assert_main();
+    let row = |marker: &str| {
+        tui.state
+            .workflow_tasks()
+            .iter()
+            .find(|row| row.description.contains(marker))
+            .unwrap()
+            .clone()
+    };
+    let first = row("release-first");
+    let second = row("release-second");
+    for row in [&first, &first, &second] {
+        let before = tui.state.active_session_attachment;
+        tui.state
+            .event_tx
+            .send(UserAction::FocusChildThread {
+                task_id: row.id.clone(),
+                expected_revision: row.publication_revision.unwrap(),
+            })
+            .unwrap();
+        tui.until("focused agent attachment", |state| {
+            state.conversation_target().task_id() == Some(row.id.as_str())
+                && state.active_session_attachment != before
+        });
+        assert_main();
+    }
+    tui.state
+        .event_tx
+        .send(UserAction::ReturnToParentThread)
+        .unwrap();
+    tui.until("return to main", |state| {
+        state.conversation_target().task_id().is_none()
+    });
+    assert_main();
+    std::fs::write(&*a, b"").unwrap();
+    std::fs::write(&*b, b"").unwrap();
+    tui.until("main turn ends", |state| {
+        state.status == crate::types::AppStatus::Idle
+    });
+    let prompt = "mock_stage3 last after returning";
+    tui.send(prompt);
+    tui.until("main reply after returning", |state| state.transcript.messages.iter().any(|row| matches!(row, crate::transcript_state::ChatMessage::Assistant(text) if text == "stage3 reply last")) && state.status == crate::types::AppStatus::Idle);
+    let saved = deepanvil_runtime::thread_store::load_session(main.session_id().unwrap()).unwrap();
+    assert_eq!(saved.messages.iter().filter(|message| matches!(message, deepanvil_core::conversation::Message::User { content, .. } if content == prompt)).count(), 1);
+    assert_main();
+    tui.quit();
+}
+
+#[test]
+fn a_kept_child_retry_is_visible_only_until_its_read_only_view() {
+    use super::live_child_for_test::StagedRetry;
+    use deepanvil_runtime::runtime_host::RuntimeHost;
+
+    let child_prompt = "retry in a kept child";
+    let (executor, retry) = StagedRetry::new(child_prompt);
+    let parent = ChildThread::with_host(
+        || RuntimeHost::start_with_executor(super::Arc::new(executor)).unwrap(),
+        |config| config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto,
+    );
+    parent.host.handle().keep_subagents_in_process();
+    let (sender, events) = crossbeam_channel::unbounded();
+    let prompt = format!("subagent async {child_prompt}");
+    let thread = parent.thread.clone();
+    let config = parent.config.clone();
+    let worker = std::thread::spawn(move || run_child_turn(&thread, config, &prompt, &sender));
+    let timeout = super::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + timeout;
+    let row = loop {
+        if let super::TuiEvent::SurfaceProjectionSynced(projection) =
+            events.recv_deadline(deadline).unwrap().into_test_payload()
+            && let Some(row) = projection.workflow_tasks.iter().find(|row| {
+                row.status == TaskStatus::Running && row.subagent_child_thread_id.is_some()
+            })
+        {
+            break row.clone();
+        }
+    };
+    retry.started.recv_deadline(deadline).unwrap();
+    let mut visit = AgentVisit::new(&parent);
+    visit.open(&row);
+    retry.publish.send(()).unwrap();
+    while visit.state.provider_retry.is_none() {
+        let event = visit.events.recv_deadline(deadline).unwrap();
+        if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+            visit.state.update(payload);
+        }
+    }
+    let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+    assert!(
+        frame.contains("Retrying in") && frame.contains("controlled test retry"),
+        "{frame}"
+    );
+    let bound_thread_id = row.subagent_child_thread_id.clone().unwrap();
+    let attachment = visit.state.active_session_attachment.unwrap();
+    assert!(!visit.state.finished_child);
+    retry.finish.send(()).unwrap();
+    worker.join().unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    let ended = loop {
+        let current = agent_row(&parent);
+        if current.status == TaskStatus::Completed {
+            break current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "main did not publish the child's end"
+        );
+        std::thread::sleep(super::Duration::from_millis(10));
+    };
+    assert_eq!(
+        (&ended.id, &ended.name, &ended.subagent_child_thread_id),
+        (&row.id, &row.name, &row.subagent_child_thread_id)
+    );
+    let finished = |attachment| {
+        super::HostedChildAction::Finished(super::FinishedTask {
+            attachment,
+            task_id: row.id.clone(),
+            bound_thread_id: bound_thread_id.clone(),
+        })
+    };
+    visit.view.handle(finished(attachment), &visit.control);
+    visit.apply();
+    assert!(visit.state.finished_child);
+    assert_eq!(
+        visit.state.conversation_target().task_id(),
+        Some(row.id.as_str())
+    );
+    assert!(visit.state.provider_retry.is_none());
+    let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+    assert!(!frame.contains("Retrying in"), "{frame}");
+    let static_attachment = visit.state.active_session_attachment.unwrap();
+    visit
+        .view
+        .handle(finished(static_attachment), &visit.control);
+    visit.apply();
+    assert_eq!(
+        visit.state.active_session_attachment,
+        Some(static_attachment)
+    );
+    assert!(visit.view.close().unwrap().interactive.is_none());
+    parent.shutdown();
+}
+
+fn agent_row(parent: &ChildThread) -> BackgroundTaskSummary {
+    let snapshot = super::read_parent_snapshot(&parent.thread).unwrap();
+    SurfaceProjectionState::from_surface_snapshot(&snapshot)
+        .workflow_tasks
+        .into_iter()
+        .find(|row| {
+            row.task_type == TaskType::Subagent && row.subagent_child_thread_id.is_some()
+        })
+        .unwrap()
+}
+
+fn finished_nested() -> (ChildThread, BackgroundTaskSummary) {
+    let parent = parent_with_kept_agents();
+    let (sender, _events) = crossbeam_channel::unbounded();
+    run_child_turn(
+        &parent.thread,
+        parent.config.clone(),
+        "subagent sync subagent sync mock_usage",
+        &sender,
+    );
+    let row = agent_row(&parent);
+    assert_eq!(row.status, TaskStatus::Completed);
+    (parent, row)
+}
+
+#[test]
+fn a_finished_kept_agents_thread_refuses_another_turn() {
+    use deepanvil_runtime::surface::OperationTerminal;
+
+    let (parent, original) = finished_nested();
+    let child_id = original.subagent_child_thread_id.as_deref().unwrap();
+    let child = parent.host.handle().resolve_live_thread(child_id).unwrap();
+    let prompt = "second task on the same kept thread";
+    let (sender, _events) = crossbeam_channel::unbounded();
+    assert_eq!(
+        child_turn_status(&child, parent.config.clone(), prompt, &sender),
+        "failed"
+    );
+    let snapshot = super::read_parent_snapshot(&child).unwrap();
+    let terminal = &snapshot
+        .operation_history
+        .last()
+        .unwrap()
+        .terminal
+        .as_ref()
+        .unwrap()
+        .terminal;
+    assert!(
+        matches!(terminal, OperationTerminal::Failed { message, .. }
+            if message.as_str() == "the agent has finished"),
+        "{terminal:?}"
+    );
+    let bound_tasks = parent
+        .thread
+        .task_registry()
+        .list()
+        .into_iter()
+        .filter(|task| task.subagent_child_thread_id.as_deref() == Some(child_id))
+        .map(|task| task.id)
+        .collect::<Vec<_>>();
+    assert_eq!(bound_tasks, [original.id.clone()]);
+
+    let mut live = AgentVisit::new(&parent);
+    live.open(&original);
+    let resumed_parent = resume_parent(parent);
+    let mut cold = AgentVisit::new(&resumed_parent);
+    cold.open(&original);
+    resumed_parent.shutdown();
+    // The refused prompt currently appears in both read-only transcripts.
+    assert!(live.state.finished_child && cold.state.finished_child);
+}
+
+fn resume_parent(parent: ChildThread) -> ChildThread {
+    let ChildThread {
+        thread,
+        host,
+        mut config,
+        home,
+    } = parent;
+    config.history_mode = deepanvil_core::config::HistoryMode::Resume(thread.thread_id().into());
+    thread.shutdown().unwrap();
+    host.shutdown().unwrap();
+    let host = deepanvil_runtime::runtime_host::RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config.clone(), "resumed main").unwrap();
+    ChildThread {
+        thread,
+        host,
+        config,
+        home,
+    }
+}
+
+#[test]
+fn finished_child_write_keeps_its_saved_diff_after_resume() {
+    use deepanvil_core::conversation::Message;
+
+    let parent = parent_with_kept_agents();
+    let (sender, _events) = crossbeam_channel::unbounded();
+    let file = "stage3-patch.txt";
+    let hunk = "stage3 distinct one-line patch 197";
+    let args = serde_json::json!({ "path": file, "content": format!("{hunk}\n") });
+    run_child_turn(
+        &parent.thread,
+        parent.config.clone(),
+        &format!("subagent sync mock_stream_tool_delay_ms 0 mock_write_file {args}"),
+        &sender,
+    );
+    let row = agent_row(&parent);
+    let frame = |parent: &ChildThread| {
+        let mut visit = AgentVisit::new(parent);
+        visit.open(&row);
+        assert!(visit.state.finished_child);
+        crate::test_support::frame_string(&mut visit.state, 120, 40)
+    };
+    let live = frame(&parent);
+    std::fs::remove_file(parent.home.path().join(file)).unwrap();
+    let resumed = resume_parent(parent);
+    let cold = frame(&resumed);
+    let mut saved = crate::hosted_session::load_saved_history_fallback(
+        row.subagent_child_thread_id.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        saved.messages.iter().any(|message| matches!(message,
+            Message::Assistant { content: None, reasoning_content: None, tool_calls, .. }
+                if tool_calls.iter().any(|call| call.function_name == "write_file")
+        )),
+        "the saved fixture must include an assistant message containing only a write call"
+    );
+    let log = std::fs::read_to_string(&saved.path).unwrap();
+    resumed.shutdown();
+    for (label, frame) in [("live", live), ("resumed", cold)] {
+        assert!(
+            !frame.contains("Previous assistant requested tools"),
+            "{label}\n{frame}"
+        );
+        assert!(
+            frame.contains("✎ write  stage3-patch.txt  +1 −0"),
+            "{label}\n{frame}"
+        );
+        assert!(
+            frame
+                .lines()
+                .any(|line| line.contains(&format!("+ {hunk}"))),
+            "{label}\n{frame}"
+        );
+    }
+    let temp = tempfile::tempdir().unwrap();
+    saved.path = temp.path().join("session.jsonl");
+    std::fs::write(&saved.path, &log).unwrap();
+    assert_eq!(saved.saved_tool_diffs().len(), 1);
+    let mut uncommitted = String::new();
+    let mut completion = None;
+    for line in log.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        if record["type"] == "runtime.surface_commit.prepared"
+            && line.contains("\"UnifiedDiff\"")
+        {
+            completion = record["commit_id"].as_str().map(str::to_owned);
+        }
+        if record["type"] == "runtime.surface_commit.committed"
+            && completion.as_deref() == record["commit_id"].as_str()
+        {
+            continue;
+        }
+        uncommitted.push_str(line);
+        uncommitted.push('\n');
+    }
+    assert!(completion.is_some());
+    std::fs::write(&saved.path, uncommitted).unwrap();
+    assert!(saved.saved_tool_diffs().is_empty());
+    for tail in ["\n".repeat(10_000), " ".repeat(8 * 1024 * 1024)] {
+        std::fs::write(&saved.path, format!("{log}{tail}")).unwrap();
+        assert!(saved.saved_tool_diffs().is_empty());
+    }
+}
+
+#[test]
+fn a_real_continuation_vetoes_the_original_tasks_live_and_saved_thread() {
+    let (parent, original) = finished_nested();
+    let child_id = original.subagent_child_thread_id.as_deref().unwrap();
+    let prompt = "second task on the same kept thread";
+    let registry = parent.thread.task_registry();
+    let later = registry.create_subagent(prompt.into(), None);
+    registry
+        .bind_subagent_thread_for_test(&later.id, child_id)
+        .unwrap();
+
+    let live = super::read_parent_snapshot(&parent.thread).unwrap();
+    let live_binding =
+        super::child_binding(&live, &later.id, 1).map(|binding| binding.child_thread_id);
+    let mut visit = AgentVisit::new(&parent);
+    visit.open(&original);
+    let original_shows_later = visit.state.transcript.messages.iter().any(|message| matches!(message, crate::transcript_state::ChatMessage::User(text) if text == prompt));
+    let resumed_parent = resume_parent(parent);
+    let resumed = super::read_parent_snapshot(&resumed_parent.thread).unwrap();
+    let cold_binding =
+        super::child_binding(&resumed, &later.id, 1).map(|binding| binding.child_thread_id);
+    let cold_registry = resumed_parent
+        .thread
+        .task_registry()
+        .get(&later.id)
+        .unwrap();
+    assert_eq!(
+        cold_registry.subagent_child_thread_id.as_deref(),
+        Some(child_id)
+    );
+    let mut cold_visit = AgentVisit::new(&resumed_parent);
+    cold_visit.open(&original);
+    let cold_shows_later = cold_visit.state.transcript.messages.iter().any(|message| matches!(message, crate::transcript_state::ChatMessage::User(text) if text == prompt));
+    resumed_parent.shutdown();
+    // Follow-up: publish the continuation's own row, binding and lifecycle in main.
+    assert!(live_binding.is_err() && cold_binding.is_err());
+    for snapshot in [live, resumed] {
+        assert!(
+            !snapshot
+                .tasks
+                .iter()
+                .any(|row| row.task_id.as_str() == later.id)
+        );
+    }
+    assert!(
+        !original_shows_later && !cold_shows_later,
+        "A showed B: live={original_shows_later}, saved={cold_shows_later}"
+    );
+    for state in [visit.state, cold_visit.state] {
+        assert_only_checkpoint(&state);
+    }
+}
+
+fn assert_only_checkpoint(state: &AppState) {
+    use crate::transcript_state::ChatMessage;
+    assert!(
+        matches!(&state.transcript.messages[..], [ChatMessage::System{text:first,..}, ChatMessage::System{text:last,..}] if first==super::CHECKPOINT && last==super::READ_ONLY),
+        "{:?}",
+        state.transcript.messages
+    );
+}
+
+#[test]
+fn nested_agent_enter_and_click_stay_in_the_childs_panel() {
+    use crate::agent_workspace_actions::{handle_agent_workspace_key, open_agent_task};
+    let (parent, row) = finished_nested();
+    for status in [TaskStatus::Completed, TaskStatus::Running] {
+        for by_click in [false, true] {
+            let mut visit = AgentVisit::new(&parent);
+            visit.open(&row);
+            let mut child = visit.state.focused_workflow_tasks.clone();
