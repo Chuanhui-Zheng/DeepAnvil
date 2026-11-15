@@ -4718,3 +4718,789 @@ fn surface_goal_projection_rejects_equal_usage_stale_snapshot() {
         session_presentation: None,
         mcp_catalog: Default::default(),
     };
+
+    let committed_projection = projection(
+        crate::surface_projection::test_surface_cursor(2),
+        Some(committed.clone()),
+        Some(crate::surface_projection::GoalProjectionPresentation::Updated),
+    );
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        committed_projection.clone(),
+    )));
+    let goal_notice_count = |state: &AppState| {
+        state.transcript.messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, ChatMessage::System { text, .. } if text.contains("new objective"))
+                })
+                .count()
+    };
+    assert_eq!(goal_notice_count(&state), 1);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        committed_projection.clone(),
+    )));
+    assert_eq!(goal_notice_count(&state), 1, "equal replay is silent");
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(2),
+        Some(stale.clone()),
+        Some(crate::surface_projection::GoalProjectionPresentation::Updated),
+    ))));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(1),
+        Some(stale.clone()),
+        None,
+    ))));
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(3),
+        Some(committed.clone()),
+        None,
+    ))));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        crate::surface_projection::test_surface_cursor(2),
+        Some(stale.clone()),
+        Some(crate::surface_projection::GoalProjectionPresentation::Updated),
+    ))));
+
+    let mut different_incarnation = crate::surface_projection::test_surface_cursor(4);
+    let mut incarnation_bytes = [5; 16];
+    incarnation_bytes[6] = 0x75;
+    incarnation_bytes[8] = 0x85;
+    different_incarnation.incarnation =
+        deepanvil_runtime::surface::SurfaceIncarnation::try_from_bytes(incarnation_bytes)
+            .expect("different test surface incarnation");
+    let after_reset = ThreadGoal {
+        objective: "accepted after reset".to_string(),
+        updated_at: 4,
+        ..stale
+    };
+    let different_incarnation_projection = projection(
+        different_incarnation,
+        Some(after_reset.clone()),
+        Some(crate::surface_projection::GoalProjectionPresentation::Updated),
+    );
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        different_incarnation_projection.clone(),
+    )));
+
+    assert_eq!(state.current_goal(), Some(&committed));
+    assert_eq!(goal_notice_count(&state), 1);
+
+    state.update(TuiEvent::SessionProjectionReset(Box::new(
+        different_incarnation_projection,
+    )));
+    assert_eq!(state.current_goal(), Some(&after_reset));
+}
+
+#[test]
+fn surface_goal_projection_hydration_is_silent() {
+    let mut state = state();
+    let goal = ThreadGoal {
+        session_id: "goal-session".to_string(),
+        objective: "hydrate without a notice".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Paused,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 1,
+        created_at: 1,
+        updated_at: 2,
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(1),
+            session_id: Some("goal-session".to_string()),
+            title: "Goal session".to_string(),
+            usage_revision: 1,
+            usage: UsageTotals::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: Vec::new(),
+            current_goal: Some(goal.clone()),
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        },
+    )));
+
+    assert_eq!(state.current_goal(), Some(&goal));
+    assert!(state.transcript.messages.is_empty());
+}
+
+#[test]
+fn surface_goal_projection_presents_clear_once_per_cursor() {
+    let mut state = state();
+    let goal = ThreadGoal {
+        session_id: "goal-session".to_string(),
+        objective: "clear me".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Paused,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 1,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let projection = |next_seq, goal, goal_presentation| SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(next_seq),
+        session_id: Some("goal-session".to_string()),
+        title: "Goal session".to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: Vec::new(),
+        current_goal: goal,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection(
+        1,
+        Some(goal),
+        None,
+    ))));
+    let cleared = projection(
+        2,
+        None,
+        Some(crate::surface_projection::GoalProjectionPresentation::Cleared),
+    );
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(cleared.clone())));
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(cleared)));
+
+    assert!(state.current_goal().is_none());
+    assert_eq!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, ChatMessage::System { text, .. } if text == "Goal cleared.")
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn surface_projection_consistency_current_goal_reconciles_session_scoped_state() {
+    let mut state = state();
+    state.replace_session_identity_for_test(
+        Some("stale-session".to_string()),
+        Some("stale title".to_string()),
+    );
+    state.update(TuiEvent::ToolRequested {
+        id: "tool-1".to_string(),
+        name: "shell".to_string(),
+        target: None,
+    });
+
+    let operation_id = SurfaceOperationId::try_from_bytes([
+        0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ])
+    .expect("valid surface operation id");
+    let goal = ThreadGoal {
+        session_id: "canonical-session".to_string(),
+        objective: "keep the projection canonical".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(10_000),
+        tokens_used: 42,
+        time_used_seconds: 3,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let expected = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(7),
+        session_id: Some("canonical-session".to_string()),
+        title: "canonical title".to_string(),
+        usage_revision: 7,
+        usage: UsageTotals {
+            input_tokens: 700,
+            output_tokens: 70,
+            cache_tokens: 7,
+            estimated_cost_usd: 0.007,
+            service: Default::default(),
+        },
+        context_revision: 1,
+        context_used_tokens: 700,
+        context_limit_tokens: 1_000,
+        workflow_tasks: vec![workflow_task_summary("task-1", "Canonical task")],
+        current_goal: Some(goal),
+        foreground_operation_id: Some(operation_id),
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+
+    state.update(TuiEvent::SessionProjectionReset(Box::new(expected.clone())));
+
+    assert_eq!(state.current_session_id(), Some("canonical-session"));
+    assert_eq!(state.current_session_title(), Some("canonical title"));
+    assert_eq!(state.usage(), &expected.usage);
+    assert_eq!(state.context_used_tokens(), expected.context_used_tokens);
+    assert_eq!(state.context_limit_tokens(), expected.context_limit_tokens);
+    assert_eq!(state.workflow_tasks(), expected.workflow_tasks);
+    assert_eq!(state.current_goal(), expected.current_goal.as_ref());
+    assert_eq!(
+        state.foreground_operation_id(),
+        expected.foreground_operation_id.as_ref()
+    );
+    state.assert_surface_projection_consistent(&expected);
+
+    let mut same_context_revision = expected.clone();
+    same_context_revision.context_used_tokens = 25_000;
+    same_context_revision.context_limit_tokens = 1_000_000;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        same_context_revision,
+    )));
+    assert_eq!(state.context_used_tokens(), expected.context_used_tokens);
+    assert_eq!(state.context_limit_tokens(), expected.context_limit_tokens);
+
+    let mut compacted = expected.clone();
+    compacted.context_revision = 2;
+    compacted.context_used_tokens = 10_000;
+    compacted.context_limit_tokens = 1_000_000;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        compacted.clone(),
+    )));
+    assert_eq!(state.context_used_tokens(), 10_000);
+    assert_eq!(state.context_limit_tokens(), 1_000_000);
+
+    let mut newer_usage_with_stale_context = compacted;
+    newer_usage_with_stale_context.usage_revision = 8;
+    newer_usage_with_stale_context.usage.input_tokens = 800;
+    newer_usage_with_stale_context.context_revision = 1;
+    newer_usage_with_stale_context.context_used_tokens = 50_000;
+    newer_usage_with_stale_context.context_limit_tokens = 128_000;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        newer_usage_with_stale_context,
+    )));
+    assert_eq!(state.usage().input_tokens, 800);
+    assert_eq!(state.context_used_tokens(), 10_000);
+    assert_eq!(state.context_limit_tokens(), 1_000_000);
+
+    let mut stale = expected.clone();
+    stale.usage_revision = 6;
+    stale.title = "stale projection title".to_string();
+    stale.usage.input_tokens = 1;
+    stale.foreground_operation_id = None;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(stale)));
+    assert_eq!(state.current_session_title(), Some("canonical title"));
+    assert_eq!(state.usage().input_tokens, 800);
+    assert_eq!(
+        state.foreground_operation_id(),
+        expected.foreground_operation_id.as_ref()
+    );
+
+    let mut next_session = expected.clone();
+    next_session.session_id = Some("next-session".to_string());
+    next_session.title = "next title".to_string();
+    next_session.usage_revision = 1;
+    next_session.usage.input_tokens = 12;
+    next_session.context_revision = 1;
+    next_session.context_used_tokens = 12_000;
+    next_session.context_limit_tokens = 256_000;
+    next_session.workflow_tasks.clear();
+    next_session.current_goal = None;
+    next_session.foreground_operation_id = None;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(next_session)));
+    assert_eq!(state.usage().input_tokens, 800);
+
+    let mut empty = expected;
+    empty.cursor = crate::surface_projection::test_surface_cursor(9);
+    empty.session_id = Some("empty-session".to_string());
+    empty.title = "empty title".to_string();
+    empty.usage_revision = 1;
+    empty.usage = UsageTotals::default();
+    empty.context_revision = 1;
+    empty.context_used_tokens = 0;
+    empty.context_limit_tokens = 0;
+    empty.workflow_tasks.clear();
+    empty.current_goal = None;
+    empty.foreground_operation_id = None;
+    state.update(TuiEvent::SessionProjectionReset(Box::new(empty)));
+    assert_eq!(state.usage(), &UsageTotals::default());
+    assert_eq!(state.context_used_tokens(), 0);
+    assert_eq!(state.context_limit_tokens(), 0);
+}
+
+#[test]
+fn backtrack_clamps_flushed_watermark_too() {
+    let mut state = state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("first".to_string()));
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant("reply".to_string()));
+    state.transcript.flushed_count = 2;
+    state.transcript.finalized_count = 2;
+
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("second".to_string()));
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant("reply2".to_string()));
+    state.remove_after_last_user();
+
+    assert!(state.transcript.flushed_count <= state.transcript.messages.len());
+    assert_eq!(state.transcript.messages.len(), 2);
+}
+
+#[test]
+fn completed_tool_event_preserves_result_kind() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "grep-1".to_string(),
+        name: "grep".to_string(),
+        target: Some("needle".to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "grep-1".to_string(),
+        name: "grep".to_string(),
+        status: "completed".to_string(),
+        output: "(no matches)".to_string(),
+        diff: None,
+        kind: Some("no_matches".to_string()),
+    });
+
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall { kind, .. } => {
+            assert_eq!(kind.as_deref(), Some("no_matches"));
+        }
+        other => panic!("expected tool call, got {other:?}"),
+    }
+}
+
+#[test]
+fn tool_call_index_matches_canonical_scan_after_mutations() {
+    fn tool_call(id: &str) -> ChatMessage {
+        ChatMessage::ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            target: None,
+            status: "completed".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        }
+    }
+
+    fn assert_matches_canonical_scan(state: &AppState, ids: &[&str]) {
+        state.assert_tool_call_index_consistent();
+        for id in ids {
+            let canonical = state.transcript.messages.iter().position(|message| {
+                    matches!(message, ChatMessage::ToolCall { id: existing_id, .. } if existing_id == id)
+                });
+            assert_eq!(state.tool_call_message_index(id), canonical, "id={id}");
+        }
+    }
+
+    let mut state = state();
+    state.push_message(tool_call("first"));
+    state.push_message(ChatMessage::System {
+        text: "between".to_string(),
+        expanded: false,
+    });
+    state.push_message(tool_call("duplicate"));
+    state.push_message(tool_call("duplicate"));
+    assert_matches_canonical_scan(&state, &["first", "duplicate", "missing"]);
+
+    assert!(state.replace_message(0, tool_call("replacement")));
+    assert_matches_canonical_scan(&state, &["first", "replacement", "duplicate", "missing"]);
+
+    state.truncate_messages(3);
+    assert_matches_canonical_scan(&state, &["replacement", "duplicate"]);
+
+    state.retain_messages(|message| !matches!(message, ChatMessage::System { .. }));
+    assert_matches_canonical_scan(&state, &["replacement", "duplicate"]);
+
+    state.replace_messages([tool_call("history"), tool_call("history")]);
+    assert_matches_canonical_scan(&state, &["replacement", "history"]);
+
+    state.clear_messages();
+    assert_matches_canonical_scan(&state, &["history"]);
+}
+
+#[test]
+fn tool_output_delta_updates_matching_tool_id() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "a".to_string(),
+        name: "bash".to_string(),
+        target: Some("first".to_string()),
+    });
+    state.update(TuiEvent::ToolRequested {
+        id: "b".to_string(),
+        name: "bash".to_string(),
+        target: Some("second".to_string()),
+    });
+    state.update(TuiEvent::ToolOutputDelta {
+        id: "a".to_string(),
+        chunk: "one\n".to_string(),
+    });
+
+    match &state.transcript.messages[0] {
+        ChatMessage::ToolCall { output, .. } => {
+            assert_eq!(output.as_deref(), Some("one\n"));
+        }
+        other => panic!("expected tool call, got {other:?}"),
+    }
+    match &state.transcript.messages[1] {
+        ChatMessage::ToolCall { output, .. } => assert!(output.is_none()),
+        other => panic!("expected tool call, got {other:?}"),
+    }
+}
+
+fn script_row(state: &AppState) -> (Option<String>, String, Option<String>) {
+    state
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            ChatMessage::ToolCall {
+                target,
+                status,
+                output,
+                ..
+            } => Some((target.clone(), status.clone(), output.clone())),
+            _ => None,
+        })
+        .expect("a tool row")
+}
+
+fn script_request(state: &mut AppState, id: &str, script: Option<&str>) {
+    state.update(TuiEvent::ToolRequested {
+        id: id.to_string(),
+        name: "run_script".to_string(),
+        target: None,
+    });
+    if let Some(script) = script {
+        state.update(TuiEvent::ToolScript {
+            id: id.to_string(),
+            script: script.to_string(),
+        });
+    }
+}
+
+fn script_chunk(state: &mut AppState, id: &str, chunk: &str) {
+    state.update(TuiEvent::ToolOutputDelta {
+        id: id.to_string(),
+        chunk: chunk.to_string(),
+    });
+}
+
+fn script_end(state: &mut AppState, id: &str, status: &str, output: &str) {
+    state.update(TuiEvent::ToolCompleted {
+        id: id.to_string(),
+        name: "run_script".to_string(),
+        status: status.to_string(),
+        output: output.to_string(),
+        diff: None,
+        kind: None,
+    });
+}
+
+const SCRIPT_CALL_LINE: &str = "  1   git_status {} · ok · 4ms · 9 B\n";
+
+#[test]
+fn a_script_row_keeps_its_script_and_calls_after_it_ends() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_chunk(&mut state, "s1", SCRIPT_CALL_LINE);
+    script_chunk(&mut state, "s1", "1 tool call · 5ms\n");
+    script_end(&mut state, "s1", "completed", "1");
+
+    assert_eq!(
+        script_row(&state),
+        (
+            Some("1 tool call · 5ms".to_string()),
+            "completed".to_string(),
+            Some(
+                "Script\n 1 │ return 1;\nCalls\n  1   git_status {} · ok · 4ms · 9 B\nReturned to the model · 1 B\n 1"
+                    .to_string()
+            ),
+        )
+    );
+}
+
+#[test]
+fn the_calls_a_scripts_record_holds_are_shown_once() {
+    let whole = format!("{SCRIPT_CALL_LINE}1 tool call · 5ms\n");
+    let recorded = |state: &mut AppState| {
+        state.update(TuiEvent::ToolOutputAt {
+            id: "s1".to_string(),
+            offset: 0,
+            chunk: whole.clone(),
+        });
+    };
+    let expected = (
+        Some("1 tool call · 5ms".to_string()),
+        "completed".to_string(),
+        Some(
+            "Script\n 1 │ return 1;\nCalls\n  1   git_status {} · ok · 4ms · 9 B\nReturned to the model · 1 B\n 1"
+                .to_string(),
+        ),
+    );
+
+    // A session that watched the script: the record repeats what it saw.
+    let mut watched = state();
+    script_request(&mut watched, "s1", Some("return 1;"));
+    script_chunk(&mut watched, "s1", SCRIPT_CALL_LINE);
+    script_chunk(&mut watched, "s1", "1 tool call · 5ms\n");
+    recorded(&mut watched);
+    script_end(&mut watched, "s1", "completed", "1");
+    recorded(&mut watched);
+    assert_eq!(script_row(&watched), expected);
+
+    // A session that joined late and saw only the end of it.
+    let mut joined = state();
+    script_request(&mut joined, "s1", Some("return 1;"));
+    script_chunk(&mut joined, "s1", "1 tool call · 5ms\n");
+    recorded(&mut joined);
+    script_end(&mut joined, "s1", "completed", "1");
+    assert_eq!(script_row(&joined), expected);
+}
+
+#[test]
+fn a_session_that_joined_after_the_request_shows_the_recorded_calls_with_the_result() {
+    let mut state = state();
+    state.update(TuiEvent::ToolOutputAt {
+        id: "s1".to_string(),
+        offset: 0,
+        chunk: format!("{SCRIPT_CALL_LINE}1 tool call · 5ms\n"),
+    });
+    script_end(&mut state, "s1", "completed", "1");
+
+    assert_eq!(
+        script_row(&state),
+        (
+            Some("1 tool call · 5ms".to_string()),
+            "completed".to_string(),
+            Some(
+                "Calls\n  1   git_status {} · ok · 4ms · 9 B\nReturned to the model · 1 B\n 1"
+                    .to_string()
+            ),
+        )
+    );
+
+    // Recorded output waits for its own call's result, whatever ends first.
+    state.update(TuiEvent::ToolOutputAt {
+        id: "s2".to_string(),
+        offset: 0,
+        chunk: "1 tool call · 5ms\n".to_string(),
+    });
+    script_end(&mut state, "s3", "completed", "3");
+    assert_eq!(script_row(&state).0, None, "not another call's");
+    script_end(&mut state, "s2", "completed", "2");
+    assert_eq!(
+        script_row(&state),
+        (
+            Some("1 tool call · 5ms".to_string()),
+            "completed".to_string(),
+            Some("Returned to the model · 1 B\n 2".to_string()),
+        )
+    );
+}
+
+#[test]
+fn recorded_output_leaves_a_row_rebuilt_from_the_record_as_it_is() {
+    let mut state = state();
+    let rebuilt = "Script\n 1 │ return 1;\nReturned to the model · 1 B\n 1";
+    state.replace_messages([ChatMessage::ToolCall {
+        id: "s1".to_string(),
+        name: "run_script".to_string(),
+        target: Some("0 tool calls · 2ms".to_string()),
+        status: "completed".to_string(),
+        output: Some(rebuilt.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    }]);
+
+    state.update(TuiEvent::ToolOutputAt {
+        id: "s1".to_string(),
+        offset: 0,
+        chunk: "0 tool calls · 2ms\n".to_string(),
+    });
+
+    assert_eq!(
+        script_row(&state),
+        (
+            Some("0 tool calls · 2ms".to_string()),
+            "completed".to_string(),
+            Some(rebuilt.to_string()),
+        )
+    );
+}
+
+#[test]
+fn recorded_output_of_another_tool_takes_the_place_of_what_the_row_held_from_there() {
+    let mut state = state();
+    state.update(TuiEvent::ToolRequested {
+        id: "a".to_string(),
+        name: "bash".to_string(),
+        target: None,
+    });
+    state.update(TuiEvent::ToolOutputDelta {
+        id: "a".to_string(),
+        chunk: "one\ntw".to_string(),
+    });
+    state.update(TuiEvent::ToolOutputAt {
+        id: "a".to_string(),
+        offset: 4,
+        chunk: "two\n".to_string(),
+    });
+    // Past the end of what the row holds, and inside a character of it.
+    state.update(TuiEvent::ToolOutputAt {
+        id: "a".to_string(),
+        offset: 99,
+        chunk: "é".to_string(),
+    });
+    state.update(TuiEvent::ToolOutputAt {
+        id: "a".to_string(),
+        offset: 9,
+        chunk: "!".to_string(),
+    });
+
+    assert_eq!(script_row(&state).2.as_deref(), Some("one\ntwo\n!"),);
+}
+
+#[test]
+fn a_running_script_row_shows_what_has_arrived() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_chunk(&mut state, "s1", SCRIPT_CALL_LINE);
+
+    assert_eq!(
+        script_row(&state),
+        (
+            None,
+            "running".to_string(),
+            Some("Script\n 1 │ return 1;\nCalls\n  1   git_status {} · ok · 4ms · 9 B".to_string()),
+        )
+    );
+}
+
+#[test]
+fn a_failed_script_row_says_failed() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_chunk(&mut state, "s1", SCRIPT_CALL_LINE);
+    script_chunk(&mut state, "s1", "1 tool call · 5ms\n");
+    script_end(&mut state, "s1", "failed", "Error: boom (script.js:1:7)");
+
+    let (_, status, output) = script_row(&state);
+    assert_eq!(status, "failed");
+    let output = output.expect("output");
+    assert!(
+        output.ends_with("Failed\n Error: boom (script.js:1:7)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_script_row_without_its_script_still_shows_calls_and_result() {
+    let mut state = state();
+    script_request(&mut state, "s1", None);
+    script_chunk(&mut state, "s1", SCRIPT_CALL_LINE);
+    script_chunk(&mut state, "s1", "1 tool call · 5ms\n");
+    script_end(&mut state, "s1", "completed", "1");
+
+    assert_eq!(
+        script_row(&state).2.as_deref(),
+        Some("Calls\n  1   git_status {} · ok · 4ms · 9 B\nReturned to the model · 1 B\n 1")
+    );
+}
+
+#[test]
+fn a_script_result_with_no_request_still_gets_its_body() {
+    let mut state = state();
+    script_end(&mut state, "late", "completed", "1");
+
+    assert_eq!(
+        script_row(&state).2.as_deref(),
+        Some("Returned to the model · 1 B\n 1")
+    );
+}
+
+#[test]
+fn chunks_of_another_tool_still_go_to_its_output() {
+    let mut state = state();
+    state.update(TuiEvent::ToolRequested {
+        id: "b1".to_string(),
+        name: "read_file".to_string(),
+        target: Some("a.rs".to_string()),
+    });
+    script_chunk(&mut state, "b1", "partial");
+
+    let (target, _, output) = script_row(&state);
+    assert_eq!(output.as_deref(), Some("partial"));
+    assert_eq!(target.as_deref(), Some("a.rs"));
+}
+
+#[test]
+fn two_script_rows_do_not_share_their_calls() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_request(&mut state, "s2", Some("return 2;"));
+    script_chunk(&mut state, "s1", "  1   one {} · ok · 1ms · 1 B\n");
+    script_chunk(&mut state, "s2", "  1   two {} · ok · 2ms · 2 B\n");
+
+    let outputs: Vec<String> = state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::ToolCall { output, .. } => output.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            "Script\n 1 │ return 1;\nCalls\n  1   one {} · ok · 1ms · 1 B",
+            "Script\n 1 │ return 2;\nCalls\n  1   two {} · ok · 2ms · 2 B",
+        ]
+    );
+}
+
+#[test]
+fn a_reused_call_id_starts_a_new_script_run() {
+    let mut state = state();
+    script_request(&mut state, "s1", Some("return 1;"));
+    script_chunk(&mut state, "s1", "  1   one {} · ok · 1ms · 1 B\n");
+    script_chunk(&mut state, "s1", "1 tool call · 2ms\n");
+    script_end(&mut state, "s1", "completed", "1");
+
+    script_request(&mut state, "s1", Some("return 2;"));
+    let running = script_row(&state);
+    script_chunk(&mut state, "s1", "  1   two {} · ok · 3ms · 2 B\n");
+    script_chunk(&mut state, "s1", "1 tool call · 4ms\n");
+    script_end(&mut state, "s1", "completed", "22");
+
+    assert_eq!(
+        running,
+        (
+            None,
+            "running".to_string(),
+            Some("Script\n 1 │ return 2;".to_string())
+        )
