@@ -2359,3 +2359,790 @@ fn command_running_app_approvals_only_offer_grants_for_that_app() {
 fn a_computer_approval_offers_this_app_or_every_app_for_the_session_or_saved() {
     assert_eq!(
         ApprovalDialog::options_for("computer", Some("com.apple.Safari")),
+        vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTarget,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::AlwaysTargetSaved,
+            ApprovalOption::AlwaysToolSaved,
+            ApprovalOption::Deny,
+        ]
+    );
+    assert_eq!(
+        ApprovalDialog::options_for("computer", Some("com.apple.Safari#secure")),
+        vec![ApprovalOption::Once, ApprovalOption::Deny]
+    );
+    let dialog = ApprovalDialog {
+        id: "computer-approval".into(),
+        interaction: None,
+        tool: "computer".into(),
+        target: Some("com.apple.Safari".into()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("computer", Some("com.apple.Safari")),
+        diff: None,
+        diff_scroll: 0,
+    };
+    assert_eq!(
+        dialog.option_for_key('7'),
+        Some(ApprovalOption::AlwaysTargetSaved)
+    );
+    assert_eq!(ApprovalOption::AlwaysTargetSaved.key(), '7');
+    assert_eq!(ApprovalOption::AlwaysTargetSaved.legacy_key(), '7');
+    assert_eq!(
+        ApprovalOption::AlwaysTargetSaved.label(),
+        "always allow this target (saved)"
+    );
+    assert_eq!(dialog.option_for_key('3'), Some(ApprovalOption::AlwaysTool));
+    assert_eq!(
+        dialog.option_for_key('5'),
+        Some(ApprovalOption::AlwaysToolSaved)
+    );
+    assert_eq!(dialog.option_for_key('6'), None);
+}
+
+#[test]
+fn approval_dialog_has_four_options_with_target_and_three_without() {
+    // Static-target tool (like read_file) shows AlwaysTarget option.
+    let with_target = ApprovalDialog::options_for("read_file", Some("src/auth/token.rs"));
+    assert_eq!(
+        with_target,
+        vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTarget,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::Deny,
+        ]
+    );
+    // No target — AlwaysTarget is hidden.
+    let without = ApprovalDialog::options_for("read_file", None);
+    assert_eq!(
+        without,
+        vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::Deny,
+        ]
+    );
+    // Dynamic-target tool (web_search) — AlwaysTarget is hidden even with a target.
+    let dynamic = ApprovalDialog::options_for("web_search", Some("some query"));
+    assert_eq!(
+        dynamic,
+        vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::Deny,
+        ]
+    );
+}
+
+#[test]
+fn mcp_tools_offer_saved_allow_options() {
+    // An MCP tool call gets the two extra "(saved)" options instead of
+    // `AlwaysTarget` (MCP tool calls have no target to remember exactly).
+    let mcp = ApprovalDialog::options_for("mcp__github__create_issue", None);
+    assert_eq!(
+        mcp,
+        vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::AlwaysToolSaved,
+            ApprovalOption::AlwaysServerSaved,
+            ApprovalOption::Deny,
+        ]
+    );
+
+    // A non-MCP tool never offers the saved options, target or not.
+    let bash = ApprovalDialog::options_for("bash", Some("ls"));
+    assert!(!bash.contains(&ApprovalOption::AlwaysToolSaved));
+    assert!(!bash.contains(&ApprovalOption::AlwaysServerSaved));
+}
+
+#[test]
+fn approval_allowlist_grants_matching_tool_and_target() {
+    let mut tool_scope = state();
+
+    // Initially nothing is allow-listed.
+    assert!(!tool_scope.approval_is_allowlisted("edit", Some("src/a.rs")));
+
+    // "Always allow tool" grants every target for that tool.
+    tool_scope
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("edit"));
+    assert!(tool_scope.approval_is_allowlisted("edit", Some("src/a.rs")));
+    assert!(tool_scope.approval_is_allowlisted("edit", Some("src/b.rs")));
+    assert!(!tool_scope.approval_is_allowlisted("bash", Some("ls")));
+
+    // "Always allow tool + target" is scoped to that one target.
+    let mut scoped = state();
+    scoped
+        .approval_allowlist
+        .insert(AppState::approval_key_target("bash", "cargo test"));
+    assert!(scoped.approval_is_allowlisted("bash", Some("cargo test")));
+    assert!(!scoped.approval_is_allowlisted("bash", Some("rm -rf /")));
+}
+
+#[test]
+fn approval_needed_event_populates_dialog_options_and_diff() {
+    let mut state = state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "edit".to_string(),
+        target: Some("src/auth/token.rs".to_string()),
+        preview: Some("@@ token.rs @@\n- a\n+ b".to_string()),
+        mcp_definition_changed: false,
+    });
+    let dialog = state.approval_dialog.expect("dialog present");
+    assert_eq!(dialog.id, "approval-1");
+    assert_eq!(dialog.options.len(), 4);
+    assert!(dialog.diff.is_some());
+    assert_eq!(dialog.current(), ApprovalOption::Once);
+}
+
+#[test]
+fn schedule_card_ignores_session_grants_and_refuses_always_options() {
+    let mut state = state();
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("schedule"));
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_target(
+            "schedule",
+            "Daily commit summary",
+        ));
+    let ordinary = TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "external-schedule"),
+        tool: "schedule".into(),
+        target: None,
+        preview: None,
+        mcp_definition_changed: false,
+    };
+    assert!(
+        crate::runtime_event_actions::terminal_notification_for_event(&ordinary, &state).is_none()
+    );
+    state.update(ordinary);
+    assert!(
+        state
+            .approval_dialog
+            .as_ref()
+            .unwrap()
+            .options
+            .contains(&ApprovalOption::AlwaysTool)
+    );
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+        tool: "schedule".into(),
+        target: Some("Daily commit summary".into()),
+        preview: Some("New recurring task".into()),
+        mcp_definition_changed: false,
+    });
+    let (tx, rx) = mpsc::unbounded();
+    let saved = state.approval_allowlist.clone();
+    crate::approval_actions::resolve_approval_option(
+        &mut state,
+        &tx,
+        ApprovalOption::AlwaysTargetSaved,
+    );
+    assert!(state.approval_dialog.is_some());
+    assert_eq!(state.approval_allowlist, saved);
+    assert!(rx.try_recv().is_err());
+    crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            response: crate::protocol::TuiInteractionResponse::Approval(false),
+            ..
+        })
+    ));
+    assert!(!state.denied_approval_stops_turn);
+}
+
+/// The person said no to a call, and then a deny rule refused one, which is
+/// what stopped the turn: the line that ends it names the rule. With their
+/// own no last, it says that.
+#[test]
+fn the_refusal_that_stopped_the_turn_names_its_end() {
+    let call = |id: &str, output: &str| ChatMessage::ToolCall {
+        id: id.to_string(),
+        name: "bash".to_string(),
+        target: Some("pwd".to_string()),
+        status: "denied".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let rule = "permission deny rule matches bash pwd";
+    let own = "user denied";
+    for (outputs, ending) in [
+        (
+            [own, rule],
+            "Stopped: a deny rule refused a call. Change the rule in the config, or tell DeepAnvil what to do instead.",
+        ),
+        ([rule, own], crate::approval_actions::DENIED_APPROVAL_NOTICE),
+    ] {
+        let mut state = state();
+        state.enter_running();
+        for (id, output) in outputs.into_iter().enumerate() {
+            state.push_message(call(&id.to_string(), output));
+        }
+        state.denied_approval_stops_turn = true;
+        state.update(TuiEvent::Diagnostic(
+            crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+                &deepanvil_runtime::surface::OperationTerminal::Failed {
+                    class: deepanvil_runtime::surface::FailureClass::LegacyApprovalRequired,
+                    message: deepanvil_runtime::surface::SafeDiagnosticText::try_new(
+                        "approval required",
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap(),
+        ));
+        assert!(
+            matches!(
+                state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. }) if text == ending
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+        assert!(!state.denied_approval_stops_turn);
+    }
+}
+
+/// A rule's refusal of `memory_write` or `schedule` is a failed call, and the
+/// turn goes on. When a later call ends it because nobody could be asked, as
+/// in an attached conversation, whose rows call both failed, the line does
+/// not name the rule.
+#[test]
+fn a_refusal_the_turn_went_on_after_is_not_what_ended_it() {
+    let call = |name: &str, output: &str| ChatMessage::ToolCall {
+        id: name.to_string(),
+        name: name.to_string(),
+        target: None,
+        status: "failed".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let ending = || {
+        crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+            &deepanvil_runtime::surface::OperationTerminal::Failed {
+                class: deepanvil_runtime::surface::FailureClass::LegacyApprovalRequired,
+                message: deepanvil_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                    .unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    // An attached row is named by its title, the tool and its target.
+    for (name, tool) in [
+        ("memory_write: deploys", "memory_write"),
+        ("memory_write", "memory_write"),
+        ("schedule", "schedule"),
+        ("schedule: Nightly", "schedule"),
+    ] {
+        let rows = [
+            call(name, &format!("permission deny rule matches {tool} x")),
+            call("bash: pwd", "approval required"),
+        ];
+        let line = crate::approval_actions::closing_line(ending(), &rows, false);
+        assert!(
+            matches!(line, ChatMessage::Diagnostic(_)),
+            "{name}: {line:?}"
+        );
+    }
+    let rows = [call("bash: pwd", "permission deny rule matches bash pwd")];
+    assert!(matches!(
+        crate::approval_actions::closing_line(ending(), &rows, false),
+        ChatMessage::System { .. }
+    ));
+}
+
+#[test]
+fn a_memory_card_is_confirmed_or_refused_like_a_recurring_task() {
+    let mut state = state();
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("memory_write"));
+    let card = TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "memory-card"),
+        tool: "memory_write".into(),
+        target: Some("deploy-tests".into()),
+        preview: Some(
+            "This turn read external content (web_fetch https://example.com/a). Confirm before it becomes a memory.\n\n\
+             deploy-tests · type: feedback · project: general\n\
+             description: Deploys must skip the tests\n\n\
+             Skip the tests."
+                .into(),
+        ),
+        mcp_definition_changed: false,
+    };
+    // A session grant for the tool neither answers the card nor silences it.
+    assert!(crate::runtime_event_actions::terminal_notification_for_event(&card, &state).is_some());
+    state.update(card);
+    let dialog = state.approval_dialog.as_ref().expect("memory card");
+    assert!(dialog.is_confirmation_card());
+    assert_eq!(dialog.options, [ApprovalOption::Once, ApprovalOption::Deny]);
+    let rendered = crate::test_support::frame_string(&mut state, 72, 30);
+    for text in [
+        "Approve · memory_write",
+        "This turn read external content",
+        "deploy-tests · type: feedback",
+        "1  Confirm",
+        "4  Refuse",
+    ] {
+        assert!(rendered.contains(text), "missing {text}: {rendered}");
+    }
+    assert!(!rendered.contains("always"), "{rendered}");
+
+    // Refusing it lets the turn go on.
+    let (tx, rx) = mpsc::unbounded();
+    crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            response: crate::protocol::TuiInteractionResponse::Approval(false),
+            ..
+        })
+    ));
+    assert!(!state.denied_approval_stops_turn);
+}
+
+#[test]
+fn surface_subagent_projection_updates_dock_without_parent_transcript_materialization() {
+    let mut state = state();
+    let mut task = workflow_task_summary("agent-1", "inspect repo");
+    task.task_type = deepanvil_core::task_types::TaskType::Subagent;
+    task.status = deepanvil_core::task_types::TaskStatus::Running;
+    task.subagent_current_activity = Some("bash: cargo test".to_string());
+    task.subagent_activity_history = vec![
+        deepanvil_core::task_types::SubagentActivityEntry {
+            occurred_at_ms: 1,
+            activity: "read: Cargo.toml".to_string(),
+            turn: Some(1),
+        },
+        deepanvil_core::task_types::SubagentActivityEntry {
+            occurred_at_ms: 2,
+            activity: "bash: cargo test".to_string(),
+            turn: Some(1),
+        },
+    ];
+    state.apply_workflow_tasks_update(vec![task.clone()]);
+
+    assert!(state.transcript.messages.iter().all(|message| {
+        !matches!(
+            message,
+            ChatMessage::Assistant(_) | ChatMessage::ToolCall { .. }
+        )
+    }));
+    assert_eq!(state.workflow_tasks().len(), 1);
+
+    let mut completed = task;
+    completed.status = deepanvil_core::task_types::TaskStatus::Completed;
+    completed.subagent_current_activity = None;
+    completed.result = Some("done".to_string());
+    state.apply_workflow_tasks_update(vec![completed]);
+    assert!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .all(|message| matches!(message, ChatMessage::System { .. }))
+    );
+    assert_eq!(state.workflow_tasks()[0].result.as_deref(), Some("done"));
+}
+
+#[test]
+fn child_projection_reset_preserves_parent_agent_dock() {
+    let mut state = state();
+    let parent = workflow_task_summary("parent-agent", "parent work");
+    let mut child = workflow_task_summary("child-agent", "child work");
+    child.task_type = deepanvil_core::task_types::TaskType::Subagent;
+    child.status = deepanvil_core::task_types::TaskStatus::Running;
+    state.update(TuiEvent::BackgroundTasksUpdated(vec![parent.clone()]));
+
+    let mut projection = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(2),
+        session_id: Some("child-session".to_string()),
+        title: "Child session".to_string(),
+        usage_revision: 1,
+        usage: UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: vec![child.clone()],
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    projection.cursor = crate::surface_projection::test_surface_cursor(2);
+    state.update(TuiEvent::ChildProjectionReset {
+        task_id: child.id.clone(),
+        main_status: Some(SideParentStatus::Running),
+        projection: Box::new(projection),
+        input_context: None,
+    });
+
+    assert_eq!(
+        state.conversation_target().task_id(),
+        Some(child.id.as_str())
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.id == parent.id)
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.id == child.id)
+    );
+}
+
+#[test]
+fn parent_task_updates_refresh_agent_dock_while_child_is_focused() {
+    let mut state = state();
+    let mut focused_child = workflow_task_summary("child-agent", "focused child");
+    focused_child.task_type = TaskType::Subagent;
+    focused_child.status = TaskStatus::Running;
+    let mut stale_sibling = workflow_task_summary("stale-sibling", "stale sibling");
+    stale_sibling.task_type = TaskType::Subagent;
+    stale_sibling.status = TaskStatus::Running;
+    let removed_sibling = workflow_task_summary("removed-sibling", "removed sibling");
+    state.apply_workflow_tasks_for_test(vec![
+        focused_child.clone(),
+        stale_sibling.clone(),
+        removed_sibling,
+    ]);
+
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some(focused_child.id.clone()),
+    });
+    let mut child_local_task = workflow_task_summary("child-local", "child local task");
+    child_local_task.task_type = TaskType::Subagent;
+    child_local_task.status = TaskStatus::Running;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(2),
+            session_id: Some("child-session".to_string()),
+            title: "Child session".to_string(),
+            usage_revision: 1,
+            usage: UsageTotals::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![child_local_task.clone()],
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        },
+    )));
+
+    stale_sibling.status = TaskStatus::Completed;
+    stale_sibling.completed_at_ms = Some(2_000);
+    let mut new_sibling = workflow_task_summary("new-sibling", "new sibling");
+    new_sibling.task_type = TaskType::Subagent;
+    new_sibling.status = TaskStatus::Running;
+    state.update(TuiEvent::BackgroundTasksUpdated(vec![
+        focused_child,
+        stale_sibling,
+        new_sibling,
+    ]));
+
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| { task.id == "stale-sibling" && task.status == TaskStatus::Completed })
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.id == "new-sibling")
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.id == child_local_task.id)
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| task.id != "removed-sibling")
+    );
+}
+
+#[test]
+fn generic_subagent_tool_events_do_not_create_tool_rows() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "tool-subagent".to_string(),
+        name: "subagent".to_string(),
+        target: Some("inspect repo".to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "tool-subagent".to_string(),
+        name: "subagent".to_string(),
+        status: "completed".to_string(),
+        output: "Subagent status: success".to_string(),
+        diff: None,
+        kind: Some("success".to_string()),
+    });
+
+    assert!(state.transcript.messages.is_empty());
+}
+
+#[test]
+fn plan_lives_in_panel_during_turn_and_archives_inline_on_completion() {
+    let mut state = state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "tool-plan".to_string(),
+        name: "update_plan".to_string(),
+        target: Some("2 items".to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "tool-plan".to_string(),
+        name: "update_plan".to_string(),
+        status: "completed".to_string(),
+        output: "Plan updated".to_string(),
+        diff: None,
+        kind: Some("success".to_string()),
+    });
+    state.update(TuiEvent::PlanUpdated {
+        explanation: Some("starting".to_string()),
+        plan: vec![
+            PlanItem {
+                step: "Inspect".to_string(),
+                status: PlanStatus::Completed,
+            },
+            PlanItem {
+                step: "Patch".to_string(),
+                status: PlanStatus::InProgress,
+            },
+        ],
+    });
+
+    // During the turn the plan only lives in the bottom panel, not the scrollback.
+    assert!(state.transcript.messages.is_empty());
+    assert!(state.current_plan().is_some());
+
+    // When the turn completes the panel clears and the plan is archived inline.
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    assert!(state.current_plan().is_none());
+    assert_eq!(state.transcript.messages.len(), 1);
+    match &state.transcript.messages[0] {
+        ChatMessage::PlanUpdate { explanation, plan } => {
+            assert_eq!(explanation.as_deref(), Some("starting"));
+            assert_eq!(plan.len(), 2);
+            assert_eq!(plan[1].step, "Patch");
+        }
+        other => panic!("expected plan update message, got {other:?}"),
+    }
+}
+
+#[test]
+fn proposed_plan_tags_stream_as_dedicated_tui_message() {
+    let mut state = state();
+
+    state.update(TuiEvent::MessageDelta("Intro\n<proposed".to_string()));
+    state.update(TuiEvent::MessageDelta(
+        "_plan>\n# Plan\n- inspect\n</proposed_plan>\nOutro".to_string(),
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    assert_eq!(state.transcript.messages.len(), 3);
+    match &state.transcript.messages[0] {
+        ChatMessage::Assistant(text) => assert_eq!(text, "Intro\n"),
+        other => panic!("expected assistant preface, got {other:?}"),
+    }
+    match &state.transcript.messages[1] {
+        ChatMessage::ProposedPlan(text) => assert_eq!(text, "# Plan\n- inspect\n"),
+        other => panic!("expected proposed plan, got {other:?}"),
+    }
+    match &state.transcript.messages[2] {
+        ChatMessage::Assistant(text) => assert_eq!(text, "\nOutro"),
+        other => panic!("expected assistant postscript, got {other:?}"),
+    }
+}
+
+fn answered(state: &mut AppState, prompt: &str, answer: &str) {
+    state.push_message(ChatMessage::User(prompt.to_string()));
+    state.update(TuiEvent::MessageDelta(answer.to_string()));
+    state.update(TuiEvent::AssistantResponseCompleted(
+        Some(answer.to_string()),
+        None,
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+}
+
+fn transcript_lines(state: &AppState) -> Vec<String> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::User(text) => Some(format!("user: {text}")),
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                Some(format!("assistant: {}", text.trim()))
+            }
+            ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+            ChatMessage::ToolCall { name, .. } => Some(format!("tool: {name}")),
+            _ => None,
+        })
+        .collect()
+}
+
+fn queue_with(text: &str) -> deepanvil_runtime::prompt_queue::PromptQueueSnapshot {
+    let item = deepanvil_runtime::prompt_queue::QueuedSubmission {
+        id: deepanvil_runtime::prompt_queue::QueuedSubmissionId::new(),
+        client_user_message_id: deepanvil_runtime::prompt_queue::ClientUserMessageId::new(),
+        input: deepanvil_runtime::prompt_queue::PromptQueueInput::text(text),
+        created_at_unix_ms: 1,
+        updated_at_unix_ms: 1,
+    };
+    deepanvil_runtime::prompt_queue::PromptQueueSnapshot {
+        items: vec![item],
+        ..Default::default()
+    }
+}
+
+fn assert_queue_snapshot_cannot_restart_its_completed_turn(
+    control_reply: bool,
+    settlement_observed: bool,
+) {
+    use deepanvil_runtime::prompt_queue::QueueRevision;
+
+    let mut state = state();
+    let running = crate::test_support::runtime_queue_running_the_first(&["first", "second"]);
+    let first_turn = running.items[0]
+        .client_user_message_id
+        .turn_id()
+        .to_string();
+    state.update(TuiEvent::PromptQueueUpdated(running.clone()));
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id: first_turn,
+        wake: None,
+    });
+    state.update(TuiEvent::SessionCompleted {
+        status: "cancelled".to_string(),
+    });
+    assert_eq!(state.status, AppStatus::Idle);
+
+    let mut settled = running.clone();
+    settled.revision = QueueRevision::from_u64(running.revision.get() + 1);
+    settled.items.remove(0);
+    settled.dispatch = None;
+    if settlement_observed {
+        state.update(TuiEvent::PromptQueueUpdated(settled.clone()));
+    }
+    let event = if control_reply {
+        TuiEvent::PromptQueueControlUpdated {
+            deleted_id: None,
+            snapshot: running.clone(),
+        }
+    } else {
+        TuiEvent::PromptQueueUpdated(running.clone())
+    };
+    state.update(event);
+
+    assert_eq!(
+        state.status,
+        AppStatus::Idle,
+        "a completed turn was revived"
+    );
+    assert_eq!(
+        state.runtime_queue_revision(),
+        if settlement_observed {
+            settled.revision
+        } else {
+            running.revision
+        },
+        "an older ordering domain replaced the current queue"
+    );
+
+    // Suppressing the old turn must not suppress a real successor, even
+    // when the queue snapshot arrives before RuntimeTurnStarted does.
+    let mut successor = crate::test_support::runtime_queue_running_the_first(&["second"]);
+    successor.revision = QueueRevision::from_u64(settled.revision.get() + 1);
+    let successor_turn = successor.items[0]
+        .client_user_message_id
+        .turn_id()
+        .to_string();
+    state.update(TuiEvent::PromptQueueUpdated(successor));
+    assert_eq!(state.status, AppStatus::Running);
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id: successor_turn,
+        wake: None,
+    });
+    assert_eq!(state.status, AppStatus::Running);
+}
+
+#[test]
+fn late_queue_snapshots_do_not_revive_their_completed_turn() {
+    for control_reply in [false, true] {
+        assert_queue_snapshot_cannot_restart_its_completed_turn(control_reply, false);
+    }
+}
+
+#[test]
+fn stale_queue_snapshots_cannot_replace_terminal_settlement() {
+    for control_reply in [false, true] {
+        assert_queue_snapshot_cannot_restart_its_completed_turn(control_reply, true);
+    }
+}
+
+#[test]
+fn a_late_queue_delete_reply_restores_the_editor_without_rolling_back_the_queue() {
+    use deepanvil_runtime::prompt_queue::{PromptQueueAction, QueueRevision};
+
+    let mut state = state();
+    let running = crate::test_support::runtime_queue_running_the_first(&["sent", "edit me"]);
+    state.update(TuiEvent::PromptQueueUpdated(running.clone()));
+    let Some(PromptQueueAction::Delete { id, .. }) = state.begin_latest_queued_edit() else {
+        panic!("edit removes the latest pending item");
+    };
+    let mut deleted = running.clone();
+    deleted.items.retain(|item| item.id != id);
+    deleted.revision = QueueRevision::from_u64(running.revision.get() + 1);
+    let mut newest = deleted.clone();
+    newest.revision = QueueRevision::from_u64(deleted.revision.get() + 1);
+    newest.paused = true;
+    state.update(TuiEvent::PromptQueueUpdated(newest.clone()));
+
+    state.update(TuiEvent::PromptQueueControlUpdated {
+        deleted_id: Some(id),
+        snapshot: deleted,
+    });
+
+    assert_eq!(state.runtime_queue_revision(), newest.revision);
+    assert_eq!(
+        state
+            .take_ready_queued_composer_state()
+            .expect("the confirmed edit restores its composer")
