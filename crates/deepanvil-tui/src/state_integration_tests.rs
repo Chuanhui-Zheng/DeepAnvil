@@ -3146,3 +3146,789 @@ fn a_late_queue_delete_reply_restores_the_editor_without_rolling_back_the_queue(
         state
             .take_ready_queued_composer_state()
             .expect("the confirmed edit restores its composer")
+            .visible_text,
+        "edit me"
+    );
+}
+
+#[test]
+fn resetting_the_session_resets_its_queue_revision_and_turn_identity() {
+    let mut state = state();
+    let mut running = crate::test_support::runtime_queue_running_the_first(&["previous thread"]);
+    running.revision = deepanvil_runtime::prompt_queue::QueueRevision::from_u64(100);
+    let turn_id = running.items[0]
+        .client_user_message_id
+        .turn_id()
+        .to_string();
+    state.update(TuiEvent::PromptQueueUpdated(running));
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id,
+        wake: None,
+    });
+
+    state.reset_session_projection();
+    let next_thread = crate::test_support::runtime_queue_running_the_first(&["new thread"]);
+    state.update(TuiEvent::PromptQueueUpdated(next_thread.clone()));
+
+    assert!(state.runtime_turn_id.is_none());
+    assert_eq!(state.runtime_queue_revision(), next_thread.revision);
+    assert_eq!(state.status, AppStatus::Running);
+}
+
+#[test]
+fn a_queued_message_the_runtime_starts_reads_as_its_own_turn() {
+    let mut state = state();
+    answered(&mut state, "first", "First answer.");
+    let queue = queue_with("queued follow-up");
+    let turn_id = queue.items[0].client_user_message_id.turn_id().to_string();
+    state.update(TuiEvent::PromptQueueUpdated(queue));
+
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id,
+        wake: None,
+    });
+    state.update(TuiEvent::MessageDelta("Second answer.".to_string()));
+    state.update(TuiEvent::AssistantResponseCompleted(
+        Some("Second answer.".to_string()),
+        None,
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    assert_eq!(
+        transcript_lines(&state),
+        [
+            "user: first",
+            "assistant: First answer.",
+            "user: queued follow-up",
+            "assistant: Second answer.",
+        ]
+    );
+}
+
+#[test]
+fn an_alarm_wake_is_labelled_by_its_reason_live() {
+    use deepanvil_runtime::runtime_host::RuntimeWake;
+
+    for (wake, expected) in [
+        (Some(RuntimeWake::Alarm), "notice: Alarm due"),
+        (
+            Some(RuntimeWake::ChildResults),
+            "notice: Background agents finished; continuing with their results.",
+        ),
+        (
+            None,
+            "notice: Background agents finished; continuing with their results.",
+        ),
+    ] {
+        let mut live = state();
+        let start = TuiEvent::RuntimeTurnStarted {
+            turn_id: "wake".into(),
+            wake,
+        };
+        live.update(start.clone());
+        live.update(start);
+        assert_eq!(transcript_lines(&live), [expected]);
+
+        let mut queued = state();
+        let queue = queue_with("queued follow-up");
+        let turn_id = queue.items[0].client_user_message_id.turn_id().to_string();
+        queued.update(TuiEvent::PromptQueueUpdated(queue));
+        queued.update(TuiEvent::RuntimeTurnStarted { turn_id, wake });
+        assert_eq!(transcript_lines(&queued), ["user: queued follow-up"]);
+    }
+}
+
+#[test]
+fn recurring_schedules_follow_the_main_projection() {
+    let mut state = state();
+    let view = deepanvil_runtime::schedules::SchedulesView::default();
+    let update = || TuiEvent::SchedulesUpdated(Some(view.clone()));
+    state.update(update());
+    assert_eq!(state.schedules, Some(view.clone()));
+    state.set_conversation_target(ConversationTarget::subagent("agent"));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.set_conversation_target(ConversationTarget::Main);
+    state.update(update());
+    state.update(TuiEvent::SideConversationChanged {
+        active: true,
+        available: true,
+        parent_thread_id: "main".into(),
+        parent_title: "Main".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    });
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.side_conversation_visible = false;
+    state.update(update());
+    state.update(TuiEvent::SchedulesUpdated(None));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    state.reset_view_projection();
+    assert_eq!(state.schedules, None);
+}
+
+#[test]
+fn alarms_updated_replaces_the_alarm_state() {
+    let mut state = state();
+    let empty = deepanvil_runtime::AlarmsView::default();
+    let held = deepanvil_runtime::AlarmsView {
+        hold: Some(deepanvil_runtime::AlarmHold::Interrupted),
+        ..empty.clone()
+    };
+    state.update(TuiEvent::AlarmsUpdated(Some(empty.clone())));
+    assert_eq!(state.alarms, Some(empty));
+    state.update(TuiEvent::AlarmsUpdated(Some(held.clone())));
+    assert_eq!(state.alarms, Some(held));
+    state.reset_view_projection();
+    assert_eq!(state.alarms, None);
+}
+
+#[test]
+fn a_wake_for_finished_agents_keeps_the_answer_before_it() {
+    let mut state = state();
+    answered(&mut state, "first", "First answer.");
+
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id: "turn_wake".to_string(),
+        wake: None,
+    });
+    state.update(TuiEvent::MessageDelta("The agents found it.".to_string()));
+    state.update(TuiEvent::AssistantResponseCompleted(
+        Some("The agents found it.".to_string()),
+        None,
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    assert_eq!(
+        transcript_lines(&state),
+        [
+            "user: first",
+            "assistant: First answer.",
+            "notice: Background agents finished; continuing with their results.",
+            "assistant: The agents found it.",
+        ]
+    );
+}
+
+#[test]
+fn a_completed_response_replaces_only_the_text_it_streamed() {
+    let mut state = state();
+    state.push_message(ChatMessage::User("check it".to_string()));
+    state.update(TuiEvent::MessageDelta("Let me look.".to_string()));
+    state.update(TuiEvent::AssistantResponseCompleted(
+        Some("Let me look.".to_string()),
+        None,
+    ));
+    state.update(TuiEvent::ToolRequested {
+        id: "tool-1".to_string(),
+        name: "read".to_string(),
+        target: Some("README.md".to_string()),
+    });
+    state.update(TuiEvent::MessageDelta("It says hello.".to_string()));
+    state.update(TuiEvent::AssistantResponseCompleted(
+        Some("It says hello.".to_string()),
+        None,
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    assert_eq!(
+        transcript_lines(&state),
+        [
+            "user: check it",
+            "assistant: Let me look.",
+            "tool: read",
+            "assistant: It says hello.",
+        ]
+    );
+}
+
+#[test]
+fn a_plan_streamed_apart_from_the_message_opens_the_plan_approval() {
+    // The runtime splits a proposed plan out of the reply onto its own
+    // channel, so the message deltas never carry the plan's tags.
+    let mut state = state();
+    state.approval_mode = ApprovalMode::Plan;
+
+    state.update(TuiEvent::MessageDelta("Preface\n".to_string()));
+    state.update(TuiEvent::ProposedPlanDelta("# Plan\n- ins".to_string()));
+    state.update(TuiEvent::ProposedPlanDelta("pect\n".to_string()));
+    state.update(TuiEvent::MessageDelta("Postscript".to_string()));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    assert!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .any(|message| matches!(message, ChatMessage::ProposedPlan(text) if text == "# Plan\n- inspect\n")),
+        "{:?}",
+        state.transcript.messages
+    );
+    assert_eq!(
+        state
+            .plan_approval_dialog
+            .as_ref()
+            .map(|dialog| dialog.plan.as_str()),
+        Some("# Plan\n- inspect\n")
+    );
+}
+
+#[test]
+fn failed_plan_update_marks_panel_stale_until_next_success() {
+    let mut state = state();
+
+    state.update(TuiEvent::PlanUpdated {
+        explanation: None,
+        plan: vec![PlanItem {
+            step: "Inspect".to_string(),
+            status: PlanStatus::InProgress,
+        }],
+    });
+    assert!(!state.plan_update_failed());
+
+    state.update(TuiEvent::ToolCompleted {
+        id: "tool-plan-2".to_string(),
+        name: "update_plan".to_string(),
+        status: "failed".to_string(),
+        output: "tool arguments failed schema validation".to_string(),
+        diff: None,
+        kind: Some("error".to_string()),
+    });
+    assert!(
+        state.plan_update_failed(),
+        "failed update must mark the panel stale"
+    );
+    assert!(
+        state.current_plan().is_some(),
+        "the stale plan stays visible"
+    );
+
+    state.update(TuiEvent::PlanUpdated {
+        explanation: None,
+        plan: vec![PlanItem {
+            step: "Inspect".to_string(),
+            status: PlanStatus::Completed,
+        }],
+    });
+    assert!(
+        !state.plan_update_failed(),
+        "a successful update clears the stale marker"
+    );
+}
+
+#[test]
+fn turn_completion_clears_plan_stale_marker() {
+    let mut state = state();
+    state.update(TuiEvent::PlanUpdated {
+        explanation: None,
+        plan: vec![PlanItem {
+            step: "Inspect".to_string(),
+            status: PlanStatus::Pending,
+        }],
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "tool-plan".to_string(),
+        name: "update_plan".to_string(),
+        status: "failed".to_string(),
+        output: "schema validation".to_string(),
+        diff: None,
+        kind: Some("error".to_string()),
+    });
+    assert!(state.plan_update_failed());
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    assert!(!state.plan_update_failed());
+}
+
+#[test]
+fn session_completion_finalizes_the_turn_and_freezes_it() {
+    let mut state = state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("hi".to_string()));
+    state.update(TuiEvent::MessageDelta("answer".to_string()));
+
+    // Mid-turn nothing is finalized: the whole transcript is still live.
+    assert_eq!(state.transcript.finalized_count, 0);
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    // After completion every message is frozen.
+    assert_eq!(
+        state.transcript.finalized_count,
+        state.transcript.messages.len()
+    );
+    assert!(state.transcript.finalized_count > 0);
+    assert!(
+        state.plan_approval_dialog.is_none(),
+        "update_plan is a task checklist, not a proposed plan"
+    );
+}
+
+#[test]
+fn successful_plan_turn_opens_approval_only_for_current_proposed_plan() {
+    let mut state = state();
+    state.approval_mode = ApprovalMode::Plan;
+    state.pre_plan_approval_mode = Some(ApprovalMode::AutoEdit);
+    state.enter_running();
+    state.update(TuiEvent::MessageDelta(
+        "<proposed_plan>\n# Plan\n1. Inspect\n2. Implement\n</proposed_plan>".to_string(),
+    ));
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    let dialog = state
+        .plan_approval_dialog
+        .as_ref()
+        .expect("completed proposed plan should request approval");
+    assert!(dialog.plan.contains("# Plan"));
+    assert_eq!(dialog.selected, 0);
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(!state.queued_autosend_enabled());
+
+    state.plan_approval_dialog = None;
+    state.resume_queued_follow_up_autosend();
+    state.enter_running();
+    state.update(TuiEvent::MessageDelta(
+        "A clarification is still needed.".to_string(),
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    assert!(
+        state.plan_approval_dialog.is_none(),
+        "a historical plan must not reopen approval"
+    );
+}
+
+#[test]
+fn proposed_plan_outside_plan_mode_or_failed_turn_does_not_open_approval() {
+    for (mode, status) in [
+        (ApprovalMode::AutoEdit, "success"),
+        (ApprovalMode::Plan, "failed"),
+    ] {
+        let mut state = state();
+        state.approval_mode = mode;
+        state.enter_running();
+        state.update(TuiEvent::MessageDelta(
+            "<proposed_plan>\n- inspect\n</proposed_plan>".to_string(),
+        ));
+        state.update(TuiEvent::SessionCompleted {
+            status: status.to_string(),
+        });
+        assert!(state.plan_approval_dialog.is_none(), "{mode:?} {status}");
+    }
+}
+
+#[test]
+fn settings_transition_remembers_and_restores_pre_plan_mode() {
+    let mut state = state();
+    state.approval_mode = ApprovalMode::FullAuto;
+
+    state.update(TuiEvent::SettingsUpdated {
+        model: "model".to_string(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+        approval_mode: ApprovalMode::Plan,
+    });
+    assert_eq!(state.pre_plan_approval_mode, Some(ApprovalMode::FullAuto));
+
+    state.update(TuiEvent::SettingsUpdated {
+        model: "model".to_string(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+        approval_mode: ApprovalMode::FullAuto,
+    });
+    assert_eq!(state.pre_plan_approval_mode, None);
+}
+
+#[test]
+fn expand_toggle_only_affects_live_tools_not_flushed_ones() {
+    let mut state = state();
+
+    // Turn 1: a tool call that gets completed.
+    state.update(TuiEvent::ToolRequested {
+        id: "t1".to_string(),
+        name: "grep".to_string(),
+        target: Some("a".to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "t1".to_string(),
+        name: "grep".to_string(),
+        status: "completed".to_string(),
+        output: "hit".to_string(),
+        diff: None,
+        kind: Some("success".to_string()),
+    });
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    // Simulate the render loop flushing the settled prefix into scrollback: once
+    // `flushed_count` covers the tool it is committed to the immutable scrollback.
+    state.transcript.flushed_count = state.transcript.messages.len();
+
+    // The flushed tool is frozen: `e` finds nothing in the (empty) live pane.
+    assert!(!state.toggle_latest_expandable());
+    let ChatMessage::ToolCall { expanded, .. } = &state.transcript.messages[0] else {
+        panic!("expected flushed tool call");
+    };
+    assert!(!expanded, "flushed tool must stay collapsed");
+
+    // Turn 2: a new live tool call (beyond `flushed_count`) can be expanded.
+    state.update(TuiEvent::ToolRequested {
+        id: "t2".to_string(),
+        name: "grep".to_string(),
+        target: Some("b".to_string()),
+    });
+    assert!(state.toggle_latest_expandable());
+    let ChatMessage::ToolCall { expanded, .. } = state.transcript.messages.last().unwrap() else {
+        panic!("expected live tool call");
+    };
+    assert!(expanded, "live tool should toggle expanded");
+}
+
+#[test]
+fn clearing_messages_resets_the_finalized_watermark() {
+    let mut state = state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("hi".to_string()));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    assert!(state.transcript.finalized_count > 0);
+
+    state.transcript.messages.clear();
+    state.transcript.finalized_count = 0;
+
+    // Watermark must never dangle past the (now empty) message list.
+    assert_eq!(state.transcript.finalized_count, 0);
+    assert!(state.transcript.messages.is_empty());
+}
+
+#[test]
+fn backtrack_clamps_watermark_into_remaining_messages() {
+    let mut state = state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("first".to_string()));
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant("reply".to_string()));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    let finalized_before = state.transcript.finalized_count;
+    assert_eq!(finalized_before, 2);
+
+    // A second user prompt starts a new live turn, then we backtrack it away.
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("second".to_string()));
+    state.remove_after_last_user();
+
+    // Everything from the last user prompt onward is gone, and the watermark is
+    // clamped so it can never exceed the remaining message count.
+    assert!(state.transcript.finalized_count <= state.transcript.messages.len());
+    assert_eq!(state.transcript.messages.len(), 2);
+}
+
+#[test]
+fn submission_rejection_removes_optimistic_user_and_returns_idle() {
+    let mut state = state();
+    state.push_message(ChatMessage::Assistant("before".to_string()));
+    state.push_message(ChatMessage::User("review @gone.txt".to_string()));
+    state.enter_running();
+    state.update(TuiEvent::ToolCallProgress {
+        id: "receiving".to_string(),
+        name: Some("read_file".to_string()),
+        arguments_bytes: 128,
+    });
+
+    state.update(TuiEvent::SubmissionRejected {
+        routing_refusal: false,
+        token: None,
+        reset_turn: true,
+        queued_id: None,
+        prompt: "review @gone.txt".to_string(),
+        bindings: MentionBindings::default(),
+        images: Vec::new(),
+        message: "bound file is no longer available".to_string(),
+    });
+
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::Assistant(before), ChatMessage::Diagnostic(diagnostic)]
+            if before == "before"
+                && diagnostic.detail() == "bound file is no longer available"
+    ));
+    assert!(state.mention_bindings.is_empty());
+    assert_eq!(state.running_started_at, None);
+    assert!(state.transcript.messages.iter().all(|message| {
+        !matches!(message, ChatMessage::ToolCall { status, .. } if status == "receiving")
+    }));
+}
+
+#[test]
+fn a_follow_up_refused_elsewhere_leaves_the_running_conversation_as_it_is() {
+    let (action_tx, _action_rx) = crossbeam_channel::unbounded();
+    let mut state = AppState::new(
+        action_tx,
+        "test".to_string(),
+        "mock".to_string(),
+        "/tmp".to_string(),
+    );
+    state.push_message(ChatMessage::User("hi".to_string()));
+    state.push_message(ChatMessage::Assistant("working".to_string()));
+    state.enter_running();
+
+    state.update(TuiEvent::RefusedElsewhere {
+        prompt: Some("more".to_string()),
+        bindings: Default::default(),
+        images: Vec::new(),
+        message: "why".to_string(),
+    });
+
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::User(a), ChatMessage::Assistant(b), ChatMessage::System { text, .. }]
+            if a == "hi" && b == "working" && text == "why"
+    ));
+}
+
+#[test]
+fn generic_error_does_not_end_a_running_turn() {
+    let mut state = state();
+    state.enter_running();
+
+    state.update(TuiEvent::Error("recoverable runtime error".to_string()));
+
+    assert_eq!(state.status, AppStatus::Running);
+    assert!(state.running_started_at.is_some());
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.detail() == "recoverable runtime error"
+    ));
+}
+
+#[test]
+fn failed_terminal_keeps_runtime_error_visible_and_returns_idle() {
+    let mut state = state();
+    state.enter_running();
+
+    state.update(TuiEvent::Error(
+        "DeepSeek provider error: 503 Service Unavailable".to_string(),
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "failed".to_string(),
+    });
+
+    assert_eq!(state.status, AppStatus::Idle);
+    assert_eq!(state.running_started_at, None);
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.code() == "provider.failed"
+                && diagnostic.detail() == "DeepSeek provider error: 503 Service Unavailable"
+    ));
+    assert_eq!(
+        state
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| matches!(message, ChatMessage::Diagnostic(_)))
+            .count(),
+        1,
+        "terminal fallback must not duplicate an earlier diagnostic"
+    );
+}
+
+#[test]
+fn failed_terminal_without_an_error_explains_the_missing_diagnostic() {
+    let mut state = state();
+    state.push_message(ChatMessage::User("run it".to_string()));
+    state.enter_running();
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "failed".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.code() == "runtime.missing_diagnostic"
+                && diagnostic.detail().contains("without an accompanying cause")
+                && diagnostic.action().is_some()
+    ));
+}
+
+/// Plays a turn the user ends by denying its approval with the events a real
+/// run sends, in their order: the mock provider in a terminal, `bash pwd` in
+/// suggest mode, answered Deny, each event the reducer received written to a
+/// file (the projection syncs between them carry no message and are left
+/// out). The runtime ends the turn as failed for want of an approval.
+fn end_a_turn_with_your_denial(state: &mut AppState) {
+    let (action_tx, _action_rx) = mpsc::unbounded();
+    state.push_message(ChatMessage::User("bash pwd".to_string()));
+    state.enter_running();
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 0,
+        task: Some(crate::protocol::TuiTaskLifecycle {
+            id: "typed-user-turn-1".to_string(),
+            kind: "agent".to_string(),
+            status: "running".to_string(),
+            turn: 0,
+        }),
+    });
+    state.update(TuiEvent::ReasoningDelta(
+        "Mock runtime is preserving the DeepSeek reasoning channel.".to_string(),
+    ));
+    state.update(TuiEvent::ToolRequested {
+        id: "mock-tool-1".to_string(),
+        name: "bash".to_string(),
+        target: Some("pwd".to_string()),
+    });
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval"),
+        tool: "bash".to_string(),
+        target: Some("pwd".to_string()),
+        preview: Some("bash requested shell".to_string()),
+        mcp_definition_changed: false,
+    });
+    crate::approval_actions::resolve_approval_option(state, &action_tx, ApprovalOption::Deny);
+    state.update(TuiEvent::ToolCompleted {
+        id: "mock-tool-1".to_string(),
+        name: "bash".to_string(),
+        status: "denied".to_string(),
+        output: "denied through runtime surface".to_string(),
+        diff: None,
+        kind: None,
+    });
+    state.update(TuiEvent::Diagnostic(
+        crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+            &deepanvil_runtime::surface::OperationTerminal::Failed {
+                class: deepanvil_runtime::surface::FailureClass::LegacyApprovalRequired,
+                message: deepanvil_runtime::surface::SafeDiagnosticText::try_new(
+                    "permission request denied by the client",
+                )
+                .unwrap(),
+            },
+        )
+        .unwrap(),
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "failed".to_string(),
+    });
+}
+
+/// After the user's own "no", the turn's failed status is their answer, not a
+/// failure without a cause: the turn ends with the notice alone.
+#[test]
+fn a_turn_ended_by_your_denial_shows_the_notice_and_no_failure_line() {
+    let mut state = state();
+
+    end_a_turn_with_your_denial(&mut state);
+
+    assert_eq!(state.status, AppStatus::Idle);
+    let notices = state
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, ChatMessage::System { text, .. }
+                if text == "Denied. Tell DeepAnvil what to do instead.")
+        })
+        .count();
+    assert_eq!(notices, 1, "{:?}", state.transcript.messages);
+    assert!(
+        !state.transcript.messages.iter().any(|message| matches!(
+            message,
+            ChatMessage::Diagnostic(diagnostic)
+                if diagnostic.code() == "runtime.missing_diagnostic"
+                    || diagnostic.code() == "permission.approval_unavailable"
+        )),
+        "{:?}",
+        state.transcript.messages
+    );
+}
+
+/// The notice explains the turn the user denied, not the next one.
+#[test]
+fn the_turn_after_your_denial_that_fails_without_a_cause_still_says_so() {
+    let mut state = state();
+    end_a_turn_with_your_denial(&mut state);
+    state.push_message(ChatMessage::User("run it".to_string()));
+    state.enter_running();
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "failed".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.code() == "runtime.missing_diagnostic"
+    ));
+}
+
+/// An error the TUI shows for something the user did, such as a command
+/// typed while the turn runs, says nothing about how the turn ended.
+#[test]
+fn a_local_error_during_a_turn_does_not_stand_for_how_it_ended() {
+    let mut state = state();
+    state.push_message(ChatMessage::User("run it".to_string()));
+    state.enter_running();
+    state.push_message(ChatMessage::Error("Unknown command: /nope".to_string()));
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "cancelled".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::Diagnostic(diagnostic)) if diagnostic.code() == "operation.cancelled"
+    ));
+}
+
+/// What explained the last turn's end, or an error shown while idle, does
+/// not explain a connection lost after it.
+#[test]
+fn a_disconnect_after_a_turn_ended_says_the_connection_was_lost() {
+    let mut state = state();
+    state.push_message(ChatMessage::User("run it".to_string()));
+    state.enter_running();
+    state.update(TuiEvent::Error(
+        "DeepSeek provider error: 503 Service Unavailable".to_string(),
+    ));
+    state.update(TuiEvent::SessionCompleted {
+        status: "failed".to_string(),
+    });
+    state.push_message(ChatMessage::Error("Unknown command: /nope".to_string()));
+    state.update(TuiEvent::Error("could not load the goal".to_string()));
+
+    state.update(TuiEvent::SessionCompleted {
