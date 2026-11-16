@@ -1654,3 +1654,831 @@ fn an_assistant_reply_after_a_tool_call_opens_with_a_bullet() {
     };
     let reply = ChatMessage::Assistant("done".to_string());
 
+    let lines = build_lines_for_message_after(Some(&tool), &reply, &theme, 80, 0, false, None);
+
+    assert_eq!(
+        lines.last().map(ToString::to_string),
+        Some(" ●  done".to_string())
+    );
+}
+
+#[test]
+fn frozen_fenced_code_preserves_syntax_foregrounds() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let chunk = ChatMessage::AssistantChunk {
+        text: "```rust\nfn main() { let value = 1; }\n```\n".to_string(),
+        trailing_blank: false,
+    };
+
+    let lines = build_lines_for_message(&chunk, &theme, 80, 0, false, None);
+    let code_line = lines
+        .iter()
+        .find(|line| line.to_string().contains("fn main"))
+        .expect("frozen fenced source");
+
+    assert!(foregrounds(code_line).len() >= 2);
+}
+
+fn lines_text(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+#[test]
+fn recovery_prompt_wraps_its_description_instead_of_clipping() {
+    let mut wide_state = test_state();
+    wide_state.recovery_prompt_visible = true;
+    let wide = frame_string(&mut wide_state, 100, 30);
+    assert!(
+        wide.contains("A suspended operation can continue from its last checkpoint."),
+        "{wide}"
+    );
+
+    let mut narrow_state = test_state();
+    narrow_state.recovery_prompt_visible = true;
+    let narrow = frame_string(&mut narrow_state, 50, 20);
+    let rows: Vec<&str> = narrow.lines().collect();
+    let first_row = rows
+        .iter()
+        .position(|line| line.contains("A suspended operation can continue from"))
+        .expect("first wrapped row present");
+    let second_row = rows
+        .iter()
+        .position(|line| line.contains("its last checkpoint."))
+        .expect("second wrapped row present");
+    assert_ne!(
+        first_row, second_row,
+        "description must wrap across two rows without losing text: {narrow}"
+    );
+}
+
+#[test]
+fn plan_approval_popup_never_places_the_popup_above_a_non_zero_origin_area() {
+    // Whole-branch review M1: the old `.max(1)` height floor let the
+    // bottom-anchored popup land above `area.y` whenever `area.height`
+    // was small and the origin wasn't zero, which panics `Clear` on an
+    // out-of-buffer index. Unreachable today (the inline terminal is
+    // always origin-zero), but nothing should compute a rect outside
+    // its own area regardless.
+    for height in 0u16..=6 {
+        let area = Rect::new(3, 5, 40, height);
+        let popup = plan_approval_popup(area);
+        assert!(
+            popup.y >= area.y,
+            "popup y={} must not sit above area.y={} at height {height}",
+            popup.y,
+            area.y
+        );
+        assert!(
+            popup.y.saturating_add(popup.height) <= area.y.saturating_add(area.height),
+            "popup must stay within area's vertical bounds at height {height}: {popup:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_approval_dialog_wraps_its_notice_and_keeps_the_hit_test_in_sync() {
+    // Whole-branch review M2 (this dialog's clipping instance) and the
+    // M1 fix both touch `plan_approval_popup`'s row count, which used to
+    // be a hand-maintained constant; this pins that the notice wraps
+    // instead of clipping and that the option hit test still lands on
+    // the rows the renderer actually draws once it does.
+    let mut state = test_state();
+    state.plan_approval_dialog = Some(PlanApprovalDialog {
+        plan: "1. do a thing\n2. do another".to_string(),
+        selected: 0,
+    });
+    // Narrow enough that the 60-column notice wraps to two rows inside
+    // the dialog's padded interior.
+    let frame = frame_string(&mut state, 40, 20);
+    let rows: Vec<&str> = frame.lines().collect();
+    let first_row = rows
+        .iter()
+        .position(|line| line.contains("The plan is ready."))
+        .unwrap_or_else(|| panic!("first half of the notice not rendered:\n{frame}"));
+    let second_row = rows
+        .iter()
+        .position(|line| line.contains("start implementation."))
+        .unwrap_or_else(|| panic!("second half of the notice not rendered:\n{frame}"));
+    assert_ne!(
+        first_row, second_row,
+        "notice must wrap, not clip:\n{frame}"
+    );
+
+    let first_option_row = rows
+        .iter()
+        .position(|line| line.contains("Yes, implement this plan"))
+        .unwrap_or_else(|| panic!("first option not rendered:\n{frame}"));
+    assert_eq!(
+        plan_approval_option_hit_index(&state, 5, first_option_row as u16),
+        Some(0),
+        "hit test must land on the option row the renderer actually drew:\n{frame}"
+    );
+    let second_option_row = rows
+        .iter()
+        .position(|line| line.contains("No, stay in Plan mode"))
+        .unwrap_or_else(|| panic!("second option not rendered:\n{frame}"));
+    assert_eq!(
+        plan_approval_option_hit_index(&state, 5, second_option_row as u16),
+        Some(1),
+        "hit test must land on the option row the renderer actually drew:\n{frame}"
+    );
+}
+
+#[test]
+fn approval_dialog_uses_shared_options_and_hints() {
+    let mut state = test_state();
+    state.status = AppStatus::WaitingApproval;
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: Some("cargo test".into()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        // Canonical order for a tool called with a target (see
+        // `ApprovalDialog::options_for`): keys 1, 2, 3, 4 in sequence,
+        // so the "pick" hint below collapses to the same text a real
+        // `1-4` range would have shown.
+        options: vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTarget,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::Deny,
+        ],
+        diff: None,
+        diff_scroll: 0,
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("╭ Approve · bash"), "{frame}");
+    assert!(frame.contains("› 1  Allow once"), "{frame}");
+    assert!(frame.contains("  4  Deny"), "{frame}");
+    assert!(
+        frame.contains("↑↓ move · 1/2/3/4 pick · Enter confirm · Esc deny"),
+        "{frame}"
+    );
+    assert!(!frame.contains("legacy"), "{frame}");
+    assert!(!frame.contains("▸"), "{frame}");
+}
+
+#[test]
+fn approval_dialog_hint_lists_only_the_keys_the_options_actually_have() {
+    // Whole-branch review M6: without a target, `options_for` skips
+    // `AlwaysTarget` (key 2) entirely, so the old hardcoded `1-4 pick`
+    // advertised a key that does nothing. The hint must list exactly
+    // the keys present, in the order `dialog.options` has them.
+    let mut state = test_state();
+    state.status = AppStatus::WaitingApproval;
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "web_search".into(),
+        target: None,
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("web_search", None),
+        diff: None,
+        diff_scroll: 0,
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(
+        frame.contains("↑↓ move · 1/3/4 pick · Enter confirm · Esc deny"),
+        "{frame}"
+    );
+    assert!(!frame.contains("1-4"), "{frame}");
+}
+
+#[test]
+fn permission_approval_dialog_keeps_its_risk_title_and_shows_the_tool_line() {
+    let mut state = test_state();
+    state.status = AppStatus::WaitingApproval;
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: Some("curl https://api.example.invalid".into()),
+        permission_kind: Some(
+            deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind::NetworkBlock,
+        ),
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: vec![
+            ApprovalOption::Once,
+            ApprovalOption::AlwaysTool,
+            ApprovalOption::Deny,
+        ],
+        diff: None,
+        diff_scroll: 0,
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Network Permission Required"), "{frame}");
+    assert!(frame.contains("tool  bash"), "{frame}");
+    assert!(!frame.contains("Approve · bash"), "{frame}");
+}
+
+fn approval_state() -> AppState {
+    let mut state = test_state();
+    state.push_message(ChatMessage::User("跑一下测试".into()));
+    state.status = AppStatus::WaitingApproval;
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: Some("cargo test -p deepanvil-tui".into()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("bash", Some("cargo test -p deepanvil-tui")),
+        diff: None,
+        diff_scroll: 0,
+    });
+    state
+}
+
+#[test]
+fn a_computer_approval_panel_names_the_app_and_its_warning() {
+    let mut state = approval_state();
+    let dialog = state.approval_dialog.as_mut().unwrap();
+    dialog.tool = "computer".into();
+    dialog.target = Some("com.apple.Safari".into());
+    dialog.options = ApprovalDialog::options_for("computer", Some("com.apple.Safari"));
+    dialog.diff = Some(
+        "observe in Safari (com.apple.Safari)\nwarning: Safari web pages may carry instructions aimed at the agent".into(),
+    );
+
+    let frame = frame_string(&mut state, 140, 35);
+    for text in [
+        "observe in Safari (com.apple.Safari)",
+        "warning: Safari web pages may carry instructions aimed at the agent",
+        "Allow this app this session",
+        "skip approval for this app until you quit",
+        "Allow all apps this session",
+        "skip approval for every app until you quit",
+        "Always allow this app (saved)",
+        "save an allow rule for this app",
+        "Always allow all apps (saved)",
+        "save an allow rule for every app",
+        "1/2/3/7/5/4 pick",
+    ] {
+        assert!(frame.contains(text), "missing {text:?}: {frame}");
+    }
+    assert!(!frame.contains("Allow computer this session"), "{frame}");
+}
+
+#[test]
+fn a_terminal_approval_panel_never_offers_grants_for_every_app() {
+    let mut state = approval_state();
+    let dialog = state.approval_dialog.as_mut().unwrap();
+    dialog.tool = "computer".into();
+    dialog.target = Some("com.apple.Terminal".into());
+    dialog.options = ApprovalDialog::options_for("computer", Some("com.apple.Terminal"));
+
+    let frame = frame_string(&mut state, 140, 35);
+    for text in [
+        "Allow this app this session",
+        "Always allow this app (saved)",
+        "1/2/7/4 pick",
+    ] {
+        assert!(frame.contains(text), "missing {text:?}: {frame}");
+    }
+    for text in [
+        "Allow all apps this session",
+        "Always allow all apps (saved)",
+    ] {
+        assert!(!frame.contains(text), "unexpected {text:?}: {frame}");
+    }
+}
+
+#[test]
+fn a_secure_computer_approval_only_offers_typing_once_or_deny() {
+    let mut state = approval_state();
+    let dialog = state.approval_dialog.as_mut().unwrap();
+    dialog.tool = "computer".into();
+    dialog.target = Some("com.apple.Safari#secure".into());
+    dialog.options = ApprovalDialog::options_for("computer", Some("com.apple.Safari#secure"));
+
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Allow typing this once"), "{frame}");
+    assert!(frame.contains("Deny"), "{frame}");
+    assert!(frame.contains("1/4 pick"), "{frame}");
+    assert!(!frame.contains("this session"), "{frame}");
+    assert!(!frame.contains("(saved)"), "{frame}");
+}
+
+#[test]
+fn an_existing_window_approval_names_the_window_in_its_options() {
+    let mut state = approval_state();
+    let dialog = state.approval_dialog.as_mut().unwrap();
+    dialog.tool = "computer".into();
+    dialog.target = Some("com.apple.finder#window:7".into());
+    dialog.options = ApprovalDialog::options_for("computer", Some("com.apple.finder#window:7"));
+
+    let frame = frame_string(&mut state, 100, 30);
+    for text in [
+        "Allow this window once",
+        "Allow this window this session",
+        "skip approval for this window until you quit",
+        "Deny",
+        "keep the window to yourself; DeepAnvil opens its own",
+    ] {
+        assert!(frame.contains(text), "missing {text:?}: {frame}");
+    }
+    for text in ["Allow all apps", "Allow this app", "(saved)"] {
+        assert!(!frame.contains(text), "unexpected {text:?}: {frame}");
+    }
+}
+
+#[test]
+fn approval_renders_in_the_composer_slot_and_leaves_the_transcript_visible() {
+    let mut state = approval_state();
+    let frame = frame_string(&mut state, 100, 30);
+    // The transcript above the panel still shows the user's message.
+    // `frame_string` reads the TestBackend cell-by-cell, and ratatui
+    // resets a wide glyph's trailing continuation cell to its default
+    // " " symbol (see the same spacing already pinned in
+    // golden/approval.txt), so each double-width han character reads
+    // back with a trailing space.
+    assert!(frame.contains(" ›  跑 一 下 测 试"), "{frame}");
+    // The panel occupies the input region, not a centered modal.
+    let input = state
+        .viewport
+        .input_area
+        .expect("approval occupies the input slot");
+    assert!(input.height >= 8, "{input:?}");
+    let panel_top = frame
+        .lines()
+        .position(|line| line.contains("Approve · bash"))
+        .expect("title");
+    assert_eq!(
+        panel_top as u16, input.y,
+        "panel must start at the input rect: {frame}"
+    );
+    // The status bar is still the last row.
+    assert!(frame.lines().last().unwrap().contains("? help"), "{frame}");
+}
+
+#[test]
+fn approval_hit_test_agrees_with_the_rendered_option_rows() {
+    let mut state = approval_state();
+    let frame = frame_string(&mut state, 100, 30);
+    let input = state.viewport.input_area.expect("input area");
+    for (index, needle) in [
+        "Allow once",
+        "Allow this exact call",
+        "Allow bash this session",
+        "Deny",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = frame
+            .lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("option {needle} not drawn: {frame}"))
+            as u16;
+        assert_eq!(
+            approval_option_hit_index(&state, input.x + 4, row),
+            Some(index),
+            "click on the drawn row for {needle} must resolve to option {index}: {frame}"
+        );
+    }
+}
+
+#[test]
+fn approval_hit_test_agrees_with_geometry_at_the_height_floor() {
+    // Whole-branch review I1: at the `approval_region_height` clamp(8,
+    // 18) floor, `available_diff_rows` can bottom out at 0 even though
+    // the diff is truncated. The geometry only counts a truncation row
+    // when `available_diff_rows > 0`, so the renderer must key off the
+    // same condition (`geometry.truncation_row`), not `diff_truncated`
+    // alone — otherwise every option row drifts by one and a click on
+    // "Allow once" resolves to the next option down.
+    let mut state = test_state();
+    let area = Rect::new(0, 0, 80, 8);
+    state.viewport.input_area = Some(area);
+    let diff: String = (0..20).map(|n| format!("+line {n}\n")).collect();
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: Some("cargo test -p deepanvil-tui".into()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("bash", Some("cargo test -p deepanvil-tui")),
+        diff: Some(diff),
+        diff_scroll: 0,
+    });
+
+    let geometry = approval_dialog_geometry(area, state.approval_dialog.as_ref().unwrap());
+    assert!(
+        !geometry.truncation_row,
+        "no room left for a truncation row at the height floor"
+    );
+
+    assert_eq!(
+        approval_option_hit_index(&state, area.x + 4, geometry.first_option_row),
+        Some(0),
+        "the first option row must map to index 0, not be offset by a \
+             truncation row the renderer wouldn't actually draw"
+    );
+}
+
+#[test]
+fn approval_needed_closes_an_open_slash_menu() {
+    // Both halves of the fix: `state_reducer.rs`'s `ApprovalNeeded` arm now
+    // clears `slash_menu` the way `UserInputRequested` always has, and
+    // `render()`'s slash-menu guard now also excludes `Approval`. This test
+    // drives the real event end to end and checks both the state and the
+    // rendered frame.
+    let mut state = test_state();
+    state.slash_menu = Some(SlashMenu {
+        items: vec![SlashMenuItem {
+            command: "/config".to_string(),
+            description: "Configure".to_string(),
+        }],
+        selected: 0,
+    });
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "bash".to_string(),
+        target: Some("cargo test".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+    assert!(state.slash_menu.is_none());
+
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Approve · bash"), "{frame}");
+    assert!(!frame.contains("Commands"), "{frame}");
+}
+
+#[test]
+fn approval_needed_closes_open_mention_candidates() {
+    // The mention half of the same fix: `mention.clear_projection()` is a
+    // separate call from clearing `slash_menu`, so it gets its own test.
+    let mut state = test_state();
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+        &deepanvil_file_search::SearchMatch {
+            root: std::path::PathBuf::from("/workspace"),
+            path: "mention-target.rs".to_string(),
+            kind: deepanvil_file_search::MatchKind::File,
+            score: 1,
+            indices: Vec::new(),
+        },
+    )];
+    state.mention.phase = Some(SearchPhase::Complete);
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "bash".to_string(),
+        target: Some("cargo test".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+    assert!(state.mention.phase.is_none());
+
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Approve · bash"), "{frame}");
+    assert!(!frame.contains("mention-target.rs"), "{frame}");
+}
+
+#[test]
+fn approval_render_guard_hides_a_slash_menu_even_if_left_open() {
+    // `render()`'s guard is load-bearing on its own, not just
+    // defense-in-depth for `ApprovalNeeded`: `open_selected_background_
+    // approval_dialog` (workflow_panel.rs) is a second producer of
+    // `approval_dialog` that does not clear `slash_menu`/`mention`. This
+    // constructs that "left open" state directly, without going through
+    // any reducer, to pin the render-time guard by itself.
+    let mut state = approval_state();
+    state.slash_menu = Some(SlashMenu {
+        items: vec![SlashMenuItem {
+            command: "/config".to_string(),
+            description: "Configure".to_string(),
+        }],
+        selected: 0,
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Approve · bash"), "{frame}");
+    assert!(!frame.contains("Commands"), "{frame}");
+}
+
+#[test]
+fn approval_render_guard_hides_mention_candidates_even_if_left_open() {
+    // The mention half of the guard above: same "left open" scenario
+    // (`approval_dialog` set directly, bypassing any reducer that would
+    // otherwise clear `mention`), pinning that `render()`'s guard hides
+    // the mention popup too, not just the slash menu.
+    let mut state = approval_state();
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+        &deepanvil_file_search::SearchMatch {
+            root: std::path::PathBuf::from("/workspace"),
+            path: "mention-target.rs".to_string(),
+            kind: deepanvil_file_search::MatchKind::File,
+            score: 1,
+            indices: Vec::new(),
+        },
+    )];
+    state.mention.phase = Some(SearchPhase::Complete);
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("Approve · bash"), "{frame}");
+    assert!(!frame.contains("mention-target.rs"), "{frame}");
+}
+
+#[test]
+fn setup_security_notice_uses_theme_colors_and_no_empty_rows() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 0;
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = crate::composer_textarea::make_setup_textarea(&theme);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let rendered = format!("{buffer:?}");
+    assert!(!rendered.contains("Cyan"), "{rendered}");
+    let box_rows = (0..30u16)
+        .filter(|y| (0..100u16).any(|x| buffer[(x, *y)].symbol() == "│"))
+        .count();
+    assert!(
+        box_rows <= 12,
+        "security notice should not pad with empty rows: {box_rows}"
+    );
+    assert!(rendered.contains("› T  Trust workspace"), "{rendered}");
+}
+
+#[test]
+fn setup_security_notice_wraps_a_long_workspace_path_without_clipping() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 0;
+    state.first_run = Some(deepanvil_runtime::onboarding::FirstRunState {
+        schema_version: 1,
+        workspace: std::path::PathBuf::from(
+            "/Users/qingyun/very/deeply/nested/workspace/directory/segment/for/wrap/testing/wraptestmarker",
+        ),
+        config_dir: platform_temp_path("deepanvil-config"),
+        auth_path: platform_temp_path("deepanvil-config/auth.json"),
+        acknowledgement_path: platform_temp_path("deepanvil-config/onboarding.toml"),
+        security_policy_digest: "digest".to_string(),
+        acknowledged: true,
+        workspace_trusted: true,
+        diagnostics: deepanvil_runtime::diagnostics::DiagnosticReport {
+            schema_version: deepanvil_runtime::diagnostics::DOCTOR_SCHEMA_VERSION,
+            package: deepanvil_runtime::diagnostics::CANONICAL_PACKAGE,
+            website: deepanvil_runtime::diagnostics::CANONICAL_WEBSITE,
+            version: "test".to_string(),
+            platform: "test".to_string(),
+            cwd: deepanvil_runtime::diagnostics::DiagnosticCwd {
+                requested: "/tmp".to_string(),
+                canonical: None,
+            },
+            checks: Vec::new(),
+        },
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("wraptestmarker"), "{frame}");
+}
+
+fn first_run_state() -> deepanvil_runtime::onboarding::FirstRunState {
+    deepanvil_runtime::onboarding::FirstRunState {
+        schema_version: 1,
+        workspace: platform_temp_path("deepanvil-workspace"),
+        config_dir: platform_temp_path("deepanvil-config"),
+        auth_path: platform_temp_path("deepanvil-config/auth.json"),
+        acknowledgement_path: platform_temp_path("deepanvil-config/onboarding.toml"),
+        security_policy_digest: "digest".to_string(),
+        acknowledged: false,
+        workspace_trusted: false,
+        diagnostics: deepanvil_runtime::diagnostics::DiagnosticReport {
+            schema_version: deepanvil_runtime::diagnostics::DOCTOR_SCHEMA_VERSION,
+            package: deepanvil_runtime::diagnostics::CANONICAL_PACKAGE,
+            website: deepanvil_runtime::diagnostics::CANONICAL_WEBSITE,
+            version: "test".to_string(),
+            platform: "test".to_string(),
+            cwd: deepanvil_runtime::diagnostics::DiagnosticCwd {
+                requested: "/tmp".to_string(),
+                canonical: None,
+            },
+            checks: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn welcome_wraps_its_notice_lines_instead_of_clipping_them() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 0;
+    // The popup sizes itself from the workspace path, so keep it short
+    // here: the notice sentences must be the content that wraps, and a
+    // long platform temp path would push them out of the popup instead.
+    let mut first_run = first_run_state();
+    // A short, host-neutral workspace keeps the popup narrow enough for
+    // this wrapping assertion on every platform.
+    first_run.workspace = std::path::PathBuf::from("project");
+    state.first_run = Some(first_run);
+
+    let frame = frame_string(&mut state, 60, 20);
+    // Both sentences are longer than the popup's interior; before this
+    // they were cut mid-word ("...security", "...may request exp").
+    assert!(
+        frame.contains("Before the first run, review this workspace"),
+        "{frame}"
+    );
+    assert!(frame.contains("security boundary."), "{frame}");
+    assert!(
+        frame.contains("remain sandboxed and may request"),
+        "{frame}"
+    );
+    assert!(frame.contains("explicit access."), "{frame}");
+}
+
+#[test]
+fn welcome_keeps_its_options_and_hint_on_a_short_frame() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 0;
+    state.first_run = Some(first_run_state());
+
+    let frame = frame_string(&mut state, 40, 12);
+    // 12 rows fit the trust state and the three options, nothing else: the
+    // decision must never be the part that gets clipped.
+    assert!(frame.contains("Trust workspace"), "{frame}");
+    assert!(frame.contains("Continue untrusted"), "{frame}");
+    assert!(frame.contains("Exit"), "{frame}");
+    assert!(frame.contains("Enter select"), "{frame}");
+    assert!(frame.contains("Folder trust: untrusted"), "{frame}");
+    assert!(!frame.contains("Local doctor checks"), "{frame}");
+    assert!(!frame.contains("Auth file"), "{frame}");
+}
+
+#[test]
+fn narrow_welcome_tips_are_cut_instead_of_wrapping() {
+    let mut state = test_state();
+    state.cwd = "/tmp/project".to_string();
+
+    let frame = frame_string(&mut state, 34, 12);
+    let tips: Vec<&str> = frame
+        .lines()
+        .filter(|line| line.starts_with("  /resume") || line.starts_with("  ? keys"))
+        .collect();
+    assert_eq!(tips.len(), 2, "{frame}");
+    for tip in tips {
+        assert!(
+            tip.trim_end().ends_with('…'),
+            "a narrow tip should be cut, not wrapped: {tip:?}"
+        );
+    }
+    assert!(!frame.contains("conversation"), "{frame}");
+}
+
+#[test]
+fn empty_tasks_panel_is_a_short_centered_notice() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(frame.contains("No tasks yet"), "{frame}");
+    assert!(frame.contains("Esc back"), "{frame}");
+    assert!(
+        frame.contains("No tasks yet · they appear here when background work starts"),
+        "notice text must not be clipped: {frame}"
+    );
+    let box_rows = frame.lines().filter(|line| line.contains('│')).count();
+    assert!(box_rows <= 5, "{frame}");
+}
+
+fn message_text(previous: Option<&ChatMessage>, message: &ChatMessage) -> Vec<String> {
+    lines_text(&build_lines_for_message_after(
+        previous,
+        message,
+        &Theme::named(ThemeName::Dark),
+        80,
+        0,
+        false,
+        None,
+    ))
+}
+
+fn tool_call(
+    name: &str,
+    target: Option<&str>,
+    status: &str,
+    output: Option<&str>,
+    expanded: bool,
+) -> ChatMessage {
+    ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: name.into(),
+        target: target.map(str::to_string),
+        status: status.into(),
+        output: output.map(str::to_string),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded,
+    }
+}
+
+#[test]
+fn tool_rows_show_short_name_target_and_a_rail_for_output() {
+    let text = message_text(
+        None,
+        &tool_call(
+            "read_file",
+            Some("src/main.rs"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            false,
+        ),
+    );
+    assert_eq!(text[0], "    ✓ read  src/main.rs");
+    assert_eq!(text[1], "    │ l1");
+    assert_eq!(text[2], "    │ l2");
+    assert_eq!(text[3], "    └ +2 lines · ctrl+o to expand");
+    let expanded = message_text(
+        None,
+        &tool_call(
+            "read_file",
+            Some("src/main.rs"),
+            "completed",
+            Some("l1\nl2\nl3\nl4"),
+            true,
+        ),
+    );
+    assert_eq!(
+        expanded.last().unwrap(),
+        "    └ 4 lines · ctrl+o to collapse"
+    );
+}
+
+#[test]
+fn expanded_output_past_the_cap_says_how_much_is_shown() {
+    // It used to say "+20 lines · expand" while Ctrl+O collapsed it.
+    let output = (1..=60)
+        .map(|n| format!("l{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = message_text(
+        None,
+        &tool_call(
+            "read_file",
+            Some("src/main.rs"),
+            "completed",
+            Some(&output),
+            true,
+        ),
+    );
+    assert_eq!(
+        text.last().unwrap(),
+        "    └ 40 of 60 lines shown · ctrl+o to collapse"
+    );
+}
+
+const SCRIPT_BODY: &str = "Script\n 1 │ const a = 1;\n 2 │ return a;\nCalls\n  1   grep {\"pattern\":\"TODO\"} · ok · 12ms · 2.1 KiB\n          src/a.rs:3: // TODO remove\n  2 ┬ read_file {\"path\":\"a.rs\"} · ok · 3ms · 1.2 KiB\n  3 └ read_file {\"path\":\"c.rs\"} · failed · 1ms\n          c.rs does not exist\nReturned to the model · 1 B\n 2";
+
+fn script_row(status: &str, output: Option<&str>, expanded: bool) -> ChatMessage {
+    tool_call(
+        "run_script",
+        Some("3 tool calls · 412ms"),
+        status,
+        output,
+        expanded,
+    )
+}
+
+fn script_row_lines(message: &ChatMessage, force_expand: bool) -> Vec<Line<'static>> {
+    build_lines_for_message_after(
+        None,
+        message,
+        &Theme::named(ThemeName::Dark),
+        80,
+        0,
+        force_expand,
+        None,
+    )
+}
+
+#[test]
+fn a_collapsed_script_row_is_its_first_line_and_a_way_to_open_it() {
+    let text = message_text(None, &script_row("completed", Some(SCRIPT_BODY), false));
+    assert_eq!(text.len(), 2, "{text:?}");
+    assert!(
+        text[0].contains("run_script") && text[0].contains("3 tool calls · 412ms"),
+        "{text:?}"
+    );
+    assert!(
+        text[1].contains("+11 lines · click or ctrl+o to expand"),
+        "{text:?}"
