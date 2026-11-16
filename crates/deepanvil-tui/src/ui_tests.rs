@@ -826,3 +826,831 @@ fn line_containing<'a>(lines: &'a [Line<'static>], needle: &str) -> &'a Line<'st
         .map(|source| (Some('+'), source))
         .or_else(|| needle.strip_prefix('-').map(|source| (Some('-'), source)))
         .unwrap_or((None, needle));
+    lines
+        .iter()
+        .find(|line| {
+            line.to_string().contains(source)
+                // The diff rail (`    │ `) always leads a diff line now, so the
+                // marker (e.g. "+ "/"- ") can be any later span, not just the first.
+                && marker.is_none_or(|marker| {
+                    line.spans
+                        .iter()
+                        .any(|span| span.content.ends_with(&format!("{marker} ")))
+                })
+        })
+        .unwrap_or_else(|| panic!("rendered line containing {needle:?}"))
+}
+
+#[test]
+fn tool_message_uses_refined_new_side_styles_but_keeps_delete_hunk_styles() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tool = refined_tool_message();
+    let refined = crate::diff_highlight::RefinedDiffStyles::from([
+        (
+            1,
+            vec![Span::styled(
+                "value = 2",
+                Style::default().fg(Color::Magenta),
+            )],
+        ),
+        (
+            2,
+            vec![Span::styled(
+                "print(value)",
+                Style::default().fg(Color::Cyan),
+            )],
+        ),
+    ]);
+    let cold = build_lines_for_message(&tool, &theme, 80, 0, false, None);
+    let warm = build_lines_for_message(&tool, &theme, 80, 0, false, Some(&refined));
+
+    let cold_delete = line_containing(&cold, "-value = 1");
+    let warm_delete = line_containing(&warm, "-value = 1");
+    let warm_insert = line_containing(&warm, "+value = 2");
+    let warm_context = line_containing(&warm, "print(value)");
+
+    // spans[0] is the `    │ ` output rail; the diff gutter and content follow it.
+    assert_eq!(warm_insert.spans[1].content.as_ref(), "  1 + ");
+    assert_eq!(warm_insert.spans[2].style.fg, Some(Color::Magenta));
+    assert_eq!(warm_context.spans[1].content.as_ref(), "2 2   ");
+    assert_eq!(warm_context.spans[2].style.fg, Some(Color::Cyan));
+    assert_eq!(cold_delete.spans, warm_delete.spans);
+}
+
+#[test]
+fn tool_message_rejects_mismatched_refined_text() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tool = refined_tool_message();
+    let refined = crate::diff_highlight::RefinedDiffStyles::from([(
+        2,
+        vec![Span::styled(
+            "different text",
+            Style::default().fg(Color::Magenta),
+        )],
+    )]);
+    let cold = build_lines_for_message(&tool, &theme, 80, 0, false, None);
+    let warm = build_lines_for_message(&tool, &theme, 80, 0, false, Some(&refined));
+
+    assert_eq!(
+        line_containing(&cold, "print(value)").spans,
+        line_containing(&warm, "print(value)").spans
+    );
+}
+
+#[test]
+fn single_message_none_and_non_tool_refined_rendering_keep_existing_behavior() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tool = refined_tool_message();
+    let assistant = ChatMessage::Assistant("plain response".to_string());
+    let irrelevant = crate::diff_highlight::RefinedDiffStyles::from([(
+        1,
+        vec![Span::styled(
+            "plain response",
+            Style::default().fg(Color::Magenta),
+        )],
+    )]);
+
+    assert_eq!(
+        build_lines_for_message(&tool, &theme, 80, 0, false, None),
+        build_lines_for_messages(std::slice::from_ref(&tool), &theme, 80, 0, false)
+    );
+    assert_eq!(
+        build_lines_for_message(&assistant, &theme, 80, 0, false, Some(&irrelevant)),
+        build_lines_for_message(&assistant, &theme, 80, 0, false, None)
+    );
+}
+
+#[test]
+fn search_overlay_styles_only_visible_matches_and_selection_wins() {
+    use crate::selection::{SelectionGranularity, SelectionPos, TranscriptSelection};
+    use crate::transcript_search::{
+        TranscriptLineIdentity, TranscriptSearchMatch, TranscriptSearchState,
+    };
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let lines = vec![Line::from("alpha beta"), Line::from("tail")];
+    let mut search = TranscriptSearchState::default();
+    search.open_new();
+    search.replace_query("alpha");
+    search.refresh_with(1, 0, |_| {
+        vec![
+            TranscriptSearchMatch::new(
+                SelectionPos { row: 0, col: 0 },
+                SelectionPos { row: 0, col: 5 },
+                TranscriptLineIdentity {
+                    message_revision: 1,
+                    line_index: 0,
+                },
+                0..5,
+            ),
+            TranscriptSearchMatch::new(
+                SelectionPos { row: 100, col: 0 },
+                SelectionPos { row: 100, col: 4 },
+                TranscriptLineIdentity {
+                    message_revision: 2,
+                    line_index: 0,
+                },
+                0..4,
+            ),
+        ]
+    });
+    let mut selection = TranscriptSelection::unit(
+        SelectionGranularity::Cell,
+        SelectionPos { row: 0, col: 1 },
+        SelectionPos { row: 0, col: 2 },
+    );
+    selection.dragging = false;
+
+    let overlaid = apply_transcript_overlays(lines, &search, Some(selection), 0, &theme);
+    assert_eq!(search.visible_matches(0, 2).count(), 1);
+    assert!(
+        overlaid[0]
+            .spans
+            .iter()
+            .any(|span| { span.style.bg == theme.search_match_active_style().bg })
+    );
+    assert!(
+        overlaid[0]
+            .spans
+            .iter()
+            .any(|span| { span.style.bg == theme.selection_style().bg })
+    );
+}
+
+#[test]
+fn visible_match_iterator_bounds_overlay_work_to_viewport() {
+    use crate::selection::SelectionPos;
+    use crate::transcript_search::{
+        TranscriptLineIdentity, TranscriptSearchMatch, TranscriptSearchState,
+    };
+
+    let mut search = TranscriptSearchState::default();
+    search.open_new();
+    search.replace_query("needle");
+    search.refresh_with(1, 0, |_| {
+        (0..10_001)
+            .map(|row| {
+                TranscriptSearchMatch::new(
+                    SelectionPos { row, col: 0 },
+                    SelectionPos { row, col: 6 },
+                    TranscriptLineIdentity {
+                        message_revision: row as u64 + 1,
+                        line_index: 0,
+                    },
+                    0..6,
+                )
+            })
+            .collect()
+    });
+
+    assert_eq!(search.visible_matches(5_000, 5_020).count(), 20);
+}
+
+#[test]
+fn open_search_reserves_one_row_without_squeezing_composer_or_status() {
+    let area = Rect::new(0, 0, 80, 20);
+    let chunks = main_layout(area, [0, 0, 2, 0, 1, 3, 1]);
+    assert_eq!(chunks[5].height, 1);
+    assert_eq!(chunks[6].height, 3);
+    assert_eq!(chunks[7].height, 1);
+    assert_eq!(chunks[5].bottom(), chunks[6].y);
+}
+
+#[test]
+fn compact_search_layout_preserves_fixed_chrome_before_transcript() {
+    let chunks = main_layout(Rect::new(0, 0, 20, 6), [0, 0, 0, 0, 1, 3, 1]);
+    assert_eq!(chunks[1].height, 1);
+    assert_eq!(chunks[5].height, 1);
+    assert_eq!(chunks[6].height, 3);
+    assert_eq!(chunks[7].height, 1);
+}
+
+#[test]
+fn queue_preview_yields_before_search_composer_and_status() {
+    let area = Rect::new(0, 0, 20, 5);
+    let without_queue = main_layout(area, [0, 0, 0, 0, 1, 3, 1]);
+    let with_queue = main_layout(area, [0, 0, 0, 3, 1, 3, 1]);
+
+    assert_eq!(with_queue[4].height, 0);
+    assert_eq!(with_queue[5].height, without_queue[5].height);
+    assert_eq!(with_queue[6].height, without_queue[6].height);
+    assert_eq!(with_queue[7].height, without_queue[7].height);
+}
+
+#[test]
+fn crowded_bottom_chrome_stays_non_overlapping() {
+    let area = Rect::new(0, 0, 50, 14);
+    let chunks = main_layout(area, [0, 0, 5, 3, 1, 3, 1]);
+    for pair in chunks.windows(2) {
+        assert!(
+            pair[0].bottom() <= pair[1].y,
+            "layout regions overlap: {:?} then {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(chunks[7].bottom(), area.bottom());
+}
+
+#[test]
+fn search_frame_shows_query_count_and_hardware_cursor() {
+    let mut state = test_state();
+    state.push_message(ChatMessage::Assistant("alpha beta alpha".to_string()));
+    state.open_transcript_search();
+    state.replace_transcript_search_query("alpha");
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 12))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Find:"));
+    assert!(rendered.contains("alpha"));
+    assert!(rendered.contains("1/2"));
+    let cursor = terminal.get_cursor_position().expect("hardware cursor");
+    assert!(
+        state
+            .viewport
+            .search_area
+            .expect("search area")
+            .contains(cursor)
+    );
+}
+
+#[test]
+fn help_in_a_short_window_keeps_its_search_and_navigation_hint() {
+    let mut state = test_state();
+    crate::surfaces::help::open(&mut state);
+    let top = frame_string(&mut state, 90, 20);
+    assert!(top.contains("Search shortcuts"), "{top}");
+    assert!(top.contains("Esc to close"), "{top}");
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    let bottom = frame_string(&mut state, 90, 20);
+    assert!(bottom.contains("ctrl+shift+o"), "{bottom}");
+    assert!(bottom.contains("Esc to close"), "{bottom}");
+}
+
+#[test]
+fn full_access_confirmation_keeps_both_choices_in_a_small_window() {
+    // Capped at 14 rows, the dialog cut off "Cancel", the default, and
+    // its keys, leaving "Continue with Full Access" alone on screen.
+    let mut state = test_state();
+    state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+        reply_id: None,
+        selected: 1,
+        model: None,
+        reasoning_effort: None,
+    });
+    for (width, height) in [(52, 14), (40, 24), (60, 16), (84, 12)] {
+        let screen = frame_string(&mut state, width, height);
+        for expected in ["Continue with Full Access", "› Cancel", "Enter confirm"] {
+            assert!(
+                screen.contains(expected),
+                "{width}x{height} lacks {expected:?}\n{screen}"
+            );
+        }
+    }
+    let narrow = frame_string(&mut state, 40, 24);
+    assert!(narrow.contains("policy they started with."), "{narrow}");
+}
+
+#[test]
+fn full_access_confirmation_renders_risk_and_defaults_to_cancel() {
+    let mut state = test_state();
+    state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+        reply_id: None,
+        selected: 1,
+        model: None,
+        reasoning_effort: None,
+    });
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::from([""]);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(84, 22))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Enable Full Access?"));
+    assert!(rendered.contains("OS sandbox restrictions"));
+    assert!(rendered.contains("next tool call"));
+    assert!(rendered.contains("Tools already running keep the policy they started with."));
+    assert!(rendered.contains("› Cancel"));
+}
+
+#[test]
+fn user_input_questionnaire_renders_inline_without_skill_popup() {
+    let mut state = test_state();
+    state.set_status(AppStatus::WaitingUserInput);
+    state.push_message(ChatMessage::System {
+        text: "conversation context remains visible".to_string(),
+        expanded: false,
+    });
+    state.user_input_dialog = Some(UserInputDialog::new(
+        crate::protocol::TuiUserInputQuestionnaire {
+            questions: vec![
+                crate::protocol::TuiUserInputQuestion {
+                    id: "question-1".to_string(),
+                    header: "Task".to_string(),
+                    question: "Which path?".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "Audit".to_string(),
+                            description: "Run existing checks".to_string(),
+                            preview: Some("cargo test --workspace".to_string()),
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "Improve".to_string(),
+                            description: "Replace placeholders".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+                crate::protocol::TuiUserInputQuestion {
+                    id: "question-2".to_string(),
+                    header: "Scope".to_string(),
+                    question: "Which scope?".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "Focused".to_string(),
+                            description: "Only this feature".to_string(),
+                            preview: None,
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "Broad".to_string(),
+                            description: "Include related cleanup".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+            ],
+        },
+    ));
+    state.mention.phase = Some(SearchPhase::Complete);
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::from(["$harness-creator: reply in Chinese"]);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("▸ Task"));
+    assert!(rendered.contains("1/2"));
+    assert!(rendered.contains("Which path?"));
+    assert!(rendered.contains("Audit"));
+    assert!(rendered.contains("Improve"));
+    assert!(rendered.contains("Scope"));
+    assert!(rendered.contains("preview"));
+    assert!(rendered.contains("cargo test --workspace"));
+    assert!(rendered.contains("conversation context remains visible"));
+    assert!(!rendered.contains("No matching skills"));
+    let width = terminal.backend().buffer().area.width as usize;
+    let task_rows = terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(width)
+        .filter(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("Task")
+        })
+        .count();
+    assert_eq!(task_rows, 1, "current header must render on one row");
+}
+
+#[test]
+fn user_input_choice_descriptions_share_one_display_column() {
+    let mut state = test_state();
+    state.set_status(AppStatus::WaitingUserInput);
+    state.user_input_dialog = Some(UserInputDialog::new(
+        crate::protocol::TuiUserInputQuestionnaire {
+            questions: vec![crate::protocol::TuiUserInputQuestion {
+                id: "question-1".to_string(),
+                header: "验证安排".to_string(),
+                question: "测试怎么安排？".to_string(),
+                options: vec![
+                    crate::protocol::TuiUserInputOption {
+                        label: "我写测试你来跑".to_string(),
+                        description: "detail one".to_string(),
+                        preview: None,
+                    },
+                    crate::protocol::TuiUserInputOption {
+                        label: "只做静态审查".to_string(),
+                        description: "detail two".to_string(),
+                        preview: None,
+                    },
+                    crate::protocol::TuiUserInputOption {
+                        label: "附带验证脚本".to_string(),
+                        description: "detail three".to_string(),
+                        preview: None,
+                    },
+                ],
+                multi_select: false,
+            }],
+        },
+    ));
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("1-3 pick"));
+    assert!(!rendered.contains("1-4 pick"));
+    let width = terminal.backend().buffer().area.width as usize;
+    let detail_columns = terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(width)
+        .filter(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("detail")
+        })
+        .map(|row| {
+            row.iter()
+                .position(|cell| cell.symbol() == "d")
+                .expect("detail column")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(detail_columns.len(), 3);
+    assert!(
+        detail_columns
+            .iter()
+            .all(|column| *column == detail_columns[0]),
+        "descriptions must align to one display column: {detail_columns:?}"
+    );
+}
+
+#[test]
+fn narrow_user_input_questionnaire_keeps_context_and_stacks_preview() {
+    let mut state = test_state();
+    state.set_status(AppStatus::WaitingUserInput);
+    state.push_message(ChatMessage::System {
+        text: "narrow transcript context".to_string(),
+        expanded: false,
+    });
+    state.user_input_dialog = Some(UserInputDialog::new(
+        crate::protocol::TuiUserInputQuestionnaire {
+            questions: vec![
+                crate::protocol::TuiUserInputQuestion {
+                    id: "question-1".to_string(),
+                    header: "Architecture".to_string(),
+                    question: "Which implementation?".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "Focused".to_string(),
+                            description: "Keep the change local".to_string(),
+                            preview: Some("enum InputRegion".to_string()),
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "Broad".to_string(),
+                            description: "Refactor related code".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+                crate::protocol::TuiUserInputQuestion {
+                    id: "question-2".to_string(),
+                    header: "Verification".to_string(),
+                    question: "Which checks?".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "Focused".to_string(),
+                            description: "Feature tests".to_string(),
+                            preview: None,
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "Full".to_string(),
+                            description: "Workspace tests".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: true,
+                },
+                crate::protocol::TuiUserInputQuestion {
+                    id: "question-3".to_string(),
+                    header: "Compatibility".to_string(),
+                    question: "Keep legacy clients?".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "Keep".to_string(),
+                            description: "Preserve old clients".to_string(),
+                            preview: None,
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "Break".to_string(),
+                            description: "Require new clients".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+            ],
+        },
+    ));
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 18))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Architecture · 1/3"));
+    assert!(rendered.contains("0/3 answered"));
+    assert!(rendered.contains("narrow transcript context"));
+    assert!(rendered.contains("preview"));
+    assert!(rendered.contains("enum InputRegion"));
+}
+
+#[test]
+fn multi_question_confirmation_does_not_duplicate_header_across_border_and_navigation() {
+    let mut state = test_state();
+    state.set_status(AppStatus::WaitingUserInput);
+    state.user_input_dialog = Some(UserInputDialog::new(
+        crate::protocol::TuiUserInputQuestionnaire {
+            questions: ["本次目标", "重构状态", "验证范围", "交付方式"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, header)| crate::protocol::TuiUserInputQuestion {
+                    id: format!("question-{}", index + 1),
+                    header: header.to_string(),
+                    question: "这次会话你希望我优先做什么？".to_string(),
+                    options: vec![
+                        crate::protocol::TuiUserInputOption {
+                            label: "继续".to_string(),
+                            description: "继续当前工作".to_string(),
+                            preview: None,
+                        },
+                        crate::protocol::TuiUserInputOption {
+                            label: "停止".to_string(),
+                            description: "停止当前工作".to_string(),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                })
+                .collect(),
+        },
+    ));
+    let (action_tx, _action_rx) = mpsc::unbounded();
+    let textarea = TextArea::default();
+    for _ in 0..4 {
+        crate::user_input_dialog::handle_user_input_dialog_key(
+            &crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Right,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &mut state,
+            &textarea,
+            &action_tx,
+        );
+    }
+    let theme = Theme::named(ThemeName::Dark);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 31))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let width = terminal.backend().buffer().area.width as usize;
+    let rows = terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(width)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>();
+    let compact_rows = rows
+        .iter()
+        .map(|row| row.replace(' ', ""))
+        .collect::<Vec<_>>();
+    let matching_rows = compact_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("本次目标"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        matching_rows.len(),
+        1,
+        "the active header must not be duplicated into the border title: {rows:#?}"
+    );
+    let (navigation_row, navigation) = matching_rows[0];
+    assert!(navigation.contains("重构状态"));
+    assert!(navigation.contains("验证范围"));
+    assert!(navigation.contains("交付方式"));
+    assert!(navigation.contains("Submit"));
+    assert!(!compact_rows[navigation_row.saturating_sub(1)].contains("本次目标"));
+    assert!(
+        rows[navigation_row].contains("▸ 本"),
+        "the marker must keep a space before the active header: {:?}",
+        rows[navigation_row]
+    );
+    assert!(
+        rows[navigation_row].contains("○ 重"),
+        "unanswered markers must keep a space before the header: {:?}",
+        rows[navigation_row]
+    );
+}
+
+#[test]
+fn search_frame_status_matrix_and_zero_counts_are_stable() {
+    for status in [
+        AppStatus::Idle,
+        AppStatus::Running,
+        AppStatus::WaitingUserInput,
+    ] {
+        let mut state = test_state();
+        state.set_status(status);
+        state.push_message(ChatMessage::System {
+            text: "alpha".to_string(),
+            expanded: false,
+        });
+        state.open_transcript_search();
+        let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let textarea = TextArea::default();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
+            .expect("test backend");
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("empty query draw");
+        let empty = format!("{:?}", terminal.backend().buffer());
+        assert!(empty.contains("0/0"), "{status:?}: {empty}");
+
+        state.replace_transcript_search_query("missing");
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("missing query draw");
+        let missing = format!("{:?}", terminal.backend().buffer());
+        assert!(missing.contains("0/0"), "{status:?}: {missing}");
+        assert!(state.viewport.search_area.is_some());
+    }
+}
+
+#[test]
+fn narrow_search_frame_keeps_count_and_cursor_segment_without_composer_cursor() {
+    let mut state = test_state();
+    state.push_message(ChatMessage::System {
+        text: "long-query-tail long-query-tail".to_string(),
+        expanded: false,
+    });
+    state.open_transcript_search();
+    state.replace_transcript_search_query("prefix-long-query-tail");
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::from(["COMPOSER_CURSOR_SENTINEL"]);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(18, 8))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("narrow draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("0/0"));
+    assert!(rendered.contains("tail"));
+    let cursor = terminal.get_cursor_position().expect("search cursor");
+    assert!(state.viewport.search_area.unwrap().contains(cursor));
+    assert!(!state.viewport.input_area.unwrap().contains(cursor));
+}
+
+#[test]
+fn approval_hides_search_hardware_cursor() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut approval = test_state();
+    approval.open_transcript_search();
+    approval.set_status(AppStatus::WaitingApproval);
+    // `input_region` now requires both the status *and* the dialog
+    // (mirroring `Interaction`'s `user_input_dialog.is_some()` gate) to
+    // route into the inline `Approval` slot; `status` alone is no longer
+    // enough, matching every real producer of `WaitingApproval`
+    // (`ApprovalNeeded`/`PermissionApprovalNeeded` in state_reducer.rs
+    // always set both together).
+    approval.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: None,
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("bash", None),
+        diff: None,
+        diff_scroll: 0,
+    });
+    let (backend, events) = RecordingBackend::new(50, 12);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut approval, &textarea, &theme))
+        .expect("approval draw");
+    assert_eq!(take_cursor_events(&events), [CursorEvent::Hide]);
+}
+
+#[test]
+fn adjacent_assistant_chunks_preserve_only_source_blank_rows() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let first = ChatMessage::AssistantChunk {
+        text: "first paragraph\n\n".to_string(),
+        trailing_blank: true,
+    };
+    let second = ChatMessage::AssistantChunk {
+        text: "```rust\nfn main() {}\n```\n".to_string(),
+        trailing_blank: false,
+    };
+    let tail = ChatMessage::Assistant("tail".to_string());
+
+    let first_lines = build_lines_for_message(&first, &theme, 80, 0, false, None);
+    let second_lines = build_lines_for_message(&second, &theme, 80, 0, false, None);
+    let tail_lines = build_lines_for_message(&tail, &theme, 80, 0, false, None);
+
+    assert_eq!(
+        first_lines.last().map(ToString::to_string),
+        Some(String::new())
+    );
+    assert_ne!(
+        second_lines.last().map(ToString::to_string),
+        Some(String::new())
+    );
+    // A standalone `Assistant` message no longer self-appends a trailing
+    // blank row: cross-message spacing is `leading_blank`'s job now, and
+    // nothing follows this message here.
+    assert_eq!(
+        tail_lines.last().map(ToString::to_string),
+        Some(" ●  tail".to_string())
+    );
+}
+
+#[test]
+fn a_streamed_reply_draws_its_bullet_once_across_chunks_and_the_tail() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let chunk = ChatMessage::AssistantChunk {
+        text: "first paragraph\n\n".to_string(),
+        trailing_blank: true,
+    };
+    let tail = ChatMessage::Assistant("closing paragraph".to_string());
+
+    let chunk_lines = build_lines_for_message_after(None, &chunk, &theme, 80, 0, false, None);
+    let tail_lines =
+        build_lines_for_message_after(Some(&chunk), &tail, &theme, 80, 0, false, None);
+
+    assert_eq!(
+        chunk_lines.first().map(ToString::to_string),
+        Some(" ●  first paragraph".to_string())
+    );
+    assert_eq!(
+        lines_text(&tail_lines),
+        vec!["    closing paragraph".to_string()],
+        "the stream tail continues the reply the chunk opened"
+    );
+}
+
+#[test]
+fn an_assistant_reply_after_a_tool_call_opens_with_a_bullet() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tool = ChatMessage::ToolCall {
+        id: "call-1".to_string(),
+        name: "read".to_string(),
+        target: Some("src/main.rs".to_string()),
+        status: "completed".to_string(),
+        output: None,
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let reply = ChatMessage::Assistant("done".to_string());
+
