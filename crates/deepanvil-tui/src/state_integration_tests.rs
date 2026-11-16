@@ -7862,3 +7862,789 @@ fn real_alias_edit_state() -> (
     });
     state.update(TuiEvent::ToolCompleted {
         id: request.id,
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: result.output.unwrap_or_default(),
+        diff: Some(diff.clone()),
+        kind: None,
+    });
+    let job = state
+        .pending_edit_highlight_job("alias-edit")
+        .expect("real alias edit pending job");
+    (directory, state, job)
+}
+
+#[cfg(unix)]
+#[test]
+fn real_edit_producer_keeps_symlink_alias_as_job_display_path() {
+    let (directory, state, job) = real_alias_edit_state();
+
+    assert_eq!(
+        job.absolute_path,
+        directory
+            .path()
+            .join("src/item.py")
+            .canonicalize()
+            .expect("canonical item path")
+    );
+    assert_eq!(job.display_path, "src/alias.py");
+    assert_eq!(job.parsed.destination_path.as_deref(), Some("src/alias.py"));
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ready_result_applies_while_symlink_alias_identity_is_unchanged() {
+    let (_directory, mut state, job) = real_alias_edit_state();
+
+    assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_some()
+    );
+}
+
+#[test]
+fn successful_live_edit_submits_one_versioned_highlight_job() {
+    let (directory, mut state) = configured_edit_state();
+
+    state.update(TuiEvent::ToolRequested {
+        id: "edit-1".to_string(),
+        name: "edit".to_string(),
+        target: Some("src/item.py".to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "edit-1".to_string(),
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: "edited src/item.py".to_string(),
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+    });
+
+    let job = state
+        .pending_edit_highlight_job("edit-1")
+        .expect("pending job");
+    assert!(state.edit_highlight_needs_tick());
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert_eq!(state.successful_edit_highlight_submit_count(), 1);
+    assert_eq!(job.tool_id, "edit-1");
+    assert_eq!(job.message_index, 0);
+    assert_eq!(job.message_revision, state.transcript.message_revisions[0]);
+    assert_eq!(
+        job.syntax_theme_revision,
+        crate::terminal_capabilities::syntax_style_revision(
+            crate::syntax_highlight::SyntaxTheme::OneHalfDark,
+            crate::terminal_capabilities::TerminalColorLevel::TrueColor,
+        )
+    );
+    assert_eq!(
+        job.syntax_theme,
+        crate::syntax_highlight::SyntaxTheme::OneHalfDark
+    );
+    assert_eq!(
+        job.syntax_color_level,
+        crate::terminal_capabilities::TerminalColorLevel::TrueColor
+    );
+    assert_eq!(
+        job.absolute_path,
+        directory
+            .path()
+            .join("src/item.py")
+            .canonicalize()
+            .expect("canonical target")
+    );
+    assert_eq!(job.display_path, "src/item.py");
+    assert_eq!(
+        job.parsed,
+        crate::diff_highlight::parse_unified_diff(EDIT_DIFF)
+    );
+}
+
+#[test]
+fn completion_only_tool_row_has_no_target_and_submits_no_job() {
+    let (_directory, mut state) = configured_edit_state();
+
+    state.update(TuiEvent::ToolCompleted {
+        id: "edit-1".to_string(),
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: "edited src/item.py".to_string(),
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+    });
+
+    assert!(matches!(
+        state.transcript.messages.first(),
+        Some(ChatMessage::ToolCall { target: None, .. })
+    ));
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn replayed_history_messages_never_submit_jobs() {
+    let (_directory, mut state) = configured_edit_state();
+    let historical = ChatMessage::ToolCall {
+        id: "historical-edit".to_string(),
+        name: "edit".to_string(),
+        target: Some("src/item.py".to_string()),
+        status: "completed".to_string(),
+        output: None,
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+
+    state.push_message(historical.clone());
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+
+    state.replace_messages([historical]);
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn ineligible_live_edits_do_not_start_runtime_or_submit_jobs() {
+    fn assert_ineligible(
+        configure: impl FnOnce(&tempfile::TempDir, &mut AppState) -> (String, String, String),
+    ) {
+        let (directory, mut state) = configured_edit_state();
+        let (status, target, diff) = configure(&directory, &mut state);
+        state.update(TuiEvent::ToolRequested {
+            id: "edit-ineligible".to_string(),
+            name: "edit".to_string(),
+            target: Some(target),
+        });
+        state.update(TuiEvent::ToolCompleted {
+            id: "edit-ineligible".to_string(),
+            name: "edit".to_string(),
+            status,
+            output: String::new(),
+            diff: Some(diff),
+            kind: None,
+        });
+        assert_eq!(state.pending_edit_highlight_count(), 0);
+        assert!(!state.edit_highlight_runtime_started());
+    }
+
+    assert_ineligible(|_, _| {
+        (
+            "failed".to_string(),
+            "src/item.py".to_string(),
+            EDIT_DIFF.into(),
+        )
+    });
+    assert_ineligible(|_, _| {
+        (
+            "cancelled".to_string(),
+            "src/item.py".to_string(),
+            EDIT_DIFF.into(),
+        )
+    });
+    assert_ineligible(|_, _| {
+        (
+            "completed".to_string(),
+            "src/item.py".to_string(),
+            " \n".to_string(),
+        )
+    });
+    assert_ineligible(|directory, _| {
+        std::fs::write(directory.path().join("src/item.unknown"), "value = 2\n")
+            .expect("unknown syntax file");
+        (
+            "completed".to_string(),
+            "src/item.unknown".to_string(),
+            EDIT_DIFF.replace("item.py", "item.unknown"),
+        )
+    });
+    assert_ineligible(|_, _| {
+        (
+            "completed".to_string(),
+            "src/item.py".to_string(),
+            format!("{EDIT_DIFF}--- a/src/other.py\n+++ b/src/other.py\n@@ -1 +1 @@\n-a\n+b\n"),
+        )
+    });
+    assert_ineligible(|directory, _| {
+        std::fs::write(directory.path().join("src/item.py"), "").expect("empty post-edit file");
+        (
+            "completed".to_string(),
+            "src/item.py".to_string(),
+            "--- a/src/item.py\n+++ b/src/item.py\n@@ -1 +0,0 @@\n-value = 1\n".to_string(),
+        )
+    });
+    assert_ineligible(|directory, _| {
+        let outside = directory.path().parent().unwrap().join("outside-item.py");
+        std::fs::write(&outside, "value = 2\n").expect("outside file");
+        (
+            "completed".to_string(),
+            "../outside-item.py".to_string(),
+            EDIT_DIFF.replace("src/item.py", "../outside-item.py"),
+        )
+    });
+    assert_ineligible(|directory, _| {
+        std::fs::remove_file(directory.path().join("src/item.py")).expect("remove source file");
+        std::fs::create_dir(directory.path().join("src/item.py")).expect("file-shaped directory");
+        (
+            "completed".to_string(),
+            "src/item.py".to_string(),
+            EDIT_DIFF.into(),
+        )
+    });
+}
+
+#[test]
+fn live_edit_without_configured_workspace_submits_no_job() {
+    let mut state = state();
+
+    submit_live_edit(&mut state, "no-workspace", "src/item.py", EDIT_DIFF);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn incomplete_unified_diff_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let incomplete = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,2 +1,2 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "incomplete", "src/item.py", incomplete);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn malformed_structures_fail_closed_across_parser_first_paint_and_app_state() {
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    for (id, diff) in malformed_structural_diffs() {
+        let parsed = crate::diff_highlight::parse_unified_diff(&diff);
+        assert!(parsed.has_malformed_hunk, "{id}");
+        assert!(!parsed.is_structurally_valid(), "{id}");
+        assert_eq!(parsed.raw_fallback.as_deref(), Some(diff.as_str()), "{id}");
+
+        let rendered = crate::diff_highlight::render_parsed_diff(&parsed, &theme, None);
+        assert_eq!(rendered.len(), diff.lines().count(), "{id}");
+        for (raw_line, rendered_line) in diff.lines().zip(rendered) {
+            assert_eq!(
+                rendered_line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>(),
+                format!("    {raw_line}"),
+                "{id}"
+            );
+            assert_eq!(rendered_line.spans.len(), 1, "{id}: {raw_line:?}");
+        }
+
+        let (_directory, mut state) = configured_edit_state();
+        submit_live_edit(&mut state, id, "src/item.py", &diff);
+        assert_eq!(state.pending_edit_highlight_count(), 0, "{id}");
+        assert!(!state.edit_highlight_runtime_started(), "{id}");
+    }
+}
+
+#[test]
+fn headerless_then_headered_diff_is_ambiguous_and_submits_no_job() {
+    let (_directory, mut state) = configured_edit_state();
+    let diff = "\
+@@ -1 +1 @@
+-value = 1
++value = 2
+--- a/src/item.py
++++ b/src/item.py
+@@ -3 +3 @@
+-other = 3
++other = 4
+";
+
+    let parsed = crate::diff_highlight::parse_unified_diff(diff);
+    assert!(parsed.is_structurally_valid());
+    assert!(parsed.has_multiple_files);
+
+    submit_live_edit(&mut state, "mixed-sections", "src/item.py", diff);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn extra_source_line_after_completed_hunk_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let malformed = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
++unexpected = 3
+";
+
+    submit_live_edit(&mut state, "malformed", "src/item.py", malformed);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn missing_file_header_pair_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let malformed = "\
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "missing-header", "src/item.py", malformed);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn valid_rename_diff_uses_destination_target_and_submits_job() {
+    let (_directory, mut state) = configured_edit_state();
+    let renamed = "\
+--- a/src/old.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "rename", "src/item.py", renamed);
+
+    let job = state
+        .pending_edit_highlight_job("rename")
+        .expect("rename destination job");
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert_eq!(job.display_path, "src/item.py");
+}
+
+#[test]
+fn valid_added_file_diff_uses_destination_target_and_submits_job() {
+    let (_directory, mut state) = configured_edit_state();
+    let added = "\
+--- /dev/null
++++ b/src/item.py
+@@ -0,0 +1 @@
++value = 2
+";
+
+    submit_live_edit(&mut state, "add", "src/item.py", added);
+
+    let job = state
+        .pending_edit_highlight_job("add")
+        .expect("added file destination job");
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert_eq!(job.display_path, "src/item.py");
+}
+
+#[test]
+fn dev_null_requires_zero_start_and_zero_count() {
+    let (_directory, mut state) = configured_edit_state();
+    let invalid_add = "\
+--- /dev/null
++++ b/src/item.py
+@@ -1,0 +1 @@
++value = 2
+";
+    let invalid_delete = "\
+--- a/src/item.py
++++ /dev/null
+@@ -1 +1,0 @@
+-value = 1
+";
+
+    submit_live_edit(&mut state, "invalid-null-add", "src/item.py", invalid_add);
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!parsed_diff_structure_matches_target(
+        &crate::diff_highlight::parse_unified_diff(invalid_add),
+        invalid_add,
+        Path::new("src/item.py")
+    ));
+    assert!(!parsed_diff_structure_matches_target(
+        &crate::diff_highlight::parse_unified_diff(invalid_delete),
+        invalid_delete,
+        Path::new("src/item.py")
+    ));
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn in_workspace_parent_component_normalizes_and_submits_job() {
+    let (directory, mut state) = configured_edit_state();
+    std::fs::write(directory.path().join("item.py"), "value = 2\n")
+        .expect("normalized post-edit file");
+    let diff = "\
+--- a/item.py
++++ b/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "normalized", "src/../item.py", diff);
+
+    let job = state
+        .pending_edit_highlight_job("normalized")
+        .expect("normalized target job");
+    assert_eq!(job.display_path, "item.py");
+    assert_eq!(
+        job.absolute_path,
+        directory
+            .path()
+            .join("item.py")
+            .canonicalize()
+            .expect("canonical normalized target")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_edit_producer_lexically_normalizes_symlink_parent_target() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, mut state) = configured_edit_state();
+    let outside = tempfile::tempdir().expect("outside root");
+    symlink(outside.path(), directory.path().join("link")).expect("outside symlink");
+    let request = deepanvil_core::tool_types::ToolRequest {
+        id: "parent-edit".to_string(),
+        name: deepanvil_core::tool_types::ToolName::Edit,
+        action: deepanvil_core::approval_types::ActionKind::Write,
+        target: Some("link/../src/item.py".to_string()),
+        raw_arguments: Some(
+            r#"{"path":"link/../src/item.py","old_text":"value = 2","new_text":"value = 3"}"#
+                .to_string(),
+        ),
+    };
+    let result = deepanvil_tools::edit::execute(&request, directory.path());
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let preview = result
+        .file_change_preview
+        .as_deref()
+        .expect("committed parent preview");
+    let deepanvil_core::tool_types::FileChangePreview::UnifiedDiff { text: diff, .. } = preview else {
+        panic!("parent edit should produce unified diff");
+    };
+    state.update(TuiEvent::ToolRequested {
+        id: request.id.clone(),
+        name: "edit".to_string(),
+        target: request.target.clone(),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: request.id,
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: result.output.unwrap_or_default(),
+        diff: Some(diff.clone()),
+        kind: None,
+    });
+
+    let job = state
+        .pending_edit_highlight_job("parent-edit")
+        .expect("parent edit pending job");
+    assert_eq!(
+        job.absolute_path,
+        directory
+            .path()
+            .join("src/item.py")
+            .canonicalize()
+            .expect("canonical item")
+    );
+    assert_eq!(job.display_path, "src/item.py");
+    assert_eq!(job.parsed.destination_path.as_deref(), Some("src/item.py"));
+}
+
+#[test]
+fn real_edit_producer_allows_parent_reentry_into_same_workspace() {
+    let (directory, mut state) = configured_edit_state();
+    let workspace_name = directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf-8 workspace name");
+    let target = format!("../{workspace_name}/src/item.py");
+    let request = deepanvil_core::tool_types::ToolRequest {
+        id: "parent-reentry-edit".to_string(),
+        name: deepanvil_core::tool_types::ToolName::Edit,
+        action: deepanvil_core::approval_types::ActionKind::Write,
+        target: Some(target.clone()),
+        raw_arguments: Some(format!(
+            r#"{{"path":"{target}","old_text":"value = 2","new_text":"value = 3"}}"#
+        )),
+    };
+    let result = deepanvil_tools::edit::execute(&request, directory.path());
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let preview = result
+        .file_change_preview
+        .as_deref()
+        .expect("committed parent-reentry preview");
+    let deepanvil_core::tool_types::FileChangePreview::UnifiedDiff { text: diff, .. } = preview else {
+        panic!("parent-reentry edit should produce unified diff");
+    };
+    let parsed = crate::diff_highlight::parse_unified_diff(diff);
+    let expected_relative = PathBuf::from("src")
+        .join("item.py")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        parsed.destination_path.as_deref(),
+        Some(expected_relative.as_str())
+    );
+    state.update(TuiEvent::ToolRequested {
+        id: request.id.clone(),
+        name: "edit".to_string(),
+        target: request.target.clone(),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: request.id,
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: result.output.unwrap_or_default(),
+        diff: Some(diff.clone()),
+        kind: None,
+    });
+
+    let job = state
+        .pending_edit_highlight_job("parent-reentry-edit")
+        .expect("parent-reentry pending job");
+    assert_eq!(
+        job.absolute_path,
+        directory
+            .path()
+            .join("src/item.py")
+            .canonicalize()
+            .expect("canonical item")
+    );
+    assert_eq!(job.display_path, "src/item.py");
+    assert_eq!(
+        job.parsed.destination_path.as_deref(),
+        Some(expected_relative.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn app_target_resolution_matches_tool_resolution_table() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, state) = configured_edit_state();
+    let workspace_root = directory
+        .path()
+        .canonicalize()
+        .expect("canonical workspace");
+    std::fs::write(directory.path().join("item.py"), "value = 2\n").expect("root item");
+    symlink(
+        directory.path().join("src/item.py"),
+        directory.path().join("src/alias.py"),
+    )
+    .expect("alias symlink");
+    let outside = tempfile::tempdir().expect("outside root");
+    std::fs::create_dir(outside.path().join("child")).expect("outside child");
+    std::fs::write(outside.path().join("escaped.py"), "value = 2\n").expect("outside file");
+    symlink(
+        outside.path().join("child"),
+        directory.path().join("linked"),
+    )
+    .expect("outside child symlink");
+
+    let workspace_name = directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf-8 workspace name");
+    let parent_reentry = format!("../{workspace_name}/src/item.py");
+    let cases = vec![
+        ("src/item.py".to_string(), Some("src/item.py")),
+        ("src/../item.py".to_string(), Some("item.py")),
+        ("src/alias.py".to_string(), Some("src/alias.py")),
+        (parent_reentry, Some("src/item.py")),
+        ("../escaped.py".to_string(), None),
+        ("linked/escaped.py".to_string(), None),
+    ];
+
+    for (target, expected_display) in cases {
+        let tool_path = deepanvil_tools::resolve_workspace_path(&workspace_root, Some(&target))
+            .ok()
+            .filter(|path| path.is_file())
+            .and_then(|path| path.canonicalize().ok());
+        let app_path = state.resolve_edit_target(&target);
+        assert_eq!(app_path.is_some(), tool_path.is_some(), "{target}");
+        if let (Some((app_absolute, display)), Some(tool_absolute)) = (app_path, tool_path) {
+            assert_eq!(app_absolute, tool_absolute, "{target}");
+            assert_eq!(
+                display,
+                expected_display.expect("expected display"),
+                "{target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reversed_file_headers_are_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let reversed = "\
++++ b/src/item.py
+--- a/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "reversed", "src/item.py", reversed);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn arbitrary_in_hunk_and_trailing_metadata_are_rejected() {
+    for (id, diff) in [
+        (
+            "leading-metadata",
+            "\
+arbitrary metadata
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+",
+        ),
+        (
+            "in-hunk-metadata",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,2 +1,2 @@
+-value = 1
++value = 2
+arbitrary metadata
+ shared = 3
+",
+        ),
+        (
+            "trailing-metadata",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+arbitrary metadata
+",
+        ),
+    ] {
+        let (_directory, mut state) = configured_edit_state();
+
+        submit_live_edit(&mut state, id, "src/item.py", diff);
+
+        assert_eq!(state.pending_edit_highlight_count(), 0, "{id}");
+        assert!(!state.edit_highlight_runtime_started(), "{id}");
+    }
+}
+
+#[test]
+fn standard_no_newline_metadata_and_header_timestamps_are_allowed() {
+    let (_directory, mut state) = configured_edit_state();
+    let diff = "\
+--- a/src/item.py\t2026-07-24 10:00:00
++++ b/src/item.py\t2026-07-24 10:01:00
+@@ -1 +1 @@
+-value = 1
+\\ No newline at end of file
++value = 2
+\\ No newline at end of file
+";
+
+    submit_live_edit(&mut state, "standard-metadata", "src/item.py", diff);
+
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert!(
+        state
+            .pending_edit_highlight_job("standard-metadata")
+            .is_some()
+    );
+}
+
+#[test]
+fn zero_new_side_coordinate_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let invalid = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -0,0 +0,1 @@
++value = 2
+";
+
+    submit_live_edit(&mut state, "zero-new-line", "src/item.py", invalid);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn positive_count_with_zero_start_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let invalid = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -0 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "zero-old-start", "src/item.py", invalid);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn positive_start_zero_count_mid_file_insertion_is_eligible() {
+    let (directory, mut state) = configured_edit_state();
+    std::fs::write(
+        directory.path().join("src/item.py"),
+        "first = 1\nvalue = 2\n",
+    )
+    .expect("post-insert file");
+    let insertion = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,0 +2 @@ fn context
++value = 2
+";
+
+    submit_live_edit(&mut state, "mid-insert", "src/item.py", insertion);
+
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert!(state.pending_edit_highlight_job("mid-insert").is_some());
+}
+
+#[test]
+fn empty_zero_width_hunk_is_rejected_before_runtime_spawn() {
+    let (_directory, mut state) = configured_edit_state();
+    let diff = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,0 +1,0 @@
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+    submit_live_edit(&mut state, "empty-hunk", "src/item.py", diff);
