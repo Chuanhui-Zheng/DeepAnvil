@@ -8648,3 +8648,789 @@ fn empty_zero_width_hunk_is_rejected_before_runtime_spawn() {
 ";
 
     submit_live_edit(&mut state, "empty-hunk", "src/item.py", diff);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn duplicate_backward_and_overlapping_hunks_are_rejected() {
+    let cases = [
+        (
+            "duplicate-hunk",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-old = 1
++value = 2
+@@ -1 +1 @@
+-old = 1
++value = 2
+",
+        ),
+        (
+            "backward-hunk",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -3 +3 @@
+-old = 3
++new = 3
+@@ -1 +1 @@
+-old = 1
++value = 2
+",
+        ),
+        (
+            "old-overlap",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,2 +1 @@
+-old = 1
+-old = 2
++new = 1
+@@ -2 +2 @@
+-old = 2
++value = 2
+",
+        ),
+        (
+            "new-overlap",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1,2 @@
+-old = 1
++new = 1
++value = 2
+@@ -2 +2 @@
+-old = 2
++value = 2
+",
+        ),
+    ];
+
+    for (id, diff) in cases {
+        let (_directory, mut state) = configured_edit_state();
+
+        submit_live_edit(&mut state, id, "src/item.py", diff);
+
+        assert_eq!(state.pending_edit_highlight_count(), 0, "{id}");
+        assert!(!state.edit_highlight_runtime_started(), "{id}");
+    }
+}
+
+#[test]
+fn overflowing_hunk_endpoint_is_rejected() {
+    let (_directory, mut state) = configured_edit_state();
+    let diff = format!(
+        "--- a/src/item.py\n+++ b/src/item.py\n@@ -{},2 +1,2 @@\n-old = 1\n-old = 2\n+value = 2\n+new = 2\n",
+        usize::MAX
+    );
+
+    submit_live_edit(&mut state, "overflowing-hunk", "src/item.py", &diff);
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn two_non_overlapping_hunks_with_function_context_are_eligible() {
+    let (directory, mut state) = configured_edit_state();
+    std::fs::write(
+        directory.path().join("src/item.py"),
+        "first = 1\nvalue = 2\nthird = 3\nvalue = 4\n",
+    )
+    .expect("two-hunk post-edit file");
+    let diff = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,2 +1,2 @@ first section
+ first = 1
+-old = 1
++value = 2
+@@ -3,2 +3,2 @@ second section
+ third = 3
+-old = 2
++value = 4
+";
+
+    submit_live_edit(&mut state, "two-hunks", "src/item.py", diff);
+
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+    assert!(state.pending_edit_highlight_job("two-hunks").is_some());
+}
+
+#[test]
+fn dev_null_counts_correlate_and_delete_only_stays_ineligible() {
+    let (_directory, mut state) = configured_edit_state();
+    let malformed_add = "\
+--- /dev/null
++++ b/src/item.py
+@@ -1 +1 @@
+-old
++value = 2
+";
+    let delete = "\
+--- a/src/item.py
++++ /dev/null
+@@ -1 +0,0 @@
+-value = 1
+";
+
+    submit_live_edit(&mut state, "malformed-add", "src/item.py", malformed_add);
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!parsed_diff_structure_matches_target(
+        &crate::diff_highlight::parse_unified_diff(malformed_add),
+        malformed_add,
+        Path::new("src/item.py")
+    ));
+
+    assert!(parsed_diff_structure_matches_target(
+        &crate::diff_highlight::parse_unified_diff(delete),
+        delete,
+        Path::new("src/item.py")
+    ));
+    submit_live_edit(&mut state, "delete", "src/item.py", delete);
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn absolute_empty_mismatch_and_symlink_escape_targets_are_rejected() {
+    let (directory, mut state) = configured_edit_state();
+    let absolute = directory.path().join("src/item.py");
+    submit_live_edit(
+        &mut state,
+        "absolute",
+        absolute.to_str().expect("utf-8 absolute path"),
+        EDIT_DIFF,
+    );
+    assert!(state.pending_edit_highlight_job("absolute").is_none());
+    assert!(!state.edit_highlight_runtime_started());
+
+    submit_live_edit(&mut state, "empty", "", EDIT_DIFF);
+    assert!(state.pending_edit_highlight_job("empty").is_none());
+    assert!(!state.edit_highlight_runtime_started());
+
+    submit_live_edit(
+        &mut state,
+        "mismatch",
+        "src/item.py",
+        &EDIT_DIFF.replace("src/item.py", "src/other.py"),
+    );
+    assert!(state.pending_edit_highlight_job("mismatch").is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let alias_parent = tempfile::tempdir().expect("workspace alias parent");
+        let workspace_alias = alias_parent.path().join("workspace");
+        symlink(directory.path(), &workspace_alias).expect("workspace symlink");
+        state.configure_syntax_highlighting(
+            workspace_alias,
+            crate::syntax_highlight::SyntaxTheme::OneHalfDark,
+            crate::terminal_capabilities::TerminalColorLevel::TrueColor,
+        );
+        let outside = tempfile::tempdir().expect("outside directory");
+        std::fs::write(outside.path().join("escaped.py"), "value = 2\n").expect("outside file");
+        symlink(outside.path(), directory.path().join("linked")).expect("outside symlink");
+        submit_live_edit(
+            &mut state,
+            "symlink-ancestor",
+            "linked/escaped.py",
+            &EDIT_DIFF.replace("src/item.py", "linked/escaped.py"),
+        );
+        assert!(!state.edit_highlight_runtime_started());
+    }
+}
+
+#[test]
+fn targetless_tool_request_and_completion_submit_no_job() {
+    let (_directory, mut state) = configured_edit_state();
+    state.update(TuiEvent::ToolRequested {
+        id: "targetless".to_string(),
+        name: "edit".to_string(),
+        target: None,
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: "targetless".to_string(),
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: "edited".to_string(),
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+    });
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn completion_with_only_settled_reused_id_pushes_targetless_row() {
+    for old_status in ["completed", "failed"] {
+        let (_directory, mut state) = configured_edit_state();
+        state.push_message(ChatMessage::ToolCall {
+            id: "reused".to_string(),
+            name: "edit".to_string(),
+            target: Some("src/item.py".to_string()),
+            status: old_status.to_string(),
+            output: Some("old output".to_string()),
+            diff: Some(EDIT_DIFF.to_string()),
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        });
+
+        state.update(TuiEvent::ToolCompleted {
+            id: "reused".to_string(),
+            name: "edit".to_string(),
+            status: "completed".to_string(),
+            output: "new output".to_string(),
+            diff: Some(EDIT_DIFF.to_string()),
+            kind: None,
+        });
+
+        assert_eq!(state.transcript.messages.len(), 2, "{old_status}");
+        assert!(matches!(
+            &state.transcript.messages[0],
+            ChatMessage::ToolCall {
+                target: Some(target),
+                status,
+                output: Some(output),
+                ..
+            } if target == "src/item.py" && status == old_status && output == "old output"
+        ));
+        assert!(matches!(
+            &state.transcript.messages[1],
+            ChatMessage::ToolCall {
+                target: None,
+                status,
+                output: Some(output),
+                ..
+            } if status == "completed" && output == "new output"
+        ));
+        assert_eq!(state.pending_edit_highlight_count(), 0);
+        assert!(!state.edit_highlight_runtime_started());
+    }
+}
+
+#[test]
+fn injected_worker_spawn_failure_is_silent_and_leaves_no_pending_state() {
+    fn fail_runtime() -> std::io::Result<crate::edit_highlight_worker::EditHighlightRuntime> {
+        Err(std::io::Error::other("injected spawn failure"))
+    }
+
+    let (_directory, mut state) = configured_edit_state();
+    state.set_edit_highlight_runtime_factory_for_test(fail_runtime);
+    submit_live_edit(&mut state, "edit-1", "src/item.py", EDIT_DIFF);
+
+    assert_eq!(state.transcript.messages.len(), 1);
+    assert!(matches!(
+        state.transcript.messages.first(),
+        Some(ChatMessage::ToolCall { id, .. }) if id == "edit-1"
+    ));
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+
+#[test]
+fn exact_ready_result_touches_only_matching_message_and_stores_arc_map() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    state.push_message(ChatMessage::System {
+        text: "unrelated".to_string(),
+        expanded: false,
+    });
+    let revisions_before = state.transcript.message_revisions.clone();
+    let result = ready_result(job.clone());
+    let expected_styles = match &result.outcome {
+        crate::edit_highlight_worker::EditHighlightOutcome::Ready { styles } => Arc::clone(styles),
+        crate::edit_highlight_worker::EditHighlightOutcome::Failed => unreachable!(),
+    };
+
+    assert!(state.apply_edit_highlight_result(result));
+    assert_ne!(
+        state.transcript.message_revisions[job.message_index],
+        revisions_before[job.message_index]
+    );
+    assert_eq!(
+        state.transcript.message_revisions[job.message_index + 1],
+        revisions_before[job.message_index + 1]
+    );
+    assert!(Arc::ptr_eq(
+        state
+            .edit_highlights
+            .applied()
+            .get(&state.transcript.message_revisions[job.message_index])
+            .map(|highlight| &highlight.styles)
+            .expect("applied styles"),
+        &expected_styles
+    ));
+    assert_eq!(
+        state.edit_highlights.applied()[&state.transcript.message_revisions[job.message_index]]
+            .tool_id,
+        job.tool_id
+    );
+    assert_eq!(
+        state.edit_highlights.applied()[&state.transcript.message_revisions[job.message_index]]
+            .display_path,
+        job.display_path
+    );
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_some()
+    );
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+}
+
+#[test]
+fn refinement_rebuilds_only_matching_message_then_steady_and_scroll_build_nothing() {
+    use std::cell::RefCell;
+
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    state.push_message(ChatMessage::System {
+        text: "stable".to_string(),
+        expanded: false,
+    });
+    let stable_index = job.message_index + 1;
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let built_indices = RefCell::new(Vec::new());
+
+    {
+        let messages = &state.transcript.messages;
+        let revisions = &state.transcript.message_revisions;
+        let highlights = state.edit_highlights.applied();
+        let cache = &mut state.transcript.render_cache;
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                let refined = AppState::refined_diff_styles_for_message(
+                    revisions, highlights, index, message,
+                );
+                crate::ui::build_lines_for_message(
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    refined,
+                )
+            },
+        );
+    }
+    assert_eq!(
+        *built_indices.borrow(),
+        vec![job.message_index, stable_index]
+    );
+    let revisions_before = state.transcript.message_revisions.clone();
+    built_indices.borrow_mut().clear();
+
+    assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+    {
+        let messages = &state.transcript.messages;
+        let revisions = &state.transcript.message_revisions;
+        let highlights = state.edit_highlights.applied();
+        let cache = &mut state.transcript.render_cache;
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                let refined = AppState::refined_diff_styles_for_message(
+                    revisions, highlights, index, message,
+                );
+                crate::ui::build_lines_for_message(
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    refined,
+                )
+            },
+        );
+    }
+
+    assert_eq!(*built_indices.borrow(), vec![job.message_index]);
+    assert_eq!(state.transcript.render_cache.last_prepare_visited(), 1);
+    assert_eq!(
+        state.transcript.message_revisions[stable_index],
+        revisions_before[stable_index]
+    );
+    let viewport = state
+        .transcript
+        .render_cache
+        .viewport(0, usize::MAX, usize::MAX);
+    let inserted = inserted_source_line(&viewport.lines, "value = 2");
+    assert!(
+        inserted
+            .spans
+            .iter()
+            .any(|span| { span.style.fg == Some(ratatui::style::Color::Magenta) })
+    );
+
+    built_indices.borrow_mut().clear();
+    {
+        let messages = &state.transcript.messages;
+        let revisions = &state.transcript.message_revisions;
+        let highlights = state.edit_highlights.applied();
+        let cache = &mut state.transcript.render_cache;
+        cache.prepare(
+            messages,
+            revisions,
+            TranscriptRenderContext::new(&theme, 80, 0, false),
+            |index, message, theme, width, tick, force_expand| {
+                built_indices.borrow_mut().push(index);
+                let refined = AppState::refined_diff_styles_for_message(
+                    revisions, highlights, index, message,
+                );
+                crate::ui::build_lines_for_message(
+                    message,
+                    theme,
+                    width,
+                    tick,
+                    force_expand,
+                    refined,
+                )
+            },
+        );
+    }
+    assert!(built_indices.borrow().is_empty());
+    assert_eq!(state.transcript.render_cache.last_prepare_visited(), 0);
+
+    let _ = state.transcript.render_cache.viewport(0, 0, 1);
+    let _ = state
+        .transcript
+        .render_cache
+        .viewport(0, usize::MAX, usize::MAX);
+    assert!(built_indices.borrow().is_empty());
+    assert_eq!(state.transcript.render_cache.last_prepare_visited(), 0);
+}
+
+#[test]
+fn real_worker_result_becomes_exact_message_styles_and_warms_rendering() {
+    const SCOPED_DIFF: &str = "\
+--- a/item.py
++++ b/item.py
+@@ -3,2 +3,2 @@
+     \"\"\"
+-    field = 0
++    field = 1
+";
+    let directory = tempfile::tempdir().expect("scoped edit workspace");
+    std::fs::write(
+        directory.path().join("item.py"),
+        "\
+class Item:
+    \"\"\"Summary.
+    \"\"\"
+    field = 1
+",
+    )
+    .expect("post-edit Python file");
+    let mut state = state();
+    state.configure_syntax_highlighting(
+        directory.path().to_path_buf(),
+        crate::syntax_highlight::SyntaxTheme::OneHalfDark,
+        crate::terminal_capabilities::TerminalColorLevel::TrueColor,
+    );
+    submit_live_edit(&mut state, "scoped-edit", "item.py", SCOPED_DIFF);
+    let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let cold = crate::ui::build_lines_for_message(
+        &state.transcript.messages[0],
+        &theme,
+        80,
+        0,
+        false,
+        None,
+    );
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if state.poll_edit_highlight_results() {
+            break;
+        }
+        assert!(
+            state.edit_highlight_needs_tick(),
+            "worker stopped pending without applying a result"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "worker did not return before the bounded deadline"
+        );
+        std::thread::yield_now();
+    }
+
+    let refined = state
+        .refined_diff_styles(0, "scoped-edit")
+        .expect("exact message refinement");
+    assert!(refined.contains_key(&3));
+    assert!(refined.contains_key(&4));
+    let warm = crate::ui::build_lines_for_message(
+        &state.transcript.messages[0],
+        &theme,
+        80,
+        0,
+        false,
+        Some(refined),
+    );
+    let cold_field = inserted_source_line(&cold, "    field = 1");
+    let warm_field = inserted_source_line(&warm, "    field = 1");
+
+    // spans[0] is the `    │ ` output rail and spans[1] is the diff gutter marker;
+    // the syntax-highlighted source content starts at spans[2].
+    assert_ne!(warm_field.spans[2..], cold_field.spans[2..]);
+    assert_eq!(
+        normalized_source_spans(&warm_field.spans[2..]),
+        normalized_source_spans(&refined[&4])
+    );
+    assert!(!state.edit_highlight_needs_tick());
+}
+
+#[test]
+fn failed_result_finishes_pending_without_touching_or_noise() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    let revisions_before = state.transcript.message_revisions.clone();
+    let messages_before = state.transcript.messages.len();
+
+    assert!(!state.apply_edit_highlight_result(
+        crate::edit_highlight_worker::EditHighlightResult {
+            job: job.clone(),
+            outcome: crate::edit_highlight_worker::EditHighlightOutcome::Failed,
+        }
+    ));
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+    assert_eq!(state.transcript.message_revisions, revisions_before);
+    assert_eq!(state.transcript.messages.len(), messages_before);
+}
+
+#[test]
+fn stale_edit_highlight_identity_is_rejected_without_touching_message() {
+    type Mutation = Box<dyn Fn(&mut AppState, &mut crate::edit_highlight_worker::EditHighlightJob)>;
+    let mutations: Vec<Mutation> = vec![
+        Box::new(|state, job| {
+            state.touch_message(job.message_index);
+        }),
+        Box::new(|_, job| job.job_id += 1),
+        Box::new(|_, job| job.message_index += 1),
+        Box::new(|_, job| job.tool_id = "other-tool".to_string()),
+        Box::new(|_, job| job.absolute_path = PathBuf::from("/other/item.py")),
+        Box::new(|_, job| job.display_path = "src/other.py".to_string()),
+        Box::new(|state, _| {
+            state.set_syntax_theme_for_test(crate::syntax_highlight::SyntaxTheme::OneHalfLight);
+        }),
+        Box::new(|_, job| {
+            job.syntax_theme_revision = crate::terminal_capabilities::syntax_style_revision(
+                crate::syntax_highlight::SyntaxTheme::OneHalfLight,
+                job.syntax_color_level,
+            );
+        }),
+        Box::new(|state, job| {
+            let ChatMessage::ToolCall { diff, .. } =
+                &mut state.transcript.messages[job.message_index]
+            else {
+                unreachable!();
+            };
+            *diff = Some(EDIT_DIFF.replace("value = 2", "value = 3"));
+        }),
+        Box::new(|state, job| {
+            let ChatMessage::ToolCall { target, .. } =
+                &mut state.transcript.messages[job.message_index]
+            else {
+                unreachable!();
+            };
+            *target = Some("src/other.py".to_string());
+        }),
+    ];
+
+    for mutate in mutations {
+        let (_directory, mut state, mut job) = state_with_submitted_edit_job();
+        mutate(&mut state, &mut job);
+        let revisions_before = state.transcript.message_revisions.clone();
+
+        assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+        assert!(
+            state
+                .refined_diff_styles(job.message_index, &job.tool_id)
+                .is_none()
+        );
+        assert_eq!(state.transcript.message_revisions, revisions_before);
+    }
+}
+
+#[test]
+fn stale_edit_highlight_is_rejected_when_only_syntax_color_level_changes() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    let syntax_theme = state.syntax_theme_for_test();
+    state
+        .set_syntax_color_level_for_test(crate::terminal_capabilities::TerminalColorLevel::Ansi256);
+    let revisions_before = state.transcript.message_revisions.clone();
+
+    assert_eq!(state.syntax_theme_for_test(), syntax_theme);
+    assert_ne!(state.syntax_color_level_for_test(), job.syntax_color_level);
+    assert_ne!(
+        crate::terminal_capabilities::syntax_style_revision(
+            state.syntax_theme_for_test(),
+            state.syntax_color_level_for_test(),
+        ),
+        job.syntax_theme_revision
+    );
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+    assert_eq!(state.transcript.message_revisions, revisions_before);
+}
+
+#[test]
+fn ready_result_rejects_current_failed_status_without_touching() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    let ChatMessage::ToolCall { status, .. } = &mut state.transcript.messages[job.message_index]
+    else {
+        unreachable!();
+    };
+    *status = "failed".to_string();
+    let revisions = state.transcript.message_revisions.clone();
+
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert_eq!(state.transcript.message_revisions, revisions);
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn ready_result_rejects_current_row_tool_id_and_finishes_pending() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    let ChatMessage::ToolCall { id, .. } = &mut state.transcript.messages[job.message_index] else {
+        unreachable!();
+    };
+    *id = "different-current-id".to_string();
+    let revisions = state.transcript.message_revisions.clone();
+
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert_eq!(state.transcript.message_revisions, revisions);
+    assert!(state.edit_highlights.applied().is_empty());
+}
+
+#[test]
+fn ready_result_rejects_current_diff_destination_mismatch() {
+    let (directory, mut state, job) = state_with_submitted_edit_job();
+    std::fs::write(directory.path().join("src/other.py"), "value = 2\n")
+        .expect("other post-edit file");
+    let ChatMessage::ToolCall { diff, .. } = &mut state.transcript.messages[job.message_index]
+    else {
+        unreachable!();
+    };
+    *diff = Some(EDIT_DIFF.replace("src/item.py", "src/other.py"));
+    let revisions = state.transcript.message_revisions.clone();
+
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert_eq!(state.transcript.message_revisions, revisions);
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ready_result_rejects_retargeted_symlink_on_apply_path() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, mut state, job) = real_alias_edit_state();
+    std::fs::write(directory.path().join("src/other.py"), "value = 2\n")
+        .expect("other post-edit file");
+    let alias = directory.path().join("src/alias.py");
+    assert_eq!(job.display_path, "src/alias.py");
+    std::fs::remove_file(&alias).expect("remove initial alias");
+    symlink(directory.path().join("src/other.py"), &alias).expect("retarget alias");
+    let revisions = state.transcript.message_revisions.clone();
+
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert_eq!(state.transcript.message_revisions, revisions);
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn stale_result_does_not_remove_newer_pending_job_for_same_tool() {
+    let (_directory, mut state, stale_job) = state_with_submitted_edit_job();
+    submit_live_edit(&mut state, "edit-1", "src/item.py", EDIT_DIFF);
+    let newer_job = state
+        .pending_edit_highlight_job("edit-1")
+        .expect("newer pending job");
+    assert_ne!(stale_job.job_id, newer_job.job_id);
+
+    assert!(!state.apply_edit_highlight_result(ready_result(stale_job)));
+    assert_eq!(
+        state
+            .pending_edit_highlight_job("edit-1")
+            .expect("newer job preserved")
+            .job_id,
+        newer_job.job_id
+    );
+}
+
+#[test]
+fn touch_mutate_and_replace_cancel_only_their_exact_pending_message() {
+    for action in ["touch", "mutate", "replace"] {
+        let (_directory, mut state) = configured_edit_state();
+        submit_live_edit(&mut state, "edit-a", "src/item.py", EDIT_DIFF);
+        let job_a = state
+            .pending_edit_highlight_job("edit-a")
+            .expect("pending A");
+        submit_live_edit(&mut state, "edit-b", "src/item.py", EDIT_DIFF);
+        let job_b = state
+            .pending_edit_highlight_job("edit-b")
+            .expect("pending B");
+        assert_eq!(state.pending_edit_highlight_count(), 2);
+
+        match action {
+            "touch" => {
+                assert!(state.touch_message(job_a.message_index));
+            }
+            "mutate" => {
+                state
+                    .mutate_message(job_a.message_index, |message| {
+                        let ChatMessage::ToolCall { expanded, .. } = message else {
+                            unreachable!();
+                        };
+                        *expanded = true;
+                    })
+                    .expect("mutate A");
+            }
+            "replace" => {
+                let replacement = state.transcript.messages[job_a.message_index].clone();
+                assert!(state.replace_message(job_a.message_index, replacement));
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            state.pending_edit_highlight_job("edit-a").is_none(),
+            "{action}"
