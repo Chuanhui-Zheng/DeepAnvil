@@ -7076,3 +7076,789 @@ fn two_background_landings_in_one_frame_keep_the_reading_line() {
     for first_lands_first in [true, false] {
         let mut state = state();
         let first = operation();
+        let second = operation();
+        state.push_message(ChatMessage::User("First question.".into()));
+        state.update(TuiEvent::BackgroundReplyHandoff(first.clone()));
+        state.push_message(ChatMessage::User("Second question.".into()));
+        let partial = (0..12)
+            .map(|n| format!("Second line {n}.\n\n"))
+            .collect::<String>();
+        state.update(TuiEvent::MessageDelta(partial.clone()));
+        state.update(TuiEvent::BackgroundReplyHandoff(second.clone()));
+        assert!(
+            state
+                .transcript
+                .handed_off_reply_revisions
+                .contains_key(&second)
+        );
+        state.push_message(ChatMessage::User("Third question.".into()));
+        state.update(TuiEvent::MessageDelta("Third reply starts.\n\n".into()));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+        let theme = crate::theme::Theme::named(deepanvil_core::config::ThemeName::Dark);
+        let mut top = |state: &mut AppState| {
+            terminal
+                .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+        };
+        top(&mut state);
+        state.scroll_to_top();
+        for _ in 0..state.viewport.total_lines {
+            if top(&mut state).contains("Second line 3.") {
+                break;
+            }
+            state.scroll_down(1usize);
+        }
+        assert!(top(&mut state).contains("Second line 3."));
+        let landing = |operation, position, answer| {
+            TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+                operation,
+                id: SurfaceItemId::new(),
+                position,
+                label: None,
+                rows: vec![ChatMessage::Assistant(answer)],
+            }))
+        };
+        let first_answer = (0..20).map(|n| format!("First line {n}.\n\n")).collect();
+        let first_landing = landing(first, 1, first_answer);
+        let second_landing = landing(second, 2, format!("{partial}Second reply ends."));
+        let events = if first_lands_first {
+            [first_landing, second_landing]
+        } else {
+            [second_landing, first_landing]
+        };
+        for event in events {
+            state.update(event);
+        }
+        let line = top(&mut state);
+        assert!(
+            line.contains("Second line 3."),
+            "first reply landed first: {first_lands_first}, top: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn handoff_removes_the_partial_reasoning_even_after_it_is_expanded() {
+    check_expanded_handoff_reasoning(false);
+}
+
+#[test]
+fn handoff_keeps_older_reasoning_that_was_expanded_during_the_stream() {
+    check_expanded_handoff_reasoning(true);
+}
+
+fn check_expanded_handoff_reasoning(expand_old: bool) {
+    use crate::surface_projection::BackgroundReply;
+    use deepanvil_runtime::surface::SurfaceItemId;
+
+    let mut state = state();
+    state.push_message(ChatMessage::User("Older question.".into()));
+    state.update(TuiEvent::ReasoningDelta("Older reasoning.".into()));
+    state.update(TuiEvent::MessageDelta("Older answer.\n\n".into()));
+    state.finish_assistant_stream();
+    state.push_message(ChatMessage::User("Background question.".into()));
+    state.update(TuiEvent::ReasoningDelta("Partial reasoning.".into()));
+    state.update(TuiEvent::MessageDelta("Partial reply.\n\n".into()));
+    state.update(TuiEvent::ReasoningDelta("More partial reasoning.".into()));
+    let index = state.transcript.messages.iter().position(|row| matches!(row,
+        ChatMessage::Reasoning { text, .. } if text == if expand_old { "Older reasoning." } else { "Partial reasoning." }
+    )).unwrap();
+    if expand_old {
+        assert!(state.toggle_expandable_at(index));
+        // Another streamed row gives the handoff revisions an upper bound
+        // above the revision of the older row.
+        state.update(TuiEvent::MessageDelta("More partial reply.\n\n".into()));
+    }
+    let operation = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    state.update(TuiEvent::BackgroundReplyHandoff(operation.clone()));
+    if !expand_old {
+        assert!(state.toggle_expandable_at(index));
+    }
+    state.update(TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+        operation,
+        id: SurfaceItemId::new(),
+        position: 10,
+        label: None,
+        rows: vec![ChatMessage::Reasoning {
+            text: "Completed reasoning.".into(),
+            expanded: false,
+        }],
+    })));
+    let reasoning = state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|row| match row {
+            ChatMessage::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasoning, ["Older reasoning.", "Completed reasoning."]);
+}
+
+#[test]
+fn foreground_tail_survives_a_projection_with_only_background_work() {
+    let mut state = state();
+    let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let send = |state: &mut AppState, seq, event: TuiEvent| {
+        state.update(event.at_operation_cursor(
+            true,
+            &crate::surface_projection::test_surface_cursor(seq),
+            &owner,
+        ));
+    };
+    send(
+        &mut state,
+        1,
+        TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        },
+    );
+    send(
+        &mut state,
+        2,
+        TuiEvent::ToolRequested {
+            id: "foreground-tool".into(),
+            name: "read_file".into(),
+            target: None,
+        },
+    );
+
+    let mut background = workflow_task_summary("task-background", "background work");
+    background.task_type = TaskType::MainSession;
+    background.status = TaskStatus::Running;
+    background.is_backgrounded = true;
+    let projection = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(5),
+        session_id: None,
+        title: String::new(),
+        usage_revision: 5,
+        usage: UsageTotals::default(),
+        context_revision: 5,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: vec![background],
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+    assert!(state.foreground_operation_id().is_none());
+
+    send(
+        &mut state,
+        3,
+        TuiEvent::ToolCompleted {
+            id: "foreground-tool".into(),
+            name: "read_file".into(),
+            status: "completed".into(),
+            output: "file result".into(),
+            diff: None,
+            kind: None,
+        },
+    );
+    send(
+        &mut state,
+        4,
+        TuiEvent::MessageDelta("Final foreground text.".into()),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::Diagnostic(crate::diagnostics::TuiDiagnostic::from_message(
+            crate::diagnostics::DiagnosticContext::Runtime,
+            "Foreground diagnostic",
+        )),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::OperationUsageFinalized(UsageTotals {
+            output_tokens: 13,
+            ..Default::default()
+        }),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::SessionCompleted {
+            status: "success".into(),
+        },
+    );
+
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::ToolCall { id, output: Some(text), .. }
+            if id == "foreground-tool" && text == "file result")));
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::Assistant(text) if text == "Final foreground text.")));
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::Diagnostic(diagnostic) if diagnostic.detail().contains("Foreground diagnostic"))));
+    assert_eq!(state.surface_metrics.turns()[0].output_tokens, 13);
+}
+
+#[test]
+fn active_goal_projection_does_not_mark_running_app_idle() {
+    let mut state = state();
+    state.status = AppStatus::Running;
+    let goal = ThreadGoal {
+        session_id: "session-1".to_string(),
+        objective: "keep going".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 1,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    state.update(TuiEvent::GoalStatus(Some(goal.clone())));
+    assert_eq!(state.status, AppStatus::Running);
+
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(1),
+            session_id: Some("session-1".to_string()),
+            title: "Goal session".to_string(),
+            usage_revision: 1,
+            usage: UsageTotals::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: Vec::new(),
+            current_goal: Some(goal),
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: Some(crate::surface_projection::GoalProjectionPresentation::Updated),
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        },
+    )));
+    assert_eq!(state.status, AppStatus::Running);
+}
+
+#[test]
+fn goal_status_is_presentation_only() {
+    let mut state = state();
+    let committed = ThreadGoal {
+        session_id: "session-1".to_string(),
+        objective: "committed objective".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Paused,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 1,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let queried = ThreadGoal {
+        objective: "queried objective".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        updated_at: 3,
+        ..committed.clone()
+    };
+    state.replace_current_goal_for_test(Some(committed.clone()));
+
+    state.update(TuiEvent::GoalStatus(Some(queried)));
+
+    assert_eq!(state.current_goal(), Some(&committed));
+    assert!(state.transcript.messages.iter().any(
+        |message| matches!(message, ChatMessage::System { text, .. } if text.contains("queried objective"))
+    ));
+}
+
+#[test]
+fn goal_status_messages_compact_long_objectives() {
+    let mut state = state();
+    let objective = "目标内容很长".repeat(100);
+    let goal = ThreadGoal {
+        session_id: "session-1".to_string(),
+        objective: objective.clone(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(2_000),
+        tokens_used: 1_500,
+        time_used_seconds: 120,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    state.update(TuiEvent::GoalStatus(Some(goal)));
+
+    let Some(ChatMessage::System { text: message, .. }) = state.transcript.messages.last() else {
+        panic!("goal status should add a system message");
+    };
+    assert!(message.starts_with("Goal active · 目标内容"));
+    assert!(message.contains('…'));
+    assert!(message.ends_with("2m · 1.5K/2K tok"));
+    assert!(!message.contains(&objective));
+}
+
+#[test]
+fn running_goal_does_not_repeat_unchanged_status_notice() {
+    let mut state = state();
+    state.status = AppStatus::Running;
+    let goal = ThreadGoal {
+        session_id: "session-1".to_string(),
+        objective: "keep going".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 120,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    state.update(TuiEvent::GoalStatus(Some(goal.clone())));
+    state.update(TuiEvent::GoalStatus(Some(goal)));
+
+    assert_eq!(
+            state.transcript.messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { text, .. } if text.starts_with("Goal active")))
+                .count(),
+            1
+        );
+}
+
+#[test]
+fn idle_goal_refreshes_between_turns_do_not_repeat_unchanged_status_notice() {
+    // Between auto-continuation turns the goal loop emits several GoalStatus
+    // refreshes (pre-turn poll, usage accounting, post-turn poll) while the
+    // app has already returned to Idle. They render an identical line, so the
+    // transcript must collapse them to a single notice regardless of status.
+    let mut state = state();
+    state.status = AppStatus::Idle;
+    let goal = ThreadGoal {
+        session_id: "session-1".to_string(),
+        objective: "keep going".to_string(),
+        status: deepanvil_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: None,
+        tokens_used: 10,
+        time_used_seconds: 120,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    state.update(TuiEvent::GoalStatus(Some(goal.clone())));
+    state.update(TuiEvent::GoalStatus(Some(goal.clone())));
+    state.update(TuiEvent::GoalStatus(Some(goal)));
+
+    assert_eq!(
+            state.transcript.messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { text, .. } if text.starts_with("Goal active")))
+                .count(),
+            1
+        );
+}
+
+#[test]
+fn compacted_event_explains_runtime_recovery_reason() {
+    let mut state = state();
+    state.status = AppStatus::Compacting;
+
+    state.update(TuiEvent::Compacted {
+        before_messages: 12,
+        after_messages: 5,
+        reason: "prompt_too_long_recovery".to_string(),
+        strategy: "remote_summary".to_string(),
+        collapsed_messages: 7,
+        status_text: "compacted context after prompt-too-long".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::System { text: message, .. })
+            if message == "Compacted conversation context after prompt-too-long: 12 -> 5 messages (collapsed 7, remote_summary)."
+    ));
+    assert_eq!(state.status, AppStatus::Idle);
+}
+
+#[test]
+fn compaction_that_could_not_shrink_does_not_claim_a_compaction() {
+    let mut state = state();
+    state.update(TuiEvent::CompactionStarted);
+
+    state.update(TuiEvent::Compacted {
+        before_messages: 902,
+        after_messages: 902,
+        reason: "exceeded_context_limit".to_string(),
+        strategy: "none".to_string(),
+        collapsed_messages: 0,
+        status_text: "context compaction could not shrink the conversation".to_string(),
+    });
+
+    assert!(matches!(
+        state.transcript.messages.last(),
+        Some(ChatMessage::System { text: message, .. })
+            if message == "Context compaction could not shrink the conversation (902 messages unchanged)."
+    ));
+    assert_eq!(state.status, AppStatus::Idle);
+}
+
+#[test]
+fn compaction_lifecycle_sets_compacting_until_completion() {
+    let mut state = state();
+
+    state.update(TuiEvent::CompactionStarted);
+    assert_eq!(state.status, AppStatus::Compacting);
+
+    state.update(TuiEvent::Compacted {
+        before_messages: 12,
+        after_messages: 5,
+        reason: "manual".to_string(),
+        strategy: "manual".to_string(),
+        collapsed_messages: 7,
+        status_text: "compacted context manually".to_string(),
+    });
+    assert_eq!(state.status, AppStatus::Idle);
+}
+
+#[test]
+fn running_timer_starts_and_stops_with_running_status() {
+    let mut state = state();
+    assert!(state.running_started_at.is_none());
+
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    assert!(state.running_started_at.is_some());
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    assert_eq!(state.status, AppStatus::Idle);
+    assert!(state.running_started_at.is_none());
+}
+
+#[test]
+fn approval_round_trip_preserves_running_timer() {
+    let mut state = state();
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    let started_at = Instant::now() - std::time::Duration::from_secs(65);
+    state.running_started_at = Some(started_at);
+
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "bash".to_string(),
+        target: Some("cargo test".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+    assert_eq!(state.status, AppStatus::WaitingApproval);
+    assert_eq!(state.running_started_at, Some(started_at));
+
+    state.enter_running();
+    assert_eq!(state.status, AppStatus::Running);
+    assert_eq!(state.running_started_at, Some(started_at));
+}
+
+const EDIT_DIFF: &str = "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+";
+
+fn configured_edit_state() -> (tempfile::TempDir, AppState) {
+    let directory = tempfile::tempdir().expect("edit workspace");
+    std::fs::create_dir_all(directory.path().join("src")).expect("source directory");
+    std::fs::write(directory.path().join("src/item.py"), "value = 2\n").expect("post-edit file");
+    let mut state = state();
+    state.configure_syntax_highlighting(
+        directory.path().to_path_buf(),
+        crate::syntax_highlight::SyntaxTheme::OneHalfDark,
+        crate::terminal_capabilities::TerminalColorLevel::TrueColor,
+    );
+    (directory, state)
+}
+
+fn submit_live_edit(state: &mut AppState, id: &str, target: &str, diff: &str) {
+    state.update(TuiEvent::ToolRequested {
+        id: id.to_string(),
+        name: "edit".to_string(),
+        target: Some(target.to_string()),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: id.to_string(),
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: format!("edited {target}"),
+        diff: Some(diff.to_string()),
+        kind: None,
+    });
+}
+
+fn malformed_structural_diffs() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "malformed-hunk-candidate",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ malformed coordinates @@
+@@ -1 +1 @@ valid function context
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "metadata-before-first-hunk",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+arbitrary metadata
+@@ -1 +1 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "zero-old-start",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -0 +1 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "zero-new-start",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +0 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "zero-width",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,0 +1,0 @@
+@@ -1 +1 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "overflow",
+            format!(
+                "--- a/src/item.py\n+++ b/src/item.py\n@@ -{},2 +1,2 @@\n-old = 1\n-old = 2\n+value = 2\n+new = 2\n",
+                usize::MAX
+            ),
+        ),
+        (
+            "duplicate",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+@@ -1 +1 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "backward",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -3 +3 @@
+-old = 3
++new = 3
+@@ -1 +1 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "old-overlap",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,2 +1 @@
+-old = 1
+-old = 2
++new = 1
+@@ -2 +2 @@
+-old = 2
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "new-overlap",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1,2 @@
+-old = 1
++new = 1
++value = 2
+@@ -2 +2 @@
+-old = 2
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "reused-old-anchor",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1,0 +1 @@
++first = 1
+@@ -1 +3 @@
+-value = 1
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "reused-new-anchor",
+            "\
+--- a/src/item.py
++++ b/src/item.py
+@@ -1 +1,0 @@
+-value = 1
+@@ -3 +1 @@
+-other = 3
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "null-old-range",
+            "\
+--- /dev/null
++++ b/src/item.py
+@@ -1,0 +1 @@
++value = 2
+"
+            .to_string(),
+        ),
+        (
+            "null-new-range",
+            "\
+--- a/src/item.py
++++ /dev/null
+@@ -1 +1,0 @@
+-value = 1
+"
+            .to_string(),
+        ),
+        (
+            "both-null",
+            "\
+--- /dev/null
++++ /dev/null
+@@ -0,0 +1 @@
++value = 2
+"
+            .to_string(),
+        ),
+    ]
+}
+
+fn state_with_submitted_edit_job() -> (
+    tempfile::TempDir,
+    AppState,
+    crate::edit_highlight_worker::EditHighlightJob,
+) {
+    let (directory, mut state) = configured_edit_state();
+    submit_live_edit(&mut state, "edit-1", "src/item.py", EDIT_DIFF);
+    let job = state
+        .pending_edit_highlight_job("edit-1")
+        .expect("pending edit highlight job");
+    (directory, state, job)
+}
+
+fn ready_result(
+    job: crate::edit_highlight_worker::EditHighlightJob,
+) -> crate::edit_highlight_worker::EditHighlightResult {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::Span;
+
+    let styles = crate::diff_highlight::RefinedDiffStyles::from([(
+        1,
+        vec![Span::styled(
+            "value = 2".to_string(),
+            Style::default().fg(Color::Magenta),
+        )],
+    )]);
+    crate::edit_highlight_worker::EditHighlightResult {
+        job,
+        outcome: crate::edit_highlight_worker::EditHighlightOutcome::Ready {
+            styles: Arc::new(styles),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn real_alias_edit_state() -> (
+    tempfile::TempDir,
+    AppState,
+    crate::edit_highlight_worker::EditHighlightJob,
+) {
+    use std::os::unix::fs::symlink;
+
+    let (directory, mut state) = configured_edit_state();
+    let alias = directory.path().join("src/alias.py");
+    symlink(directory.path().join("src/item.py"), &alias).expect("initial alias");
+    let request = deepanvil_core::tool_types::ToolRequest {
+        id: "alias-edit".to_string(),
+        name: deepanvil_core::tool_types::ToolName::Edit,
+        action: deepanvil_core::approval_types::ActionKind::Write,
+        target: Some("src/alias.py".to_string()),
+        raw_arguments: Some(
+            r#"{"path":"src/alias.py","old_text":"value = 2","new_text":"value = 3"}"#.to_string(),
+        ),
+    };
+    let result = deepanvil_tools::edit::execute(&request, directory.path());
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Completed,
+        "symlink alias edit failed: {:?}",
+        result.error
+    );
+    let preview = result
+        .file_change_preview
+        .as_deref()
+        .expect("committed alias preview");
+    let deepanvil_core::tool_types::FileChangePreview::UnifiedDiff { text: diff, .. } = preview else {
+        panic!("alias edit should produce unified diff");
+    };
+    state.update(TuiEvent::ToolRequested {
+        id: request.id.clone(),
+        name: "edit".to_string(),
+        target: request.target.clone(),
+    });
+    state.update(TuiEvent::ToolCompleted {
+        id: request.id,
