@@ -9434,3 +9434,789 @@ fn touch_mutate_and_replace_cancel_only_their_exact_pending_message() {
         assert!(
             state.pending_edit_highlight_job("edit-a").is_none(),
             "{action}"
+        );
+        assert_eq!(
+            state
+                .pending_edit_highlight_job("edit-b")
+                .expect("unrelated B remains")
+                .job_id,
+            job_b.job_id,
+            "{action}"
+        );
+        assert_eq!(state.pending_edit_highlight_count(), 1, "{action}");
+        assert!(state.edit_highlight_needs_tick(), "{action}");
+        assert!(state.apply_edit_highlight_result(ready_result(job_b.clone())));
+        assert!(
+            state
+                .refined_diff_styles(job_b.message_index, &job_b.tool_id)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn replacing_non_tool_message_keeps_unrelated_edit_pending() {
+    let (_directory, mut state) = configured_edit_state();
+    state.push_message(ChatMessage::Reasoning {
+        text: "old".to_string(),
+        expanded: false,
+    });
+    submit_live_edit(&mut state, "edit-a", "src/item.py", EDIT_DIFF);
+    let job = state
+        .pending_edit_highlight_job("edit-a")
+        .expect("pending edit");
+
+    assert!(state.replace_message(
+        0,
+        ChatMessage::Reasoning {
+            text: "new".to_string(),
+            expanded: false,
+        }
+    ));
+
+    assert_eq!(
+        state
+            .pending_edit_highlight_job("edit-a")
+            .expect("edit pending survives")
+            .job_id,
+        job.job_id
+    );
+    assert!(state.edit_highlight_needs_tick());
+    assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_some()
+    );
+}
+
+#[test]
+fn disconnected_worker_is_abandoned_silently_and_next_edit_respawns() {
+    fn disconnected(
+        _runtime: &mut crate::edit_highlight_worker::EditHighlightRuntime,
+    ) -> crate::edit_highlight_worker::DrainResults {
+        crate::edit_highlight_worker::DrainResults {
+            results: Vec::new(),
+            disconnected: true,
+        }
+    }
+
+    let (_directory, mut state, _job) = state_with_submitted_edit_job();
+    let revisions_before = state.transcript.message_revisions.clone();
+    let messages_before = state.transcript.messages.len();
+    state.set_edit_highlight_drain_for_test(Some(disconnected));
+
+    assert!(!state.poll_edit_highlight_results());
+    assert!(!state.edit_highlight_runtime_started());
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert_eq!(state.transcript.message_revisions, revisions_before);
+    assert_eq!(state.transcript.messages.len(), messages_before);
+
+    state.set_edit_highlight_drain_for_test(None);
+    submit_live_edit(&mut state, "edit-2", "src/item.py", EDIT_DIFF);
+    assert!(state.edit_highlight_runtime_started());
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+}
+
+#[test]
+fn tool_touch_mutate_and_replace_remove_applied_map_before_revision_change() {
+    for action in ["touch", "mutate", "replace"] {
+        let (_directory, mut state, job) = state_with_submitted_edit_job();
+        assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+        let revision = state.transcript.message_revisions[job.message_index];
+
+        match action {
+            "touch" => {
+                state.touch_message(job.message_index);
+            }
+            "mutate" => {
+                state.mutate_message(job.message_index, |message| {
+                    let ChatMessage::ToolCall { expanded, .. } = message else {
+                        unreachable!();
+                    };
+                    *expanded = true;
+                });
+            }
+            "replace" => {
+                let replacement = state.transcript.messages[job.message_index].clone();
+                state.replace_message(job.message_index, replacement);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(state.transcript.message_revisions[job.message_index] > revision);
+        assert!(
+            state
+                .refined_diff_styles(job.message_index, &job.tool_id)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn message_lifecycle_prunes_applied_maps_and_pending_jobs() {
+    for action in ["clear", "replace", "truncate", "retain"] {
+        let (_directory, mut state, job) = state_with_submitted_edit_job();
+        assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+        submit_live_edit(&mut state, "edit-2", "src/item.py", EDIT_DIFF);
+        assert_eq!(state.pending_edit_highlight_count(), 1);
+
+        match action {
+            "clear" => state.clear_messages(),
+            "replace" => state.replace_messages([ChatMessage::System {
+                text: "new".to_string(),
+                expanded: false,
+            }]),
+            "truncate" => state.truncate_messages(job.message_index),
+            "retain" => {
+                state.retain_messages(|message| !matches!(message, ChatMessage::ToolCall { .. }))
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            state
+                .refined_diff_styles(job.message_index, &job.tool_id)
+                .is_none()
+        );
+        assert_eq!(state.pending_edit_highlight_count(), 0);
+    }
+}
+
+#[test]
+fn retained_reindexing_clears_all_pending_jobs_conservatively() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    state.transcript.messages.insert(
+        0,
+        ChatMessage::System {
+            text: "remove".to_string(),
+            expanded: false,
+        },
+    );
+    state.reconcile_message_tracking();
+    assert_eq!(state.pending_edit_highlight_count(), 1);
+
+    state.retain_messages(
+        |message| !matches!(message, ChatMessage::System { text, .. } if text == "remove"),
+    );
+
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    let revisions = state.transcript.message_revisions.clone();
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert_eq!(state.transcript.message_revisions, revisions);
+    assert!(
+        state
+            .refined_diff_styles(job.message_index, &job.tool_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn removed_message_result_and_reused_identity_never_inherit_styles() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    state.clear_messages();
+    state.push_message(ChatMessage::ToolCall {
+        id: job.tool_id.clone(),
+        name: "edit".to_string(),
+        target: Some(job.display_path.clone()),
+        status: "completed".to_string(),
+        output: None,
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+
+    assert!(!state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert!(state.refined_diff_styles(0, &job.tool_id).is_none());
+}
+
+#[test]
+fn direct_push_with_reused_tool_id_does_not_inherit_applied_styles() {
+    let (_directory, mut state, job) = state_with_submitted_edit_job();
+    assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+
+    state.push_message(ChatMessage::ToolCall {
+        id: job.tool_id.clone(),
+        name: "edit".to_string(),
+        target: Some(job.display_path.clone()),
+        status: "running".to_string(),
+        output: None,
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+
+    assert!(state.refined_diff_styles(0, &job.tool_id).is_none());
+    assert!(state.refined_diff_styles(1, &job.tool_id).is_none());
+}
+
+#[test]
+fn duplicate_tool_id_map_is_bound_to_exact_message_revision() {
+    let (_directory, mut state) = configured_edit_state();
+    state.push_message(ChatMessage::ToolCall {
+        id: "duplicate".to_string(),
+        name: "edit".to_string(),
+        target: Some("src/item.py".to_string()),
+        status: "completed".to_string(),
+        output: Some("older".to_string()),
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+    submit_live_edit(&mut state, "duplicate", "src/item.py", EDIT_DIFF);
+    let job = state
+        .pending_edit_highlight_job("duplicate")
+        .expect("newer duplicate job");
+    assert_eq!(job.message_index, 1);
+
+    assert!(state.apply_edit_highlight_result(ready_result(job.clone())));
+    assert!(
+        AppState::refined_diff_styles_for_message(
+            &state.transcript.message_revisions,
+            state.edit_highlights.applied(),
+            0,
+            &state.transcript.messages[0],
+        )
+        .is_none()
+    );
+    assert!(
+        AppState::refined_diff_styles_for_message(
+            &state.transcript.message_revisions,
+            state.edit_highlights.applied(),
+            1,
+            &state.transcript.messages[1],
+        )
+        .is_some()
+    );
+
+    state.truncate_messages(1);
+
+    assert!(state.refined_diff_styles(0, "duplicate").is_none());
+    assert!(state.edit_highlights.applied().is_empty());
+}
+
+#[test]
+fn partial_prune_keeps_unrelated_applied_revision() {
+    let (_directory, mut state) = configured_edit_state();
+    submit_live_edit(&mut state, "edit-a", "src/item.py", EDIT_DIFF);
+    let job_a = state
+        .pending_edit_highlight_job("edit-a")
+        .expect("pending A");
+    submit_live_edit(&mut state, "edit-b", "src/item.py", EDIT_DIFF);
+    let job_b = state
+        .pending_edit_highlight_job("edit-b")
+        .expect("pending B");
+    assert!(state.apply_edit_highlight_result(ready_result(job_a)));
+    assert!(state.apply_edit_highlight_result(ready_result(job_b)));
+    assert!(state.refined_diff_styles(0, "edit-a").is_some());
+    assert!(state.refined_diff_styles(1, "edit-b").is_some());
+
+    state.truncate_messages(1);
+
+    assert!(state.refined_diff_styles(0, "edit-a").is_some());
+    assert_eq!(state.edit_highlights.applied().len(), 1);
+}
+
+#[test]
+fn reused_tool_id_live_submission_applies_only_to_new_row() {
+    let (_directory, mut state, first_job) = state_with_submitted_edit_job();
+    assert!(state.apply_edit_highlight_result(ready_result(first_job)));
+    assert!(state.refined_diff_styles(0, "edit-1").is_some());
+
+    submit_live_edit(&mut state, "edit-1", "src/item.py", EDIT_DIFF);
+    let new_job = state
+        .pending_edit_highlight_job("edit-1")
+        .expect("new reused job");
+    assert_eq!(new_job.message_index, 1);
+    assert!(state.apply_edit_highlight_result(ready_result(new_job)));
+
+    assert!(state.refined_diff_styles(0, "edit-1").is_none());
+    assert!(state.refined_diff_styles(1, "edit-1").is_some());
+}
+
+/// Sibling agent switch preserves parent workflow task list.
+/// When switching from child-a directly to child-b the background_workflow_tasks
+/// snapshot must come from the parent list, not from child-a's projection.
+#[test]
+fn sibling_child_focus_switch_preserves_parent_workflow_tasks() {
+    let mut state = state();
+
+    // Load two parent-level workflow tasks.
+    let parent_task_a = workflow_task_summary("parent-a", "Parent task A");
+    let parent_task_b = workflow_task_summary("parent-b", "Parent task B");
+    state.apply_workflow_tasks_for_test(vec![parent_task_a.clone(), parent_task_b.clone()]);
+
+    // Enter child-a from Main. The current workflow list (parent tasks) must be
+    // snapshotted into background_workflow_tasks.
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-a".into()),
+    });
+    // Simulate child-a's projection arriving with only child-specific tasks.
+    let child_a_task = {
+        let mut t = workflow_task_summary("child-a-task", "Child A only task");
+        t.task_type = TaskType::Subagent;
+        t
+    };
+    state.apply_workflow_tasks_for_test(vec![child_a_task.clone()]);
+
+    assert_eq!(
+        state
+            .workflow_tasks()
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["child-a-task"],
+        "the focused child projection must remain visible"
+    );
+
+    // Switch directly to child-b without returning to main.
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-b".into()),
+    });
+
+    // After the sibling switch, background_workflow_tasks must still contain the
+    // PARENT snapshot (parent-a, parent-b), not child-a's projection.
+    let bg = &state.background_workflow_tasks;
+    assert!(
+        bg.iter().any(|t| t.id == "parent-a"),
+        "background_workflow_tasks should contain parent-a after sibling switch, got: {:?}",
+        bg.iter().map(|t| &t.id).collect::<Vec<_>>()
+    );
+    assert!(
+        bg.iter().any(|t| t.id == "parent-b"),
+        "background_workflow_tasks should contain parent-b after sibling switch"
+    );
+    assert!(
+        !bg.iter().any(|t| t.id == "child-a-task"),
+        "background_workflow_tasks must NOT contain child-a-task after sibling switch (parent snapshot must be preserved)"
+    );
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Subagent {
+            task_id: "child-b".into()
+        }
+    );
+}
+
+/// Entering a child keeps the parent's shell tasks in the background list, as
+/// a task list update with Main in view stores them: the child's projection
+/// merges over that list, and the parent's shell tasks stay command tasks.
+#[test]
+fn entering_a_child_keeps_the_parent_shell_tasks_in_the_background_list() {
+    let mut state = state();
+    let parent = workflow_task_summary("parent-a", "Parent task A");
+    let mut shell = workflow_task_summary("parent-shell", "sleep 1; exit 3");
+    shell.task_type = TaskType::Shell;
+    shell.status = TaskStatus::Failed;
+    shell.error = Some("exit code 3".to_string());
+    state.apply_workflow_tasks_for_test(vec![parent, shell]);
+
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-a".into()),
+    });
+    assert!(
+        state
+            .background_workflow_tasks
+            .iter()
+            .any(|task| task.id == "parent-shell"),
+        "the background list lost the parent's shell task: {:?}",
+        state
+            .background_workflow_tasks
+            .iter()
+            .map(|task| &task.id)
+            .collect::<Vec<_>>()
+    );
+
+    let mut child = workflow_task_summary("child-a-task", "child work");
+    child.task_type = TaskType::Subagent;
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(2),
+            session_id: Some("child-session".to_string()),
+            title: "Child session".to_string(),
+            usage_revision: 1,
+            usage: UsageTotals::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![child],
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        },
+    )));
+    assert!(
+        state
+            .command_tasks()
+            .iter()
+            .any(|task| task.id == "parent-shell")
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| task.id != "parent-shell")
+    );
+    assert!(
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.id == "child-a-task")
+    );
+}
+
+/// End-to-end: main → child-a → main → child-b, verifying conversation_target at
+/// every hop and that a session reset clears the target back to Main.
+#[test]
+fn conversation_target_survives_full_main_child_sibling_session_reset_cycle() {
+    let mut state = state();
+
+    // Start at Main.
+    assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+
+    // Navigate into child-a via ChildFocusChanged.
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-a".into()),
+    });
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Subagent {
+            task_id: "child-a".into()
+        }
+    );
+
+    // Navigate back to main.
+    state.update(TuiEvent::ChildFocusChanged { task_id: None });
+    assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+
+    // Navigate into sibling child-b.
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-b".into()),
+    });
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Subagent {
+            task_id: "child-b".into()
+        }
+    );
+
+    // A new session must clear the target back to Main.
+    state.update(TuiEvent::NewSessionStarted);
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Main,
+        "conversation_target must be Main after NewSessionStarted"
+    );
+
+    // Navigate to another child and verify a second NewSessionStarted still resets.
+    state.update(TuiEvent::ChildFocusChanged {
+        task_id: Some("child-c".into()),
+    });
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Subagent {
+            task_id: "child-c".into()
+        },
+    );
+    state.update(TuiEvent::NewSessionStarted);
+    assert_eq!(
+        state.conversation_target(),
+        &ConversationTarget::Main,
+        "conversation_target must be Main after second NewSessionStarted"
+    );
+}
+
+#[test]
+fn disconnected_job_sender_drops_runtime_without_noise_or_extra_revision() {
+    fn disconnected_runtime() -> std::io::Result<crate::edit_highlight_worker::EditHighlightRuntime>
+    {
+        Ok(crate::edit_highlight_worker::EditHighlightRuntime::disconnected_for_test())
+    }
+
+    let (_directory, mut state) = configured_edit_state();
+    state.set_edit_highlight_runtime_factory_for_test(disconnected_runtime);
+    state.update(TuiEvent::ToolRequested {
+        id: "send-failure".to_string(),
+        name: "edit".to_string(),
+        target: Some("src/item.py".to_string()),
+    });
+    let revision_before_completion = state.transcript.message_revisions[0];
+
+    state.update(TuiEvent::ToolCompleted {
+        id: "send-failure".to_string(),
+        name: "edit".to_string(),
+        status: "completed".to_string(),
+        output: "edited src/item.py".to_string(),
+        diff: Some(EDIT_DIFF.to_string()),
+        kind: None,
+    });
+
+    assert_eq!(state.transcript.messages.len(), 1);
+    assert_eq!(
+        state.transcript.message_revisions[0],
+        revision_before_completion.saturating_add(1)
+    );
+    assert!(matches!(
+        &state.transcript.messages[0],
+        ChatMessage::ToolCall {
+            status,
+            output: Some(output),
+            ..
+        } if status == "completed" && output == "edited src/item.py"
+    ));
+    assert_eq!(state.pending_edit_highlight_count(), 0);
+    assert_eq!(state.successful_edit_highlight_submit_count(), 0);
+    assert!(!state.edit_highlight_runtime_started());
+}
+#[test]
+fn a_finished_agents_view_says_it_is_read_only_and_hands_a_message_back() {
+    crate::hosted_child::tests::check_finished_submit();
+}
+
+#[test]
+fn an_agent_that_finishes_on_screen_becomes_read_only() {
+    crate::hosted_child::tests::check_finished_edge();
+}
+
+#[test]
+fn a_finished_agent_returns_to_running_main_with_only_its_own_reader() {
+    crate::hosted_child::tests::check_finished_return();
+}
+
+#[test]
+fn help_leaves_an_open_plan_proposal_in_control() {
+    let mut state = state();
+    state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
+        plan: "A plan".into(),
+        selected: 0,
+    });
+    crate::surfaces::help::open(&mut state);
+    assert!(state.command_surface.is_none());
+    assert_eq!(
+        state.blocking_layer(),
+        Some(crate::types::BlockingLayer::PlanApproval)
+    );
+}
+
+#[test]
+fn rewind_dialog_blocks_globals_like_other_dialogs() {
+    let mut state = state();
+    state.rewind = Some(RewindState::new(None));
+    assert_layer_suppresses_global_shortcuts("rewind", state);
+}
+
+fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (actions, _) = mpsc::unbounded();
+    let mut vim = crate::vim::VimState::new(false);
+    let config = crate::test_support::test_run_config();
+    let original_mode = state.approval_mode;
+    let original_surface = state.command_surface.as_ref().map(|surface| surface.kind);
+    let mut cleared = false;
+    for (code, modifiers) in [
+        (KeyCode::Char('?'), KeyModifiers::NONE),
+        (KeyCode::Char('f'), KeyModifiers::CONTROL),
+        (KeyCode::Char('l'), KeyModifiers::CONTROL),
+        (KeyCode::BackTab, KeyModifiers::SHIFT),
+    ] {
+        crate::key_event_actions::handle_key_event_preflight(
+            KeyEvent::new(code, modifiers),
+            &mut state,
+            &config,
+            &actions,
+            &mut vim,
+            false,
+            || {
+                cleared = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        state.command_surface.as_ref().map(|surface| surface.kind),
+        original_surface,
+        "{name}"
+    );
+    assert!(!state.transcript.search.open, "{name}");
+    assert!(!cleared, "{name}");
+    assert_eq!(state.approval_mode, original_mode, "{name}");
+}
+
+#[test]
+fn every_blocking_layer_is_an_allowed_kind() {
+    use crate::types::BlockingLayer;
+    for (name, state) in crate::test_support::blocking_layer_states() {
+        match state
+            .blocking_layer()
+            .unwrap_or_else(|| panic!("missing layer for {name}"))
+        {
+            BlockingLayer::FullAccess
+            | BlockingLayer::Confirm
+            | BlockingLayer::Setup
+            | BlockingLayer::Approval
+            | BlockingLayer::Questionnaire
+            | BlockingLayer::PlanApproval
+            | BlockingLayer::Recovery
+            | BlockingLayer::ImageViewer
+            | BlockingLayer::CommandSurface => {}
+        }
+    }
+}
+
+#[test]
+fn delivery_waits_for_an_open_reply_and_deduplicates_pending_and_restored_rows() {
+    let report = crate::test_support::delivery("r1", "Daily report", Some("Findings"));
+    let event = TuiEvent::Delivery(report.clone());
+    let mut idle = state();
+    idle.update(event.clone());
+    idle.update(event.clone());
+    assert_eq!(idle.status, AppStatus::Idle);
+    assert!(
+        matches!(idle.transcript.messages.as_slice(), [ChatMessage::Delivery(d)] if d == &report)
+    );
+
+    let mut live = state();
+    live.enter_running();
+    live.update(TuiEvent::MessageDelta("first".into()));
+    live.update(event.clone());
+    live.update(event.clone());
+    assert!(
+        !live
+            .transcript
+            .messages
+            .iter()
+            .any(|row| matches!(row, ChatMessage::Delivery(_)))
+    );
+    live.update(TuiEvent::MessageDelta(" and last\n".into()));
+    live.update(TuiEvent::AssistantResponseCompleted(
+        Some("first and last".into()),
+        None,
+    ));
+    live.update(TuiEvent::AssistantStreamClosed);
+    assert!(
+        matches!(live.transcript.messages.last(), Some(ChatMessage::Delivery(d)) if d == &report)
+    );
+    live.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    assert!(
+        matches!(live.transcript.messages.as_slice(), [ChatMessage::Assistant(text), ChatMessage::Delivery(d)] if text.trim() == "first and last" && d == &report)
+    );
+
+    assert_eq!(
+        live.nth_final_assistant_response(1).map(str::trim),
+        Some("first and last")
+    );
+    assert_eq!(live.nth_final_assistant_response(2), None);
+    assert!(
+        live.transcript
+            .messages
+            .iter()
+            .all(|row| !matches!(row, ChatMessage::User(_)))
+    );
+    live.remove_after_last_user();
+    assert_eq!(live.transcript.messages.len(), 2);
+
+    let mut restored = state();
+    restored.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::Delivery(report)],
+        plan: None,
+        label: "Resumed".into(),
+    });
+    restored.update(event);
+    assert_eq!(restored.transcript.messages.len(), 2);
+}
+
+#[test]
+fn delivery_waits_for_streamed_reasoning_to_finish() {
+    let mut live = state();
+    live.enter_running();
+    live.update(TuiEvent::ReasoningDelta("first".into()));
+    live.update(TuiEvent::Delivery(crate::test_support::delivery(
+        "r1",
+        "Daily report",
+        None,
+    )));
+    live.update(TuiEvent::ReasoningDelta(" and last".into()));
+    assert!(matches!(
+        live.transcript.messages.as_slice(),
+        [ChatMessage::Reasoning { text, .. }] if text == "first and last"
+    ));
+    live.update(TuiEvent::AssistantStreamClosed);
+    assert!(matches!(
+        live.transcript.messages.as_slice(),
+        [ChatMessage::Reasoning { text, .. }, ChatMessage::Delivery(row)]
+            if text == "first and last" && row.id == "r1"
+    ));
+}
+
+#[test]
+fn alarm_delivery_replaces_the_fixed_wake_live_in_either_order() {
+    use deepanvil_runtime::{runtime_host::RuntimeWake, schedules::delivery::DeliveryKind};
+    let mut alarm = crate::test_support::delivery("a1", "Alarm due: check CI", None);
+    alarm.kind = DeliveryKind::Alarm;
+    let delivery = TuiEvent::Delivery(alarm.clone());
+    let wake = TuiEvent::RuntimeTurnStarted {
+        turn_id: "wake".into(),
+        wake: Some(RuntimeWake::Alarm),
+    };
+    for events in [[delivery.clone(), wake.clone()], [wake, delivery.clone()]] {
+        let mut live = state();
+        for event in events {
+            live.update(event);
+        }
+        assert!(
+            matches!(live.transcript.messages.as_slice(), [ChatMessage::Delivery(d)] if d == &alarm)
+        );
+    }
+    let mut live = state();
+    live.push_message(ChatMessage::User("continue".into()));
+    live.update(delivery);
+    assert!(
+        matches!(live.transcript.messages.as_slice(), [ChatMessage::User(_), ChatMessage::Delivery(d)] if d == &alarm)
+    );
+}
+
+/// A goal's next step starts without a message of the person's, so nothing
+/// but its start parts its reply from the step's before.
+#[test]
+fn a_goal_steps_reply_starts_a_paragraph_of_its_own() {
+    let step = |turn| TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn,
+        task: None,
+    };
+    let mut live = state();
+    for event in [
+        step(1),
+        TuiEvent::MessageDelta("The first step is done.".into()),
+        TuiEvent::AssistantStreamClosed,
+        step(2),
+        TuiEvent::MessageDelta("Now the second.".into()),
+        TuiEvent::AssistantStreamClosed,
+    ] {
+        live.update(event);
+    }
+    live.finish_assistant_stream();
+    let replies: Vec<_> = live
+        .transcript
+        .messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                text.trim_end()
+            }
+            other => panic!("not a reply: {other:?}"),
+        })
+        .collect();
+    assert_eq!(replies, ["The first step is done.", "Now the second."]);
+}
