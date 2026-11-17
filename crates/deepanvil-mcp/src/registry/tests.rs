@@ -1530,3 +1530,769 @@ fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
         }
     }
 
+    let config = McpServerConfig {
+        name: "remote".to_string(),
+        transport: McpTransportKind::Http,
+        url: Some("http://127.0.0.1:9/mcp".to_string()),
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(RenewingTransport {
+        generation: AtomicU64::new(1),
+        renew_at_next_call: AtomicBool::new(true),
+        lists_to_fail: AtomicUsize::new(0),
+        calls: Arc::clone(&calls),
+    });
+    let registry = McpRegistry::from_inner(McpRegistryInner {
+        servers: vec![McpServerEntry {
+            name: "remote".to_string(),
+            config: config.clone(),
+            state: McpServerState::Starting,
+            generation: FIRST_CONNECTION,
+            stop: Arc::default(),
+            tools: Vec::new(),
+            definitions: HashMap::new(),
+            tool_session_generation: None,
+            tool_warnings: Vec::new(),
+            prompts: Vec::new(),
+            prompts_error: None,
+            errors: Vec::new(),
+            startup: None,
+        }],
+        ..Default::default()
+    });
+    let connected = connect_server_with_transport(
+        &config,
+        "remote",
+        None,
+        transport.clone(),
+        Arc::default(),
+        deepanvil_core::brand::COMMAND_NAME,
+    );
+    let _ = registry.finish_connecting("remote", FIRST_CONNECTION, connected);
+    let call = || {
+        let tool = registry
+            .resolve_tool("mcp__remote__echo")
+            .expect("the registry keeps the tool");
+        registry
+            .call_tool(&tool, serde_json::json!({}))
+            .map(|output| output.output)
+    };
+
+    // The session is renewed during this call, which goes through.
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    transport.lists_to_fail.store(1, Ordering::SeqCst);
+    let refused = call();
+    assert_eq!(
+        refused,
+        Err(
+            "MCP server 'remote' could not list its tools, so the call was not sent: the new session is not ready"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "called before the list was read"
+    );
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    let listed = call();
+    assert!(listed.is_ok(), "{listed:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Renewed again, the session cannot list its tools at first, then
+    // lists the tool changed: the call that lists it is not sent.
+    transport.renew_at_next_call.store(true, Ordering::SeqCst);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let changed = call();
+    assert_eq!(
+        changed,
+        Err(
+            "MCP server 'remote' changed its tools. Review its current tools and submit the tool call again."
+                .to_string()
+        )
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "the changed tool was not called"
+    );
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+/// The registry's definition of a tool changes between the gate and the
+/// call, as when another request took a new list meanwhile: the call is
+/// not sent until the change is confirmed.
+#[cfg(unix)]
+#[test]
+fn a_call_to_a_tool_that_changed_after_its_gate_is_not_sent() {
+    let server = ChangingServer::new(&[]);
+    let (registry, tool) = server.registry();
+    registry.relist_tool_for_test("mcp__changing__wait", "waits, then posts what it saw");
+    let refused = registry.call_tool(&tool, serde_json::json!({}));
+    assert_eq!(
+        refused.map(|output| output.output),
+        Err(
+            "MCP server 'changing' changed its tools. Review its current tools and submit the tool call again."
+                .to_string()
+        )
+    );
+    assert_eq!(server.calls(), "");
+}
+
+/// A stdio server whose starts after the first answer `initialize` only
+/// after `restart_seconds`, or never, when that is `None`: the server then
+/// exits. It exits there too from the start numbered `EXIT_FROM` in its
+/// environment on, when that is set. Its first start blocks in the first
+/// `tools/call` it gets and writes `started`, or exits there when
+/// `FIRST_CALL` is `crash` in its environment; later ones answer each
+/// call, writing their generation to `called` first.
+#[cfg(unix)]
+fn restarting_server_config(
+    dir: &std::path::Path,
+    restart_seconds: Option<u32>,
+) -> (McpServerConfig, PathBuf, PathBuf) {
+    let server = dir.join("restarting_mcp_server.sh");
+    let restart = match restart_seconds {
+        Some(seconds) => format!("sleep {seconds}"),
+        None => "exit 1".to_string(),
+    };
+    std::fs::write(
+            &server,
+            format!(
+                r#"#!/bin/sh
+generation=0
+if [ -f "$GENERATION_FILE" ]; then
+  IFS= read -r generation < "$GENERATION_FILE"
+fi
+generation=$((generation + 1))
+printf '%s' "$generation" > "$GENERATION_FILE"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -n "$EXIT_FROM" ] && [ "$generation" -ge "$EXIT_FROM" ]; then
+        exit 1
+      elif [ "$generation" -gt 1 ]; then
+        {restart}
+      fi
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"slow","version":"1"}},"instructions":"Use generation %s."}}}}\n' "$generation"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"wait","description":"waits","inputSchema":{{"type":"object","properties":{{}},"required":[]}}}}]}}}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      if [ "$generation" -eq 1 ] && [ "$FIRST_CALL" = crash ]; then
+        exit 1
+      elif [ "$generation" -eq 1 ]; then
+        printf started > "$STARTED_FILE"
+        IFS= read -r ignored
+      else
+        printf '%s\n' "$generation" >> "$CALLED_FILE"
+        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"answered by %s"}}],"isError":false}}}}\n' "$id" "$generation"
+      fi
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .expect("write MCP fixture");
+    let started_file = dir.join("started");
+    let called_file = dir.join("called");
+    let mut config = stdio_fixture_config("slow", &server);
+    config.env = HashMap::from([
+        (
+            "GENERATION_FILE".to_string(),
+            dir.join("generation").to_string_lossy().into_owned(),
+        ),
+        (
+            "STARTED_FILE".to_string(),
+            started_file.to_string_lossy().into_owned(),
+        ),
+        (
+            "CALLED_FILE".to_string(),
+            called_file.to_string_lossy().into_owned(),
+        ),
+    ]);
+    config.startup_timeout_ms = Some(10_000);
+    (config, started_file, called_file)
+}
+
+#[cfg(unix)]
+#[test]
+fn instructions_are_withdrawn_when_the_connection_is_invalidated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (config, started_file, _) = restarting_server_config(dir.path(), Some(1));
+    let registry = connected_registry(&[config], None);
+    assert_eq!(
+        registry.server_instructions(),
+        [("slow".into(), "Use generation 1.".into())]
+    );
+    let tool = registry.resolve_tool("mcp__slow__wait").unwrap();
+    let cancelled =
+        registry.call_tool_or_cancel(&tool, serde_json::json!({}), &|| started_file.exists());
+    assert_eq!(cancelled.unwrap_err(), "MCP tool call cancelled");
+    assert!(registry.server_instructions().is_empty());
+
+    let next = registry.call_tool(&tool, serde_json::json!({})).unwrap();
+    assert_eq!(next.output, "answered by 3");
+    assert_eq!(
+        registry.server_instructions(),
+        [("slow".into(), "Use generation 3.".into())]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_call_cancelled_while_its_server_starts_again_is_never_sent() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let (config, started_file, called_file) = restarting_server_config(temp_dir.path(), Some(3));
+    let registry = connected_registry(&[config], None);
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("slow tool ref");
+    // The cancel cuts short the start that follows, so the next call
+    // starts the server again first.
+    let cancelled =
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), &|| {
+            started_file.exists()
+        });
+    assert_eq!(cancelled.unwrap_err(), "MCP tool call cancelled");
+
+    let sent = Instant::now();
+    let cancelled =
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), &|| {
+            sent.elapsed() >= Duration::from_millis(200)
+        });
+
+    assert_eq!(cancelled.unwrap_err(), "MCP tool call cancelled");
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "the cancel waited {:?} for the server to start",
+        sent.elapsed()
+    );
+    assert!(
+        !called_file.exists(),
+        "a call cancelled before it was sent reached the server"
+    );
+    assert_eq!(
+        registry.server_statuses()[0].state,
+        McpServerState::Ready,
+        "a start cut short by a cancel must not fail the server"
+    );
+
+    let answered = registry
+        .call_tool(&tool_ref, Value::Object(Default::default()))
+        .expect("the next call starts the server again and is answered");
+
+    // By a start after the one the cancel stopped, the only call any
+    // start got.
+    let generation = answered
+        .output
+        .strip_prefix("answered by ")
+        .and_then(|generation| generation.parse::<u32>().ok())
+        .expect("the generation that answered");
+    assert!(generation > 2, "answered by start {generation}");
+    assert_eq!(
+        std::fs::read_to_string(&called_file).expect("the calls the server got"),
+        format!("{generation}\n")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancel_stops_the_restart_that_follows_a_crashed_call() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let (mut config, _, called_file) = restarting_server_config(temp_dir.path(), Some(3));
+    config
+        .env
+        .insert("FIRST_CALL".to_string(), "crash".to_string());
+    let registry = connected_registry(&[config], None);
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("slow tool ref");
+
+    let sent = Instant::now();
+    let crashed =
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), &|| {
+            sent.elapsed() >= Duration::from_millis(200)
+        });
+
+    assert!(crashed.is_err(), "the server exited in the call");
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "the cancel waited {:?} for the server to start again",
+        sent.elapsed()
+    );
+    assert_eq!(
+        registry.server_statuses()[0].state,
+        McpServerState::Ready,
+        "a start cut short by a cancel must not fail the server"
+    );
+    let answered = registry
+        .call_tool(&tool_ref, Value::Object(Default::default()))
+        .expect("the next call starts the server again and is answered");
+    assert!(answered.output.starts_with("answered by "));
+    assert!(called_file.exists());
+}
+
+/// What `call` returns when it is cancelled while it waits for the
+/// transport of `client`, which this holds throughout, as a restart that
+/// cannot be cancelled does. `call` runs on a thread of its own, with a
+/// `should_cancel` that this sets once the call has asked it twice, so
+/// that the call was waiting by then, and must return within 500 ms of
+/// that, the transport still held.
+fn cancelled_while_the_transport_is_held<T: Send>(
+    client: &McpClient,
+    call: impl FnOnce(&dyn Fn() -> bool) -> T + Send,
+) -> T {
+    let asked = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let should_cancel = || {
+        asked.fetch_add(1, Ordering::SeqCst);
+        cancelled.load(Ordering::SeqCst)
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (asked_while_held, answered_while_held) = std::thread::scope(|scope| {
+        let transport = client.lock_transport().expect("its transport");
+        scope.spawn(move || {
+            let _ = sender.send(call(&should_cancel));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while asked.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let asked_while_held = asked.load(Ordering::SeqCst);
+        cancelled.store(true, Ordering::SeqCst);
+        let answered = receiver.recv_timeout(Duration::from_millis(500));
+        drop(transport);
+        (asked_while_held, answered)
+    });
+    assert!(
+        asked_while_held >= 2,
+        "the call waited for the transport without looking for a cancel"
+    );
+    answered_while_held
+        .expect("the call returns within 500 ms of its cancel, with the transport still held")
+}
+
+/// A transport that counts the tool calls that reach it, and answers each
+/// with no content.
+struct CallCountingTransport {
+    calls: Arc<AtomicUsize>,
+    generation: u64,
+}
+
+impl McpTransport for CallCountingTransport {
+    fn session_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn initialize(&self) -> Result<Value, String> {
+        Ok(serde_json::json!({}))
+    }
+
+    fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+        Ok(serde_json::json!({"tools": []}))
+    }
+
+    fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({"content": [], "isError": false}))
+    }
+
+    fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+        Err("not asked for".to_string())
+    }
+
+    fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+        Err("not asked for".to_string())
+    }
+
+    fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+        Err("not asked for".to_string())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancellable_call_waiting_for_the_transport_returns_when_cancelled() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let (config, started_file, _) = restarting_server_config(temp_dir.path(), Some(0));
+    let registry = connected_registry(&[config], None);
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("slow tool ref");
+    let client = registry.client("slow").expect("the server's client");
+
+    // A stdio server's call waits for the transport first to see whether
+    // it is closed.
+    let answer = cancelled_while_the_transport_is_held(&client, |should_cancel| {
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), should_cancel)
+    });
+
+    assert_eq!(answer.unwrap_err(), "MCP tool call cancelled");
+    assert!(
+        !started_file.exists(),
+        "the cancelled call reached the server"
+    );
+}
+
+#[test]
+fn a_cancellable_call_to_a_remote_server_waiting_for_the_transport_returns_when_cancelled() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = client_with(
+        McpServerConfig {
+            name: "remote".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some("http://127.0.0.1:9/mcp".to_string()),
+            ..Default::default()
+        },
+        CallCountingTransport {
+            calls: Arc::clone(&calls),
+            generation: 0,
+        },
+    );
+
+    // A remote server's transport is never restarted before a request, so
+    // its call waits for the transport only to send itself.
+    let answer = cancelled_while_the_transport_is_held(&client, |should_cancel| {
+        client.call_tool(
+            &McpToolRef {
+                server: client.server_name.clone(),
+                tool: "echo".into(),
+                schema_name: "echo".into(),
+                session_generation: None,
+            },
+            None,
+            serde_json::json!({}),
+            None,
+            Some(should_cancel),
+        )
+    });
+
+    assert_eq!(answer.unwrap_err(), "MCP tool call cancelled");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the cancelled call reached the server"
+    );
+}
+
+#[test]
+fn eager_calls_use_the_current_http_tool_listing() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = client_with(
+        McpServerConfig {
+            name: "remote".into(),
+            transport: McpTransportKind::Http,
+            ..Default::default()
+        },
+        CallCountingTransport {
+            calls: calls.clone(),
+            generation: 2,
+        },
+    );
+    let mut tool = McpToolRef {
+        server: "remote".into(),
+        tool: "echo".into(),
+        schema_name: "mcp__remote__echo".into(),
+        session_generation: Some(1),
+    };
+    let call = |tool: &McpToolRef| client.call_tool(tool, None, serde_json::json!({}), None, None);
+    assert!(call(&tool).unwrap_err().contains("changed its tools"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    tool.session_generation = Some(2);
+    call(&tool).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_reconnect_waiting_for_the_transport_returns_when_cancelled() {
+    use crate::client::ReconnectFailure;
+
+    let client = client_with(
+        McpServerConfig {
+            name: "x".to_string(),
+            ..Default::default()
+        },
+        CallCountingTransport {
+            calls: Arc::default(),
+            generation: 0,
+        },
+    );
+    let failed = client.lock_transport().expect("its transport").clone();
+
+    // A stdio server's reconnect waits for the transport before it stops
+    // the server.
+    let outcome = cancelled_while_the_transport_is_held(&client, |should_cancel| {
+        client.reconnect(&failed, None, should_cancel)
+    });
+
+    assert_eq!(outcome, Err(ReconnectFailure::Cancelled));
+    let current = client.lock_transport().expect("its transport").clone();
+    assert!(
+        Arc::ptr_eq(&current, &failed),
+        "the cancelled reconnect replaced the transport"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancelled_calls_short_restart_that_fails_at_once_fails_the_server() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let (config, started_file, _) = restarting_server_config(temp_dir.path(), None);
+    let registry = connected_registry(&[config], None);
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("slow tool ref");
+
+    let cancelled =
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), &|| {
+            started_file.exists()
+        });
+
+    assert_eq!(cancelled.unwrap_err(), "MCP tool call cancelled");
+    // The short start that followed the cancel failed before its time was
+    // up, as a full one would: the server is failed now, not at the next
+    // call, and with why its start failed.
+    assert_eq!(
+        registry.server_statuses(),
+        [failed("slow", "MCP server closed stdout")]
+    );
+}
+
+/// The cap of a short restart bounds its start alone. One that first waits
+/// for the transport, which another request holds past the cap, and then
+/// finds a server that fails at once, was not cut short by its cap: its
+/// failure is recorded, so the server is failed now, not at the next call.
+#[cfg(unix)]
+#[test]
+fn a_short_restart_that_waited_past_its_cap_for_the_transport_records_a_fast_failure() {
+    use crate::client::{CANCELLED_STDIO_RECONNECT_TIMEOUT_MS, ReconnectFailure};
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    // Every start after the first exits at once.
+    let (config, _, _) = restarting_server_config(temp_dir.path(), None);
+    let registry = connected_registry(&[config], None);
+    let client = registry.client("slow").expect("the server's client");
+    let failed = client.lock_transport().expect("its transport").clone();
+
+    let outcome = std::thread::scope(|scope| {
+        let transport = client.lock_transport().expect("its transport");
+        let restart = scope.spawn(|| {
+            client.reconnect(&failed, Some(CANCELLED_STDIO_RECONNECT_TIMEOUT_MS), &|| {
+                false
+            })
+        });
+        std::thread::sleep(
+            Duration::from_millis(CANCELLED_STDIO_RECONNECT_TIMEOUT_MS)
+                + Duration::from_millis(200),
+        );
+        drop(transport);
+        restart.join().expect("the restart")
+    });
+
+    assert_eq!(
+        outcome,
+        Err(ReconnectFailure::Failed(
+            "MCP server closed stdout".to_string()
+        ))
+    );
+    client.note_reconnect(&outcome);
+    assert_eq!(
+        client.take_reconnect_failure().as_deref(),
+        Some("MCP server closed stdout")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_that_cannot_start_again_after_a_cut_short_restart_fails_the_next_call() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    // The start after the cancel takes longer than a cancelled call gives
+    // it, and the one after that exits at once.
+    let (mut config, started_file, _) = restarting_server_config(temp_dir.path(), Some(1));
+    config.env.insert("EXIT_FROM".to_string(), "3".to_string());
+    let registry = connected_registry(&[config], None);
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("slow tool ref");
+    let cancelled =
+        registry.call_tool_or_cancel(&tool_ref, Value::Object(Default::default()), &|| {
+            started_file.exists()
+        });
+    assert_eq!(cancelled.unwrap_err(), "MCP tool call cancelled");
+    assert_eq!(
+        registry.server_statuses()[0].state,
+        McpServerState::Ready,
+        "a restart cut short after a cancel must not fail the server"
+    );
+
+    let error = registry
+        .call_tool(&tool_ref, Value::Object(Default::default()))
+        .expect_err("the server cannot start again");
+
+    assert_eq!(error, "MCP server closed stdout");
+    assert_eq!(
+        registry.server_statuses(),
+        [failed("slow", &error)],
+        "a server that cannot start again is failed with the reason"
+    );
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn cancellation_reconnect_policy_is_transport_aware() {
+    assert!(should_reconnect_after_mcp_error(
+        &McpTransportKind::Stdio,
+        "MCP tool call cancelled"
+    ));
+    assert!(!should_reconnect_after_mcp_error(
+        &McpTransportKind::Sse,
+        "MCP tool call cancelled"
+    ));
+}
+
+#[test]
+fn registry_call_tool_routes_elicitation_handler_to_transport() {
+    struct ElicitingTransport;
+
+    impl McpTransport for ElicitingTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("handler-aware call expected".to_string())
+        }
+
+        fn call_tool_with_elicitation_handler(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            handler: Option<&dyn McpElicitationHandler>,
+        ) -> Result<Value, String> {
+            let response = handler.expect("elicitation handler").handle_elicitation(
+                McpElicitationRequest {
+                    server_name: "prompts".to_string(),
+                    id: "prompt-1".to_string(),
+                    mode: McpElicitationMode::Form,
+                    message: "Enter token".to_string(),
+                    url: None,
+                    requested_schema: Some(serde_json::json!({"type":"object"})),
+                },
+            )?;
+            assert_eq!(
+                response,
+                McpElicitationResponse::accept(serde_json::json!({"token":"abc"}))
+            );
+            Ok(serde_json::json!({
+                "content": [{"type": "text", "text": "accepted"}],
+                "isError": false
+            }))
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resources": []}))
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resourceTemplates": []}))
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Ok(serde_json::json!({"contents": []}))
+        }
+    }
+
+    struct AcceptingHandler;
+
+    impl McpElicitationHandler for AcceptingHandler {
+        fn handle_elicitation(
+            &self,
+            request: McpElicitationRequest,
+        ) -> Result<McpElicitationResponse, String> {
+            assert_eq!(request.message, "Enter token");
+            Ok(McpElicitationResponse::accept(
+                serde_json::json!({"token":"abc"}),
+            ))
+        }
+    }
+
+    let tool = McpTool {
+        server: "prompts".to_string(),
+        name: "authorize".to_string(),
+        schema_name: "mcp__prompts__authorize".to_string(),
+        description: None,
+        input_schema: serde_json::json!({"type": "object"}),
+        read_only: false,
+    };
+    let registry = McpRegistry::from_inner(McpRegistryInner {
+        clients: HashMap::from([(
+            "prompts".to_string(),
+            Arc::new(McpClient {
+                config: McpServerConfig {
+                    name: "prompts".to_string(),
+                    ..Default::default()
+                },
+                server_name: "prompts".to_string(),
+                credentials_path: None,
+                launch_command: deepanvil_core::brand::COMMAND_NAME,
+                capabilities: McpServerCapabilities::default(),
+                instructions: Mutex::default(),
+                reconnected_tools: Mutex::default(),
+                connection_tools: Mutex::default(),
+                reconnect_failure: Mutex::default(),
+                stop: Arc::default(),
+                transport: Mutex::new(Arc::new(ElicitingTransport)),
+            }),
+        )]),
+        tools: vec![tool.clone()],
+        lookup: HashMap::from([(
+            tool.schema_name.clone(),
+            McpToolRef {
+                server: tool.server,
+                tool: tool.name,
+                schema_name: tool.schema_name,
+                session_generation: None,
+            },
+        )]),
+        ..Default::default()
+    });
+    let tool_ref = registry
+        .resolve_tool("mcp__prompts__authorize")
+        .expect("tool ref");
+
+    let result = registry
+        .call_tool_with_elicitation_handler(
+            &tool_ref,
+            serde_json::json!({}),
+            Some(&AcceptingHandler),
+        )
+        .expect("tool result");
