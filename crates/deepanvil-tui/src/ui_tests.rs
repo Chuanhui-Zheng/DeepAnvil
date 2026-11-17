@@ -6622,3 +6622,831 @@ fn idle_default_view_renders_each_active_subagent_activity() {
     assert!(rendered.contains("read: sandbox_policy.rs"));
 }
 
+#[test]
+fn default_agent_dock_is_stable_and_reports_overflow() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tasks = (1..=5)
+        .map(|index| {
+            let mut task = workflow_task_for_agent_dashboard(
+                &format!("agent {index}"),
+                &format!("agent-{index}"),
+                deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+            );
+            task.task_type = TaskType::Subagent;
+            task.workflow_agents.clear();
+            task.created_at_ms = index * 1_000;
+            task.last_activity_at_ms = Some(index * 1_000);
+            task
+        })
+        .collect::<Vec<_>>();
+
+    let lines: Vec<String> =
+        background_task_activity_lines(&tasks, &theme, 0, None, false, 100)
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+
+    assert_eq!(lines.len(), 11);
+    assert_eq!(lines[0], " ● Agents 5 active · /agents view");
+    assert!(lines[1].contains("Main [default]"));
+    assert!(lines[2].contains("agent 1"));
+    assert!(lines[3].starts_with("    "));
+    assert!(lines[8].contains("agent 4"));
+    assert!(lines[9].starts_with("    "));
+    assert_eq!(lines[10], "   +1 more · /tasks manage");
+    assert!(lines.iter().all(|line| !line.contains("agent 5")));
+}
+
+/// A kept agent whose row ended with its parent's turn is drawn as ended:
+/// it leaves the dock, and the Agents panel counts it as not active and
+/// draws it with no spinner, no stale activity and no stop.
+#[test]
+fn an_agent_stopped_with_its_parent_turn_leaves_the_dock_and_offers_no_stop() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let kept = |status| {
+        let mut task = workflow_task_for_agent_dashboard(
+            "kept agent",
+            "kept",
+            deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+        );
+        task.task_type = TaskType::Subagent;
+        task.workflow_agents.clear();
+        task.workflow_run_id = None;
+        task.status = status;
+        task.subagent_child_thread_id = Some("thread-kept".to_string());
+        task.subagent_current_activity = Some("thinking".to_string());
+        task.publication_revision = Some(5);
+        if status != TaskStatus::Running {
+            task.completed_at_ms = Some(4_000);
+            // What the parent's surface gives the row after an interrupt.
+            task.error = Some("agent cancelled".to_string());
+        }
+        task
+    };
+    let dock = |tasks: &[BackgroundTaskSummary]| -> Vec<String> {
+        background_task_activity_lines(tasks, &theme, 0, None, false, 100)
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    };
+    assert_eq!(
+        dock(&[kept(TaskStatus::Running)])
+            .first()
+            .map(String::as_str),
+        Some(" ● Agents 1 active · /agents view")
+    );
+    let ended = dock(&[kept(TaskStatus::Cancelled)]);
+    assert!(
+        ended
+            .iter()
+            .all(|line| !line.contains("Agents") && !line.contains("kept agent")),
+        "{ended:?}"
+    );
+
+    let panel = |task: BackgroundTaskSummary| -> String {
+        let mut state = test_state();
+        state.panel_mode = PanelMode::Agents;
+        state.replace_workflow_tasks_for_test(vec![task]);
+        let textarea = TextArea::default();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
+            .expect("test backend");
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("draw");
+        format!("{:?}", terminal.backend().buffer())
+    };
+    let spinning = |rendered: &str| {
+        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            .iter()
+            .any(|frame| rendered.contains(frame))
+    };
+    // Control: the same agent while it runs has all three.
+    let running_panel = panel(kept(TaskStatus::Running));
+    assert!(running_panel.contains("1 task · 1 active"));
+    assert!(running_panel.contains("thinking"));
+    assert!(running_panel.contains("s stop"));
+    assert!(spinning(&running_panel), "a running agent has a spinner");
+
+    let ended_panel = panel(kept(TaskStatus::Cancelled));
+    assert_eq!(
+        task_status_color(TaskStatus::Cancelled, &theme),
+        theme.muted
+    );
+    assert!(!ended_panel.contains("agent cancelled"), "{ended_panel}");
+    let failed = kept(TaskStatus::Failed);
+    let cancelled = kept(TaskStatus::Cancelled);
+    assert!(
+        workflow_surface_detail(&failed)
+            .iter()
+            .any(|row| row.to_string().contains("error agent cancelled"))
+    );
+    assert!(
+        !workflow_surface_detail(&cancelled)
+            .iter()
+            .any(|row| row.to_string().contains("agent cancelled"))
+    );
+    assert_eq!(
+        workflow_surface_detail(&failed).len(),
+        workflow_surface_detail(&cancelled).len() + 1
+    );
+    assert!(ended_panel.contains("1 task · 0 active"));
+    assert!(ended_panel.contains("kept agent · cancelled"));
+    assert!(!ended_panel.contains("thinking"));
+    assert!(!ended_panel.contains("s stop"));
+    assert!(!spinning(&ended_panel), "an ended agent has no spinner");
+}
+
+#[test]
+fn expanded_dock_raises_the_subagent_cap_and_appends_the_close_hint() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let tasks = (1..=7)
+        .map(|index| {
+            let mut task = workflow_task_for_agent_dashboard(
+                &format!("agent {index}"),
+                &format!("agent-{index}"),
+                deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+            );
+            task.task_type = TaskType::Subagent;
+            task.workflow_agents.clear();
+            task.created_at_ms = index * 1_000;
+            task.last_activity_at_ms = Some(index * 1_000);
+            task
+        })
+        .collect::<Vec<_>>();
+
+    let lines: Vec<String> = background_task_activity_lines(&tasks, &theme, 0, None, true, 100)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+
+    assert_eq!(lines[0], " ◆ Tasks · 7 active · 0 need approval");
+    assert!(lines.iter().any(|line| line.contains("agent 6")));
+    assert!(
+        !lines.iter().any(|line| line.contains("agent 7")),
+        "cap is 6, not the full 7: {lines:?}"
+    );
+    assert!(lines.iter().any(|line| line.contains("+1 more")));
+    assert_eq!(lines.last().unwrap(), " Shift+↑↓ select · Esc close");
+}
+
+#[test]
+fn the_tasks_dock_hint_lists_only_keys_that_do_something() {
+    let theme = Theme::named(ThemeName::Dark);
+    let mut agent = workflow_task_for_agent_dashboard(
+        "review",
+        "agent",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    agent.id = "agent".to_string();
+    agent.task_type = TaskType::Subagent;
+    agent.status = TaskStatus::Running;
+    let mut approval = workflow_task_for_agent_dashboard(
+        "deploy",
+        "agent",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    approval.id = "deploy".to_string();
+    approval.task_type = TaskType::MainSession;
+    approval.status = TaskStatus::ApprovalRequired;
+    approval.is_backgrounded = true;
+    approval.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "deploy-call".to_string(),
+        name: "edit".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Write,
+        target: None,
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+    let hint = |tasks: &[BackgroundTaskSummary], selected: Option<&str>| {
+        lines_text(&background_task_activity_lines(
+            tasks, &theme, 0, selected, true, 100,
+        ))
+        .pop()
+        .unwrap()
+    };
+
+    assert_eq!(hint(&[], None), " Esc close");
+    assert_eq!(
+        hint(&[approval.clone()], None),
+        " Enter approve · Esc close"
+    );
+    assert_eq!(hint(&[agent.clone()], None), " Shift+↑↓ select · Esc close");
+    assert_eq!(
+        hint(&[agent.clone()], Some("agent")),
+        " Shift+↑↓ select · Enter open · Esc close"
+    );
+    assert_eq!(
+        hint(&[agent, approval.clone()], None),
+        " Shift+↑↓ select · Enter approve · Esc close"
+    );
+    // During a running turn Enter leaves the approval for later.
+    let running = background_task_activity_rows(
+        &[approval],
+        &theme,
+        0,
+        Default::default(),
+        true,
+        false,
+        100,
+    )
+    .into_iter()
+    .map(|(line, _)| line)
+    .collect::<Vec<_>>();
+    assert_eq!(lines_text(&running).pop().unwrap(), " Esc close");
+}
+
+#[test]
+fn slash_tasks_expands_the_dock_without_replacing_the_transcript() {
+    let mut state = test_state();
+    state.push_message(ChatMessage::User("并行做三件事".into()));
+    state.tasks_dock_expanded = true;
+    let frame = frame_string(&mut state, 100, 30);
+    // Wide CJK glyphs leave their trailing cell untouched in the test
+    // backend buffer, which `frame_string` reads back as a plain space
+    // (see the established pattern at `" ›  跑 一 下 测 试"` above).
+    assert!(
+        frame.contains(" ›  并 行 做 三 件 事"),
+        "transcript stays visible: {frame}"
+    );
+    assert_eq!(
+        state.panel_mode,
+        PanelMode::Conversation,
+        "the panel must not swap"
+    );
+    assert!(frame.contains("◆ Tasks"), "{frame}");
+    assert!(
+        frame.contains("Esc"),
+        "the dock advertises how to close: {frame}"
+    );
+}
+
+/// End-to-end proof for the automatic reveal: a backgrounded MainSession
+/// task going into ApprovalRequired must become visible on its own,
+/// through the same path `apply_workflow_tasks_update` drives in
+/// production (not by setting `tasks_dock_expanded` directly), and the
+/// transcript already on screen must stay put.
+#[test]
+fn background_approval_reveal_renders_visibly_without_replacing_the_transcript() {
+    let mut state = test_state();
+    state.push_message(ChatMessage::User("kick off the deploy".into()));
+
+    let mut approval = workflow_task_for_agent_dashboard(
+        "deploy",
+        "agent",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    approval.task_type = TaskType::MainSession;
+    approval.status = TaskStatus::ApprovalRequired;
+    approval.is_backgrounded = true;
+    approval.pending_tool_call = Some(deepanvil_core::task_types::PendingToolCallSummary {
+        id: "approval-1".to_string(),
+        name: "bash".to_string(),
+        action: deepanvil_core::approval_types::ActionKind::Read,
+        target: None,
+        arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
+    });
+
+    state.apply_workflow_tasks_for_test(vec![approval]);
+    assert!(
+        state.tasks_dock_expanded,
+        "the approval must expand the dock automatically"
+    );
+    assert_eq!(state.panel_mode, PanelMode::Conversation);
+
+    let frame = frame_string(&mut state, 100, 30);
+    assert!(
+        frame.contains(" ›  kick off the deploy"),
+        "the transcript is still visible: {frame}"
+    );
+    assert!(
+        frame.contains("◆ Tasks · 0 active · 1 needs approval"),
+        "the pending approval is visible in the dock header: {frame}"
+    );
+}
+
+#[test]
+fn workflow_progress_label_summarizes_agents_and_phases() {
+    let mut task = BackgroundTaskSummary {
+        id: "task-1".to_string(),
+        parent_task_id: None,
+        task_type: TaskType::Workflow,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: "Audit".to_string(),
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: None,
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: Some("audit".to_string()),
+        workflow_run_id: Some("workflow-run-1".to_string()),
+        phase_count: Some(3),
+        workflow_progress: Some(deepanvil_core::task_types::WorkflowTaskProgress {
+            total_agents: 5,
+            running_agents: 2,
+            completed_agents: 2,
+            failed_agents: 1,
+            completed_phases: 1,
+            running_phases: 1,
+            failed_phases: 0,
+        }),
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    };
+
+    assert_eq!(
+        workflow_progress_label(&task),
+        "agents 2/5, running 2, failed 1, phases 1/3"
+    );
+    task.workflow_progress = None;
+    task.phase_count = Some(1);
+    assert_eq!(workflow_progress_label(&task), "1 phase");
+}
+
+#[test]
+fn workflows_panel_renders_async_subagent_tasks() {
+    let mut state = test_state();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
+        id: "task-subagent".to_string(),
+        parent_task_id: None,
+        task_type: TaskType::Subagent,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: "inspect auth".to_string(),
+        command: None,
+        agent_type: Some("general".to_string()),
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: None,
+        workflow_run_id: None,
+        phase_count: None,
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: Some(
+            "/repo/.deepanvil/workflow-sessions/s1/workflow-runs/run-1/script.js".to_string(),
+        ),
+        workflow_launch_input: Some(deepanvil_core::workflow_types::WorkflowInput {
+            name: Some("audit".to_string()),
+            args: Some(serde_json::json!({ "target": "src" })),
+            ..Default::default()
+        }),
+        workflow_final_summary: Some("completed with fallback review".to_string()),
+        workflow_failure_count: 1,
+        usage: Some(deepanvil_core::cost_types::UsageTotals {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_tokens: 10,
+            estimated_cost_usd: 0.0000252,
+            service: Default::default(),
+        }),
+        subagent_current_activity: Some("bash: cargo test".to_string()),
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: Some(2),
+        last_activity_at_ms: Some(1_500),
+        continuation: Some(deepanvil_core::task_types::TaskContinuationSummary {
+            continuation_id: "01a01d98-e26a-7550-8844-2773e6caf5ea".to_string(),
+            attempt_id: "01a01d98-e26a-7550-8844-2787b2ee2e07".to_string(),
+            checkpoint_id: Some("01a01d98-e26a-7550-8844-2796abf430d1".to_string()),
+            revision: 4,
+            resumable: true,
+            indeterminate: false,
+        }),
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    }]);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 16))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("inspect auth"));
+    assert!(rendered.contains("subagent"));
+    assert!(rendered.contains("turn 2"));
+    assert!(rendered.contains("150 tok"));
+    assert!(rendered.contains("bash: cargo test"));
+    assert!(rendered.contains("resumable"));
+}
+
+#[test]
+fn workflows_panel_renders_selected_workflow_agent_rows() {
+    let mut state = test_state();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
+        id: "task-workflow".to_string(),
+        parent_task_id: None,
+        task_type: TaskType::Workflow,
+        status: TaskStatus::Completed,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: "Audit".to_string(),
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: Some("audit".to_string()),
+        workflow_run_id: Some("workflow-run-1".to_string()),
+        phase_count: Some(1),
+        workflow_progress: None,
+        workflow_phases: vec![deepanvil_core::task_types::WorkflowPhaseTaskSummary {
+            name: "scan".to_string(),
+            status: deepanvil_core::workflow_types::WorkflowRunStatus::Failed,
+            agent_count: 1,
+            error: Some("scan failed".to_string()),
+            fallback: Some("value".to_string()),
+        }],
+        workflow_agents: vec![deepanvil_core::task_types::WorkflowAgentTaskSummary {
+            call_id: "agent-1".to_string(),
+            call_path: "root:1".to_string(),
+            team: Some("backend".to_string()),
+            status: deepanvil_core::workflow_types::WorkflowAgentStatus::Completed,
+            attempt: 2,
+            max_attempts: 2,
+            previous_errors: vec!["first attempt failed".to_string()],
+            error: None,
+            transcript_path: Some("/tmp/agent-1.json".to_string()),
+            started_at_ms: Some(1_000),
+            completed_at_ms: Some(3_500),
+            usage: Some(deepanvil_core::cost_types::UsageTotals {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_tokens: 10,
+                estimated_cost_usd: 0.0000252,
+                service: Default::default(),
+            }),
+            continuation: None,
+        }],
+        workflow_script_path: Some(
+            "/repo/.deepanvil/workflow-sessions/s1/workflow-runs/run-1/script.js".to_string(),
+        ),
+        workflow_launch_input: Some(deepanvil_core::workflow_types::WorkflowInput {
+            name: Some("audit".to_string()),
+            args: Some(serde_json::json!({ "target": "src" })),
+            ..Default::default()
+        }),
+        workflow_final_summary: Some("completed with fallback review".to_string()),
+        workflow_failure_count: 1,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: Some(2_000),
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    }]);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(180, 30))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("root:1"));
+    assert!(rendered.contains("team backend"));
+    assert!(rendered.contains("scan"));
+    assert!(rendered.contains("fallback value"));
+    assert!(rendered.contains("scan failed"));
+    assert!(rendered.contains("completed"));
+    assert!(rendered.contains("attempt 2/2"));
+    assert!(rendered.contains("retry errors 1"));
+    assert!(rendered.contains("elapsed 2s"));
+    assert!(rendered.contains("150 tok"));
+    assert!(rendered.contains("$0.000025"));
+    assert!(!rendered.contains("/tmp/agent-1.json"));
+    assert!(rendered.contains("run workflow-run-1"));
+    assert!(
+        rendered
+            .contains("script /repo/.deepanvil/workflow-sessions/s1/workflow-runs/run-1/script.js")
+    );
+    assert!(rendered.contains("launch name=audit args={\"target\":\"src\"}"));
+    assert!(rendered.contains("failures 1"));
+    assert!(rendered.contains("final completed with fallback review"));
+}
+
+#[test]
+fn agents_panel_renders_all_workflow_agent_rows() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    state.replace_workflow_tasks_for_test(vec![
+        workflow_task_for_agent_dashboard(
+            "audit",
+            "scan",
+            deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+        ),
+        workflow_task_for_agent_dashboard(
+            "review",
+            "review",
+            deepanvil_core::workflow_types::WorkflowAgentStatus::Completed,
+        ),
+    ]);
+    state.select_next_agent();
+    state.select_next_agent();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Tasks Workspace"));
+    assert!(rendered.contains("audit"));
+    assert!(rendered.contains("review"));
+    assert!(rendered.contains("scan"));
+    assert!(rendered.contains("team scan"));
+    assert!(rendered.contains("team review"));
+    assert!(rendered.contains("root:scan"));
+    assert!(rendered.contains("root:review"));
+    assert!(rendered.contains("running"));
+    assert!(rendered.contains("completed"));
+    assert!(rendered.contains("150 tok"));
+}
+
+#[test]
+fn agent_switcher_keeps_ordinary_subagent_in_bottom_dock() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    let mut task = workflow_task_for_agent_dashboard(
+        "inspect permission relay",
+        "ordinary",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.task_type = TaskType::Subagent;
+    task.workflow_agents.clear();
+    task.subagent_turn = Some(4);
+    task.subagent_current_activity = Some("bash: cargo test child_permission".to_string());
+    state.replace_workflow_tasks_for_test(vec![task]);
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("inspect permission relay"));
+    assert!(rendered.contains("Main [default]"));
+    assert!(rendered.contains("turn 4"));
+    assert!(rendered.contains("bash: cargo test child_permission"));
+}
+
+#[test]
+fn agent_workspace_renders_summary_focus_and_truthful_actions() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    let mut parent = workflow_task_for_agent_dashboard(
+        "main audit",
+        "parent",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    parent.task_type = TaskType::MainSession;
+    parent.workflow_agents.clear();
+    parent.id = "parent".to_string();
+    parent.created_at_ms = 500;
+
+    let mut running = workflow_task_for_agent_dashboard(
+        "auth review",
+        "auth",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    running.task_type = TaskType::Subagent;
+    running.workflow_agents.clear();
+    running.id = "auth-child".to_string();
+    running.parent_task_id = Some("parent".to_string());
+    running.created_at_ms = 1_000;
+    running.started_at_ms = Some(current_time_ms().saturating_sub(8_000));
+    running.subagent_turn = Some(4);
+    running.subagent_current_activity = Some("bash: cargo test child_permission".to_string());
+    running.subagent_activity_history = vec![
+        deepanvil_core::task_types::SubagentActivityEntry {
+            occurred_at_ms: 1_001,
+            activity: "read: src/auth.rs".to_string(),
+            turn: Some(3),
+        },
+        deepanvil_core::task_types::SubagentActivityEntry {
+            occurred_at_ms: 1_002,
+            activity: "bash: cargo test child_permission".to_string(),
+            turn: Some(4),
+        },
+    ];
+    running.usage = Some(deepanvil_core::cost_types::UsageTotals {
+        input_tokens: 120,
+        output_tokens: 30,
+        cache_tokens: 10,
+        estimated_cost_usd: 0.0000252,
+        service: Default::default(),
+    });
+    running.publication_revision = Some(9);
+    running.continuation = Some(deepanvil_core::task_types::TaskContinuationSummary {
+        continuation_id: "continuation-auth".to_string(),
+        attempt_id: "attempt-auth".to_string(),
+        checkpoint_id: Some("checkpoint-auth".to_string()),
+        revision: 3,
+        resumable: true,
+        indeterminate: false,
+    });
+
+    let mut approval = workflow_task_for_agent_dashboard(
+        "sandbox review",
+        "sandbox",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    approval.task_type = TaskType::Subagent;
+    approval.workflow_agents.clear();
+    approval.id = "sandbox-child".to_string();
+    approval.created_at_ms = 2_000;
+    approval.status = TaskStatus::ApprovalRequired;
+    approval.subagent_current_activity = Some("permission: write /tmp/report".to_string());
+    approval.publication_revision = Some(10);
+    state.replace_workflow_tasks_for_test(vec![approval, running, parent]);
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Tasks Workspace"));
+    assert!(rendered.contains("2 tasks"));
+    assert!(rendered.contains("1 active"));
+    assert!(rendered.contains("1 needs approval"));
+    assert!(rendered.contains("auth review"));
+    assert!(rendered.contains("sandbox review"));
+    assert!(rendered.contains("Focus auth review"));
+    assert!(rendered.contains("parent main audit"));
+    assert!(rendered.contains("turn 4"));
+    assert!(rendered.contains("150 tok"));
+    assert!(rendered.contains("bash: cargo test child_permission"));
+    assert!(rendered.contains("history read: src/auth.rs"));
+    assert!(rendered.contains("resumable continuation-auth"));
+    assert!(rendered.contains("Enter transcript"));
+    assert!(rendered.contains("s stop"));
+    assert!(rendered.contains("Esc close"));
+}
+
+#[test]
+fn workflow_owned_agent_focus_does_not_advertise_unsupported_controls() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    state.replace_workflow_tasks_for_test(vec![workflow_task_for_agent_dashboard(
+        "security audit",
+        "scan",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    )]);
+    state.select_next_agent();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("workflow-owned · read only"));
+    assert!(!rendered.contains("Enter transcript"));
+    assert!(!rendered.contains("s stop"));
+    assert!(rendered.contains("Esc close"));
+}
+
+#[test]
+fn agent_workspace_keeps_status_and_composer_visible_in_a_narrow_terminal() {
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    let mut task = workflow_task_for_agent_dashboard(
+        "permission-boundary-review-with-a-very-long-name",
+        "narrow",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.task_type = TaskType::Subagent;
+    task.workflow_agents.clear();
+    task.subagent_current_activity =
+        Some("bash: cargo test an_extremely_long_test_target_without_spaces".to_string());
+    task.publication_revision = Some(3);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    // Height 14, not 12: the composer is now always 3 rows (top rule,
+    // prompt, bottom rule) regardless of the textarea's own block, so the
+    // workspace panel needs the same two extra rows it always effectively
+    // rendered under to keep every hint line visible.
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 14))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Tasks Workspace"));
+    assert!(rendered.contains("auto-edit"));
+    assert!(rendered.contains("Esc close"));
+}
+
+#[test]
+fn agent_workspace_renders_the_typed_safe_transcript_checkpoint() {
+    use deepanvil_runtime::surface::{
+        DisplayText, NonEmptyText, SurfaceHistoryId, SurfaceTaskId, TaskRevision,
+        TaskTranscriptItem, TaskTranscriptSnapshot, TaskTranscriptToolStatus,
+    };
+
+    let mut state = test_state();
+    state.panel_mode = PanelMode::Agents;
+    let mut task = workflow_task_for_agent_dashboard(
+        "auth review",
+        "auth",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.id = "auth-child".to_string();
+    task.task_type = TaskType::Subagent;
+    task.workflow_agents.clear();
+    task.publication_revision = Some(9);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    let request = crate::protocol::TaskTranscriptRequest {
+        task_id: "auth-child".to_string(),
