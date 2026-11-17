@@ -4966,3 +4966,831 @@ fn completed_turn_auto_scrolls_markdown_table_tail_above_composer() {
         // Pin the composer's own rows rather than checking for "─" anywhere on
         // screen: every rounded panel border also draws that glyph, so a bare
         // substring check can pass even if the composer itself were squeezed off.
+        let input = state
+            .viewport
+            .input_area
+            .unwrap_or_else(|| panic!("composer area at {width}x{height}"));
+        let buffer = terminal.backend().buffer();
+        let composer_row = |y: u16| -> String {
+            (0..input.width)
+                .map(|x| buffer[(input.x + x, y)].symbol().to_string())
+                .collect()
+        };
+        assert_eq!(
+            composer_row(input.y),
+            "─".repeat(input.width as usize),
+            "composer top rule should remain pinned below the transcript at {width}x{height}"
+        );
+        assert_eq!(
+            composer_row(input.y + input.height - 1),
+            "─".repeat(input.width as usize),
+            "composer bottom rule should remain pinned below the transcript at {width}x{height}"
+        );
+        assert!(
+            composer_row(input.y + 1).starts_with(" › "),
+            "composer prompt should remain pinned below the transcript at {width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn context_cell_is_hidden_until_a_budget_is_known() {
+    let state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    // limit_tokens == 0 means no turn has reported a budget yet.
+    assert_eq!(context_cell(&state, &theme).content.as_ref(), "");
+}
+
+#[test]
+fn context_cell_starts_empty_when_nothing_is_used() {
+    let mut state = test_state();
+    set_surface_context(&mut state, 0, 1_000_000);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let cell = context_cell(&state, &theme);
+
+    assert_eq!(cell.content.as_ref(), " · ctx ○ 0%");
+    assert_eq!(cell.style.fg, Some(theme.success));
+}
+
+#[test]
+fn context_cell_shows_consumed_percentage_with_a_matching_ring() {
+    let mut state = test_state();
+    set_surface_context(&mut state, 250, 1_000);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let cell = context_cell(&state, &theme);
+    // A quarter of the compaction line is consumed: the ring and the
+    // number say the same thing, so neither can be read backwards.
+    assert_eq!(cell.content.as_ref(), " · ctx ◔ 25%");
+    assert_eq!(cell.style.fg, Some(theme.success));
+}
+
+#[test]
+fn context_cell_clamps_used_at_full_window() {
+    let mut state = test_state();
+    set_surface_context(&mut state, 1_200, 1_000);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let cell = context_cell(&state, &theme);
+    assert_eq!(cell.content.as_ref(), " · ctx ● 100%");
+    assert_eq!(cell.style.fg, Some(theme.error));
+}
+
+#[test]
+fn context_ring_rounds_to_the_nearest_quarter() {
+    assert_eq!(context_ring(0), "○");
+    assert_eq!(context_ring(12), "○");
+    assert_eq!(context_ring(13), "◔");
+    assert_eq!(context_ring(37), "◔");
+    assert_eq!(context_ring(38), "◑");
+    assert_eq!(context_ring(62), "◑");
+    assert_eq!(context_ring(63), "◕");
+    assert_eq!(context_ring(87), "◕");
+    assert_eq!(context_ring(88), "●");
+    assert_eq!(context_ring(100), "●");
+}
+
+#[test]
+fn context_cell_warns_then_errors_as_consumed_context_grows() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let mut plenty = test_state();
+    set_surface_context(&mut plenty, 100, 1_000);
+    assert_eq!(context_cell(&plenty, &theme).style.fg, Some(theme.success));
+
+    let mut warn = test_state();
+    set_surface_context(&mut warn, 700, 1_000);
+    assert_eq!(context_cell(&warn, &theme).style.fg, Some(theme.warning));
+
+    let mut danger = test_state();
+    set_surface_context(&mut danger, 900, 1_000);
+    assert_eq!(context_cell(&danger, &theme).style.fg, Some(theme.error));
+}
+
+#[test]
+fn approval_modes_use_distinct_semantic_colors() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    assert_eq!(
+        approval_mode_color(ApprovalMode::Suggest, &theme),
+        theme.border
+    );
+    assert_eq!(
+        approval_mode_color(ApprovalMode::AutoEdit, &theme),
+        theme.approval
+    );
+    assert_eq!(
+        approval_mode_color(ApprovalMode::FullAuto, &theme),
+        theme.error
+    );
+    assert_eq!(
+        approval_mode_color(ApprovalMode::Plan, &theme),
+        theme.plan_mode
+    );
+
+    let colors = [theme.border, theme.approval, theme.error, theme.plan_mode];
+    for (index, color) in colors.iter().enumerate() {
+        assert!(!colors[..index].contains(color));
+    }
+}
+
+fn status_text(state: &AppState, width: usize) -> String {
+    status_line(state, &Theme::named(ThemeName::Dark), width)
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+#[test]
+fn a_cancel_during_backoff_clears_the_retry_status() {
+    let mut state = test_state();
+    let retry = deepanvil_core::provider_types::ProviderRetry {
+        attempt: 1,
+        max_attempts: 5,
+        delay_ms: 1_500,
+        kind: deepanvil_core::provider_types::ProviderErrorKind::Server,
+        reason: "provider is busy".into(),
+    };
+    state.update(crate::protocol::TuiEvent::ProviderRetry(Some(
+        retry.clone(),
+    )));
+    assert!(
+        status_text(&state, 120).contains("Retrying in 2s (attempt 1 of 5): provider is busy")
+    );
+    state.update(crate::protocol::TuiEvent::ProviderRetry(None));
+    assert!(!status_text(&state, 120).contains("Retrying"));
+    state.update(crate::protocol::TuiEvent::ProviderRetry(Some(retry)));
+    state.update(crate::protocol::TuiEvent::SessionCompleted {
+        status: "cancelled".into(),
+    });
+    assert!(!status_text(&state, 120).contains("Retrying"));
+}
+
+#[test]
+fn workflow_retry_display_survives_launch_and_other_operations_finishing() {
+    use deepanvil_core::provider_types::{ProviderErrorKind, ProviderRetry};
+    use deepanvil_runtime::surface::SurfaceOperationId;
+    let mut state = test_state();
+    let first = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let second = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let retry = |reason: &str| ProviderRetry {
+        attempt: 1,
+        max_attempts: 5,
+        delay_ms: 1000,
+        kind: ProviderErrorKind::Server,
+        reason: reason.to_owned(),
+    };
+    let workflow =
+        |id: &SurfaceOperationId, retry| crate::protocol::TuiEvent::WorkflowProviderRetry {
+            operation_id: id.clone(),
+            retry,
+        };
+    state.update(workflow(&first, Some(retry("first workflow"))));
+    state.update(crate::protocol::TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    assert!(status_text(&state, 120).contains("first workflow"));
+    state.update(workflow(&second, Some(retry("second workflow"))));
+    state.update(crate::protocol::TuiEvent::ProviderRetry(Some(retry(
+        "foreground",
+    ))));
+    state.update(workflow(&second, None));
+    assert!(status_text(&state, 120).contains("foreground"));
+    state.update(crate::protocol::TuiEvent::ProviderRetry(None));
+    assert!(status_text(&state, 120).contains("first workflow"));
+    state.update(workflow(&first, None));
+    assert!(!status_text(&state, 120).contains("Retrying"));
+}
+
+#[test]
+fn auto_displays_as_flash_and_explicit_models_pass_through() {
+    assert_eq!(displayed_model_name("auto"), "deepseek-flash");
+    assert_eq!(displayed_model_name("deepseek-v4-pro"), "deepseek-v4-pro");
+}
+
+#[test]
+fn status_line_has_mode_chip_left_and_model_usage_right() {
+    let mut state = test_state();
+    state.approval_mode = ApprovalMode::AutoEdit;
+    state.reasoning_effort = deepanvil_core::config::ReasoningEffort::Max;
+    state.model_name = "auto".to_string();
+    let text = status_text(&state, 120);
+    assert!(text.starts_with(" ⇧Tab auto-edit"), "{text}");
+    assert!(text.trim_end().ends_with("? help"), "{text}");
+    assert!(text.contains("deepseek-flash · max"), "{text}");
+    assert!(!text.contains("F1"), "{text}");
+    let line = status_line(&state, &Theme::named(ThemeName::Dark), 120);
+    assert_eq!(
+        line.spans[1].style.fg,
+        Some(Theme::named(ThemeName::Dark).approval)
+    );
+}
+
+#[test]
+fn status_line_keeps_values_without_shortcut_labels_for_surface_layers() {
+    let mut state = test_state();
+    state.approval_mode = ApprovalMode::AutoEdit;
+    crate::command_surface::open_surface(
+        &mut state,
+        crate::command_surface::SurfaceKind::Sessions,
+        0,
+        "",
+        crate::command_surface::SurfaceData::Fixture(vec![]),
+    );
+    let surface = status_text(&state, 120);
+    assert!(surface.contains("auto-edit"), "{surface}");
+    assert!(!surface.contains("⇧Tab"), "{surface}");
+    assert!(!surface.contains("? help"), "{surface}");
+
+    state.command_surface = None;
+    state.confirm = Some(crate::command_surface::ConfirmRequest {
+        title: "Confirm".into(),
+        body: vec![],
+        confirm_label: "Continue".into(),
+        action: crate::protocol::UserAction::GoalShow.into(),
+    });
+    let confirmation = status_text(&state, 120);
+    assert!(confirmation.contains("auto-edit"), "{confirmation}");
+    assert!(!confirmation.contains("⇧Tab"), "{confirmation}");
+    assert!(!confirmation.contains("? help"), "{confirmation}");
+}
+
+#[test]
+fn status_line_drops_workspace_before_mode_and_model_when_narrow() {
+    let mut state = test_state();
+    state.cwd = "/Users/someone/very/long/project/path/that/keeps/going".to_string();
+    let wide = status_text(&state, 140);
+    assert!(wide.contains("very/long"), "{wide}");
+    let narrow = status_text(&state, 60);
+    assert!(narrow.starts_with(" ⇧Tab"), "{narrow}");
+    assert!(narrow.contains("? help"), "{narrow}");
+    assert!(!narrow.contains("very/long"), "{narrow}");
+}
+
+#[test]
+fn status_line_shows_vim_mode_label_next_to_the_chip() {
+    let mut state = test_state();
+    state.approval_mode = ApprovalMode::Suggest;
+    state.vim_mode_label = Some("NORMAL");
+    let text = status_text(&state, 120);
+    assert!(text.contains("⇧Tab suggest  NORMAL"), "{text}");
+}
+
+#[test]
+fn status_line_renders_each_approval_mode_in_its_semantic_color() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    for mode in [
+        ApprovalMode::Suggest,
+        ApprovalMode::AutoEdit,
+        ApprovalMode::FullAuto,
+        ApprovalMode::Plan,
+    ] {
+        let mut state = test_state();
+        state.approval_mode = mode;
+        let line = status_line(&state, &theme, 180);
+        // spans[0] is the leading gutter space, spans[1] is the mode chip.
+        assert_eq!(
+            line.spans[1].content.as_ref(),
+            format!("⇧Tab {}", mode.as_str()),
+            "wrong chip text for {}",
+            mode.as_str()
+        );
+        assert_eq!(
+            line.spans[1].style.fg,
+            Some(approval_mode_color(mode, &theme)),
+            "wrong status color for {}",
+            mode.as_str()
+        );
+    }
+}
+
+#[test]
+fn workspace_status_spans_keep_full_then_compact_cwd_with_git() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.cwd = "~/Documents/GitHub/Chuanhui Zheng".to_string();
+    state.workspace_git = Some(GitIdentity::Branch("feature/footer".to_string()));
+
+    assert_eq!(
+        workspace_status_spans(&state, &theme, 80)
+            .into_iter()
+            .map(|span| span.content.into_owned())
+            .collect::<String>(),
+        "~/Documents/GitHub/Chuanhui Zheng · git:feature/footer"
+    );
+    assert_eq!(
+        workspace_status_spans(&state, &theme, 46)
+            .into_iter()
+            .map(|span| span.content.into_owned())
+            .collect::<String>(),
+        "~/…/Chuanhui Zheng · git:feature/footer"
+    );
+}
+
+#[test]
+fn workspace_status_spans_drop_git_before_cwd_and_bound_unicode() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.cwd = "~/项目/👍🏽-workspace".to_string();
+    state.workspace_git = Some(GitIdentity::Branch(
+        "feature/a-branch-too-wide-for-the-cell".to_string(),
+    ));
+
+    let text = workspace_status_spans(&state, &theme, 18)
+        .into_iter()
+        .map(|span| span.content.into_owned())
+        .collect::<String>();
+    assert!(!text.is_empty(), "cwd should still be shown without git");
+    assert!(!text.contains("git:"));
+    assert!(UnicodeWidthStr::width(text.as_str()) <= 18);
+    assert_eq!(text.contains('👍'), text.contains('🏽'));
+}
+
+#[test]
+fn workspace_status_spans_label_detached_head() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.cwd = "/repo".to_string();
+    state.workspace_git = Some(GitIdentity::Detached("5bbb60aa".to_string()));
+
+    assert!(
+        workspace_status_spans(&state, &theme, 40)
+            .into_iter()
+            .map(|span| span.content.into_owned())
+            .collect::<String>()
+            .contains("git:@5bbb60aa")
+    );
+}
+
+#[test]
+fn status_line_prioritizes_context_workspace_then_usage_and_shortcuts() {
+    let mut state = test_state();
+    set_surface_metrics(
+        &mut state,
+        250,
+        1_000,
+        deepanvil_core::cost_types::UsageTotals {
+            input_tokens: 8_000,
+            output_tokens: 664,
+            cache_tokens: 0,
+            estimated_cost_usd: 0.003852,
+            service: Default::default(),
+        },
+    );
+    state.cwd = "~/Documents/GitHub/Chuanhui Zheng".to_string();
+    state.workspace_git = Some(GitIdentity::Branch("feature/footer".to_string()));
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let wide = status_line(&state, &theme, 180).to_string();
+    assert!(wide.contains("ctx ◔ 25%"));
+    assert!(wide.contains("~/Documents/GitHub/Chuanhui Zheng"));
+    assert!(wide.contains("git:feature/footer"));
+    assert!(wide.contains("8.7k"));
+    assert!(wide.contains("? help"));
+
+    // The workspace cell loses its git segment before the right zone
+    // gives up anything: context and usage both survive.
+    let medium = status_line(&state, &theme, 92).to_string();
+    assert!(medium.contains("ctx ◔ 25%"));
+    assert!(medium.contains("Chuanhui Zheng"), "{medium}");
+    assert!(!medium.contains("git:"));
+    assert!(medium.contains("8.7k"));
+    assert!(medium.contains("? help"));
+
+    // Narrower still: usage (tokens/cost) is the first thing dropped from
+    // the right zone; context survives a while longer.
+    let narrow = status_line(&state, &theme, 60).to_string();
+    assert!(narrow.contains("auto-edit"));
+    assert!(narrow.contains("ctx ◔ 25%"));
+    assert!(!narrow.contains("8.7k"));
+    assert!(!narrow.contains("git:"));
+    assert!(narrow.contains("? help"));
+
+    // Narrower still: the model · effort cell truncates (ending in `…`)
+    // rather than disappearing, and context keeps showing in full.
+    let narrower = status_line(&state, &theme, 48).to_string();
+    assert!(narrower.contains("auto-edit"));
+    assert!(narrower.contains("ctx ◔ 25%"));
+    assert!(!narrower.contains("8.7k"));
+    assert!(!narrower.contains("git:"));
+    assert!(narrower.contains('…'), "{narrower}");
+    assert!(narrower.contains("? help"));
+
+    // Narrowest: the context cell and the help hint are gone, but the
+    // mode chip and a truncated model — the session's identity — remain.
+    let narrowest = status_line(&state, &theme, 32).to_string();
+    assert!(narrowest.contains("auto-edit"));
+    assert!(!narrowest.contains("ctx"));
+    assert!(!narrowest.contains("git:"));
+    assert!(!narrowest.contains("Chuanhui Zheng"));
+    assert!(!narrowest.contains("? help"), "{narrowest}");
+    assert!(narrowest.contains('…'), "{narrowest}");
+    assert!(
+        UnicodeWidthStr::width(narrowest.as_str()) <= 32,
+        "{narrowest}"
+    );
+}
+
+#[test]
+fn status_line_keeps_the_model_before_the_help_hint_when_cramped() {
+    let mut state = test_state();
+    state.model_name = "deepseek-v4-pro".to_string();
+    state.approval_mode = ApprovalMode::FullAuto;
+    set_surface_context(&mut state, 250, 1_000);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    // At 40 cells the model and the hint both still fit beside the mode
+    // chip: only the context meter is gone.
+    let wide = status_line(&state, &theme, 40).to_string();
+    assert!(wide.contains("full-auto"), "{wide}");
+    assert!(wide.contains('…'), "{wide}");
+    assert!(!wide.contains("ctx"), "{wide}");
+    assert!(wide.contains("? help"), "{wide}");
+
+    // Cramped below that, identity outranks the hint: a truncated model
+    // replaces `? help` instead of vanishing.
+    let crammed = status_line(&state, &theme, 30).to_string();
+    assert!(crammed.contains("full-auto"), "{crammed}");
+    assert!(crammed.contains('…'), "{crammed}");
+    assert!(!crammed.contains("? help"), "{crammed}");
+    assert!(UnicodeWidthStr::width(crammed.as_str()) <= 30, "{crammed}");
+}
+
+#[test]
+fn equal_revision_surface_sync_keeps_committed_context_in_footer() {
+    let mut state = test_state();
+    let snapshot = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(1),
+        session_id: Some("goal-session".to_string()),
+        title: "Goal session".to_string(),
+        usage_revision: 1,
+        usage: deepanvil_core::cost_types::UsageTotals::default(),
+        context_revision: 1,
+        context_used_tokens: 393_527,
+        context_limit_tokens: 1_000_000,
+        workflow_tasks: Vec::new(),
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+        snapshot.clone(),
+    )));
+    // A later operation batch carries the same committed context snapshot.
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(snapshot)));
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    assert!(
+        status_line(&state, &theme, 100)
+            .to_string()
+            .contains("ctx ◑ 39%")
+    );
+}
+
+#[test]
+fn status_line_reserves_known_context_before_truncating_a_long_model() {
+    // Context is protected ahead of the model/effort cell: a known `ctx
+    // N%` keeps showing even when the model name is too long to fit, and
+    // the model cell truncates (ending in `…`) rather than vanishing.
+    let mut state = test_state();
+    state.model_name = "a-very-long-model-name-that-would-fill-the-footer".to_string();
+    set_surface_context(&mut state, 250, 1_000);
+    state.cwd = "~/workspace".to_string();
+    state.workspace_git = Some(GitIdentity::Branch("main".to_string()));
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let narrow = status_line(&state, &theme, 48).to_string();
+    assert!(narrow.contains("auto-edit"));
+    assert!(narrow.contains("ctx ◔ 25%"), "{narrow}");
+    assert!(
+        narrow.contains('…'),
+        "an oversized model cell should truncate, not vanish: {narrow}"
+    );
+    assert!(!narrow.contains("a-very-long-model-name-that-would-fill-the-footer"));
+    assert!(!narrow.contains("~/workspace"));
+    assert!(!narrow.contains("git:main"));
+    assert!(narrow.contains("? help"));
+    assert!(UnicodeWidthStr::width(narrow.as_str()) <= 48);
+
+    let wide = status_line(&state, &theme, 124).to_string();
+    assert!(wide.contains("auto-edit"));
+    assert!(wide.contains("a-very-long-model-name-that-would-fill-the-footer · max"));
+    assert!(wide.contains("ctx ◔ 25%"));
+    assert!(wide.contains("~/workspace"), "{wide}");
+    assert!(wide.contains("git:main"));
+    assert!(wide.contains("? help"));
+    assert!(UnicodeWidthStr::width(wide.as_str()) <= 124);
+}
+
+#[test]
+fn status_line_is_pure_and_deterministic_for_captured_workspace_state() {
+    let mut state = test_state();
+    state.cwd = "~/repo".to_string();
+    state.workspace_git = Some(GitIdentity::Branch("main".to_string()));
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let first = status_line(&state, &theme, 120);
+    let second = status_line(&state, &theme, 120);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn responsive_status_line_keeps_mode_and_context_before_optional_metadata() {
+    let mut state = test_state();
+    set_surface_metrics(
+        &mut state,
+        250,
+        1_000,
+        deepanvil_core::cost_types::UsageTotals {
+            input_tokens: 8_000,
+            output_tokens: 664,
+            cache_tokens: 0,
+            estimated_cost_usd: 0.003852,
+            service: Default::default(),
+        },
+    );
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    // Usage (tokens/cost) is the first thing the right zone drops; the
+    // mode chip, context and the help hint all survive at this width.
+    let narrow = status_line(&state, &theme, 60).to_string();
+    assert!(narrow.contains("auto-edit"));
+    assert!(narrow.contains("ctx ◔ 25%"));
+    assert!(!narrow.contains("8.7k"));
+    assert!(narrow.contains("? help"));
+
+    let wide = status_line(&state, &theme, 180).to_string();
+    // Token counts humanize (8664 → 8.7k) and sub-cent costs keep 4 decimals.
+    assert!(wide.contains("8.7k"));
+    assert!(wide.contains("$0.0039"));
+    // Drag-to-copy is native now; the old shift+drag hint is gone.
+    assert!(!wide.contains("shift+drag"));
+    assert!(wide.contains("? help"));
+}
+
+#[test]
+fn status_line_hides_usage_until_tokens_accumulate() {
+    let state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let text = status_line(&state, &theme, 180).to_string();
+    // A fresh session has neither a known context budget nor usage yet.
+    assert!(!text.contains("ctx"));
+    assert!(!text.contains('$'));
+    assert!(text.contains("? help"));
+}
+
+#[test]
+fn token_and_cost_formatting_scale_with_magnitude() {
+    assert_eq!(format_token_count(950), "950");
+    assert_eq!(format_token_count(8_664), "8.7k");
+    assert_eq!(format_token_count(1_250_000), "1.2M");
+    assert_eq!(format_cost(0.003852), "$0.0039");
+    assert_eq!(format_cost(1.25), "$1.25");
+}
+
+#[test]
+fn jump_pill_appears_when_scrolled_up_and_leaves_with_follow() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    for index in 0..80 {
+        state.transcript.messages.push(ChatMessage::System {
+            text: format!("line {index}"),
+            expanded: false,
+        });
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| render(frame, state, &textarea, &theme))
+            .expect("draw");
+        format!("{:?}", terminal.backend().buffer())
+    };
+
+    // Following the tail: no pill.
+    let following = draw(&mut state);
+    assert!(!following.contains("Jump to bottom"));
+    assert_eq!(state.viewport.jump_to_bottom_area, None);
+
+    // Scrolled up: the pill appears and registers its click target.
+    state.scroll_up(10);
+    let scrolled = draw(&mut state);
+    assert!(scrolled.contains("Jump to bottom (click) ↓"));
+    assert!(state.viewport.jump_to_bottom_area.is_some());
+
+    // Messages landing while detached turn it into an unread counter.
+    state.push_message(ChatMessage::System {
+        text: "late one".to_string(),
+        expanded: false,
+    });
+    let one = draw(&mut state);
+    assert!(one.contains("1 new message (click) ↓"));
+    state.push_message(ChatMessage::System {
+        text: "late two".to_string(),
+        expanded: false,
+    });
+    let two = draw(&mut state);
+    assert!(two.contains("2 new messages (click) ↓"));
+
+    // Back at the bottom: gone again, count cleared for the next detach.
+    state.scroll_to_bottom();
+    let back = draw(&mut state);
+    assert!(!back.contains("Jump to bottom"));
+    assert!(!back.contains("new message"));
+    assert_eq!(state.viewport.jump_to_bottom_area, None);
+    assert_eq!(state.viewport.unseen_messages, 0);
+
+    // Messages arriving while FOLLOWING never count as unread.
+    state.push_message(ChatMessage::System {
+        text: "seen".to_string(),
+        expanded: false,
+    });
+    assert_eq!(state.viewport.unseen_messages, 0);
+    state.scroll_up(10);
+    let detached_again = draw(&mut state);
+    assert!(detached_again.contains("Jump to bottom (click) ↓"));
+}
+
+#[test]
+fn monochrome_jump_pill_reverses_completed_buffer_cells() {
+    let theme = monochrome_theme();
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    for index in 0..80 {
+        state.transcript.messages.push(ChatMessage::System {
+            text: format!("line {index}"),
+            expanded: false,
+        });
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    state.scroll_up(10);
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    let pill = state.viewport.jump_to_bottom_area.expect("jump pill area");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(pill.x + 1, pill.y)].symbol(), "J");
+    assert!(
+        buffer[(pill.x + 1, pill.y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+}
+
+#[test]
+fn jump_to_bottom_pill_sits_on_the_composer_rule_when_scrolled_up() {
+    let mut state = test_state();
+    for index in 0..40 {
+        state.push_message(ChatMessage::Assistant(format!(
+            "{} line {index}",
+            "x".repeat(70)
+        )));
+    }
+    state.viewport.auto_scroll = false;
+    state.viewport.scroll_offset = 0;
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    let pill = state.viewport.jump_to_bottom_area.expect("pill");
+    let input_area = state.viewport.input_area.expect("composer area");
+    assert_eq!(
+        pill.y, input_area.y,
+        "pill should sit on the composer's top rule"
+    );
+
+    let buffer = terminal.backend().buffer();
+    let pill_row: String = (pill.x..pill.x + pill.width)
+        .map(|x| buffer[(x, pill.y)].symbol().to_string())
+        .collect();
+    assert!(pill_row.contains("Jump to bottom"), "{pill_row:?}");
+
+    let transcript_area = state.viewport.transcript_area.expect("transcript area");
+    let last_transcript_row = transcript_area.y + transcript_area.height - 1;
+    let transcript_row: String = (0..80)
+        .map(|x| buffer[(x, last_transcript_row)].symbol().to_string())
+        .collect();
+    assert!(
+        !transcript_row.trim().is_empty(),
+        "transcript's last row should still show transcript text: {transcript_row:?}"
+    );
+    assert!(
+        !transcript_row.contains("Jump to bottom"),
+        "pill must not be drawn over the transcript: {transcript_row:?}"
+    );
+}
+
+#[test]
+fn jump_to_bottom_pill_falls_back_below_the_transcript_when_the_composer_is_hidden() {
+    let mut state = test_state();
+    for index in 0..40 {
+        state.push_message(ChatMessage::Assistant(format!(
+            "{} line {index}",
+            "x".repeat(70)
+        )));
+    }
+    state.viewport.auto_scroll = false;
+    state.viewport.scroll_offset = 0;
+    // The approval dialog now renders inline in the composer slot and
+    // sets `input_area` like the composer itself does (the pill then
+    // docks on its top rule, covered by
+    // `jump_to_bottom_pill_sits_on_the_composer_rule_when_scrolled_up`'s
+    // sibling behavior), so it no longer exercises the "no input region
+    // at all" fallback this test pins. `plan_approval_dialog` still
+    // does: it is the one remaining state `input_region` maps to
+    // `InputRegion::Hidden`, leaving `input_area` unset.
+    state.plan_approval_dialog = Some(PlanApprovalDialog {
+        plan: "# Plan\n1. Inspect\n2. Implement".to_string(),
+        selected: 0,
+    });
+
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    assert!(
+        state.viewport.input_area.is_none(),
+        "composer should be hidden behind the plan approval dialog"
+    );
+    let pill = state.viewport.jump_to_bottom_area.expect("pill");
+    let transcript_area = state.viewport.transcript_area.expect("transcript area");
+    assert!(
+        pill.x >= transcript_area.x
+            && pill.y >= transcript_area.y
+            && pill.x + pill.width <= transcript_area.x + transcript_area.width
+            && pill.y + pill.height <= transcript_area.y + transcript_area.height,
+        "pill {pill:?} should fall back inside the transcript area {transcript_area:?} \
+             when the composer is hidden"
+    );
+}
+
+#[test]
+fn monochrome_selection_reverses_completed_transcript_buffer_cells() {
+    let theme = monochrome_theme();
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    state.push_message(ChatMessage::System {
+        text: "abc".to_string(),
+        expanded: false,
+    });
+    let pos = crate::selection::SelectionPos { row: 0, col: 0 };
+    state.viewport.selection = Some(crate::selection::TranscriptSelection::begin(pos));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+
+    // Column 0 is now the role gutter's leading space (`GUTTER_CONTINUATION`),
+    // not the message text itself; the assertion cares about reversal being
+    // applied to the selected cell and not its neighbor, not which glyph sits
+    // there.
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), " ");
+    assert!(buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+    assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn copy_notice_overlays_input_border_and_expires() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let vim = crate::vim::VimState::new(false);
+    let textarea = crate::composer_textarea::make_textarea(&vim, &theme);
+    let mut state = test_state();
+    let staged_at = std::time::Instant::now();
+    state.stage_clipboard_copy("hello".to_string(), staged_at);
+    assert_eq!(
+        state.viewport.pending_clipboard_copy.as_deref(),
+        Some("hello")
+    );
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| render(frame, state, &textarea, &theme))
+            .expect("draw");
+        format!("{:?}", terminal.backend().buffer())
+    };
+
