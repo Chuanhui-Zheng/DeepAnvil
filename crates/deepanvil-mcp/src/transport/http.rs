@@ -1566,3 +1566,787 @@ mod tests {
             };
             response
                 .set_nonblocking(false)
+                .expect("set elicitation SSE response blocking");
+            let response_request = read_http_request(&mut response);
+            assert!(response_request.contains(r#""id":"prompt-1""#));
+            assert!(response_request.contains(r#""action":"accept""#));
+            write_json_response(&mut response, r#"{"jsonrpc":"2.0","result":{}}"#);
+            first
+                .write_all(
+                    br#"data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"authorized"}],"isError":false}}
+
+"#,
+                )
+                .expect("write final SSE result");
+            first.flush().expect("flush final SSE result");
+            true
+        });
+
+        let transport = connect(&McpServerConfig {
+            name: "elicits-sse".to_string(),
+            transport: McpTransportKind::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(format!("http://{address}")),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(1_000),
+            tool_timeout_ms: Some(1_000),
+            ..Default::default()
+        })
+        .expect("connect SSE MCP");
+        let handler = RecordingElicitationHandler::new(McpElicitationResponse::accept(
+            serde_json::json!({"code":"1234"}),
+        ));
+        let result = transport
+            .call_tool_with_elicitation_handler(
+                "authorize",
+                Value::Object(Default::default()),
+                Some(&handler),
+            )
+            .expect("tool result after SSE elicitation");
+        assert_eq!(result["content"][0]["text"], "authorized");
+        assert_eq!(
+            handler.requests.lock().unwrap().as_slice(),
+            &[McpElicitationRequest {
+                server_name: "elicits-sse".to_string(),
+                id: "prompt-1".to_string(),
+                mode: McpElicitationMode::Url,
+                message: "Authorize".to_string(),
+                url: Some("https://example.test/device".to_string()),
+                requested_schema: None,
+            }]
+        );
+        assert!(server.join().expect("join SSE fixture"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sse_elicitation_decline_is_observed_over_wire() {
+        let (url, server) = start_sse_elicitation_wire_fixture(SseWireElicitationMode::Decline);
+        let transport = connect(&McpServerConfig {
+            name: "decline-wire".to_string(),
+            transport: McpTransportKind::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(url),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(1_000),
+            tool_timeout_ms: Some(1_000),
+            ..Default::default()
+        })
+        .expect("connect decline SSE MCP");
+
+        let result = transport
+            .call_tool_with_elicitation_handler(
+                "authorize",
+                Value::Object(Default::default()),
+                None,
+            )
+            .expect("declined elicitation should still return terminal tool result");
+        assert_eq!(result["content"][0]["text"], "declined");
+
+        let SseWireFixtureObservation::TerminalResponse(observed) =
+            server.join().expect("join decline SSE fixture")
+        else {
+            panic!("decline fixture must observe a terminal response");
+        };
+        assert_eq!(observed["id"], "prompt-decline");
+        assert_eq!(observed["result"]["action"], "decline");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sse_malformed_elicitation_error_is_observed_over_wire() {
+        let (url, server) =
+            start_sse_elicitation_wire_fixture(SseWireElicitationMode::MalformedParams);
+        let transport = connect(&McpServerConfig {
+            name: "malformed-wire".to_string(),
+            transport: McpTransportKind::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(url),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(1_000),
+            tool_timeout_ms: Some(1_000),
+            ..Default::default()
+        })
+        .expect("connect malformed SSE MCP");
+
+        let result = transport
+            .call_tool_with_elicitation_handler(
+                "authorize",
+                Value::Object(Default::default()),
+                None,
+            )
+            .expect("malformed elicitation should still return terminal tool result");
+        assert_eq!(result["content"][0]["text"], "malformed declined");
+
+        let SseWireFixtureObservation::TerminalResponse(observed) =
+            server.join().expect("join malformed SSE fixture")
+        else {
+            panic!("malformed fixture must observe a terminal response");
+        };
+        assert_eq!(observed["id"], "prompt-malformed");
+        assert_eq!(observed["error"]["code"], -32602);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sse_elicitation_post_cancellation_closes_peer_before_returning() {
+        let (url, server) = start_sse_elicitation_wire_fixture(SseWireElicitationMode::StallPost);
+        let transport = connect(&McpServerConfig {
+            name: "cancel-post-wire".to_string(),
+            transport: McpTransportKind::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(url),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(1_000),
+            tool_timeout_ms: Some(2_000),
+            ..Default::default()
+        })
+        .expect("connect cancellation SSE MCP");
+        let handler = RecordingElicitationHandler::new(McpElicitationResponse::accept(
+            json!({"code":"1234"}),
+        ));
+        let started = Instant::now();
+        let result = transport.call_tool_with_elicitation_handler_or_cancel(
+            "authorize",
+            Value::Object(Default::default()),
+            Some(&handler),
+            &|| started.elapsed() >= Duration::from_millis(100),
+        );
+
+        assert_eq!(result.unwrap_err(), "MCP tool call cancelled");
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "elicitation POST cancellation took {:?}",
+            started.elapsed()
+        );
+        let SseWireFixtureObservation::PostPeerClosed(peer_closed) =
+            server.join().expect("join stalled POST fixture")
+        else {
+            panic!("stalled fixture must observe the elicitation POST peer");
+        };
+        assert!(
+            peer_closed,
+            "server did not observe the elicitation POST peer close"
+        );
+    }
+
+    #[test]
+    fn sse_elicitation_without_handler_builds_decline_response() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-decline",
+            "method": "elicitation/create",
+            "params": {"message": "Authorize"}
+        });
+
+        assert_eq!(
+            mcp_elicitation_jsonrpc_response(&request, McpElicitationResponse::decline()),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prompt-decline",
+                "result": {"action": "decline"}
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_sse_elicitation_builds_typed_json_rpc_error() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-malformed",
+            "method": "elicitation/create"
+        });
+        let error = mcp_elicitation_request_from_json("server", &request)
+            .expect_err("missing params must fail closed");
+
+        assert_eq!(
+            mcp_jsonrpc_error_response(&request, -32602, error),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prompt-malformed",
+                "error": {
+                    "code": -32602,
+                    "message": "MCP elicitation request missing params"
+                }
+            })
+        );
+
+        for params in [Value::Null, json!([]), json!({}), json!({"message": 7})] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": "prompt-malformed-params",
+                "method": "elicitation/create",
+                "params": params,
+            });
+            assert_eq!(
+                resolve_sse_elicitation("server", &request, None)["error"]["code"],
+                -32602
+            );
+        }
+    }
+
+    #[test]
+    fn sse_elicitation_resolution_without_handler_declines_and_malformed_fails_closed() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-decline",
+            "method": "elicitation/create",
+            "params": {"message": "Authorize"}
+        });
+        assert_eq!(
+            resolve_sse_elicitation("server", &request, None),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "prompt-decline",
+                "result": {"action": "decline"}
+            })
+        );
+
+        let malformed = json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-malformed",
+            "method": "elicitation/create"
+        });
+        assert_eq!(
+            resolve_sse_elicitation("server", &malformed, None)["error"]["code"],
+            -32602
+        );
+    }
+
+    #[test]
+    fn sse_terminal_response_rejects_mismatched_request_id() {
+        let error = parse_terminal_message(
+            json!({"jsonrpc":"2.0","id":99,"result":{"ok":true}}),
+            "tools/call",
+            1,
+        )
+        .expect_err("terminal response id must match the request");
+        assert!(error.contains("mismatched response id"));
+    }
+
+    #[test]
+    fn sse_completed_result_wins_racing_cancellation() {
+        let expected = json!({"content": [{"type": "text", "text": "completed"}]});
+
+        let result = run_sse_operation(select_sse_result_or_cancel(
+            std::future::ready(Ok::<Value, String>(expected.clone())),
+            std::future::ready(()),
+        ));
+
+        assert_eq!(result, Ok(expected));
+    }
+
+    #[test]
+    fn sse_cancel_drops_stalled_request_before_returning() {
+        let server = CancellableSseServer::start();
+        let transport = connect(&McpServerConfig {
+            name: "cancellable_sse".to_string(),
+            transport: McpTransportKind::Sse,
+            command: None,
+            args: Vec::new(),
+            url: Some(server.url()),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(5000),
+            tool_timeout_ms: Some(5000),
+            ..Default::default()
+        })
+        .expect("connect SSE MCP");
+        transport.initialize().expect("initialize SSE MCP");
+        transport.list_tools(None).expect("list SSE tools");
+        let started = Instant::now();
+        let result = transport.call_tool_with_elicitation_handler_or_cancel(
+            "wait",
+            Value::Object(Default::default()),
+            None,
+            &|| started.elapsed() >= Duration::from_millis(50),
+        );
+        let cancellation_elapsed = started.elapsed();
+        // The fixture accepts serially, so this cannot complete until the stalled socket closes.
+        let second = transport
+            .call_tool("wait", Value::Object(Default::default()))
+            .expect("SSE transport remains usable after cancellation cleanup");
+        let reuse_elapsed = started.elapsed();
+
+        assert!(
+            cancellation_elapsed < Duration::from_millis(750),
+            "tool call took {:?}",
+            cancellation_elapsed
+        );
+        assert_eq!(result.unwrap_err(), "MCP tool call cancelled");
+        assert!(
+            reuse_elapsed < Duration::from_millis(750),
+            "SSE transport was not reusable promptly after cancellation: {reuse_elapsed:?}"
+        );
+        assert!(
+            server.first_request_finished(),
+            "cancelled SSE request connection remained active"
+        );
+        assert_eq!(second["content"][0]["text"], "reconnected");
+    }
+
+    #[test]
+    fn sse_resource_cancel_drops_stalled_request_before_reuse() {
+        let server = CancellableSseServer::start();
+        let transport = connect(&McpServerConfig {
+            name: "cancellable_resources".to_string(),
+            transport: McpTransportKind::Sse,
+            command: None,
+            args: Vec::new(),
+            url: Some(server.url()),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(5000),
+            tool_timeout_ms: Some(5000),
+            ..Default::default()
+        })
+        .expect("connect SSE MCP");
+        transport.initialize().expect("initialize SSE MCP");
+        transport.list_tools(None).expect("list SSE tools");
+        let started = Instant::now();
+
+        let result = transport
+            .list_resources_or_cancel(None, &|| started.elapsed() >= Duration::from_millis(50));
+        let cancellation_elapsed = started.elapsed();
+        let second = transport
+            .list_resources(None)
+            .expect("SSE resource transport remains usable after cancellation cleanup");
+
+        assert!(
+            cancellation_elapsed < Duration::from_millis(750),
+            "resource listing took {cancellation_elapsed:?}"
+        );
+        assert_eq!(result.unwrap_err(), "MCP tool call cancelled");
+        assert!(
+            server.first_request_finished(),
+            "cancelled SSE resource request remained active"
+        );
+        assert_eq!(second, json!({"resources": []}));
+    }
+
+    struct CancellableSseServer {
+        addr: std::net::SocketAddr,
+        first_finished: Arc<AtomicBool>,
+    }
+
+    impl CancellableSseServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancellable SSE fixture");
+            let addr = listener.local_addr().expect("cancellable SSE fixture addr");
+            let first_finished = Arc::new(AtomicBool::new(false));
+            let finished_for_server = Arc::clone(&first_finished);
+            std::thread::spawn(move || {
+                let cancellable_calls = AtomicUsize::new(0);
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let request = read_http_request(&mut stream);
+                    if request.contains(r#""method":"tools/call""#)
+                        || request.contains(r#""method":"resources/list""#)
+                    {
+                        let call = cancellable_calls.fetch_add(1, Ordering::SeqCst);
+                        if call == 0 {
+                            stream
+                                .set_read_timeout(None)
+                                .expect("clear stalled request read timeout");
+                            let mut probe = [0u8; 1];
+                            while stream.read(&mut probe).is_ok_and(|read| read != 0) {}
+                            finished_for_server.store(true, Ordering::SeqCst);
+                        } else {
+                            if request.contains(r#""method":"resources/list""#) {
+                                write_json_response(
+                                    &mut stream,
+                                    r#"{"jsonrpc":"2.0","id":4,"result":{"resources":[]}}"#,
+                                );
+                            } else {
+                                write_json_response(
+                                    &mut stream,
+                                    r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"reconnected"}],"isError":false}}"#,
+                                );
+                            }
+                        }
+                    } else if request.contains(r#""method":"tools/list""#) {
+                        write_json_response(
+                            &mut stream,
+                            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits","inputSchema":{"type":"object","properties":{},"required":[]}}]}}"#,
+                        );
+                    } else if request.contains(r#""method":"initialize""#) {
+                        write_json_response(
+                            &mut stream,
+                            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"cancellable_sse","version":"1"}}}"#,
+                        );
+                    } else {
+                        write_json_response(&mut stream, r#"{"jsonrpc":"2.0","result":{}}"#);
+                    }
+                }
+            });
+            Self {
+                addr,
+                first_finished,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn first_request_finished(&self) -> bool {
+            self.first_finished.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn sse_handler_cancel_closes_peer_before_returning() {
+        let (peer_closed_tx, peer_closed_rx) = mpsc::channel();
+        let server = OneShotSseServer::start(move |stream| {
+            let _ = read_http_request(stream);
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("set peer-close timeout");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut byte = [0_u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => {
+                        let _ = peer_closed_tx.send(true);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => {
+                        let _ = peer_closed_tx.send(true);
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = peer_closed_tx.send(false);
+                    return;
+                }
+            }
+        });
+        let config = McpServerConfig {
+            name: "cancel_peer_sse".to_string(),
+            transport: McpTransportKind::Sse,
+            command: None,
+            args: Vec::new(),
+            url: Some(server.url()),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(5000),
+            tool_timeout_ms: Some(5000),
+            ..Default::default()
+        };
+        let transport = StreamableHttpTransport::new(&config, no_auth(&config))
+            .expect("connect cancellable SSE MCP");
+        let started = Instant::now();
+
+        let error = transport
+            .call_tool_with_elicitation_handler_or_cancel(
+                "wait",
+                Value::Object(Default::default()),
+                None,
+                &|| started.elapsed() >= Duration::from_millis(100),
+            )
+            .expect_err("SSE tool call should be cancelled");
+
+        assert_eq!(error, "MCP tool call cancelled");
+        assert!(
+            peer_closed_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("server should observe cancellation peer close"),
+            "cancelled SSE request remained connected after the call returned"
+        );
+    }
+
+    /// A server that streams progress faster than the reader's 25 ms wait
+    /// for a chunk never lets that wait run out, which is where the reader
+    /// looked for a cancel. It looks after each chunk too, so a cancel stops
+    /// the call mid-stream, well before the stream would end.
+    #[test]
+    fn a_cancel_stops_a_call_whose_event_stream_keeps_coming() {
+        const STREAM_FOR: Duration = Duration::from_secs(5);
+        const CANCEL_AFTER: Duration = Duration::from_millis(100);
+        let server = OneShotSseServer::start(|stream| {
+            let _ = read_http_request(stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
+            let progress = concat!(
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",",
+                "\"params\":{\"progressToken\":1,\"progress\":1}}\n\n",
+            );
+            // An event every 5 ms, until the stream ends or the client hangs up.
+            let ends = Instant::now() + STREAM_FOR;
+            while Instant::now() < ends
+                && stream
+                    .write_all(progress.as_bytes())
+                    .and_then(|()| stream.flush())
+                    .is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let config = McpServerConfig {
+            name: "streaming".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some(server.url()),
+            startup_timeout_ms: Some(10_000),
+            tool_timeout_ms: Some(10_000),
+            ..Default::default()
+        };
+        let transport =
+            StreamableHttpTransport::new(&config, no_auth(&config)).expect("an HTTP transport");
+        let started = Instant::now();
+
+        let error = transport
+            .call_tool_with_elicitation_handler_or_cancel("progress", json!({}), None, &|| {
+                started.elapsed() >= CANCEL_AFTER
+            })
+            .expect_err("the call is cancelled");
+        let returned_after = started.elapsed();
+
+        assert_eq!(error, "MCP tool call cancelled");
+        assert!(
+            returned_after < CANCEL_AFTER + Duration::from_millis(150),
+            "the call returned {returned_after:?} after it began, cancelled after \
+             {CANCEL_AFTER:?}, with a stream that lasts {STREAM_FOR:?}"
+        );
+    }
+
+    /// The same for a JSON body that keeps coming: it is read whole, so a
+    /// cancel must not wait for its end either.
+    #[test]
+    fn a_cancel_stops_a_call_whose_json_body_keeps_coming() {
+        const STREAM_FOR: Duration = Duration::from_secs(5);
+        const CANCEL_AFTER: Duration = Duration::from_millis(100);
+        let server = OneShotSseServer::start(|stream| {
+            let _ = read_http_request(stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+            );
+            // Whitespace every 5 ms, until the body ends or the client hangs up.
+            let ends = Instant::now() + STREAM_FOR;
+            while Instant::now() < ends
+                && stream
+                    .write_all(b"    ")
+                    .and_then(|()| stream.flush())
+                    .is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let config = McpServerConfig {
+            name: "streaming".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some(server.url()),
+            startup_timeout_ms: Some(10_000),
+            tool_timeout_ms: Some(10_000),
+            ..Default::default()
+        };
+        let transport =
+            StreamableHttpTransport::new(&config, no_auth(&config)).expect("an HTTP transport");
+        let started = Instant::now();
+
+        let error = transport
+            .call_tool_with_elicitation_handler_or_cancel("slow", json!({}), None, &|| {
+                started.elapsed() >= CANCEL_AFTER
+            })
+            .expect_err("the call is cancelled");
+        let returned_after = started.elapsed();
+
+        assert_eq!(error, "MCP tool call cancelled");
+        assert!(
+            returned_after < CANCEL_AFTER + Duration::from_millis(150),
+            "the call returned {returned_after:?} after it began, cancelled after \
+             {CANCEL_AFTER:?}, with a body that lasts {STREAM_FOR:?}"
+        );
+    }
+
+    #[test]
+    fn sse_response_body_is_bounded() {
+        // A JSON body is read whole; an event stream as its events come.
+        for content_type in ["application/json", "text/event-stream"] {
+            let server = OneShotSseServer::start(move |stream| {
+                let _ = read_http_request(stream);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(&vec![b'x'; MAX_SSE_RESPONSE_BYTES + 1]);
+            });
+
+            let error = request_sse_with_client(
+                &crate::http::blocking_client().expect("an HTTP client"),
+                "oversized",
+                &SseRequestContext {
+                    endpoint: server.url(),
+                    headers: HeaderMap::new(),
+                    id: 1,
+                    method: "tools/list".to_string(),
+                    timeout: Duration::from_secs(2),
+                },
+                json!({}),
+            )
+            .expect_err("oversized SSE response must be rejected")
+            .into_message();
+
+            assert!(
+                error.contains("exceeded maximum body size"),
+                "unexpected oversized {content_type} response error: {error}"
+            );
+        }
+    }
+
+    /// What one `tools/list` (read by the blocking reader) and one
+    /// `tools/call` (read by the async one) come to, each answered by an event
+    /// stream that carries `writes`, one write after the other.
+    fn both_stream_readers(writes: &[&[u8]]) -> [Result<Value, String>; 2] {
+        ["tools/list", "tools/call"].map(|method| {
+            let writes = writes.iter().map(|write| write.to_vec()).collect::<Vec<_>>();
+            let server = OneShotSseServer::start(move |stream| {
+                let _ = read_http_request(stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                );
+                for write in writes {
+                    let _ = stream.write_all(&write);
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let config = McpServerConfig {
+                name: "unreadable".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some(server.url()),
+                startup_timeout_ms: Some(2_000),
+                tool_timeout_ms: Some(2_000),
+                ..Default::default()
+            };
+            let transport =
+                StreamableHttpTransport::new(&config, no_auth(&config)).expect("an HTTP transport");
+            if method == "tools/list" {
+                transport.list_tools(None)
+            } else {
+                transport.call_tool("t", json!({}))
+            }
+        })
+    }
+
+    #[test]
+    fn a_response_followed_by_an_unreadable_line_in_the_same_read_still_arrives() {
+        let response = br#"data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let write = [&response[..], b"\n\ndata: \xff\n\n"].concat();
+
+        for result in both_stream_readers(&[&write]) {
+            assert_eq!(result, Ok(json!({"ok": true})));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_event_before_the_response_ends_the_request_wherever_the_reads_are_cut() {
+        let notification =
+            br#"data: {"jsonrpc":"2.0","method":"notifications/message","params":{}}"#;
+        let response = br#"data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let unreadable: &[u8] = b"data: \xff\n\n";
+        let notified = [&notification[..], b"\n\n"].concat();
+        let answered = [&response[..], b"\n\n"].concat();
+        let notified_then_unreadable = [&notified[..], unreadable].concat();
+        let everything = [&notified[..], unreadable, &answered[..]].concat();
+        let cases: [(&str, Vec<&[u8]>); 3] = [
+            ("all in one write", vec![&everything]),
+            (
+                "the response in a write of its own",
+                vec![&notified_then_unreadable, &answered],
+            ),
+            (
+                "each event in a write of its own",
+                vec![&notified, unreadable, &answered],
+            ),
+        ];
+
+        for (cut, writes) in cases {
+            for result in both_stream_readers(&writes) {
+                let error = result.expect_err(cut);
+                assert!(error.to_lowercase().contains("utf-8"), "{cut}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocking_sse_read_ends_at_the_matching_response() {
+        let (release, released) = mpsc::channel::<()>();
+        let server = OneShotSseServer::start(move |stream| {
+            let _ = read_http_request(stream);
+            let _ = stream.write_all(
+                concat!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"working\"}}\n\n",
+                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n",
+                )
+                .as_bytes(),
+            );
+            let _ = stream.flush();
+            // The stream stays open until the test is done.
+            let _ = released.recv_timeout(FIXTURE_WAIT);
+        });
+        let config = McpServerConfig {
+            name: "held".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some(server.url()),
+            startup_timeout_ms: Some(10_000),
+            ..Default::default()
+        };
+        let transport =
+            StreamableHttpTransport::new(&config, no_auth(&config)).expect("an HTTP transport");
+        let started = Instant::now();
+
+        let tools = transport.list_tools(None);
+
+        let elapsed = started.elapsed();
+        drop(release);
+        assert_eq!(tools, Ok(json!({"tools": []})));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the read waited {elapsed:?} for the stream to end"
+        );
+    }
+
+    #[test]
+    fn sse_initialized_notification_uses_startup_timeout() {
+        let server = SlowSseServer::start_with_stalling_notification();
+        let transport = connect(&McpServerConfig {
+            name: "slow_notify_sse".to_string(),
+            transport: McpTransportKind::Sse,
+            command: None,
+            args: Vec::new(),
+            url: Some(server.url()),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
