@@ -738,3 +738,742 @@ fn request_tokens(
     let status = response.status();
     let body = read_json::<Value>(response);
     if !status.is_success() {
+        // Only the error code is shown: the rest of the answer is the
+        // server's to word.
+        let code = body
+            .as_ref()
+            .and_then(|body| body.get("error")?.as_str())
+            .map(|code| format!(" ({})", printable(code)))
+            .unwrap_or_default();
+        return Err(failed(format!("it answered {status}{code}")));
+    }
+    let body = body.ok_or_else(|| failed("its answer is not JSON".to_string()))?;
+    issued_tokens(&body).map_err(failed)
+}
+
+/// The tokens in a token response, or why there are none to use. Only
+/// Bearer tokens are, since that is how the transports send them.
+fn issued_tokens(body: &Value) -> Result<Tokens, String> {
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let access_token = text("access_token")
+        .filter(|token| !token.is_empty())
+        .ok_or("its answer holds no access token")?;
+    match text("token_type") {
+        Some(token_type) if token_type.eq_ignore_ascii_case("Bearer") => {}
+        Some(token_type) => {
+            return Err(format!(
+                "it issued a '{}' token, not a Bearer token",
+                printable(&token_type)
+            ));
+        }
+        None => return Err("its answer names no token type".to_string()),
+    }
+    // Some servers send the lifetime as a string.
+    let expires_in = body
+        .get("expires_in")
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()));
+    Ok(Tokens {
+        access_token,
+        refresh_token: text("refresh_token"),
+        expires_at: expires_in.map(|seconds| unix_now().saturating_add(seconds)),
+        scope: text("scope"),
+    })
+}
+
+/// GETs a JSON document.
+fn get_json<T: DeserializeOwned>(client: &Client, url: &Url) -> Result<T, String> {
+    let response = client
+        .get(url.clone())
+        .header(ACCEPT, "application/json")
+        .send()
+        .map_err(|error| request_error(&error))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("it answered {status}"));
+    }
+    read_json(response).ok_or_else(|| "its answer is not the JSON expected".to_string())
+}
+
+/// Reads a JSON body of at most [`MAX_RESPONSE_BYTES`] as a `T`.
+fn read_json<T: DeserializeOwned>(response: Response) -> Option<T> {
+    let mut body = Vec::new();
+    response
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_RESPONSE_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+/// The `resource_metadata` parameter of the Bearer challenge in the
+/// `WWW-Authenticate` headers.
+fn resource_metadata(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|challenges| bearer_param(challenges, "resource_metadata"))
+}
+
+/// The value of the parameter `name` in the Bearer challenge of a
+/// `WWW-Authenticate` value, which may hold several challenges. Scheme and
+/// parameter names match in any case; values may be quoted or bare.
+fn bearer_param(challenges: &str, name: &str) -> Option<String> {
+    let mut rest = challenges;
+    let mut in_bearer = false;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if rest.is_empty() {
+            return None;
+        }
+        let token_end = rest
+            .find(|c: char| c == '=' || c == ',' || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let after = rest[token_end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        match after.strip_prefix('=') {
+            Some(value) => {
+                let (value, remaining) =
+                    param_value(value.trim_start_matches(|c: char| c.is_ascii_whitespace()));
+                if in_bearer && token.eq_ignore_ascii_case(name) {
+                    return Some(value);
+                }
+                rest = remaining;
+            }
+            // A token not followed by `=` starts the next challenge.
+            None => {
+                in_bearer = token.eq_ignore_ascii_case("Bearer");
+                rest = &rest[token_end..];
+            }
+        }
+    }
+}
+
+/// Reads a parameter value, quoted or bare, and returns it with the text
+/// after it.
+fn param_value(text: &str) -> (String, &str) {
+    let Some(quoted) = text.strip_prefix('"') else {
+        let end = text
+            .find(|c: char| c == ',' || c.is_ascii_whitespace())
+            .unwrap_or(text.len());
+        return (text[..end].to_string(), &text[end..]);
+    };
+    let mut value = String::new();
+    let mut characters = quoted.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' => return (value, &quoted[index + 1..]),
+            '\\' => value.extend(characters.next().map(|(_, escaped)| escaped)),
+            character => value.push(character),
+        }
+    }
+    (value, "")
+}
+
+/// `path` on `url`'s origin.
+fn on_origin(url: &Url, path: &str) -> Url {
+    let mut on_origin = url.clone();
+    on_origin.set_path(path);
+    on_origin.set_query(None);
+    on_origin.set_fragment(None);
+    on_origin
+}
+
+/// `url`, when OAuth may use it: over https, or over plain http only to
+/// this machine, as the MCP authorization spec requires of authorization
+/// server endpoints.
+fn oauth_url(url: &str) -> Option<Url> {
+    let url = Url::parse(url).ok()?;
+    let on_this_machine = match url.host()? {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    };
+    (url.scheme() == "https" || (url.scheme() == "http" && on_this_machine)).then_some(url)
+}
+
+/// Whether the protected resource `resource` covers the server at
+/// `server_url`: it is on the same origin, and the server's url starts with
+/// it (RFC 9728 §3.3, which asks for the same url, loosened to a prefix).
+fn resource_covers(resource: &str, server_url: &Url) -> bool {
+    Url::parse(resource).is_ok_and(|resource| {
+        resource.origin() == server_url.origin()
+            && server_url
+                .as_str()
+                .starts_with(resource.as_str().trim_end_matches('/'))
+    })
+}
+
+/// Text a server sent, fit for a terminal: without control characters, and
+/// no longer than 200 characters.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect()
+}
+
+/// The loopback listener the browser comes back to. Dropping it releases
+/// the port.
+struct Callback {
+    listener: TcpListener,
+    redirect_uri: String,
+}
+
+impl Callback {
+    /// Listens on 127.0.0.1 only, at the configured port or any free one.
+    fn listen(server: &McpServerConfig) -> Result<Self, String> {
+        let failed = |error: io::Error| {
+            format!(
+                "failed to listen for the browser login of MCP server '{}': {error}",
+                server.name
+            )
+        };
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, server.oauth_callback_port.unwrap_or(0)))
+                .map_err(failed)?;
+        listener.set_nonblocking(true).map_err(failed)?;
+        let port = listener.local_addr().map_err(failed)?.port();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://127.0.0.1:{port}/callback"),
+        })
+    }
+
+    /// Waits up to `timeout` for the browser to come back to `/callback`
+    /// with the `state` sent and a code, which it claims (see
+    /// [`McpLoginCancel`]), or until `cancel` stops the login. Any other
+    /// request is answered with 404, and a callback with another state with
+    /// an error page; the wait goes on after both. However it ends, the
+    /// port is freed.
+    fn wait_for_code(
+        self,
+        name: &str,
+        state: &str,
+        timeout: Duration,
+        cancel: &McpLoginCancel,
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            stop_if_cancelled(cancel, name)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for the browser login for MCP server '{name}'"
+                ));
+            }
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Some(outcome) = answer_callback(stream, name, state, remaining, cancel) {
+                        return outcome;
+                    }
+                }
+                // Nothing yet, or a connection that failed before it could
+                // be accepted.
+                Err(_) => std::thread::sleep(CALLBACK_POLL.min(remaining)),
+            }
+        }
+    }
+}
+
+/// Answers one connection to the callback listener, and returns what the
+/// browser came back with: `None` for a request that is not the callback
+/// for this login, that never arrives, or that is still arriving when
+/// `cancel` stops the login. A code is claimed before the page says the
+/// login is complete; one that comes after a cancel is turned away.
+fn answer_callback(
+    mut stream: TcpStream,
+    name: &str,
+    state: &str,
+    remaining: Duration,
+    cancel: &McpLoginCancel,
+) -> Option<Result<String, String>> {
+    // An accepted socket may or may not inherit the listener's nonblocking
+    // mode. It is read without blocking (see `read_request_line`), and
+    // answered blocking, which its write timeout bounds.
+    stream.set_nonblocking(true).ok()?;
+    stream.set_write_timeout(Some(CALLBACK_READ_TIMEOUT)).ok()?;
+    let read_by = Instant::now() + remaining.clamp(Duration::from_millis(1), CALLBACK_READ_TIMEOUT);
+    let (method, target) = read_request_line(&mut stream, read_by, cancel)?;
+    stream.set_nonblocking(false).ok()?;
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if method != "GET" || path != "/callback" {
+        respond(&mut stream, "404 Not Found", "Not found.");
+        return None;
+    }
+    let params = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    // Another state means another login, such as an old browser tab's, or a
+    // page that forged it: it is turned away, and this login waits on.
+    if params.get("state").map(String::as_str) != Some(state) {
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "This is not the login DeepAnvil is waiting for. Finish the login DeepAnvil opened most recently.",
+        );
+        return None;
+    }
+    // From here the login finishes, unless a cancel came first.
+    let outcome = callback_code(name, &params).and_then(|code| {
+        if cancel.finish() {
+            Ok(code)
+        } else {
+            Err(cancelled(name))
+        }
+    });
+    match &outcome {
+        Ok(_) => respond(
+            &mut stream,
+            "200 OK",
+            "Login complete. You can close this window.",
+        ),
+        Err(_) => respond(
+            &mut stream,
+            "400 Bad Request",
+            "Login failed. Return to DeepAnvil to see why.",
+        ),
+    }
+    Some(outcome)
+}
+
+/// The code a callback with the `state` sent came back with, or why the
+/// login failed.
+fn callback_code(name: &str, params: &HashMap<String, String>) -> Result<String, String> {
+    if let Some(error) = params.get("error") {
+        let description = params
+            .get("error_description")
+            .map(|description| format!(": {}", printable(description)))
+            .unwrap_or_default();
+        return Err(format!(
+            "the authorization server refused the login for MCP server '{name}' ({}){description}",
+            printable(error)
+        ));
+    }
+    params
+        .get("code")
+        .filter(|code| !code.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            format!("the browser login for MCP server '{name}' came back without a code")
+        })
+}
+
+/// Reads a request's head from `stream`, which does not block, and returns
+/// its method and target: `None` when the head is not whole by `deadline`,
+/// or once `cancel` is set. While nothing more has come it sleeps a poll and
+/// looks again, as the accept loop does, so a connection that sends nothing
+/// keeps a cancelled login waiting a poll at most. A read that waited with a
+/// timeout instead would do as much, but Windows leaves a socket whose
+/// receive timed out in an indeterminate state, not to be read again.
+fn read_request_line(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    cancel: &McpLoginCancel,
+) -> Option<(String, String)> {
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if head.len() > MAX_CALLBACK_REQUEST_BYTES || left.is_zero() || cancel.is_cancelled() {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(read) => head.extend_from_slice(&chunk[..read]),
+            // Nothing more yet.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(CALLBACK_POLL.min(left));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut request_line = head.lines().next()?.split_whitespace();
+    Some((
+        request_line.next()?.to_string(),
+        request_line.next()?.to_string(),
+    ))
+}
+
+/// Answers with a short page, and closes the connection.
+fn respond(stream: &mut TcpStream, status: &str, message: &str) {
+    let body =
+        format!("<!doctype html><meta charset=\"utf-8\"><title>DeepAnvil</title><p>{message}</p>\n");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use deepanvil_core::config::mcp_credentials::load_mcp_credential;
+    use serde_json::json;
+
+    use super::test_server::{
+        FIXTURE_WAIT, OAuthTestBehavior, OAuthTestServer, TokenGate, test_browser,
+    };
+    use super::*;
+
+    fn options(credentials_path: &Path, open_browser: OpenBrowser) -> McpLoginOptions {
+        McpLoginOptions {
+            callback_timeout: FIXTURE_WAIT,
+            ..McpLoginOptions::new(credentials_path.to_path_buf(), open_browser)
+        }
+    }
+
+    #[test]
+    fn login_discovers_registers_and_stores_tokens() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let (browser, page) = test_browser();
+
+        login(&server.config("docs"), options(&credentials, browser)).expect("log in");
+
+        assert_eq!(
+            server.trail(),
+            [
+                "POST /mcp",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-authorization-server/tenant",
+                "POST /register",
+                "GET /authorize",
+                "POST /token",
+            ]
+        );
+        let probe = &server.requests_to("/mcp")[0];
+        assert_eq!(probe.json()["method"], "initialize");
+        assert_eq!(probe.header("authorization"), None);
+
+        let registration = &server.requests_to("/register")[0];
+        let redirect_uri = registration.json()["redirect_uris"][0]
+            .as_str()
+            .expect("a redirect uri")
+            .to_string();
+        assert!(
+            redirect_uri.starts_with("http://127.0.0.1:") && redirect_uri.ends_with("/callback"),
+            "{redirect_uri}"
+        );
+        assert_eq!(
+            registration.json(),
+            json!({
+                "client_name": "DeepAnvil",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none"
+            })
+        );
+
+        let authorization = &server.requests_to("/authorize")[0].query;
+        assert_eq!(authorization["response_type"], "code");
+        assert_eq!(authorization["client_id"], "registered-client");
+        assert_eq!(authorization["redirect_uri"], redirect_uri);
+        assert_eq!(authorization["code_challenge_method"], "S256");
+        assert_eq!(authorization["code_challenge"].len(), 43);
+        assert_eq!(authorization["resource"], server.mcp_url());
+        assert_eq!(authorization["scope"], "mcp.read mcp.write");
+        assert!(!authorization["state"].is_empty());
+
+        // The server issues tokens only for a verifier that matches the
+        // challenge by S256.
+        let exchange = server.requests_to("/token")[0].form();
+        assert_eq!(exchange["grant_type"], "authorization_code");
+        assert_eq!(exchange["code"], "code-1");
+        assert_eq!(exchange["redirect_uri"], redirect_uri);
+        assert_eq!(exchange["client_id"], "registered-client");
+        assert_eq!(exchange["code_verifier"].len(), 64);
+        assert_eq!(exchange["resource"], server.mcp_url());
+
+        let credential = load_mcp_credential(&credentials, "docs", &server.mcp_url())
+            .expect("read the credentials")
+            .expect("a stored login");
+        assert_eq!(credential.access_token, "at-1");
+        assert_eq!(credential.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(credential.server_url, server.mcp_url());
+        assert_eq!(credential.resource, server.mcp_url());
+        assert_eq!(credential.token_endpoint, format!("{}/token", server.url()));
+        assert_eq!(credential.client_id, "registered-client");
+        assert_eq!(credential.scope.as_deref(), Some("mcp.read mcp.write"));
+        assert!(
+            credential
+                .expires_at
+                .is_some_and(|at| at > unix_now() + 3000)
+        );
+        assert!(
+            page.recv_timeout(FIXTURE_WAIT)
+                .expect("the callback page")
+                .contains("Login complete. You can close this window.")
+        );
+    }
+
+    #[test]
+    fn login_uses_a_configured_client_id_without_registering() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let mut config = server.config("docs");
+        config.oauth_client_id = Some("configured-client".to_string());
+        let (browser, _page) = test_browser();
+
+        login(&config, options(&credentials, browser)).expect("log in");
+
+        assert!(server.requests_to("/register").is_empty());
+        assert_eq!(
+            server.requests_to("/authorize")[0].query["client_id"],
+            "configured-client"
+        );
+        assert_eq!(
+            server.requests_to("/token")[0].form()["client_id"],
+            "configured-client"
+        );
+        let credential = load_mcp_credential(&credentials, "docs", &server.mcp_url())
+            .expect("read the credentials")
+            .expect("a stored login");
+        assert_eq!(credential.client_id, "configured-client");
+        assert_eq!(credential.access_token, "at-1");
+    }
+
+    #[test]
+    fn login_finds_the_resource_metadata_at_the_well_known_url() {
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            bare_challenge: true,
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let (browser, _page) = test_browser();
+
+        login(&server.config("docs"), options(&credentials, browser)).expect("log in");
+
+        assert_eq!(
+            server.trail()[..3],
+            [
+                "POST /mcp",
+                "GET /.well-known/oauth-protected-resource",
+                "GET /.well-known/oauth-authorization-server/tenant",
+            ]
+        );
+        assert!(
+            load_mcp_credential(&credentials, "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    /// A browser the authorization server sends back to the callback with a
+    /// state of its own (`OAuthTestBehavior::wrong_state`), which then comes
+    /// back again with the state DeepAnvil sent. It hands back both pages.
+    fn browser_with_a_stray_callback() -> (OpenBrowser, std::sync::mpsc::Receiver<String>) {
+        let (page_sender, pages) = std::sync::mpsc::channel();
+        let browser = move |url: &str| {
+            let authorization = url::Url::parse(url).map_err(io::Error::other)?;
+            let sent_state = authorization
+                .query_pairs()
+                .find(|(name, _)| name == "state")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            std::thread::spawn(move || {
+                let Ok(client) = crate::http::blocking_client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(FIXTURE_WAIT)
+                    .build()
+                else {
+                    return;
+                };
+                let Some(stray) =
+                    client
+                        .get(authorization.as_str())
+                        .send()
+                        .ok()
+                        .and_then(|response| {
+                            let location = response.headers().get(reqwest::header::LOCATION)?;
+                            url::Url::parse(location.to_str().ok()?).ok()
+                        })
+                else {
+                    return;
+                };
+                let code = stray
+                    .query_pairs()
+                    .find(|(name, _)| name == "code")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                let mut right = stray.clone();
+                right
+                    .query_pairs_mut()
+                    .clear()
+                    .append_pair("code", &code)
+                    .append_pair("state", &sent_state);
+                for callback in [stray, right] {
+                    let page = client
+                        .get(callback.as_str())
+                        .send()
+                        .and_then(Response::text)
+                        .unwrap_or_default();
+                    let _ = page_sender.send(page);
+                }
+            });
+            Ok(())
+        };
+        (Box::new(browser), pages)
+    }
+
+    /// A browser that goes to the authorization url, then sends the request
+    /// of the callback it is sent back to itself, in two pieces, a few of
+    /// the callback's polls apart, as a slow connection might. It hands back
+    /// the page it gets.
+    fn browser_with_a_slow_callback() -> (OpenBrowser, std::sync::mpsc::Receiver<String>) {
+        let (page_sender, page) = std::sync::mpsc::channel();
+        let browser = move |url: &str| {
+            let url = url.to_string();
+            std::thread::spawn(move || {
+                let Ok(client) = crate::http::blocking_client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(FIXTURE_WAIT)
+                    .build()
+                else {
+                    return;
+                };
+                let Some(callback) = client.get(&url).send().ok().and_then(|response| {
+                    let location = response.headers().get(reqwest::header::LOCATION)?;
+                    url::Url::parse(location.to_str().ok()?).ok()
+                }) else {
+                    return;
+                };
+                let Ok(mut stream) =
+                    TcpStream::connect(("127.0.0.1", callback.port().unwrap_or_default()))
+                else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(FIXTURE_WAIT));
+                let request = format!(
+                    "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                    callback.path(),
+                    callback.query().unwrap_or_default()
+                );
+                let (first, rest) = request.split_at(request.len() / 2);
+                let _ = stream.write_all(first.as_bytes());
+                std::thread::sleep(CALLBACK_POLL * 5);
+                let _ = stream.write_all(rest.as_bytes());
+                let mut text = String::new();
+                let _ = stream.read_to_string(&mut text);
+                let _ = page_sender.send(text);
+            });
+            Ok(())
+        };
+        (Box::new(browser), page)
+    }
+
+    #[test]
+    fn a_callback_that_arrives_in_pieces_is_read_whole() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let (browser, page) = browser_with_a_slow_callback();
+
+        login(&server.config("docs"), options(&credentials, browser)).expect("log in");
+
+        let page = page.recv_timeout(FIXTURE_WAIT).expect("the callback page");
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        assert!(page.contains("Login complete."), "{page}");
+        assert!(
+            load_mcp_credential(&credentials, "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_callback_with_another_state_is_turned_away_and_the_login_waits_on() {
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            wrong_state: true,
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let (browser, pages) = browser_with_a_stray_callback();
+
+        login(&server.config("docs"), options(&credentials, browser))
+            .expect("the callback with the state DeepAnvil sent logs in");
+
+        let stray = pages.recv_timeout(FIXTURE_WAIT).expect("the stray page");
+        assert!(
+            stray.contains("This is not the login DeepAnvil is waiting for"),
+            "{stray}"
+        );
+        let right = pages.recv_timeout(FIXTURE_WAIT).expect("the login page");
+        assert!(right.contains("Login complete."), "{right}");
+        assert_eq!(server.requests_to("/token").len(), 1);
+        assert!(
+            load_mcp_credential(&credentials, "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn login_times_out_when_no_callback_arrives() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let port = free_port();
+        let mut config = server.config("docs");
+        config.oauth_callback_port = Some(port);
+        let options = McpLoginOptions {
+            callback_timeout: Duration::from_millis(200),
+            ..McpLoginOptions::new(
+                home.path().join("mcp-credentials.json"),
+                Box::new(|_: &str| Ok(())),
+            )
+        };
+        let started = Instant::now();
+
+        let error = login(&config, options).expect_err("no browser comes back");
+
+        assert_eq!(
+            error,
+            "timed out waiting for the browser login for MCP server 'docs'"
+        );
+        assert!(started.elapsed() < FIXTURE_WAIT, "{:?}", started.elapsed());
+        assert_eq!(
+            server.requests_to("/register")[0].json()["redirect_uris"][0],
+            format!("http://127.0.0.1:{port}/callback")
+        );
+        assert_freed(port);
+    }
+
+    /// Asserts that the login has let `port` go. A process another test
+    /// launches as the login ends holds a copy of the login's socket until
+    /// its launch is done, so the port can stay taken a moment longer.
+    fn assert_freed(port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(error) = TcpListener::bind(("127.0.0.1", port)) {
+            assert!(
+                Instant::now() < deadline,
+                "the callback port is still taken: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A port nothing listens on, for a login's callback.
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("find a free port")
+            .port()
+    }
+
+    /// Logs in to `config` on a thread of its own, with a browser that opens
+    /// and never comes back, so the login waits for the callback until
