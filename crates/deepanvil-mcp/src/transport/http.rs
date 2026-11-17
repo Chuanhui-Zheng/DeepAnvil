@@ -782,3 +782,787 @@ impl SseFallbackTransport {
             .ok_or_else(|| format!("MCP server '{}' is not initialized", self.config.name))
     }
 }
+
+impl McpTransport for SseFallbackTransport {
+    fn session_generation(&self) -> u64 {
+        self.transport
+            .get()
+            .map_or(0, |transport| transport.session_generation())
+    }
+
+    fn capability_receipt(&self) -> Option<CapabilityReceipt> {
+        self.transport.get()?.capability_receipt()
+    }
+
+    fn initialize(&self) -> Result<Value, String> {
+        if let Some(transport) = self.transport.get() {
+            return transport.initialize();
+        }
+        let (transport, result) = self.start()?;
+        // Should two calls race here, the first to finish is kept.
+        let _ = self.transport.set(transport);
+        Ok(result)
+    }
+
+    fn list_tools(&self, cursor: Option<&str>) -> Result<Value, String> {
+        self.transport()?.list_tools(cursor)
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.transport()?.call_tool(name, arguments)
+    }
+
+    fn call_tool_with_elicitation_handler(
+        &self,
+        name: &str,
+        arguments: Value,
+        handler: Option<&dyn McpElicitationHandler>,
+    ) -> Result<Value, String> {
+        self.transport()?
+            .call_tool_with_elicitation_handler(name, arguments, handler)
+    }
+
+    fn call_tool_with_elicitation_handler_or_cancel(
+        &self,
+        name: &str,
+        arguments: Value,
+        handler: Option<&dyn McpElicitationHandler>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.transport()?
+            .call_tool_with_elicitation_handler_or_cancel(name, arguments, handler, should_cancel)
+    }
+
+    fn list_resources(&self, cursor: Option<&str>) -> Result<Value, String> {
+        self.transport()?.list_resources(cursor)
+    }
+
+    fn list_resources_or_cancel(
+        &self,
+        cursor: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.transport()?
+            .list_resources_or_cancel(cursor, should_cancel)
+    }
+
+    fn list_resource_templates(&self, cursor: Option<&str>) -> Result<Value, String> {
+        self.transport()?.list_resource_templates(cursor)
+    }
+
+    fn list_resource_templates_or_cancel(
+        &self,
+        cursor: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.transport()?
+            .list_resource_templates_or_cancel(cursor, should_cancel)
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<Value, String> {
+        self.transport()?.read_resource(uri)
+    }
+
+    fn read_resource_or_cancel(
+        &self,
+        uri: &str,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.transport()?
+            .read_resource_or_cancel(uri, should_cancel)
+    }
+
+    fn list_prompts(&self, cursor: Option<&str>) -> Result<Value, String> {
+        self.transport()?.list_prompts(cursor)
+    }
+
+    fn get_prompt(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.transport()?.get_prompt(name, arguments)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.transport
+            .get()
+            .is_some_and(|transport| transport.is_closed())
+    }
+}
+
+pub(crate) fn resolve_sse_elicitation(
+    server_name: &str,
+    request: &Value,
+    handler: Option<&dyn McpElicitationHandler>,
+) -> Value {
+    match mcp_elicitation_request_from_json(server_name, request) {
+        Ok(request_value) => {
+            let decision = match handler {
+                Some(handler) => handler.handle_elicitation(request_value),
+                None => Ok(McpElicitationResponse::decline()),
+            };
+            match decision {
+                Ok(response) => mcp_elicitation_jsonrpc_response(request, response),
+                Err(error) => mcp_jsonrpc_error_response(request, -32000, error),
+            }
+        }
+        Err(error) => mcp_jsonrpc_error_response(request, -32602, error),
+    }
+}
+
+async fn request_sse_with_async_client(
+    request: SseAsyncRequest,
+) -> Result<Value, HttpRequestError> {
+    let response_future = request
+        .client
+        .post(&request.context.endpoint)
+        .headers(request.context.headers.clone())
+        .timeout(request.context.timeout)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": request.context.id,
+            "method": request.context.method,
+            "params": request.params
+        }))
+        .send();
+    tokio::pin!(response_future);
+    let response = loop {
+        tokio::select! {
+            result = &mut response_future => {
+                break result.map_err(|error| {
+                    if error.is_timeout() {
+                        format!(
+                            "MCP SSE request '{}' timed out after {}",
+                            request.context.method,
+                            format_duration(request.context.timeout)
+                        )
+                    } else {
+                        format!("MCP SSE request '{}' failed: {}", request.context.method, error.without_url())
+                    }
+                })?;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if request.cancel.load(Ordering::Acquire) {
+                    return Err("MCP tool call cancelled".to_string().into());
+                }
+            }
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(HttpRequestError::status(&request.context, status));
+    }
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+    {
+        let text = read_bounded_async_sse_response(response, &request.cancel).await?;
+        return Ok(parse_terminal_sse_message(
+            &text,
+            &request.context.method,
+            request.context.id,
+        )?);
+    }
+    Ok(read_sse_stream(
+        response,
+        &request.cancel,
+        request.context,
+        request.elicitation_sender,
+    )
+    .await?)
+}
+
+async fn read_sse_stream(
+    mut response: reqwest::Response,
+    cancel: &AtomicBool,
+    context: SseRequestContext,
+    elicitation_sender: mpsc::Sender<SseElicitationEnvelope>,
+) -> Result<Value, String> {
+    let mut decoder = SseDecoder::new();
+    let mut total = 0usize;
+    loop {
+        let chunk = tokio::select! {
+            result = response.chunk() => result
+                .map_err(|error| format!("failed to read MCP SSE response: {error}"))?,
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("MCP tool call cancelled".to_string());
+                }
+                continue;
+            }
+        };
+        // A server that streams faster than the wait above never lets it run
+        // out: a cancel is looked for after each chunk too.
+        if cancel.load(Ordering::Acquire) {
+            return Err("MCP tool call cancelled".to_string());
+        }
+        let Some(chunk) = chunk else {
+            return parse_unterminated_sse_event(decoder, &context.method, context.id);
+        };
+        total = total.saturating_add(chunk.len());
+        if total > MAX_SSE_RESPONSE_BYTES {
+            return Err(format!(
+                "MCP SSE response exceeded maximum body size of {MAX_SSE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        // An event that cannot be read ends the request, once the events
+        // before it are read: `push` gives those out first, and reports the
+        // event in the call after. So it is asked again until it has no more.
+        let mut bytes: &[u8] = &chunk;
+        loop {
+            let events = decoder.push(bytes)?;
+            bytes = &[];
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                let Some(message) = sse_event_message(&event)? else {
+                    continue;
+                };
+                if is_server_request(&message) {
+                    if is_elicitation_create_request(&message) {
+                        // The handler is asked on the thread that sent the request.
+                        let (sender, receiver) = tokio::sync::oneshot::channel();
+                        elicitation_sender
+                            .send(SseElicitationEnvelope {
+                                request: message,
+                                response: sender,
+                            })
+                            .map_err(|_| "MCP SSE elicitation handler stopped".to_string())?;
+                        let answer = await_sse_elicitation_response(receiver, cancel).await?;
+                        // The server waits for the answer, so one that cannot
+                        // reach it ends the request.
+                        post_sse_message(
+                            &context.endpoint,
+                            &context.headers,
+                            answer,
+                            context.timeout,
+                            cancel,
+                        )
+                        .await?;
+                    } else {
+                        // Best effort: the request under way may be answered
+                        // all the same. A cancel shows at the next read.
+                        let _ = post_sse_message(
+                            &context.endpoint,
+                            &context.headers,
+                            server_request_reply(&message),
+                            context.timeout,
+                            cancel,
+                        )
+                        .await;
+                    }
+                } else if is_response_to(&message, context.id) {
+                    return parse_terminal_message(message, &context.method, context.id);
+                }
+            }
+        }
+    }
+}
+
+async fn await_sse_elicitation_response(
+    mut receiver: tokio::sync::oneshot::Receiver<Value>,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    loop {
+        tokio::select! {
+            response = &mut receiver => {
+                return response
+                    .map_err(|_| "MCP SSE elicitation response was dropped".to_string());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("MCP tool call cancelled".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// The JSON message an event carries, or `None` when it carries no data.
+/// Whitespace around the data is not part of it.
+fn sse_event_message(event: &SseEvent) -> Result<Option<Value>, String> {
+    let data = event.data.trim();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(data)
+        .map(Some)
+        .map_err(|error| format!("invalid MCP SSE event: {error}"))
+}
+
+fn parse_terminal_sse_message(text: &str, method: &str, request_id: u64) -> Result<Value, String> {
+    let response = parse_sse_or_json_response(text, request_id)
+        .map_err(|error| format!("invalid MCP SSE response for '{method}': {error}"))?;
+    parse_terminal_message(response, method, request_id)
+}
+
+/// The response of a stream that ended without one: what `decoder` has left,
+/// an event not followed by a blank line, is read as the response.
+fn parse_unterminated_sse_event(
+    decoder: SseDecoder,
+    method: &str,
+    request_id: u64,
+) -> Result<Value, String> {
+    let message = decoder
+        .finish()
+        .and_then(|event| event.as_ref().map_or(Ok(None), sse_event_message))
+        .map_err(|error| format!("invalid MCP SSE response for '{method}': {error}"))?;
+    match message {
+        Some(message) => parse_terminal_message(message, method, request_id),
+        None => Err(format!("MCP SSE request '{method}' missing result")),
+    }
+}
+
+pub(crate) fn parse_terminal_message(
+    response: Value,
+    method: &str,
+    request_id: u64,
+) -> Result<Value, String> {
+    if response.get("id") != Some(&Value::from(request_id)) {
+        return Err(format!(
+            "MCP SSE request '{method}' returned mismatched response id"
+        ));
+    }
+    if let Some(error) = response.get("error") {
+        let error = deepanvil_core::history_redaction::redact_sensitive_text(&error.to_string());
+        return Err(format!("MCP SSE request '{method}' failed: {error}"));
+    }
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("MCP SSE request '{method}' missing result"))
+}
+
+async fn post_sse_message(
+    endpoint: &str,
+    headers: &HeaderMap,
+    message: Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let client = crate::http::client()
+        .map_err(|error| format!("failed to write MCP SSE response: {error}"))?;
+    let response_future = client
+        .post(endpoint)
+        .headers(headers.clone())
+        .timeout(timeout)
+        .json(&message)
+        .send();
+    tokio::pin!(response_future);
+    let response = loop {
+        tokio::select! {
+            result = &mut response_future => {
+                break result.map_err(|error| format!("failed to write MCP SSE response: {}", error.without_url()))?;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("MCP tool call cancelled".to_string());
+                }
+            }
+        }
+    };
+    if !response.status().is_success() {
+        return Err(format!(
+            "failed to write MCP SSE response: server returned {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+async fn read_bounded_async_sse_response(
+    mut response: reqwest::Response,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let mut bytes = Vec::with_capacity(MAX_SSE_RESPONSE_BYTES.min(8 * 1024));
+    loop {
+        let chunk = tokio::select! {
+            result = response.chunk() => result
+                .map_err(|error| format!("failed to read MCP SSE response: {error}"))?,
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("MCP tool call cancelled".to_string());
+                }
+                continue;
+            }
+        };
+        // As in `read_sse_stream`: a body that comes faster than the wait
+        // above never lets it run out, so a cancel is looked for here too.
+        if cancel.load(Ordering::Acquire) {
+            return Err("MCP tool call cancelled".to_string());
+        }
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > MAX_SSE_RESPONSE_BYTES {
+            return Err(format!(
+                "MCP SSE response exceeded maximum body size of {MAX_SSE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("MCP SSE response was not valid UTF-8: {error}"))
+}
+
+/// Sends one JSON-RPC request to the server `server_name` and reads its
+/// response, which comes back with the response headers. An event stream is
+/// read only up to the response, as [`read_sse_response`] says.
+fn request_sse_with_client(
+    client: &reqwest::blocking::Client,
+    server_name: &str,
+    context: &SseRequestContext,
+    params: Value,
+) -> Result<(Value, HeaderMap), HttpRequestError> {
+    let method = &context.method;
+    let response = client
+        .post(&context.endpoint)
+        .headers(context.headers.clone())
+        .timeout(context.timeout)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": context.id,
+            "method": method,
+            "params": params
+        }))
+        .send()
+        .map_err(|error| {
+            if error.is_timeout() {
+                format!(
+                    "MCP SSE request '{method}' timed out after {}",
+                    format_duration(context.timeout)
+                )
+            } else {
+                format!("MCP SSE request '{method}' failed: {}", error.without_url())
+            }
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(HttpRequestError::status(context, status));
+    }
+    let headers = response.headers().clone();
+    let result = if is_event_stream(&headers) {
+        // Replies go to the session the response is in, which the response
+        // to `initialize` is the first to name.
+        let mut reply_headers = context.headers.clone();
+        if let Some(session) = headers
+            .get(MCP_SESSION_ID_HEADER)
+            .filter(|session| !session.is_empty())
+        {
+            reply_headers.insert(MCP_SESSION_ID_HEADER, session.clone());
+        }
+        read_sse_response(client, server_name, context, &reply_headers, response)?
+    } else {
+        let text = read_bounded_sse_response(response)?;
+        parse_terminal_sse_message(&text, method, context.id)?
+    };
+    Ok((result, headers))
+}
+
+/// Whether `headers` say the body is an event stream.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
+}
+
+/// Reads the event stream the server `server_name` answers `context`'s
+/// request with, up to the response: that ends the read, as the server may
+/// keep the stream open after it. Each request the server sends first is
+/// answered with a POST that carries `reply_headers`: a question
+/// (`elicitation/create`) is declined, as no one is there to ask, and any
+/// other request is answered as [`server_request_reply`] says, best effort.
+/// Notifications, and responses to other requests, are skipped. At most
+/// [`MAX_SSE_RESPONSE_BYTES`] are read.
+fn read_sse_response(
+    client: &reqwest::blocking::Client,
+    server_name: &str,
+    context: &SseRequestContext,
+    reply_headers: &HeaderMap,
+    mut response: reqwest::blocking::Response,
+) -> Result<Value, String> {
+    let method = &context.method;
+    let invalid = |error: String| format!("invalid MCP SSE response for '{method}': {error}");
+    let mut decoder = SseDecoder::new();
+    let mut total = 0usize;
+    let mut chunk = vec![0u8; 8 * 1024];
+    loop {
+        let read = response
+            .read(&mut chunk)
+            .map_err(|error| format!("failed to read MCP SSE response: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
+        if total > MAX_SSE_RESPONSE_BYTES {
+            return Err(format!(
+                "MCP SSE response exceeded maximum body size of {MAX_SSE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        // An event that cannot be read ends the request, once the events
+        // before it are read: `push` gives those out first, and reports the
+        // event in the call after. So it is asked again until it has no more.
+        let mut bytes = &chunk[..read];
+        loop {
+            let events = decoder.push(bytes).map_err(invalid)?;
+            bytes = &[];
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                let Some(message) = sse_event_message(&event).map_err(invalid)? else {
+                    continue;
+                };
+                if is_server_request(&message) {
+                    let reply = |answer: &Value| {
+                        post_sse_reply(
+                            client,
+                            &context.endpoint,
+                            reply_headers,
+                            answer,
+                            context.timeout,
+                        )
+                    };
+                    if is_elicitation_create_request(&message) {
+                        // The server waits for the answer, so one that cannot
+                        // reach it ends the request.
+                        reply(&resolve_sse_elicitation(server_name, &message, None))?;
+                    } else {
+                        // Best effort: the request under way may be answered
+                        // all the same.
+                        let _ = reply(&server_request_reply(&message));
+                    }
+                } else if is_response_to(&message, context.id) {
+                    return parse_terminal_message(message, method, context.id);
+                }
+            }
+        }
+    }
+    // The server ended the stream without a response.
+    parse_unterminated_sse_event(decoder, method, context.id)
+}
+
+/// POSTs `reply`, DeepAnvil's answer to a request from the server, to `endpoint`.
+fn post_sse_reply(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    headers: &HeaderMap,
+    reply: &Value,
+    timeout: Duration,
+) -> Result<(), String> {
+    let response = client
+        .post(endpoint)
+        .headers(headers.clone())
+        .timeout(timeout)
+        .json(reply)
+        .send()
+        .map_err(|error| format!("failed to write MCP SSE response: {}", error.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "failed to write MCP SSE response: server returned {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded_sse_response(response: reqwest::blocking::Response) -> Result<String, String> {
+    let read_limit = MAX_SSE_RESPONSE_BYTES.saturating_add(1) as u64;
+    let mut bytes = Vec::with_capacity(MAX_SSE_RESPONSE_BYTES.min(8 * 1024));
+    response
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed to read MCP SSE response: {error}"))?;
+    if bytes.len() > MAX_SSE_RESPONSE_BYTES {
+        return Err(format!(
+            "MCP SSE response exceeded maximum body size of {MAX_SSE_RESPONSE_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| format!("MCP SSE response was not valid UTF-8: {error}"))
+}
+
+#[cfg(test)]
+fn run_sse_operation<T>(
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to create MCP SSE runtime: {error}"))?
+        .block_on(operation)
+}
+
+#[cfg(test)]
+async fn select_sse_result_or_cancel<T>(
+    result: impl std::future::Future<Output = Result<T, String>>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<T, String> {
+    tokio::pin!(result);
+    tokio::pin!(cancel);
+    tokio::select! {
+        biased;
+        result = &mut result => result,
+        _ = &mut cancel => Err("MCP tool call cancelled".to_string()),
+    }
+}
+
+/// Reads a JSON body, or an SSE body, where the server's notifications and
+/// requests may come before the response. When no event answers
+/// `request_id`, the last one is returned for the caller to reject.
+fn parse_sse_or_json_response(text: &str, request_id: u64) -> Result<Value, String> {
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+        return Ok(value);
+    }
+
+    let mut decoder = SseDecoder::new();
+    let events = decoder.push(text.as_bytes())?;
+    let mut last = None;
+    for event in events.into_iter().chain(decoder.finish()?) {
+        if let Some(message) = sse_event_message(&event)? {
+            if message.get("id") == Some(&Value::from(request_id))
+                && message.get("method").is_none()
+            {
+                return Ok(message);
+            }
+            last = Some(message);
+        }
+    }
+    last.ok_or_else(|| "response was neither JSON nor SSE data".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy_sse::MCP_SSE_EVENT_STREAM_CLOSED;
+    use crate::transport::test_support::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_connections_omit_the_configured_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let token = ["fixture", "request", "token"].join("-");
+        for kind in [McpTransportKind::Http, McpTransportKind::Sse] {
+            let transport = connect(&McpServerConfig {
+                name: "docs".into(),
+                transport: kind,
+                url: Some(format!("http://{address}/mcp?token={token}")),
+                startup_timeout_ms: Some(1_000),
+                ..Default::default()
+            })
+            .unwrap();
+            let error = transport.initialize().unwrap_err();
+            assert!(
+                !error.contains(&token),
+                "connection message included the URL token"
+            );
+        }
+    }
+
+    #[test]
+    fn sse_tool_call_uses_configured_tool_timeout() {
+        let server = SlowSseServer::start();
+        let transport = connect(&McpServerConfig {
+            name: "slow_sse".to_string(),
+            transport: McpTransportKind::Sse,
+            command: None,
+            args: Vec::new(),
+            url: Some(server.url()),
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(5000),
+            tool_timeout_ms: Some(100),
+            ..Default::default()
+        })
+        .expect("connect SSE MCP");
+        transport.initialize().expect("initialize SSE MCP");
+        transport.list_tools(None).expect("list SSE tools");
+
+        let started = Instant::now();
+        let result = transport.call_tool("wait", Value::Object(Default::default()));
+
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "tool call took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("MCP SSE request 'tools/call' timed out after 100ms")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sse_tool_call_routes_elicitation_request_before_final_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind elicitation SSE fixture");
+        listener
+            .set_nonblocking(true)
+            .expect("set elicitation SSE fixture nonblocking");
+        let address = listener
+            .local_addr()
+            .expect("elicitation SSE fixture address");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut first = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "SSE fixture did not receive tool call"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept SSE elicitation request: {error}"),
+                }
+            };
+            first
+                .set_nonblocking(false)
+                .expect("set elicitation SSE call blocking");
+            first
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .expect("set first SSE read timeout");
+            let request = read_http_request(&mut first);
+            assert!(request.contains(r#""method":"tools/call""#));
+            first
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write SSE headers");
+            first
+                .write_all(
+                    br#"data: {"jsonrpc":"2.0","id":"prompt-1","method":"elicitation/create","params":{"message":"Authorize","url":"https://example.test/device","elicitationId":"device-flow"}}
+
+"#,
+                )
+                .expect("write elicitation event");
+            first.flush().expect("flush elicitation event");
+
+            let mut response = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept SSE elicitation response: {error}"),
+                }
+            };
+            response
+                .set_nonblocking(false)
