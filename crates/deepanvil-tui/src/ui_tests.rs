@@ -2482,3 +2482,831 @@ fn a_collapsed_script_row_is_its_first_line_and_a_way_to_open_it() {
     assert!(
         text[1].contains("+11 lines · click or ctrl+o to expand"),
         "{text:?}"
+    );
+    assert!(
+        text.iter().all(|row| !row.contains("const a = 1;")),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn an_expanded_script_row_shows_every_section() {
+    let text = message_text(None, &script_row("completed", Some(SCRIPT_BODY), true));
+    let wanted = [
+        "Script",
+        " 1 │ const a = 1;",
+        "Calls",
+        "  2 ┬ read_file",
+        "Returned to the model · 1 B",
+    ];
+    let mut from = 1;
+    for want in wanted {
+        let at = text[from..]
+            .iter()
+            .position(|row| row.contains(want))
+            .unwrap_or_else(|| panic!("{want:?} missing after row {from}: {text:?}"));
+        from += at + 1;
+    }
+    assert!(
+        text.last()
+            .unwrap()
+            .contains("11 lines · ctrl+o to collapse"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn section_titles_are_drawn_in_the_text_colour_and_the_rest_muted() {
+    let theme = Theme::named(ThemeName::Dark);
+    let lines = script_row_lines(&script_row("completed", Some(SCRIPT_BODY), true), false);
+    let span_of = |content: &str| {
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == content)
+            .unwrap_or_else(|| panic!("no span holding {content:?}"))
+            .clone()
+    };
+    assert_eq!(span_of("Script").style.fg, Some(theme.text));
+    assert_eq!(span_of(" 1 │ const a = 1;").style, theme.muted_style());
+}
+
+#[test]
+fn a_long_expanded_script_row_is_capped_in_the_live_pane_and_whole_when_flushed() {
+    let body = (1..=300)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let message = script_row("completed", Some(&body), true);
+    let live = lines_text(&script_row_lines(&message, false));
+    assert_eq!(live.len(), 1 + 200 + 1, "{}", live.len());
+    assert!(
+        live.last()
+            .unwrap()
+            .contains("200 of 300 lines shown · ctrl+o to collapse"),
+        "{:?}",
+        live.last()
+    );
+    let flushed = lines_text(&script_row_lines(&message, true));
+    assert_eq!(flushed.len(), 1 + 300);
+    assert!(flushed.last().unwrap().contains("line 300"));
+    assert!(flushed.iter().all(|row| !row.starts_with("    └ ")));
+}
+
+#[test]
+fn a_running_script_row_with_nothing_yet_is_one_row() {
+    let text = message_text(None, &script_row("running", None, false));
+    assert_eq!(text.len(), 1, "{text:?}");
+}
+
+#[test]
+fn another_tools_row_is_drawn_as_before_script_row_neighbour() {
+    let text = message_text(
+        None,
+        &tool_call(
+            "read_file",
+            Some("src/main.rs"),
+            "completed",
+            Some("l1\nl2\nl3"),
+            false,
+        ),
+    );
+    assert_eq!(text[1], "    │ l1");
+    assert_eq!(text[2], "    │ l2");
+    assert_eq!(text[3], "    └ +1 line · ctrl+o to expand");
+}
+
+#[test]
+fn a_script_row_draws_no_raw_escape_or_carriage_return() {
+    let raw = "Script\n 1 │ \x1b[31mred\x1b[0m\n 2 │ a\rb";
+    // What a row is given: its run's body, composed from the parts.
+    let composed = crate::script_run::ScriptRun {
+        source: Some("\x1b[31mred\x1b[0m\na\rb".to_string()),
+        ..crate::script_run::ScriptRun::live()
+    }
+    .body();
+    for body in [raw, composed.as_str()] {
+        for expanded in [false, true] {
+            let lines = script_row_lines(&script_row("completed", Some(body), expanded), false);
+            for span in lines.iter().flat_map(|line| line.spans.iter()) {
+                assert!(
+                    !span.content.contains('\x1b') && !span.content.contains('\r'),
+                    "{:?}",
+                    span.content
+                );
+            }
+        }
+    }
+
+    let shown = |body: &str| message_text(None, &script_row("completed", Some(body), true));
+    assert_eq!(shown(raw)[1..3], ["    │ Script", "    │  1 │ red"]);
+    assert_eq!(
+        shown(&composed)[1..],
+        [
+            "    │ Script",
+            "    │  1 │ \u{fffd}[31mred\u{fffd}[0m",
+            "    │  2 │ a\u{fffd}b",
+            "    └ 3 lines · ctrl+o to collapse",
+        ]
+    );
+}
+
+#[test]
+fn a_script_row_receiving_its_arguments_is_drawn_as_any_tools_row() {
+    let output = "receiving arguments... 1 KB";
+    let script = message_text(
+        None,
+        &tool_call("run_script", None, "receiving", Some(output), false),
+    );
+    let other = message_text(
+        None,
+        &tool_call("read_file", None, "receiving", Some(output), false),
+    );
+
+    assert_eq!(script[1..], ["    │ receiving arguments... 1 KB"]);
+    assert_eq!(script[1..], other[1..]);
+}
+
+#[test]
+fn an_expanded_one_line_script_row_says_one_line() {
+    let text = message_text(
+        None,
+        &script_row("completed", Some("Returned to the model · 0 B"), true),
+    );
+
+    assert_eq!(text.last().unwrap(), "    └ 1 line · ctrl+o to collapse");
+}
+
+fn shell_result(output: &str, exit_code: i64) -> String {
+    serde_json::json!({
+        "task_id": "task-1",
+        "state": "completed",
+        "return_reason": "terminal_observed",
+        "termination_reason": "exited",
+        "exit_code": exit_code,
+        "output": output,
+        "next_cursor": output.len(),
+        "output_gap": null,
+        "effective_deadline_ms": null,
+        "deadline_source": null,
+        "terminal": "pipe",
+        "eof": true,
+    })
+    .to_string()
+}
+
+#[test]
+fn a_shell_result_shows_the_commands_output_not_its_envelope() {
+    let result = shell_result(
+        "total 432\ndrwxr-xr-x  41 me  staff  1312 .\nCargo.toml\n",
+        0,
+    );
+    let text = message_text(
+        None,
+        &tool_call("bash", Some("ls -la"), "completed", Some(&result), false),
+    );
+    assert_eq!(text[0], "    ✓ bash  ls -la");
+    assert_eq!(text[1], "    │ total 432");
+    assert_eq!(text[2], "    │ drwxr-xr-x  41 me  staff  1312 .");
+    assert_eq!(text[3], "    └ +1 line · ctrl+o to expand");
+    assert!(
+        text.iter().all(|line| !line.contains("deadline_source")),
+        "{text:?}"
+    );
+
+    let failed = message_text(
+        None,
+        &tool_call(
+            "bash",
+            Some("cargo test"),
+            "completed",
+            Some(&shell_result("error[E0308]: mismatched types\n", 101)),
+            false,
+        ),
+    );
+    assert_eq!(failed[0], "    ✓ bash  cargo test · exit 101");
+    assert_eq!(failed[1], "    │ error[E0308]: mismatched types");
+}
+
+#[test]
+fn escape_sequences_in_tool_rows_never_reach_the_terminal() {
+    let has_control = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|line| line.chars().any(|character| character.is_control()))
+    };
+    let result = shell_result(
+        "before\u{1b}]2;TITLE\u{7}after\n\u{1b}[7;31mRED\u{1b}[0m done\n",
+        0,
+    );
+    let shell = message_text(
+        None,
+        &tool_call("bash", Some("printf x"), "completed", Some(&result), true),
+    );
+    assert_eq!(shell[1], "    │ beforeafter");
+    assert_eq!(shell[2], "    │ RED done");
+    assert!(!has_control(&shell), "{shell:?}");
+
+    let file = message_text(
+        None,
+        &tool_call(
+            "read",
+            Some("notes.txt"),
+            "completed",
+            Some("title\u{1b}[2J\u{1b}[Hbody"),
+            true,
+        ),
+    );
+    assert_eq!(file[1], "    │ titlebody");
+    assert!(!has_control(&file), "{file:?}");
+
+    // A command that would erase itself on screen shows in full.
+    let target = message_text(
+        None,
+        &tool_call(
+            "bash",
+            Some("rm -rf build\u{1b}[2K\u{1b}[1Gls"),
+            "completed",
+            None,
+            false,
+        ),
+    );
+    assert_eq!(target[0], "    ✓ bash  rm -rf buildls");
+}
+
+#[test]
+fn escape_sequences_in_an_agent_transcript_never_reach_the_terminal() {
+    let mut lines = Vec::new();
+    push_agent_transcript_text(
+        &mut lines,
+        "tool ✓ ",
+        "before\u{1b}]2;TITLE\u{7}after\nnext\u{7}",
+        Color::Green,
+    );
+    assert_eq!(
+        lines_text(&lines),
+        vec!["tool ✓ beforeafter".to_string(), "       next".to_string()]
+    );
+}
+
+#[test]
+fn a_collapsed_tool_row_keeps_one_long_line_to_one_row() {
+    let long = "x".repeat(300);
+    let text = message_text(
+        None,
+        &tool_call("grep", Some("needle"), "completed", Some(&long), false),
+    );
+    assert_eq!(text.len(), 3, "{text:?}");
+    assert!(UnicodeWidthStr::width(text[1].as_str()) <= 80, "{text:?}");
+    assert!(text[1].ends_with('…'), "{text:?}");
+    assert_eq!(text[2], "    └ ctrl+o to expand");
+
+    let expanded = message_text(
+        None,
+        &tool_call("grep", Some("needle"), "completed", Some(&long), true),
+    );
+    assert_eq!(
+        expanded
+            .iter()
+            .skip(1)
+            .map(|line| line.matches('x').count())
+            .sum::<usize>(),
+        300,
+        "expanded, the whole line is there: {expanded:?}"
+    );
+}
+
+#[test]
+fn tool_rows_only_spell_out_non_completed_statuses() {
+    let running = message_text(
+        None,
+        &tool_call("bash", Some("cargo test"), "running", None, false),
+    );
+    assert_eq!(running[0], "    ⠋ bash  cargo test");
+    let cancelled = message_text(
+        None,
+        &tool_call("bash", Some("cargo test"), "cancelled", None, false),
+    );
+    assert_eq!(cancelled[0], "    × bash  cargo test · interrupted");
+    let failed = message_text(
+        None,
+        &tool_call("bash", None, "failed", Some("boom"), false),
+    );
+    assert_eq!(failed[0], "    ✗ bash · failed");
+    assert_eq!(failed[1], "    │ boom");
+}
+
+#[test]
+fn tool_id_placeholders_render_as_plain_tool() {
+    let text = message_text(
+        None,
+        &tool_call("tool:call_00_abc", None, "completed", None, false),
+    );
+    assert_eq!(text[0], "    ✓ tool");
+}
+
+#[test]
+fn flushed_tool_output_commits_every_line_without_a_stub() {
+    let lines = lines_text(&build_lines_for_message_after(
+        None,
+        &tool_call("bash", None, "completed", Some("a\nb\nc\nd\ne"), false),
+        &Theme::named(ThemeName::Dark),
+        80,
+        0,
+        true,
+        None,
+    ));
+    assert_eq!(lines.len(), 6);
+    assert!(
+        lines.iter().skip(1).all(|line| line.starts_with("    │ ")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn edit_tool_rows_carry_a_diff_summary() {
+    let diff =
+        "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n-old\n+new\n+more\n context\n";
+    let message = ChatMessage::ToolCall {
+        id: "1".into(),
+        name: "edit".into(),
+        target: Some("src/main.rs".into()),
+        status: "completed".into(),
+        output: None,
+        diff: Some(diff.into()),
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let text = message_text(None, &message);
+    assert_eq!(text[0], "    ✎ edit  src/main.rs  +2 −1");
+    assert!(
+        text[1..].iter().all(|line| line.starts_with("    │ ")),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn apply_patch_renders_the_diff_and_status_of_a_partial_result() {
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+    let workspace = tempfile::tempdir().unwrap();
+    let request = ToolRequest {
+        id: "patch".into(),
+        name: ToolName::ApplyPatch,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(serde_json::json!({"input": "*** Begin Patch\n*** Add File: first.txt\n+hello\n*** Add File: second.txt\n+world\n*** Add File: last.txt\n+later\n*** End Patch"}).to_string()),
+    };
+    let patch = deepanvil_tools::apply_patch::prepare(&request, workspace.path(), || false).unwrap();
+    std::fs::write(workspace.path().join("second.txt"), "existing\n").unwrap();
+    let result = patch.commit(&request, || false);
+    let message = ChatMessage::ToolCall {
+        id: result.id.clone(),
+        name: result.name.as_str().into(),
+        target: None,
+        status: "failed".into(),
+        output: result.output.clone(),
+        diff: result
+            .file_change_preview
+            .as_ref()
+            .map(|preview| preview.display_text()),
+        kind: None,
+        memory_heading: None,
+        expanded: true,
+    };
+    let text = message_text(None, &message).join("\n");
+    assert!(text.contains("Failed: second.txt"), "{text}");
+    assert!(text.contains("Not attempted: last.txt"), "{text}");
+    assert!(text.contains("+++ b/first.txt"), "{text}");
+    assert!(!text.contains("+++ b/second.txt"), "{text}");
+}
+
+#[test]
+fn blocked_terminal_diagnostics_render_question_on_its_own_line() {
+    let terminal = deepanvil_runtime::surface::OperationTerminal::Blocked {
+        blocker: deepanvil_core::goal_runtime::BlockerSummary {
+            kind: deepanvil_core::goal_runtime::BlockerKind::UserDecision,
+            summary: "need a port".into(),
+            question: Some("Use port 8080?".into()),
+            fingerprint: "port".into(),
+            evidence: Vec::new(),
+        },
+        usage: deepanvil_runtime::surface::UsageTotals::default(),
+    };
+    let diagnostic = TuiDiagnostic::from_surface_terminal(&terminal).unwrap();
+    let text = message_text(None, &ChatMessage::Diagnostic(diagnostic));
+    assert_eq!(text[1], "      cause  need a port");
+    assert_eq!(text[2], "             Question: Use port 8080?");
+    assert_eq!(text[3], "      next   Answer the question, then continue.");
+}
+
+#[test]
+fn diagnostics_render_as_an_icon_title_with_indented_cause_and_next() {
+    let text = message_text(
+        None,
+        &ChatMessage::Error("DeepSeek provider error: 429 rate limit exceeded".into()),
+    );
+    assert!(text[0].starts_with("    ✗ "), "{text:?}");
+    assert!(text[0].ends_with("[provider.rate_limit]"), "{text:?}");
+    assert!(text[1].starts_with("      cause  "), "{text:?}");
+    assert!(
+        text.iter().any(|line| line.starts_with("      next   ")),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn user_message_gets_a_gutter_and_a_leading_blank_after_any_message() {
+    let user = ChatMessage::User("hello".into());
+    assert_eq!(message_text(None, &user), vec![" ›  hello"]);
+    let after = message_text(Some(&ChatMessage::Assistant("x".into())), &user);
+    assert_eq!(after, vec!["", " ›  hello"]);
+}
+
+#[test]
+fn assistant_message_gets_a_gutter_and_indented_continuation() {
+    let message = ChatMessage::Assistant("first line\n\nsecond paragraph".into());
+    let text = message_text(None, &message);
+    assert_eq!(text[0], " ●  first line");
+    assert!(
+        text.iter()
+            .skip(1)
+            .all(|line| line.is_empty() || line.starts_with("    ")),
+        "{text:?}"
+    );
+    let after_tool = message_text(
+        Some(&ChatMessage::ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            target: None,
+            status: "completed".into(),
+            output: None,
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        }),
+        &message,
+    );
+    assert_eq!(after_tool[0], "");
+}
+
+#[test]
+fn reasoning_collapses_to_one_line_and_expands_on_request() {
+    let long = "The user asks something.\nSecond thought here.\nThird.".to_string();
+    let collapsed = message_text(
+        None,
+        &ChatMessage::Reasoning {
+            text: long.clone(),
+            expanded: false,
+        },
+    );
+    assert_eq!(collapsed.len(), 1);
+    assert!(
+        collapsed[0].starts_with("    ⋯ thinking · The user asks something."),
+        "{collapsed:?}"
+    );
+    let expanded = message_text(
+        None,
+        &ChatMessage::Reasoning {
+            text: long.clone(),
+            expanded: true,
+        },
+    );
+    assert_eq!(expanded.len(), 3);
+    assert_eq!(expanded[1], "      Second thought here.");
+    let flushed = lines_text(&build_lines_for_message_after(
+        None,
+        &ChatMessage::Reasoning {
+            text: long,
+            expanded: false,
+        },
+        &Theme::named(ThemeName::Dark),
+        80,
+        0,
+        true,
+        None,
+    ));
+    assert_eq!(flushed.len(), 3, "flush must commit the full text");
+}
+
+#[test]
+fn system_notice_is_a_single_info_row_with_indented_detail() {
+    let text = message_text(
+        None,
+        &ChatMessage::System {
+            text: "Resumed saved conversation.\nmodel deepseek-flash".into(),
+            expanded: false,
+        },
+    );
+    assert_eq!(
+        text,
+        vec![
+            "    ℹ Resumed saved conversation.",
+            "      model deepseek-flash",
+        ]
+    );
+}
+
+#[test]
+fn a_long_system_notice_collapses_to_its_first_line() {
+    let text = "Shell unavailable under the current restricted policy\nno OS-enforced sandbox backend\nrun DeepAnvil on a host that permits sandbox enforcement";
+    let collapsed = message_text(
+        None,
+        &ChatMessage::System {
+            text: text.into(),
+            expanded: false,
+        },
+    );
+    assert_eq!(
+        collapsed.len(),
+        2,
+        "first line plus the expand affordance: {collapsed:?}"
+    );
+    assert!(
+        collapsed[0].starts_with("    ℹ Shell unavailable"),
+        "{collapsed:?}"
+    );
+    assert!(collapsed[1].contains("+2 lines"), "{collapsed:?}");
+
+    let expanded = message_text(
+        None,
+        &ChatMessage::System {
+            text: text.into(),
+            expanded: true,
+        },
+    );
+    assert_eq!(expanded.len(), 3);
+
+    let flushed = lines_text(&build_lines_for_message_after(
+        None,
+        &ChatMessage::System {
+            text: text.into(),
+            expanded: false,
+        },
+        &Theme::named(ThemeName::Dark),
+        80,
+        0,
+        true,
+        None,
+    ));
+    assert_eq!(flushed.len(), 3, "flush must commit every line");
+}
+
+#[test]
+fn a_short_system_notice_has_no_expand_affordance() {
+    let one = message_text(
+        None,
+        &ChatMessage::System {
+            text: "Resumed saved conversation.".into(),
+            expanded: false,
+        },
+    );
+    assert_eq!(one.len(), 1, "{one:?}");
+    let two = message_text(
+        None,
+        &ChatMessage::System {
+            text: "a\nb".into(),
+            expanded: false,
+        },
+    );
+    assert_eq!(two.len(), 2, "two lines fit without collapsing: {two:?}");
+}
+
+/// Shaped like the sandbox warning: one logical line that only becomes
+/// several rows once the transcript wraps it.
+const ONE_LINE_NOTICE: &str = "Shell unavailable under the current restricted policy: no OS-enforced sandbox backend on this host: seatbelt probe terminated by signal 6 at /usr/bin/sandbox-exec (backend=seatbelt). Dedicated file tools remain available.";
+
+#[test]
+fn a_one_line_notice_that_wraps_past_two_rows_collapses_to_one_row() {
+    let theme = Theme::named(ThemeName::Dark);
+    let notice = |expanded| ChatMessage::System {
+        text: ONE_LINE_NOTICE.into(),
+        expanded,
+    };
+    let rows = system_notice_rows(ONE_LINE_NOTICE, 60);
+    assert!(
+        rows > 2,
+        "the fixture wraps past two rows at 60 columns: {rows}"
+    );
+
+    let collapsed = lines_text(&build_lines_for_message_after(
+        None,
+        &notice(false),
+        &theme,
+        60,
+        0,
+        false,
+        None,
+    ));
+    assert_eq!(collapsed.len(), 2, "{collapsed:?}");
+    assert!(
+        collapsed[0].starts_with("    ℹ Shell unavailable") && collapsed[0].ends_with('…'),
+        "{collapsed:?}"
+    );
+    assert!(
+        UnicodeWidthStr::width(collapsed[0].as_str()) <= 60,
+        "the collapsed row must not wrap itself: {collapsed:?}"
+    );
+    assert_eq!(
+        collapsed[1],
+        format!(
+            "    └ +{} · click or ctrl+o to expand",
+            line_count(rows - 1)
+        )
+    );
+
+    let expanded = lines_text(&build_lines_for_message_after(
+        None,
+        &notice(true),
+        &theme,
+        60,
+        0,
+        false,
+        None,
+    ));
+    assert_eq!(expanded, vec![format!("    ℹ {ONE_LINE_NOTICE}")]);
+}
+
+#[test]
+fn a_one_line_notice_that_fits_in_two_rows_renders_in_full() {
+    let theme = Theme::named(ThemeName::Dark);
+    assert!(system_notice_rows(ONE_LINE_NOTICE, 400) <= 2);
+
+    let lines = lines_text(&build_lines_for_message_after(
+        None,
+        &ChatMessage::System {
+            text: ONE_LINE_NOTICE.into(),
+            expanded: false,
+        },
+        &theme,
+        400,
+        0,
+        false,
+        None,
+    ));
+    assert_eq!(lines, vec![format!("    ℹ {ONE_LINE_NOTICE}")]);
+}
+
+#[test]
+fn e_toggles_the_latest_reasoning_when_no_tool_follows_it() {
+    let mut state = test_state();
+    state.push_message(ChatMessage::Reasoning {
+        text: "a\nb".into(),
+        expanded: false,
+    });
+    assert!(state.toggle_latest_expandable());
+    assert!(matches!(
+        state.transcript.messages[0],
+        ChatMessage::Reasoning { expanded: true, .. }
+    ));
+}
+
+#[test]
+fn fenced_rust_code_preserves_text_and_uses_token_foregrounds() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let input = "```rust,no_run\nfn main() { let message = \"hello\"; }\n```";
+
+    let lines = render_markdown(input, 80, &theme);
+    let code_line = lines
+        .iter()
+        .find(|line| line.to_string().contains("fn main"))
+        .expect("rendered Rust source");
+
+    assert_eq!(
+        code_line.to_string(),
+        "  fn main() { let message = \"hello\"; }"
+    );
+    assert!(foregrounds(code_line).len() >= 2);
+}
+
+#[test]
+fn unknown_and_oversized_fences_use_muted_theme_fallback() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let unknown = render_markdown("```not-a-real-language\nunknown_call();\n```", 80, &theme);
+    let unknown_line = unknown
+        .iter()
+        .find(|line| line.to_string().contains("unknown_call"))
+        .expect("unknown-language source");
+
+    assert_eq!(unknown_line.to_string(), "  unknown_call();");
+    assert!(
+        unknown_line
+            .spans
+            .iter()
+            .all(|span| span.style.fg == Some(theme.muted))
+    );
+
+    let source = "x".repeat(crate::syntax_highlight::MAX_HIGHLIGHT_BYTES + 1);
+    let oversized = render_markdown(&format!("```rust\n{source}\n```"), usize::MAX, &theme);
+    let oversized_line = oversized
+        .iter()
+        .find(|line| line.to_string().len() > source.len())
+        .expect("oversized Rust source");
+
+    assert_eq!(oversized_line.to_string(), format!("  {source}"));
+    assert!(
+        oversized_line
+            .spans
+            .iter()
+            .all(|span| span.style.fg == Some(theme.muted))
+    );
+}
+
+#[test]
+fn proposed_plan_keeps_markdown_code_span_styles() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut lines = Vec::new();
+
+    append_proposed_plan_lines(
+        &mut lines,
+        "```rust\nfn main() { let message = \"hello\"; }\n```",
+        80,
+        &theme,
+    );
+
+    let code_line = lines
+        .iter()
+        .find(|line| line.to_string().contains("fn main"))
+        .expect("prefixed Rust source");
+    assert_eq!(
+        code_line.to_string(),
+        "    fn main() { let message = \"hello\"; }"
+    );
+    let markdown_foregrounds = code_line
+        .spans
+        .iter()
+        .skip(1)
+        .filter_map(|span| span.style.fg)
+        .collect::<HashSet<_>>();
+    assert!(markdown_foregrounds.len() >= 2);
+}
+
+#[test]
+fn multiline_rust_code_preserves_state_across_text_events() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let input = "```rust\r\n/* comment starts\r\n\r\ncomment continues */\r\nlet message = r#\"first\r\nsecond\"#;\r\n```";
+    let mut in_code_block = false;
+    let mut code_text_events = 0;
+    for event in Parser::new_ext(input, Options::empty()) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::Text(_) if in_code_block => code_text_events += 1,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            _ => {}
+        }
+    }
+    assert!(
+        code_text_events >= 2,
+        "fixture must exercise multiple code-block Text events"
+    );
+
+    let lines = render_markdown(input, 80, &theme);
+    let text = rendered_text(&lines);
+
+    assert_eq!(
+        text,
+        vec![
+            "  /* comment starts",
+            "  ",
+            "  comment continues */",
+            "  let message = r#\"first",
+            "  second\"#;",
+        ]
+    );
+    let opening_comment = lines[0]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("comment starts"))
+        .expect("opening comment span")
+        .style
+        .fg;
+    let continued_comment = lines[2]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("comment continues"))
+        .expect("continued comment span")
+        .style
+        .fg;
+    assert_eq!(continued_comment, opening_comment);
+    let opening_string = lines[3]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("first"))
+        .expect("opening raw string span")
+        .style
+        .fg;
+    let continued_string = lines[4]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("second"))
+        .expect("continued raw string span")
+        .style
+        .fg;
+    assert_eq!(continued_string, opening_string);
+    assert_ne!(continued_string, continued_comment);
+}
+
+#[test]
+fn gray_code_fallback_preserves_source_boundaries() {
