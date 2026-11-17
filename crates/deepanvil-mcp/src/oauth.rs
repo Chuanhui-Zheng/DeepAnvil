@@ -1477,3 +1477,742 @@ mod tests {
 
     /// Logs in to `config` on a thread of its own, with a browser that opens
     /// and never comes back, so the login waits for the callback until
+    /// `cancel` is set. Returns once the browser has opened, with the
+    /// login's outcome to come.
+    fn start_a_waiting_login(
+        config: McpServerConfig,
+        credentials: PathBuf,
+        cancel: McpLoginCancel,
+    ) -> mpsc::Receiver<Result<(), String>> {
+        let (opened_tx, opened) = mpsc::channel();
+        let browser: OpenBrowser = Box::new(move |_: &str| {
+            let _ = opened_tx.send(());
+            Ok(())
+        });
+        let (outcome_tx, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let options = McpLoginOptions {
+                cancel,
+                ..options(&credentials, browser)
+            };
+            let _ = outcome_tx.send(login(&config, options));
+        });
+        opened
+            .recv_timeout(FIXTURE_WAIT)
+            .expect("the login opens the browser");
+        outcome
+    }
+
+    #[test]
+    fn a_cancelled_login_stops_waiting_and_frees_the_port() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let port = free_port();
+        let mut config = server.config("docs");
+        config.oauth_callback_port = Some(port);
+        let cancel = McpLoginCancel::default();
+        let outcome = start_a_waiting_login(
+            config,
+            home.path().join("mcp-credentials.json"),
+            cancel.clone(),
+        );
+        assert!(
+            outcome.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the login stopped waiting for the browser by itself"
+        );
+
+        assert!(cancel.cancel());
+        let cancelled = Instant::now();
+        let outcome = outcome
+            .recv_timeout(Duration::from_millis(500))
+            .expect("the login stops within 500 ms of its cancel");
+
+        assert!(cancelled.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            outcome,
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+        assert_freed(port);
+        assert!(server.requests_to("/token").is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_login_stops_reading_a_connection_that_sends_nothing() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let port = free_port();
+        let mut config = server.config("docs");
+        config.oauth_callback_port = Some(port);
+        let cancel = McpLoginCancel::default();
+        let outcome = start_a_waiting_login(
+            config,
+            home.path().join("mcp-credentials.json"),
+            cancel.clone(),
+        );
+        // A connection to the callback that never sends its request: the
+        // login reads it for up to five seconds, once it has taken it.
+        let silent = TcpStream::connect(("127.0.0.1", port)).expect("connect to the callback");
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert!(cancel.cancel());
+
+        assert_eq!(
+            outcome
+                .recv_timeout(Duration::from_millis(500))
+                .expect("the login stops within 500 ms of its cancel"),
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+        drop(silent);
+    }
+
+    #[test]
+    fn a_login_cancelled_before_it_starts_sends_nothing() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let browser: OpenBrowser = Box::new(|_: &str| -> io::Result<()> {
+            panic!("a cancelled login opened the browser")
+        });
+        let options = McpLoginOptions {
+            cancel: {
+                let cancel = McpLoginCancel::default();
+                cancel.cancel();
+                cancel
+            },
+            ..options(&home.path().join("mcp-credentials.json"), browser)
+        };
+
+        assert_eq!(
+            login(&server.config("docs"), options),
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+        assert!(server.requests().is_empty(), "{:?}", server.trail());
+    }
+
+    /// Once the browser is back with a code the login finishes: a cancel
+    /// then says it stopped nothing, and the login stores its tokens.
+    #[test]
+    fn a_login_whose_browser_came_back_is_past_cancelling() {
+        let gate = TokenGate::default();
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            hold_token_requests: Some(gate.clone()),
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        let cancel = McpLoginCancel::default();
+        let (browser, _page) = test_browser();
+        let login = std::thread::spawn({
+            let config = server.config("docs");
+            let options = McpLoginOptions {
+                cancel: cancel.clone(),
+                ..options(&credentials, browser)
+            };
+            move || login(&config, options)
+        });
+        // The code is being exchanged for tokens, which the server holds.
+        assert!(server.wait_for_request("/token"), "{:?}", server.trail());
+
+        assert!(cancel.is_finishing());
+        assert!(!cancel.cancel(), "a cancel stopped a finishing login");
+        assert!(!cancel.is_cancelled());
+        gate.release();
+
+        assert_eq!(login.join().expect("the login"), Ok(()));
+        assert!(
+            load_mcp_credential(&credentials, "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    /// A cancel that comes while the login looks the server up stops it once
+    /// the step under way ends, before the next one starts: nothing more is
+    /// asked of the servers, no port is taken, and no browser opens.
+    #[test]
+    fn a_login_cancelled_while_it_looks_the_server_up_stops_after_that_step() {
+        let trail = [
+            "POST /mcp",
+            "GET /.well-known/oauth-protected-resource/mcp",
+            "GET /.well-known/oauth-authorization-server/tenant",
+            "POST /register",
+        ];
+        // (the step the cancel comes in, as the path of its request; how
+        // many requests the login makes; whether it would listen next)
+        for (path, made, listens_next) in [
+            ("/mcp", 1, false),
+            ("/.well-known/oauth-protected-resource/mcp", 2, false),
+            ("/.well-known/oauth-authorization-server/tenant", 3, true),
+            ("/register", 4, false),
+        ] {
+            let cancel = McpLoginCancel::default();
+            let server = OAuthTestServer::start(OAuthTestBehavior {
+                cancel_on: Some((path.to_string(), cancel.clone())),
+                ..Default::default()
+            });
+            let home = tempfile::tempdir().expect("temp dir");
+            // The callback's port is taken, so a login that went on to
+            // listen there would fail for that instead.
+            let taken = TcpListener::bind("127.0.0.1:0").expect("take a port");
+            let mut config = server.config("docs");
+            if listens_next {
+                config.oauth_callback_port = Some(taken.local_addr().expect("port").port());
+            }
+            let browser: OpenBrowser = Box::new(|_: &str| -> io::Result<()> {
+                panic!("a cancelled login opened the browser")
+            });
+            let options = McpLoginOptions {
+                cancel,
+                ..options(&home.path().join("mcp-credentials.json"), browser)
+            };
+
+            assert_eq!(
+                login(&config, options),
+                Err("login to MCP server 'docs' cancelled".to_string()),
+                "{path}"
+            );
+            assert_eq!(server.trail(), trail[..made], "{path}");
+        }
+    }
+
+    /// Releases `gate` when dropped, so that a test that fails does not leave
+    /// the server holding a request until [`FIXTURE_WAIT`] runs out.
+    struct ReleaseOnDrop(TokenGate);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// A browser that says, on the channel it hands back, that it was asked
+    /// to open a url.
+    fn browser_that_reports_opening() -> (OpenBrowser, mpsc::Receiver<()>) {
+        let (opened_tx, opened) = mpsc::channel();
+        let browser: OpenBrowser = Box::new(move |_: &str| {
+            let _ = opened_tx.send(());
+            Ok(())
+        });
+        (browser, opened)
+    }
+
+    /// A cancel that comes while the server is slow to answer one of the
+    /// requests of the look-up stops the login at once, without waiting for
+    /// the answer: no more is asked of the servers, the callback's port, once
+    /// the login has it, is free, and no browser opens.
+    #[test]
+    fn a_login_cancelled_during_discovery_stops_at_once() {
+        let trail = [
+            "POST /mcp",
+            "GET /.well-known/oauth-protected-resource/mcp",
+            "GET /.well-known/oauth-authorization-server/tenant",
+            "POST /register",
+        ];
+        // The request the server holds, in each of the four steps.
+        for held in 0..trail.len() {
+            let path = trail[held].split_once(' ').expect("a method and a path").1;
+            let gate = TokenGate::default();
+            let server = OAuthTestServer::start(OAuthTestBehavior {
+                hold_path: Some((path.to_string(), gate.clone())),
+                ..Default::default()
+            });
+            // Declared after the server, so that it is dropped first, and the
+            // server stops once it has answered the request it holds.
+            let _release = ReleaseOnDrop(gate);
+            let home = tempfile::tempdir().expect("temp dir");
+            let port = free_port();
+            let mut config = server.config("docs");
+            config.oauth_callback_port = Some(port);
+            let cancel = McpLoginCancel::default();
+            let (browser, opened) = browser_that_reports_opening();
+            let (outcome_tx, outcome) = mpsc::channel();
+            std::thread::spawn({
+                let options = McpLoginOptions {
+                    cancel: cancel.clone(),
+                    ..options(&home.path().join("mcp-credentials.json"), browser)
+                };
+                move || {
+                    let _ = outcome_tx.send(login(&config, options));
+                }
+            });
+            // The login waits for the answer to the request the server holds.
+            assert!(
+                server.wait_for_request(path),
+                "{path}: {:?}",
+                server.trail()
+            );
+            assert!(
+                outcome.recv_timeout(Duration::from_millis(100)).is_err(),
+                "{path}: the login did not wait for the held request"
+            );
+
+            assert!(cancel.cancel(), "{path}");
+            let cancelled = Instant::now();
+            let outcome = outcome
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_else(|_| {
+                    panic!("{path}: the login stops within a second of its cancel")
+                });
+
+            assert!(cancelled.elapsed() < Duration::from_secs(1), "{path}");
+            assert_eq!(
+                outcome,
+                Err("login to MCP server 'docs' cancelled".to_string()),
+                "{path}"
+            );
+            // The login is over, with the server still holding its request,
+            // and nothing more asked of it; the port is free.
+            assert_eq!(server.trail(), trail[..=held], "{path}");
+            assert_freed(port);
+            assert!(
+                opened.try_recv().is_err(),
+                "{path}: a cancelled login opened the browser"
+            );
+        }
+    }
+
+    /// A login registers once it has taken the callback's port. A cancel that
+    /// comes in the registration frees the port, and no browser opens.
+    #[test]
+    fn a_login_cancelled_after_the_callback_port_is_bound_frees_it() {
+        let cancel = McpLoginCancel::default();
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            cancel_on: Some(("/register".to_string(), cancel.clone())),
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().expect("temp dir");
+        let port = free_port();
+        let mut config = server.config("docs");
+        config.oauth_callback_port = Some(port);
+        let (browser, opened) = browser_that_reports_opening();
+        let options = McpLoginOptions {
+            cancel,
+            ..options(&home.path().join("mcp-credentials.json"), browser)
+        };
+
+        assert_eq!(
+            login(&config, options),
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+
+        // The registration names the port, so the login had taken it.
+        assert_eq!(
+            server.requests_to("/register")[0].json()["redirect_uris"][0],
+            format!("http://127.0.0.1:{port}/callback")
+        );
+        assert_freed(port);
+        assert!(
+            opened.try_recv().is_err(),
+            "a cancelled login opened the browser"
+        );
+    }
+
+    /// A step runs on a thread named for it, hands back what it ends with,
+    /// and does not start for a login cancelled already.
+    #[test]
+    fn a_login_step_runs_on_a_thread_of_its_own_and_hands_back_its_result() {
+        let cancel = McpLoginCancel::default();
+
+        assert_eq!(
+            until_cancelled(&cancel, "docs", || Ok(std::thread::current()
+                .name()
+                .map(str::to_string))),
+            Ok(Some("deepanvil-mcp-login-step".to_string()))
+        );
+        assert_eq!(
+            until_cancelled(&cancel, "docs", || -> Result<(), String> {
+                Err("it answered 404".to_string())
+            }),
+            Err("it answered 404".to_string())
+        );
+
+        // No step starts for a login cancelled already: the step is dropped
+        // unrun, and what it held with it.
+        let (ran_tx, ran) = mpsc::channel();
+        cancel.cancel();
+        assert_eq!(
+            until_cancelled(&cancel, "docs", move || {
+                let _ = ran_tx.send(());
+                Ok(())
+            }),
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+        assert_eq!(
+            ran.recv_timeout(FIXTURE_WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// A cancel ends the wait for a step at once, however long the step takes,
+    /// and what the step comes to afterwards is dropped. The step ends by
+    /// itself, with nothing of the login to wait for.
+    #[test]
+    fn a_cancel_ends_the_wait_for_a_step_and_the_step_ends_by_itself() {
+        let cancel = McpLoginCancel::default();
+        let (started_tx, started) = mpsc::channel();
+        let (answer_tx, answer) = mpsc::channel::<()>();
+        let (ended_tx, ended) = mpsc::channel();
+        let (outcome_tx, outcome) = mpsc::channel();
+        std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let outcome = until_cancelled(&cancel, "docs", move || {
+                    let _ = started_tx.send(());
+                    // The server's answer, which the test gives, or, should
+                    // it fail first, which dropping `answer_tx` gives.
+                    let _ = answer.recv_timeout(FIXTURE_WAIT);
+                    let _ = ended_tx.send(());
+                    Ok("a late answer")
+                });
+                let _ = outcome_tx.send(outcome);
+            }
+        });
+        started.recv_timeout(FIXTURE_WAIT).expect("the step starts");
+        assert!(
+            outcome.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the login did not wait for the step"
+        );
+
+        assert!(cancel.cancel());
+        let cancelled = Instant::now();
+        let outcome = outcome
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the login stops within a second of its cancel");
+
+        assert!(cancelled.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            outcome,
+            Err("login to MCP server 'docs' cancelled".to_string())
+        );
+        assert!(
+            ended.try_recv().is_err(),
+            "the step ended before its answer"
+        );
+        answer_tx.send(()).expect("the step waits for its answer");
+        ended
+            .recv_timeout(FIXTURE_WAIT)
+            .expect("the step ends once it is answered");
+    }
+
+    /// A step of more than one request that is cancelled in its first, as one
+    /// that has been left behind is, does not send the second: its thread
+    /// ends with the request it was in.
+    #[test]
+    fn a_step_cancelled_in_its_first_request_sends_no_second() {
+        type Step = fn(&Client, &McpServerConfig, &Url, &McpLoginCancel) -> Result<(), String>;
+        // The server has nothing at `/other`, so each step goes on to a
+        // second request if it can: `discover`, from its POST to a GET, and
+        // `authorization_server`, from the RFC 8414 metadata to the OpenID
+        // metadata.
+        let steps: [(&str, Step); 2] = [
+            ("/other", |client, config, url, cancel| {
+                discover(client, config, url, cancel).map(drop)
+            }),
+            (
+                "/.well-known/oauth-authorization-server/other",
+                |client, config, url, cancel| {
+                    authorization_server(client, config, url.as_str(), url, cancel).map(drop)
+                },
+            ),
+        ];
+        // (the request the cancel comes in, and the step that sends it)
+        for (first, step) in steps {
+            let cancel = McpLoginCancel::default();
+            let server = OAuthTestServer::start(OAuthTestBehavior {
+                cancel_on: Some((first.to_string(), cancel.clone())),
+                ..Default::default()
+            });
+            let mut config = server.config("docs");
+            config.url = Some(format!("{}/other", server.url()));
+            let url = Url::parse(config.url.as_deref().expect("a url")).expect("a valid url");
+            let client = http_client(&config, true).expect("an HTTP client");
+
+            assert_eq!(
+                step(&client, &config, &url, &cancel),
+                Err("login to MCP server 'docs' cancelled".to_string()),
+                "{first}"
+            );
+            assert_eq!(server.requests().len(), 1, "{first}: {:?}", server.trail());
+        }
+    }
+
+    #[test]
+    fn login_keeps_waiting_when_the_browser_does_not_open() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        // No browser opens, and the user opens the printed url by hand.
+        let (by_hand, _page) = test_browser();
+        let no_browser: OpenBrowser = Box::new(move |url: &str| {
+            by_hand(url)?;
+            Err(io::Error::other("no browser"))
+        });
+
+        login(&server.config("docs"), options(&credentials, no_browser)).expect("log in by hand");
+
+        assert!(
+            load_mcp_credential(&credentials, "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_some()
+        );
+    }
+
+    /// Logs in to a server that behaves as told, and returns its error.
+    fn failed_login(behavior: OAuthTestBehavior) -> (OAuthTestServer, String) {
+        let server = OAuthTestServer::start(behavior);
+        let home = tempfile::tempdir().expect("temp dir");
+        let (browser, _page) = test_browser();
+        let error = login(
+            &server.config("docs"),
+            options(&home.path().join("mcp-credentials.json"), browser),
+        )
+        .expect_err("the login must fail");
+        (server, error)
+    }
+
+    #[test]
+    fn login_refuses_metadata_for_another_issuer() {
+        let (server, error) = failed_login(OAuthTestBehavior {
+            wrong_issuer: true,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            error,
+            format!(
+                "the authorization server metadata of MCP server 'docs' is for issuer '{0}/elsewhere', not '{0}/tenant'",
+                server.url()
+            )
+        );
+        assert_eq!(server.trail().len(), 3, "{:?}", server.trail());
+    }
+
+    #[test]
+    fn login_refuses_metadata_for_another_resource() {
+        let (server, error) = failed_login(OAuthTestBehavior {
+            wrong_resource: true,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            error,
+            format!(
+                "the protected resource metadata of MCP server 'docs' is for another resource: '{}/elsewhere'",
+                server.url()
+            )
+        );
+        assert_eq!(server.trail().len(), 2, "{:?}", server.trail());
+    }
+
+    #[test]
+    fn login_refuses_an_insecure_token_endpoint() {
+        let (server, error) = failed_login(OAuthTestBehavior {
+            insecure_token_endpoint: true,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            error,
+            "the authorization server of MCP server 'docs' must use https for its token endpoint"
+        );
+        assert_eq!(server.trail().len(), 3, "{:?}", server.trail());
+    }
+
+    #[test]
+    fn login_refuses_an_authorization_server_without_s256() {
+        let (server, error) = failed_login(OAuthTestBehavior {
+            plain_pkce_only: true,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            error,
+            "the authorization server of MCP server 'docs' does not support PKCE with S256"
+        );
+        assert_eq!(server.trail().len(), 3, "{:?}", server.trail());
+    }
+
+    #[test]
+    fn login_refuses_a_token_that_is_not_a_bearer_token() {
+        let (_server, error) = failed_login(OAuthTestBehavior {
+            token_type: Some("mac".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            error,
+            "the token request for MCP server 'docs' failed: it issued a 'mac' token, not a Bearer token"
+        );
+        assert!(
+            !error.contains("at-1") && !error.contains("rt-1"),
+            "{error}"
+        );
+
+        // The token type is matched in any case.
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            token_type: Some("bearer".to_string()),
+            ..Default::default()
+        });
+        let home = tempfile::tempdir().expect("temp dir");
+        let (browser, _page) = test_browser();
+        login(
+            &server.config("docs"),
+            options(&home.path().join("mcp-credentials.json"), browser),
+        )
+        .expect("a lower-case bearer token is a Bearer token");
+    }
+
+    #[test]
+    fn oauth_urls_use_https_unless_on_this_machine() {
+        for (url, allowed) in [
+            ("https://auth.example/token", true),
+            ("http://127.0.0.1:8080/token", true),
+            ("http://[::1]:8080/token", true),
+            ("http://localhost/token", true),
+            ("http://LocalHost:9/token", true),
+            ("http://auth.example/token", false),
+            ("http://127.0.0.1.example/token", false),
+            ("ftp://127.0.0.1/token", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(oauth_url(url).is_some(), allowed, "{url}");
+        }
+    }
+
+    #[test]
+    fn metadata_redirects_stop_after_10_and_at_a_drop_to_http() {
+        let url = |url: &str| Url::parse(url).expect("a url");
+        let sent_to = |count: usize| vec![url("https://a/meta"); count];
+
+        // The tenth redirect is followed, and not the eleventh.
+        assert_eq!(
+            metadata_redirect(&sent_to(10), &url("https://b/meta")),
+            Ok(())
+        );
+        assert_eq!(
+            metadata_redirect(&sent_to(11), &url("https://b/meta")),
+            Err("too many redirects")
+        );
+        assert_eq!(
+            metadata_redirect(&sent_to(1), &url("http://b/meta")),
+            Err("a redirect from https to http is not followed")
+        );
+    }
+
+    #[test]
+    fn metadata_requests_follow_10_redirects_and_no_more() {
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let config = server.config("docs");
+        let metadata = http_client(&config, true).expect("a client for metadata");
+        let hops =
+            |count: usize| Url::parse(&format!("{}/hops/{count}", server.url())).expect("a url");
+
+        let followed: Value = get_json(&metadata, &hops(10)).expect("ten redirects are followed");
+        let error = get_json::<Value>(&metadata, &hops(11)).expect_err("an eleventh is not");
+
+        assert_eq!(followed, json!({}));
+        // reqwest names only the url the request was sent to; why the
+        // redirect was not followed comes after it.
+        assert_eq!(
+            error,
+            format!(
+                "error following redirect for url ({}): too many redirects",
+                hops(11)
+            )
+        );
+        let sent = server
+            .requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/hops/"))
+            .count();
+        assert_eq!(sent, 11 + 11);
+        // A request that carries a code or a token follows no redirect.
+        let tokens = http_client(&config, false).expect("a client for tokens");
+        let answer = tokens.get(hops(1)).send().expect("an answer");
+        assert_eq!(answer.status(), StatusCode::FOUND);
+    }
+
+    #[test]
+    fn metadata_redirects_never_drop_to_http() {
+        let url = |url: &str| Url::parse(url).expect("a url");
+
+        assert!(!allows_metadata_redirect(
+            &url("https://a"),
+            &url("http://b")
+        ));
+        assert!(allows_metadata_redirect(
+            &url("https://a"),
+            &url("https://b")
+        ));
+        assert!(allows_metadata_redirect(
+            &url("http://127.0.0.1"),
+            &url("http://127.0.0.1:1")
+        ));
+    }
+
+    #[test]
+    fn a_protected_resource_must_cover_the_server_url() {
+        let server_url = Url::parse("https://mcp.example/v1/mcp").expect("a server url");
+        for (resource, covers) in [
+            ("https://mcp.example/v1/mcp", true),
+            ("https://mcp.example/v1/mcp/", true),
+            ("https://mcp.example/v1", true),
+            ("https://mcp.example", true),
+            ("https://MCP.example/v1/mcp", true),
+            ("https://mcp.example/v2", false),
+            ("https://other.example/v1/mcp", false),
+            ("http://mcp.example/v1/mcp", false),
+            ("https://mcp.example:8443/v1/mcp", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(resource_covers(resource, &server_url), covers, "{resource}");
+        }
+    }
+
+    #[test]
+    fn resource_metadata_is_read_from_the_bearer_challenge() {
+        for (challenges, expected) in [
+            (
+                r#"Bearer resource_metadata="https://a.example/meta""#,
+                Some("https://a.example/meta"),
+            ),
+            (
+                r#"bearer realm="mcp", RESOURCE_METADATA=https://a.example/meta"#,
+                Some("https://a.example/meta"),
+            ),
+            (
+                r#"Basic realm="x", Bearer error="invalid_token", resource_metadata="https://a.example/m\"q""#,
+                Some(r#"https://a.example/m"q"#),
+            ),
+            (r#"Basic resource_metadata="https://b.example/meta""#, None),
+            ("Bearer", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                bearer_param(challenges, "resource_metadata").as_deref(),
+                expected,
+                "{challenges}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_server_metadata_is_found_where_rfc_8414_then_openid_put_it() {
+        let urls = |issuer: &str| {
+            authorization_server_metadata_urls(&Url::parse(issuer).expect("an issuer url"))
+                .map(String::from)
+        };
+        assert_eq!(
+            urls("https://as.example/t1"),
+            [
+                "https://as.example/.well-known/oauth-authorization-server/t1",
+                "https://as.example/t1/.well-known/openid-configuration",
+            ]
+        );
+        assert_eq!(
+            urls("https://as.example"),
+            [
+                "https://as.example/.well-known/oauth-authorization-server",
+                "https://as.example/.well-known/openid-configuration",
+            ]
+        );
+    }
+}
