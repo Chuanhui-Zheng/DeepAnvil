@@ -825,3 +825,830 @@ fn note_definitions_store_read() {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpPromptExpansion {
     pub text: String,
+    pub images: Vec<ImageInput>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct McpResourceListing {
+    pub resources: Vec<McpResource>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct McpResourceTemplateListing {
+    pub resource_templates: Vec<McpResourceTemplate>,
+    pub errors: Vec<String>,
+}
+
+/// The registry of the servers in `configs`, returned at once. Each enabled
+/// server starts as [`McpServerState::Starting`] and connects on a thread of
+/// its own, `deepanvil-mcp-connect-<name>`, reading a stored OAuth login from
+/// `credentials_path`; subscribers hear as each one connects or fails.
+/// [`McpRegistry::wait_for_startup`] waits for all of them.
+pub fn initialize_registry(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+) -> McpRegistry {
+    initialize_registry_with_command(
+        configs,
+        credentials_path,
+        deepanvil_core::brand::launched_command_name(),
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn initialize_registry_for_test(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
+    initialize_registry_with_command(configs, credentials_path, command)
+}
+
+fn initialize_registry_with_command(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
+    let mut inner = McpRegistryInner {
+        credentials_path,
+        ..Default::default()
+    };
+    // Each name belongs to its first enabled server, or else to its first
+    // disabled one.
+    let mut owners: HashMap<String, usize> = HashMap::new();
+    for (index, config) in configs.iter().enumerate() {
+        let server_name = canonical_mcp_name(&config.name);
+        if server_name.is_empty() {
+            continue;
+        }
+        let owner = owners.entry(server_name).or_insert(index);
+        if configs[*owner].disabled && !config.disabled {
+            *owner = index;
+        }
+    }
+    let mut starting = Vec::new();
+    for (index, config) in configs.iter().enumerate() {
+        let server_name = canonical_mcp_name(&config.name);
+        if server_name.is_empty() {
+            if !config.disabled {
+                inner
+                    .errors
+                    .push("skipping MCP server with empty name".to_string());
+            }
+            continue;
+        }
+        if owners.get(&server_name) != Some(&index) {
+            if !config.disabled {
+                inner.errors.push(format!(
+                    "MCP server name conflict: '{server_name}' already registered, skipping '{}'",
+                    config.name
+                ));
+            }
+            continue;
+        }
+        let stop = Arc::new(McpConnectionStop::default());
+        let (state, generation) = if config.disabled {
+            (McpServerState::Disabled, 0)
+        } else {
+            starting.push((server_name.clone(), config.clone(), Arc::clone(&stop)));
+            (McpServerState::Starting, FIRST_CONNECTION)
+        };
+        inner.servers.push(McpServerEntry {
+            name: server_name,
+            config: config.clone(),
+            state,
+            generation,
+            stop,
+            tools: Vec::new(),
+            definitions: HashMap::new(),
+            tool_warnings: Vec::new(),
+            tool_session_generation: None,
+            prompts: Vec::new(),
+            prompts_error: None,
+            errors: Vec::new(),
+            startup: None,
+        });
+    }
+    let registry = McpRegistry::from_inner_with_command(inner, command);
+    for (server_name, config, stop) in starting {
+        registry.connect_in_background(server_name, config, stop);
+    }
+    registry
+}
+
+/// Keeps the tools whose names are not `taken` yet, each with what was
+/// listed with it, and takes them: of two with one name, the first. Each
+/// one left out is reported in `errors`.
+fn take_tool_names<T>(
+    server_name: &str,
+    tools: Vec<(McpTool, T)>,
+    taken: &mut HashSet<String>,
+    errors: &mut Vec<String>,
+) -> Vec<(McpTool, T)> {
+    tools
+        .into_iter()
+        .filter(|(tool, _)| {
+            let free = taken.insert(tool.schema_name.clone());
+            if !free {
+                errors.push(format!(
+                    "MCP tool name conflict: '{}' already registered, skipping from '{}'",
+                    tool.schema_name, server_name
+                ));
+            }
+            free
+        })
+        .collect()
+}
+
+fn tool_lookup(tools: &[McpTool]) -> HashMap<String, McpToolRef> {
+    tools
+        .iter()
+        .map(|tool| {
+            (
+                tool.schema_name.clone(),
+                McpToolRef {
+                    server: tool.server.clone(),
+                    tool: tool.name.clone(),
+                    schema_name: tool.schema_name.clone(),
+                    session_generation: None,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The state of a server that could not be connected.
+fn failed_state(error: &str) -> McpServerState {
+    if is_auth_required(error) {
+        McpServerState::NeedsLogin
+    } else {
+        McpServerState::Failed {
+            message: error.to_string(),
+        }
+    }
+}
+
+/// A server that answered, and what it offers.
+struct ConnectedServer {
+    client: McpClient,
+    tools: McpToolListing,
+    prompts: Vec<McpPrompt>,
+    /// Why its prompts could not be listed, when `prompts/list` failed.
+    prompts_error: Option<String>,
+    /// Problems that did not stop it connecting, such as prompts left out.
+    warnings: Vec<String>,
+}
+
+/// Connects to the server `config` describes, under `stop`, which then
+/// stops the server of the client this makes.
+fn connect_server(
+    config: &McpServerConfig,
+    server_name: &str,
+    credentials_path: Option<PathBuf>,
+    stop: Arc<McpConnectionStop>,
+    command: &'static str,
+) -> Result<ConnectedServer, String> {
+    // An attempt must end, even in a panic: a server left starting would
+    // keep `wait_for_startup` waiting for good.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let transport = stop.start(server_name, || {
+            transport::connect_with_command(config, credentials_path.clone(), command)
+        })?;
+        connect_server_with_transport(
+            config,
+            server_name,
+            credentials_path,
+            transport,
+            stop,
+            command,
+        )
+    }))
+    .unwrap_or_else(|_| Err(format!("connecting to MCP server '{server_name}' panicked")))
+}
+
+fn connect_server_with_transport(
+    config: &McpServerConfig,
+    server_name: &str,
+    credentials_path: Option<PathBuf>,
+    transport: Arc<dyn McpTransport>,
+    stop: Arc<McpConnectionStop>,
+    launch_command: &'static str,
+) -> Result<ConnectedServer, String> {
+    let initialize_result = transport.initialize()?;
+    let capabilities = McpServerCapabilities::from_initialize_result(&initialize_result);
+    let tools = list_transport_tools(config, server_name, transport.as_ref(), &|| false)?;
+    let mut warnings = Vec::new();
+
+    let client = McpClient {
+        config: config.clone(),
+        server_name: server_name.to_string(),
+        credentials_path,
+        launch_command,
+        capabilities,
+        instructions: Mutex::new(instructions_from_initialize_result(&initialize_result)),
+        reconnected_tools: Mutex::default(),
+        connection_tools: Mutex::default(),
+        reconnect_failure: Mutex::default(),
+        stop,
+        transport: Mutex::new(transport),
+    };
+    // A server whose prompts cannot be listed still serves its tools: a
+    // failure that stopped its transport has connected it again, when it
+    // could.
+    let (prompts, prompts_error) = if client.capabilities.prompts {
+        let listed = collect_pages(|cursor| {
+            let list: PromptsListResult = serde_json::from_value(client.list_prompts(cursor)?)
+                .map_err(|error| {
+                    format!("invalid prompts/list result for '{server_name}': {error}")
+                })?;
+            Ok((list.prompts, list.next_cursor))
+        });
+        match listed {
+            Ok((listed, warning)) => {
+                warnings.extend(
+                    warning.map(|warning| incomplete_list(server_name, "prompts/list", &warning)),
+                );
+                (listed_prompts(server_name, listed, &mut warnings), None)
+            }
+            Err(error) => (Vec::new(), Some(error)),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    // A failure that stopped the server, which could not then be started
+    // again, leaves no server to serve the tools.
+    if let Some(error) = client.take_reconnect_failure() {
+        return Err(error);
+    }
+
+    let tools = client.take_reconnected_tools().unwrap_or(tools);
+    Ok(ConnectedServer {
+        client,
+        tools,
+        prompts,
+        prompts_error,
+        warnings,
+    })
+}
+
+pub(crate) struct McpToolListing {
+    session_generation: Option<u64>,
+    /// Each tool, with the fingerprint of its definition as the server gave
+    /// it.
+    tools: Vec<(McpTool, McpToolFingerprint)>,
+    warnings: Vec<String>,
+}
+
+impl McpToolListing {
+    /// The generation of the session the tools were listed on, when the
+    /// transport has sessions.
+    pub(crate) fn session_generation(&self) -> Option<u64> {
+        self.session_generation
+    }
+
+    /// The name of each tool, with the digest of its definition.
+    pub(crate) fn definitions(&self) -> Vec<(String, String)> {
+        self.tools
+            .iter()
+            .map(|(tool, fingerprint)| (tool.name.clone(), fingerprint.digest.clone()))
+            .collect()
+    }
+}
+
+pub(crate) fn list_transport_tools(
+    config: &McpServerConfig,
+    server: &str,
+    transport: &dyn McpTransport,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<McpToolListing, String> {
+    let mut page_generation = None;
+    let mut spans_sessions = false;
+    let mut listing = list_server_tools(config, server, |cursor| {
+        let page = transport.list_tools_or_cancel(cursor, should_cancel)?;
+        let current = transport.session_generation();
+        if page_generation.is_some_and(|previous| previous != current) {
+            spans_sessions = true;
+            return Err(format!("MCP server '{server}' renewed during tools/list"));
+        }
+        page_generation = Some(current);
+        Ok(page)
+    })?;
+    if spans_sessions {
+        listing.tools.clear();
+    }
+    listing.session_generation = page_generation.filter(|generation| *generation != 0);
+    Ok(listing)
+}
+
+/// The tools a stdio server started again lists: `first_page`, the first
+/// page of its `tools/list` answer, then any later pages, asked of
+/// `transport`.
+pub(crate) fn list_restarted_tools(
+    config: &McpServerConfig,
+    server: &str,
+    transport: &dyn McpTransport,
+    first_page: Value,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<McpToolListing, String> {
+    let mut first_page = Some(first_page);
+    list_server_tools(config, server, |cursor| match (cursor, first_page.take()) {
+        (None, Some(page)) => Ok(page),
+        (cursor, _) => transport.list_tools_or_cancel(cursor, should_cancel),
+    })
+}
+
+/// The tools `page`, the first page of a `tools/list` answer, lists, when
+/// it is the whole list: when it names no next page, and can be read.
+pub(crate) fn list_single_page_tools(
+    config: &McpServerConfig,
+    server: &str,
+    page: &Value,
+) -> Option<McpToolListing> {
+    let mut page = Some(page.clone());
+    list_server_tools(config, server, |_| page.take().ok_or_else(String::new)).ok()
+}
+
+fn list_server_tools(
+    config: &McpServerConfig,
+    server_name: &str,
+    mut fetch: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<McpToolListing, String> {
+    let mut warnings = Vec::new();
+    let (listed_tools, warning) = collect_pages(|cursor| {
+        let list: ToolsListResult = serde_json::from_value(fetch(cursor)?)
+            .map_err(|error| format!("invalid tools/list result for '{server_name}': {error}"))?;
+        Ok((list.tools, list.next_cursor))
+    })?;
+    warnings.extend(warning.map(|warning| incomplete_list(server_name, "tools/list", &warning)));
+
+    let tools = listed_tools
+        .into_iter()
+        .filter(|tool| {
+            if !tool_is_enabled(config, &tool.name) {
+                return false;
+            }
+            if config.tool_loading == McpToolLoading::OnDemand
+                && canonical_mcp_name(&tool.name) == "load_tools"
+            {
+                warnings.push(format!(
+                    "MCP server '{server_name}': skipping '{}' because DeepAnvil reserves load_tools for on-demand loading",
+                    tool.name
+                ));
+                return false;
+            }
+            true
+        })
+        .map(|tool| {
+            let tool_name = canonical_mcp_name(&tool.name);
+            let read_only = tool.is_read_only();
+            let fingerprint = McpToolFingerprint::of(&tool);
+            let tool = McpTool {
+                server: server_name.to_string(),
+                name: tool.name,
+                schema_name: format!("mcp__{server_name}__{tool_name}"),
+                description: tool.description,
+                input_schema: normalize_schema(tool.input_schema),
+                read_only,
+            };
+            (tool, fingerprint)
+        })
+        .collect();
+
+    Ok(McpToolListing {
+        session_generation: None,
+        tools,
+        warnings,
+    })
+}
+
+/// The most pages a list is read to: a server that has more is cut off.
+const MAX_LIST_PAGES: usize = 100;
+
+/// Reads a list a page at a time: `fetch` is asked for the page that starts
+/// at a cursor, the first time for the first page, and answers with its
+/// items and the cursor of the next page, if there is one. An empty cursor
+/// ends the list too, as other MCP clients take it. Returns the items of
+/// every page read, and a warning when the list was cut off: when the
+/// server named a cursor it had named before, which would go round forever,
+/// or once [`MAX_LIST_PAGES`] pages are read. A page that cannot be read
+/// fails the list.
+fn collect_pages<T>(
+    mut fetch: impl FnMut(Option<&str>) -> Result<(Vec<T>, Option<String>), String>,
+) -> Result<(Vec<T>, Option<String>), String> {
+    let mut items = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let (page, next) = fetch(cursor.as_deref())?;
+        items.extend(page);
+        let Some(next) = next.filter(|next| !next.is_empty()) else {
+            return Ok((items, None));
+        };
+        if !cursors.insert(next.clone()) {
+            return Ok((items, Some("MCP server repeated a list cursor".to_string())));
+        }
+        cursor = Some(next);
+    }
+    Ok((
+        items,
+        Some(format!("MCP list stopped after {MAX_LIST_PAGES} pages")),
+    ))
+}
+
+/// What a server's errors say of a list it gave only part of: `warning`,
+/// from [`collect_pages`], on its `method` result.
+fn incomplete_list(server_name: &str, method: &str, warning: &str) -> String {
+    format!("incomplete {method} result for '{server_name}': {warning}")
+}
+
+/// Adds to `errors` what `warning`, if there is one, says of the list
+/// `server_name` gave only part of on its `method` result (see
+/// [`incomplete_list`]), unless `errors` say it already: the errors of a
+/// listing of every server begin with the servers' own, which hold the note
+/// an earlier listing made of the same list.
+fn note_incomplete_list(
+    errors: &mut Vec<String>,
+    server_name: &str,
+    method: &str,
+    warning: Option<String>,
+) {
+    let Some(warning) = warning else { return };
+    let note = incomplete_list(server_name, method, &warning);
+    if !errors.contains(&note) {
+        errors.push(note);
+    }
+}
+
+/// The prompts a server listed, under `server_name`. A prompt without a
+/// name, or with an argument without one, cannot be asked for, so it is
+/// left out, with a note in `errors`.
+fn listed_prompts(
+    server_name: &str,
+    prompts: Vec<McpPromptDescriptor>,
+    errors: &mut Vec<String>,
+) -> Vec<McpPrompt> {
+    prompts
+        .into_iter()
+        .filter(|prompt| {
+            if prompt.name.trim().is_empty() {
+                errors.push(format!(
+                    "MCP prompt without a name, skipping from '{server_name}'"
+                ));
+                false
+            } else if prompt
+                .arguments
+                .iter()
+                .any(|argument| argument.name.trim().is_empty())
+            {
+                errors.push(format!(
+                    "MCP prompt '{}' has an argument without a name, skipping from '{server_name}'",
+                    prompt.name
+                ));
+                false
+            } else {
+                true
+            }
+        })
+        .map(|prompt| McpPrompt {
+            server: server_name.to_string(),
+            name: prompt.name,
+            description: prompt.description,
+            arguments: prompt.arguments,
+        })
+        .collect()
+}
+
+/// Puts the messages of an expanded prompt together, in order: their text
+/// joined with blank lines, and their images. An image that cannot be sent
+/// leaves its note in the text instead, and an embedded resource adds its
+/// text. Roles, and content of any other kind, are not read.
+fn expand_prompt(result: GetPromptResult) -> McpPromptExpansion {
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for message in result.messages {
+        match message.content {
+            McpPromptContent::Text { text } => texts.push(text),
+            McpPromptContent::Image { data, mime_type } => match tool_image(&mime_type, data) {
+                Ok(image) => images.push(image),
+                Err(rejected) => texts.push(rejected.note()),
+            },
+            McpPromptContent::Resource { resource } => texts.extend(resource.text),
+            McpPromptContent::Other => {}
+        }
+    }
+    texts.retain(|text| !text.is_empty());
+    McpPromptExpansion {
+        text: texts.join("\n\n"),
+        images,
+    }
+}
+
+impl McpRegistry {
+    fn from_inner(inner: McpRegistryInner) -> Self {
+        Self::from_inner_with_command(inner, deepanvil_core::brand::COMMAND_NAME)
+    }
+
+    fn from_inner_with_command(mut inner: McpRegistryInner, launch_command: &'static str) -> Self {
+        // A server with nothing to start, disabled, has started.
+        inner.note_startup_ends();
+        let tool_scope = Arc::new(Mutex::new(McpToolScope::default()));
+        inner.tool_scopes.push(Arc::downgrade(&tool_scope));
+        Self {
+            tool_scope,
+            shared: Arc::new(McpRegistryShared {
+                launch_command,
+                inner: RwLock::new(inner),
+                subscribers: Mutex::default(),
+            }),
+        }
+    }
+
+    /// The registry as it stands. Never hold the guard across a request to a
+    /// server, or while subscribers are told of a change.
+    fn read(&self) -> RwLockReadGuard<'_, McpRegistryInner> {
+        self.shared
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, McpRegistryInner> {
+        self.shared
+            .inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Calls `on_change` after each change to a server: its state, its
+    /// tools or its prompts. It is called on the thread that made the
+    /// change, with no lock held, so it may read the registry; it should
+    /// return soon. It must not hold a clone of the registry, which would
+    /// keep the registry, and its servers, alive. Dropping the subscription
+    /// ends the calls, though one already under way may finish.
+    pub fn subscribe(
+        &self,
+        on_change: Arc<dyn Fn(&McpRegistry) + Send + Sync>,
+    ) -> McpChangeSubscription {
+        let mut subscribers = self.shared.subscribers();
+        let id = subscribers.next_id;
+        subscribers.next_id += 1;
+        subscribers.callbacks.push((id, on_change));
+        McpChangeSubscription {
+            registry: Arc::downgrade(&self.shared),
+            id,
+        }
+    }
+
+    /// Connects `server_name` with `config`, its first connection, under
+    /// `stop`, on a thread of its own. The thread holds the registry
+    /// weakly, so it keeps no server running: once every holder has dropped
+    /// the registry, or one has closed it, `stop` stops the server at once,
+    /// and the connection, should it still be made, is dropped.
+    fn connect_in_background(
+        &self,
+        server_name: String,
+        config: McpServerConfig,
+        stop: Arc<McpConnectionStop>,
+    ) {
+        let launch_command = self.shared.launch_command;
+        let credentials_path = self.read().credentials_path.clone();
+        let registry = Arc::downgrade(&self.shared);
+        let scope = Arc::downgrade(&self.tool_scope);
+        let spawned = std::thread::Builder::new()
+            .name(format!("deepanvil-mcp-connect-{server_name}"))
+            .spawn({
+                let server_name = server_name.clone();
+                move || {
+                    let connected = connect_server(
+                        &config,
+                        &server_name,
+                        credentials_path,
+                        stop,
+                        launch_command,
+                    );
+                    let Some(shared) = registry.upgrade() else {
+                        // Dropping the connection stops the server.
+                        return;
+                    };
+                    let tool_scope = scope.upgrade().unwrap_or_default();
+                    let _ = McpRegistry { shared, tool_scope }.finish_connecting(
+                        &server_name,
+                        FIRST_CONNECTION,
+                        connected,
+                    );
+                }
+            });
+        if let Err(error) = spawned {
+            let _ = self.finish_connecting(
+                &server_name,
+                FIRST_CONNECTION,
+                Err(format!(
+                    "failed to start connecting to MCP server '{server_name}': {error}"
+                )),
+            );
+        }
+    }
+
+    /// Puts what connection attempt `generation` of `server_name` came to
+    /// in place, unless a newer attempt has started since, or the registry
+    /// was closed, and returns how it went. Subscribers hear of the change
+    /// once the lock is released. The client it replaced, or the connection
+    /// of an overtaken attempt, is dropped after that, which stops its
+    /// server.
+    fn finish_connecting(
+        &self,
+        server_name: &str,
+        generation: u64,
+        connected: Result<ConnectedServer, String>,
+    ) -> Result<(), String> {
+        let result = connected.as_ref().map(|_| ()).map_err(String::clone);
+        let mut inner = self.write();
+        let Some(index) = inner.current_attempt(server_name, generation) else {
+            drop(inner);
+            drop(connected);
+            return result;
+        };
+        let replaced = inner.apply_connection(index, connected);
+        drop(inner);
+        self.notify_subscribers();
+        drop(replaced);
+        result
+    }
+
+    /// Tells each subscriber that the registry changed. No lock is held
+    /// while it is told.
+    fn notify_subscribers(&self) {
+        let callbacks = self
+            .shared
+            .subscribers()
+            .callbacks
+            .iter()
+            .map(|(_, on_change)| Arc::clone(on_change))
+            .collect::<Vec<_>>();
+        for on_change in callbacks {
+            on_change(self);
+        }
+    }
+
+    /// Whether a server is [`McpServerState::Starting`]: still making its
+    /// first connection, or a stdio server being reconnected.
+    pub fn is_starting(&self) -> bool {
+        self.read().is_starting()
+    }
+
+    /// How every server stood when its first connection ended, as
+    /// [`Self::server_statuses`] lists them: each having connected, failed or
+    /// needed a login, or disabled from the start; at once for a registry
+    /// with no server to start. `None` until every one's has ended. Each
+    /// stays as it was taken: a server reconnected, logged in or failing
+    /// since changes nothing in it, even while another is still on its first
+    /// connection. So a registry handed to another holder after its startup
+    /// tells that holder how the startup ended, not how the servers stand at
+    /// the hand-over.
+    pub fn startup_statuses(&self) -> Option<Vec<McpServerStatus>> {
+        self.read().startup_statuses()
+    }
+
+    /// The tool names from the servers' first connections, or the current names
+    /// while startup is still in progress.
+    pub fn startup_tool_names(&self) -> Vec<String> {
+        let inner = self.read();
+        if !inner.servers.is_empty() && inner.servers.iter().all(|server| server.startup.is_some())
+        {
+            return inner
+                .servers
+                .iter()
+                .filter_map(|server| server.startup.as_ref())
+                .flat_map(|startup| startup.tool_names.iter().cloned())
+                .collect();
+        }
+        if inner.servers.is_empty() {
+            return inner
+                .tools
+                .iter()
+                .map(|tool| tool.schema_name.clone())
+                .collect();
+        }
+        inner
+            .servers
+            .iter()
+            .flat_map(|server| {
+                if server.is_on_demand() && server.state == McpServerState::Ready {
+                    vec![server.loader_name()]
+                } else {
+                    server
+                        .tools
+                        .iter()
+                        .map(|tool| tool.schema_name.clone())
+                        .collect()
+                }
+            })
+            .collect()
+    }
+
+    /// Waits until no server is [`McpServerState::Starting`], each having
+    /// connected or failed, which each one's startup timeout bounds, and
+    /// returns `true`. Returns `false` as soon as `should_cancel`, asked
+    /// every 25 ms, says to stop waiting.
+    pub fn wait_for_startup(&self, should_cancel: &dyn Fn() -> bool) -> bool {
+        loop {
+            if !self.is_starting() {
+                return true;
+            }
+            if should_cancel() {
+                return false;
+            }
+            std::thread::sleep(STARTUP_POLL);
+        }
+    }
+
+    /// Stops every server for good, through every clone: each stdio server's
+    /// process is ended at once, those still connecting or reconnecting
+    /// too, and a connection made after this is dropped. From then on each
+    /// server is [`McpServerState::Failed`], none has a client, tools or
+    /// prompts, and none can be reconnected. Dropping the last clone stops
+    /// the servers too; an owner that is done with the registry closes it,
+    /// as a clone may outlive it on a thread that the process ends without
+    /// waiting for. Subscribers are not told: the registry is done.
+    pub fn close(&self) {
+        let (stops, clients) = {
+            let mut inner = self.write();
+            if inner.closed {
+                return;
+            }
+            inner.closed = true;
+            for server in &mut inner.servers {
+                if server.state != McpServerState::Disabled {
+                    server.state = McpServerState::Failed {
+                        message: format!("MCP server '{}' was stopped", server.name),
+                    };
+                }
+                server.tools.clear();
+                server.prompts.clear();
+                server.prompts_error = None;
+            }
+            inner.index_tools();
+            // None is starting any more: each startup is over, if it was not.
+            inner.note_startup_ends();
+            let stops = inner
+                .servers
+                .iter()
+                .map(|server| Arc::clone(&server.stop))
+                .collect::<Vec<_>>();
+            (stops, std::mem::take(&mut inner.clients))
+        };
+        // Stopping a server waits for its process to end, so no lock is held.
+        for stop in stops {
+            stop.stop();
+        }
+        drop(clients);
+    }
+
+    /// Whether `other` is a clone of this registry.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// The connected client of `server`.
+    fn client(&self, server: &str) -> Option<Arc<McpClient>> {
+        self.read().clients.get(server).cloned()
+    }
+
+    /// The connected clients that declared resources.
+    fn resource_clients(&self) -> Vec<(String, Arc<McpClient>)> {
+        self.read()
+            .clients
+            .iter()
+            .filter(|(_, client)| client.capabilities.resources)
+            .map(|(name, client)| (name.clone(), Arc::clone(client)))
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_tools_for_test(tools: Vec<McpTool>) -> Self {
+        let lookup = tool_lookup(&tools);
+        Self::from_inner(McpRegistryInner {
+            tools,
+            lookup,
+            ..Default::default()
+        })
+    }
+
+    /// A registry whose servers are connected and offer `tools`, eagerly,
+    /// with their definitions in the store beside `credentials_path`. Each
+    /// tool named in `changed` (by runtime name) had another description
+    /// when the person last confirmed it, so it is marked changed.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_changed_tools_for_test(
+        tools: Vec<McpTool>,
+        changed: &[&str],
+        credentials_path: PathBuf,
+    ) -> Self {
+        let path = mcp_tool_definitions_path(&credentials_path);
+        let fingerprint = fingerprint_for_test;
+        let mut servers: Vec<McpServerEntry> = Vec::new();
+        for tool in &tools {
+            if changed.contains(&tool.schema_name.as_str()) {
+                let earlier = fingerprint(tool, Some("An earlier description.".into()));
