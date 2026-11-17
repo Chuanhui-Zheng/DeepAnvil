@@ -3310,3 +3310,831 @@ fn multiline_rust_code_preserves_state_across_text_events() {
 
 #[test]
 fn gray_code_fallback_preserves_source_boundaries() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let cases = [
+        (
+            "unknown empty",
+            Some("not-a-real-language"),
+            "",
+            Vec::<&str>::new(),
+        ),
+        ("indented empty", None, "", Vec::new()),
+        (
+            "unknown internal blank",
+            Some("not-a-real-language"),
+            "alpha\n\nbeta\n",
+            vec!["  alpha", "  ", "  beta"],
+        ),
+        (
+            "indented leading indentation",
+            None,
+            "  alpha\n",
+            vec!["    alpha"],
+        ),
+        (
+            "unknown CRLF endings",
+            Some("not-a-real-language"),
+            "alpha\r\nbeta\r\n",
+            vec!["  alpha", "  beta"],
+        ),
+        (
+            "indented terminal newline",
+            None,
+            "alpha\nbeta\n",
+            vec!["  alpha", "  beta"],
+        ),
+    ];
+
+    for (name, language, source, expected) in cases {
+        let mut lines = Vec::new();
+        append_code_block(
+            &mut lines,
+            PendingCodeBlock {
+                language: language.map(str::to_owned),
+                source: source.to_owned(),
+            },
+            &theme,
+        );
+
+        assert_eq!(rendered_text(&lines), expected, "{name}");
+        for line in &lines {
+            let text = line.to_string();
+            let source_text = text.strip_prefix("  ").expect("code indentation");
+            if !source_text.is_empty() {
+                assert!(
+                    line.spans
+                        .iter()
+                        .all(|span| span.style.fg == Some(theme.muted)),
+                    "{name}: non-empty fallback content must use the muted theme color"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_html_in_a_reply_is_shown_as_text() {
+    // A terminal renders no HTML: `<redacted>` or `<div>` in prose must
+    // stay visible instead of vanishing from the sentence.
+    let theme = Theme::named(ThemeName::Dark);
+    let lines = render_markdown("the key is <redacted> here", 80, &theme);
+    let text: String = lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+        .collect();
+    assert_eq!(text, "the key is <redacted> here");
+}
+
+#[test]
+fn markdown_with_carets_and_tildes_renders_as_before() {
+    // Superscript, subscript and wiki links are syntax DeepAnvil does not
+    // enable, so their markers stay the text the model wrote.
+    let theme = Theme::named(ThemeName::Dark);
+    let lines = render_markdown("x^2^ and H~2~O, ~~gone~~, [[Wiki]]", 80, &theme);
+    assert_eq!(
+        rendered_text(&lines),
+        vec!["x^2^ and H~2~O, ~~gone~~, [[Wiki]]"]
+    );
+}
+
+#[test]
+fn inline_code_uses_the_selected_markdown_theme_color() {
+    for name in [
+        ThemeName::Dark,
+        ThemeName::Light,
+        ThemeName::Solarized,
+        ThemeName::Catppuccin,
+    ] {
+        let theme = Theme::named(name);
+        let lines = render_markdown("Use `cargo test` now.", 80, &theme);
+        let inline = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == "`cargo test`")
+            .expect("inline code span");
+
+        assert_eq!(
+            inline.style.fg,
+            Some(theme.markdown_inline_code),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn markdown_roles_use_selected_theme_semantics() {
+    let fixture = "# One\n## Two\n### Three\n\nPlain **bold** *italic*.\n\n- item\n\n> quote";
+
+    for name in [
+        ThemeName::Dark,
+        ThemeName::Light,
+        ThemeName::Solarized,
+        ThemeName::Catppuccin,
+    ] {
+        let theme = Theme::named(name);
+        let lines = render_markdown(fixture, 80, &theme);
+
+        let span = |text: &str| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content == text)
+                .expect(text)
+        };
+        assert_eq!(span("One").style.fg, Some(theme.markdown_h1), "{name:?}");
+        assert_eq!(span("Two").style.fg, Some(theme.markdown_h2), "{name:?}");
+        assert_eq!(span("Three").style.fg, Some(theme.markdown_h3), "{name:?}");
+        assert_eq!(span("Plain ").style.fg, Some(theme.text), "{name:?}");
+        assert_eq!(span("bold").style.fg, Some(theme.text), "{name:?}");
+        assert_eq!(span("italic").style.fg, Some(theme.text), "{name:?}");
+        assert_eq!(span("• ").style.fg, Some(theme.muted), "{name:?}");
+        assert_eq!(span("│ ").style.fg, Some(theme.muted), "{name:?}");
+        assert_eq!(span("quote").style.fg, Some(theme.muted), "{name:?}");
+    }
+}
+
+#[test]
+fn markdown_tables_and_plain_code_use_theme_semantics() {
+    for name in [
+        ThemeName::Dark,
+        ThemeName::Light,
+        ThemeName::Solarized,
+        ThemeName::Catppuccin,
+    ] {
+        let theme = Theme::named(name);
+        let grid = render_markdown("| Name | Value |\n|---|---|\n| A | B |", 80, &theme);
+        let header = grid
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("Name"))
+            .expect("table header");
+        let value = grid
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.trim() == "A")
+            .expect("table value");
+        let separator = grid
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains('━'))
+            .expect("table separator");
+        assert_eq!(header.style.fg, Some(theme.markdown_h1), "{name:?}");
+        assert_eq!(value.style.fg, Some(theme.text), "{name:?}");
+        assert_eq!(separator.style.fg, Some(theme.muted), "{name:?}");
+
+        let records = render_markdown(
+            "| First column | Second column | Third column |\n|---|---|---|\n| one | two | three |",
+            18,
+            &theme,
+        );
+        let key = records
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("First column:"))
+            .expect("record key");
+        assert_eq!(key.style.fg, Some(theme.markdown_h3), "{name:?}");
+
+        let plain = render_markdown("```not-a-real-language\ncall();\n```", 80, &theme);
+        let source = plain
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("call();"))
+            .expect("plain code");
+        assert_eq!(source.style.fg, Some(theme.muted), "{name:?}");
+    }
+}
+
+#[test]
+fn welcome_lines_use_configured_app_version() {
+    let (tx, _rx) = mpsc::unbounded();
+    let state = AppState::new(
+        tx,
+        "9.8.7-test".to_string(),
+        "deepseek-v4-pro".to_string(),
+        "/tmp/project".to_string(),
+    );
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let rendered = build_welcome_lines(&state, &theme, 100, 40)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(rendered.contains("v9.8.7-test"));
+}
+
+#[test]
+fn welcome_chooses_the_largest_art_that_fits_above_the_text() {
+    let state = test_state();
+    let theme = Theme::named(ThemeName::Dark);
+    for (width, height, art) in [
+        (168, 62, Some(WelcomeArt::Large)),
+        (130, 45, Some(WelcomeArt::Large)),
+        (100, 30, Some(WelcomeArt::Head)),
+        (80, 24, Some(WelcomeArt::Head)),
+        (80, 23, None),
+        (44, 62, None),
+    ] {
+        let lines = build_welcome_lines(&state, &theme, width, height);
+        let rows = lines_text(&lines);
+        let art_height = art.map_or(0, |art| art.rows() + 1);
+        let block_height = art_height + 7;
+        let start = ((height - block_height) * 42 / 100).max(1);
+        assert_eq!(rows.len(), start + block_height, "{width}x{height}");
+        assert!(rows[..start].iter().all(|row| row.is_empty()));
+        if let Some(art) = art {
+            let offset = usize::from(art == WelcomeArt::Large);
+            let indent = " ".repeat((width - art.columns()) / 2 - offset);
+            for (line, art_row) in lines[start..].iter().zip(art.lines(None)) {
+                assert_eq!(line.spans[0].content, indent);
+                assert_eq!(line.spans[1..], art_row);
+            }
+            assert!(rows[start + art.rows()].is_empty());
+        }
+        assert_eq!(rows[start + art_height].trim(), "DeepAnvil  v0.0.0");
+    }
+}
+
+fn welcome_text_in(state: &AppState, width: usize, height: usize) -> Vec<String> {
+    lines_text(&build_welcome_lines(
+        state,
+        &Theme::named(ThemeName::Dark),
+        width,
+        height,
+    ))
+}
+
+fn untrusted_welcome_state() -> AppState {
+    let mut state = test_state();
+    state.cwd = "~/Documents/GitHub/Chuanhui Zheng".into();
+    state.workspace_git = Some(GitIdentity::Branch("main".into()));
+    state.first_run = Some(deepanvil_runtime::onboarding::FirstRunState {
+        workspace_trusted: false,
+        ..first_run_fixture()
+    });
+    state
+}
+
+#[test]
+fn welcome_centres_each_text_row_by_display_width() {
+    let mut state = untrusted_welcome_state();
+    state.cwd = "~/工作/deepanvil".into();
+    state.model_name = "auto".into();
+    state.approval_mode = ApprovalMode::Suggest;
+    state.reasoning_effort = deepanvil_core::config::ReasoningEffort::Max;
+    let width = 81;
+    let rows = welcome_text_in(&state, width, 20);
+    let start = (20 - 7) * 42 / 100;
+    assert_eq!(rows.len(), start + 7);
+    for (row, expected) in rows[start..].iter().zip([
+        "DeepAnvil  v0.0.0",
+        "",
+        "deepseek-flash · max · suggest",
+        "~/工作/deepanvil · git:main",
+        "",
+        "/trust to let DeepAnvil read and edit this directory",
+        "? keys   / commands   @ files   $ skills",
+    ]) {
+        let indent = if expected.is_empty() {
+            0
+        } else {
+            (width - UnicodeWidthStr::width(expected)) / 2
+        };
+        assert_eq!(row, &format!("{}{expected}", " ".repeat(indent)));
+    }
+}
+
+#[test]
+fn welcome_fits_overlong_rows_and_keeps_the_title_in_a_very_short_window() {
+    let state = untrusted_welcome_state();
+    let one_row = welcome_text_in(&state, 80, 1);
+    assert_eq!(one_row.len(), 1);
+    assert_eq!(one_row[0].trim(), "DeepAnvil  v0.0.0");
+    let short = welcome_text_in(&state, 80, 7);
+    assert_eq!(short.len(), 3);
+    assert!(short[2].trim().starts_with("DeepAnvil  v"));
+    for width in 1..=60 {
+        let rows = welcome_text_in(&state, width, 20);
+        assert!(
+            rows.iter().all(|row| row.width() <= width),
+            "{width}: {rows:?}"
+        );
+    }
+    let rows = welcome_text_in(&state, 30, 20);
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("  /trust") && row.ends_with('…'))
+    );
+}
+
+#[test]
+fn welcome_notices_take_space_from_the_art_before_they_cut_the_text() {
+    let mut state = test_state();
+    state.push_action_receipt("Model changed.");
+    let rows = welcome_text_in(&state, 130, 31);
+    let block_height = 14 + 1 + 7 + 2;
+    let start = (31 - block_height) * 42 / 100;
+    assert_eq!(rows.len(), start + block_height);
+    assert_eq!(rows[start + 15].trim(), "DeepAnvil  v0.0.0");
+    let notice = "ℹ Model changed.";
+    assert_eq!(
+        rows.last().unwrap(),
+        &format!("{}{notice}", " ".repeat((130 - notice.width()) / 2))
+    );
+}
+
+#[test]
+fn welcome_and_status_advertise_the_console_only_when_it_can_open() {
+    let mut state = test_state();
+    let theme = Theme::named(ThemeName::Dark);
+    for (width, height, open, expected) in [
+        (160, 40, false, true),
+        (160, 40, true, false),
+        (99, 40, false, false),
+        (160, 23, false, false),
+    ] {
+        state.set_frame_area(Rect::new(0, 0, width, height));
+        state.console = open.then(Default::default);
+        let welcome = welcome_text_in(&state, usize::from(width), usize::from(height));
+        assert_eq!(
+            welcome.iter().any(|row| row.contains("Ctrl+T console")),
+            expected
+        );
+        let status = lines_text(&[status_line(&state, &theme, usize::from(width))]);
+        assert_eq!(status[0].contains("Console · Ctrl+T"), expected);
+    }
+
+    state.set_frame_area(Rect::new(0, 0, 160, 40));
+    state.update(TuiEvent::SideConversationChanged {
+        active: false,
+        available: true,
+        parent_thread_id: "parent".into(),
+        parent_title: "Parent".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    });
+    let wide = status_line(&state, &theme, 160);
+    let side = wide
+        .spans
+        .iter()
+        .position(|span| span.content.contains("Side · Ctrl+/"))
+        .unwrap();
+    assert_eq!(wide.spans[side + 1].content, "  Console · Ctrl+T");
+    assert_eq!(wide.spans[side + 1].style, wide.spans[side].style);
+
+    // A row with room for the Side hint and the existing right zone drops only Console.
+    let narrow = lines_text(&[status_line(&state, &theme, 60)]);
+    assert!(!narrow[0].contains("Console"));
+    assert!(narrow[0].contains("Side · Ctrl+/"), "{narrow:?}");
+    assert!(narrow[0].contains("deepseek · max · ? help"), "{narrow:?}");
+}
+
+#[test]
+fn console_is_searchable_in_the_slash_menu_and_help() {
+    let mut state = test_state();
+    let config = crate::test_support::test_run_config();
+    let textarea = TextArea::new(vec!["/cons".into()]);
+    crate::slash_menu_actions::update_slash_menu(&textarea, &mut state, &config);
+    let menu = state.slash_menu.take().expect("filtered slash menu");
+    assert_eq!(menu.items[menu.selected].command, "/console");
+    assert_eq!(
+        menu.items[menu.selected].description,
+        "Open or close the console"
+    );
+
+    crate::surfaces::help::open(&mut state);
+    let help = state.command_surface.as_mut().unwrap();
+    help.tab = 1;
+    help.query = "console".into();
+    let frame = frame_string(&mut state, 120, 34);
+    assert!(frame.contains("/console"), "{frame}");
+    assert!(frame.contains("Open or close the console"), "{frame}");
+}
+
+#[test]
+fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
+    use crate::capability_backend::CapabilityBackend;
+    use crate::terminal_capabilities::TerminalColorLevel;
+    use ratatui::backend::TestBackend;
+
+    for color_level in [
+        TerminalColorLevel::TrueColor,
+        TerminalColorLevel::Ansi256,
+        TerminalColorLevel::Ansi16,
+    ] {
+        let mut theme = Theme::named(ThemeName::Dark);
+        theme.color_level = color_level;
+        let mut state = test_state();
+        let textarea = TextArea::default();
+        let backend = CapabilityBackend::new(TestBackend::new(100, 40), color_level);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        let area = state.viewport.transcript_area.unwrap();
+        let x = area.x + (area.width - 34) / 2 - 1;
+        let y = area.y + ((area.height - 29) * 42 / 100).max(1);
+        let still = terminal.backend().inner().buffer();
+        let body = color_level.adapt_color(Color::Rgb(91, 124, 255));
+        assert_eq!(still[(x + 23, y + 1)].symbol(), "▀");
+        assert_eq!(still[(x + 23, y + 1)].fg, body);
+        assert_eq!(still[(x + 23, y + 1)].bg, body);
+        assert_eq!(still[(x + 21, y + 1)].symbol(), "▄");
+        assert_eq!(still[(x + 21, y + 1)].fg, body);
+        assert_eq!(still[(x + 21, y + 1)].bg, Color::Reset);
+        // Frame 0 puts the centre drop at canvas (9, 4), above the sprite.
+        let drop_position = (x + 9, y + 2);
+        assert_eq!(still[drop_position].symbol(), " ");
+
+        let now = Instant::now();
+        state.welcome_art.set_enabled(true);
+        assert!(state.welcome_art.sync(now, true));
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        let spout = &terminal.backend().inner().buffer()[drop_position];
+        assert_eq!(spout.symbol(), "▀");
+        assert_eq!(spout.fg, color_level.adapt_color(Color::Rgb(150, 175, 255)));
+        assert_eq!(spout.bg, Color::Reset);
+
+        assert!(
+            state
+                .welcome_art
+                .sync(now + Duration::from_millis(3840), true)
+        );
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().inner().buffer()[drop_position].symbol(),
+            " "
+        );
+    }
+}
+
+#[test]
+fn the_welcome_redraws_when_its_content_or_height_changes() {
+    // It was cached by width alone: Shift+Tab left the old mode on it,
+    // and a shorter window kept a layout that no longer fit.
+    let mut state = untrusted_welcome_state();
+    state.approval_mode = ApprovalMode::Suggest;
+    assert!(frame_string(&mut state, 90, 30).contains("max · suggest"));
+    state.approval_mode = ApprovalMode::FullAuto;
+    let screen = frame_string(&mut state, 90, 30);
+    assert!(screen.contains("max · full-auto"), "{screen}");
+    assert!(screen.contains(['▀', '▄']), "{screen}");
+
+    let short = frame_string(&mut state, 90, 16);
+    assert!(!short.contains(['▀', '▄']), "{short}");
+    assert!(short.contains("DeepAnvil  v"), "{short}");
+}
+
+#[test]
+fn untrusted_workspace_welcome_points_at_trust() {
+    let mut state = test_state();
+    state.first_run = Some(deepanvil_runtime::onboarding::FirstRunState {
+        workspace_trusted: false,
+        ..first_run_fixture()
+    });
+    let text = welcome_text_in(&state, 100, 40);
+    assert!(
+        text.iter()
+            .any(|row| row.trim_start().starts_with("/trust ")),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn terminal_tool_rows_render_interrupted_and_state_unknown_labels() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let messages = [
+        ChatMessage::ToolCall {
+            id: "cancelled".to_string(),
+            name: "bash".to_string(),
+            target: None,
+            status: "cancelled".to_string(),
+            output: Some("turn interrupted".to_string()),
+            diff: None,
+            kind: Some("cancelled".to_string()),
+            memory_heading: None,
+            expanded: false,
+        },
+        ChatMessage::ToolCall {
+            id: "indeterminate".to_string(),
+            name: "deploy".to_string(),
+            target: None,
+            status: "indeterminate".to_string(),
+            output: Some("inspect external state".to_string()),
+            diff: None,
+            kind: Some("indeterminate".to_string()),
+            memory_heading: None,
+            expanded: false,
+        },
+    ];
+
+    let rendered = build_lines_for_messages(&messages, &theme, 100, 0, false)
+        .into_iter()
+        .flat_map(|line| line.spans)
+        .map(|span| span.content.into_owned())
+        .collect::<String>();
+
+    assert!(rendered.contains("· interrupted"));
+    assert!(rendered.contains("· state unknown"));
+    assert!(!rendered.contains("(completed)"));
+}
+
+#[test]
+fn main_behind_child_line_says_main_runs_without_offering_to_send() {
+    let theme = Theme::named(ThemeName::Dark);
+    let mut state = test_state();
+    state.set_conversation_target(deepanvil_core::conversation::ConversationTarget::subagent(
+        "child",
+    ));
+    state.main_behind_child = Some(crate::types::SideParentStatus::Running);
+    let line = main_behind_child_line(&state, &theme).expect("a row under the agent");
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(text, " ● Main is running · Esc return");
+
+    state.main_behind_child = Some(crate::types::SideParentStatus::NeedsApproval);
+    let line = main_behind_child_line(&state, &theme).expect("a row under the agent");
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(text, " ● Main needs your approval · Esc return");
+
+    state.main_behind_child = Some(crate::types::SideParentStatus::NeedsInput);
+    let line = main_behind_child_line(&state, &theme).expect("a row under the agent");
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(text, " ● Main needs your answer · Esc return");
+}
+
+/// A path under the host's temp directory, so the first-run fixtures stay
+/// portable to Windows.
+fn platform_temp_path(relative: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(relative)
+}
+
+fn first_run_fixture() -> deepanvil_runtime::onboarding::FirstRunState {
+    deepanvil_runtime::onboarding::FirstRunState {
+        schema_version: 1,
+        workspace: platform_temp_path("workspace"),
+        config_dir: platform_temp_path("deepanvil-config"),
+        auth_path: platform_temp_path("deepanvil-config/auth.json"),
+        acknowledgement_path: platform_temp_path("deepanvil-config/onboarding.toml"),
+        security_policy_digest: "digest".to_string(),
+        acknowledged: true,
+        workspace_trusted: true,
+        diagnostics: deepanvil_runtime::diagnostics::DiagnosticReport {
+            schema_version: deepanvil_runtime::diagnostics::DOCTOR_SCHEMA_VERSION,
+            package: deepanvil_runtime::diagnostics::CANONICAL_PACKAGE,
+            website: deepanvil_runtime::diagnostics::CANONICAL_WEBSITE,
+            version: "test".to_string(),
+            platform: "test".to_string(),
+            cwd: deepanvil_runtime::diagnostics::DiagnosticCwd {
+                requested: "/tmp".to_string(),
+                canonical: None,
+            },
+            checks: Vec::new(),
+        },
+    }
+}
+
+fn monochrome_theme() -> Theme {
+    Theme::resolve(
+        ThemeName::Dark,
+        crate::terminal_capabilities::TerminalProfile {
+            background: crate::terminal_capabilities::TerminalBackground::Unknown,
+            color_level: crate::terminal_capabilities::TerminalColorLevel::Monochrome,
+        },
+    )
+}
+
+fn interaction_key(kind: TuiInteractionKind, id: &str) -> TuiInteractionKey {
+    TuiInteractionKey::new(
+        deepanvil_core::cancel::OperationIdAllocator::new().allocate(),
+        id,
+        kind,
+    )
+}
+
+fn goal_with_elapsed(status: ThreadGoalStatus, time_used_seconds: i64) -> ThreadGoal {
+    ThreadGoal {
+        session_id: "goal-session".to_string(),
+        objective: "finish the migration".to_string(),
+        status,
+        token_budget: None,
+        tokens_used: 42,
+        time_used_seconds,
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+#[test]
+fn surface_layout_keeps_goal_queue_status_and_a_transcript_row_at_eighty_by_twelve() {
+    let mut state = test_state();
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, 1)));
+    state
+        .enqueue_user_message(
+            crate::queued_input::QueuedUserMessage::from_composer(
+                "queued preview".into(),
+                Vec::new(),
+                deepanvil_runtime::mentions::MentionBindings::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    state.push_message(ChatMessage::System {
+        text: "Transcript remains visible".into(),
+        expanded: false,
+    });
+    crate::command_surface::open_surface(
+        &mut state,
+        crate::command_surface::SurfaceKind::Sessions,
+        0,
+        "",
+        crate::command_surface::SurfaceData::Fixture(vec![]),
+    );
+    state.command_surface.as_mut().unwrap().data =
+        crate::command_surface::SurfaceData::Fixture(vec![
+            crate::command_surface::SurfaceItem {
+                id: "one".into(),
+                title: "First thread".into(),
+                meta: Vec::new(),
+                marker: None,
+                group: None,
+            },
+        ]);
+
+    let frame = frame_string(&mut state, 80, 12);
+
+    assert!(frame.contains("finish the migration"), "{frame}");
+    assert!(frame.contains("queued preview"), "{frame}");
+    assert!(frame.contains("First thread"), "{frame}");
+    assert!(frame.contains("Transcript remains visible"), "{frame}");
+    assert!(
+        frame
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains("auto-edit"))
+    );
+}
+
+#[test]
+fn long_goal_objective_keeps_status_visible_on_one_line() {
+    let mut state = test_state();
+    let mut goal = goal_with_elapsed(ThreadGoalStatus::Active, 13 * 60);
+    goal.objective = "将当前项目重构为分层清晰的生产级 Agent SDK monorepo".repeat(8);
+    state.replace_current_goal_for_test(Some(goal));
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let width = 80u16;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_goal_banner(frame, area, &state, &theme);
+        })
+        .expect("draw");
+
+    let buffer = terminal.backend().buffer();
+    let content_row = (0..width)
+        .map(|x| buffer[(x, 1)].symbol())
+        .collect::<String>();
+    assert!(content_row.contains('…'));
+    assert!(content_row.contains("● active"));
+    assert!(content_row.contains("auto-continue"));
+    assert!(!content_row.contains("monorepomonorepo"));
+}
+
+#[test]
+fn waiting_approval_does_not_render_composer_under_dialog() {
+    let mut state = test_state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "web_search".to_string(),
+        target: Some("A股 2026年6月30日 尾盘资金走向".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Approve · web_search"));
+    assert!(
+        !rendered.contains("Input"),
+        "approval modal should own the foreground without drawing the idle composer"
+    );
+}
+
+#[test]
+fn completed_plan_renders_implementation_prompt_without_composer() {
+    let mut state = test_state();
+    state.approval_mode = ApprovalMode::Plan;
+    state.pre_plan_approval_mode = Some(ApprovalMode::AutoEdit);
+    state.plan_approval_dialog = Some(PlanApprovalDialog {
+        plan: "# Plan\n1. Inspect\n2. Implement".to_string(),
+        selected: 0,
+    });
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Plan ready"));
+    assert!(rendered.contains("Yes, implement this plan"));
+    assert!(rendered.contains("Switch to auto-edit and start coding."));
+    assert!(rendered.contains("No, stay in Plan mode"));
+    assert!(!rendered.contains("Input"));
+}
+
+#[test]
+fn waiting_approval_renders_numeric_shortcuts_in_semantic_order() {
+    let mut state = test_state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "edit".to_string(),
+        target: Some("src/main.rs".to_string()),
+        preview: None,
+        mcp_definition_changed: false,
+    });
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    let once = rendered.find("1  Allow once").expect("once option");
+    let exact = rendered
+        .find("2  Allow this exact call")
+        .expect("exact-call option");
+    let tool = rendered
+        .find("3  Allow edit this session")
+        .expect("tool-wide option");
+    let deny = rendered.find("4  Deny").expect("deny option");
+
+    assert!(once < exact);
+    assert!(exact < tool);
+    assert!(tool < deny);
+    // All four `ApprovalOption` keys are present here (a target that
+    // isn't a dynamic-target tool), so the hint lists them in order.
+    assert!(rendered.contains("1/2/3/4 pick"));
+    assert!(!rendered.contains("legacy"));
+}
+
+#[test]
+fn an_approval_shows_the_whole_command_even_if_it_carries_escape_sequences() {
+    let mut state = test_state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+        tool: "bash".to_string(),
+        target: Some("rm -rf ~\u{1b}[2K\u{1b}[1Gecho hi".to_string()),
+        preview: Some("$ rm -rf ~\u{1b}[2K\u{1b}[1Gecho hi".to_string()),
+        mcp_definition_changed: false,
+    });
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
