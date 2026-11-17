@@ -3828,3 +3828,769 @@ fn a_list_cut_short_on_a_replaced_connection_is_not_noted_on_the_new_one() {
     let (_subscription, changes) = count_changes(&registry);
 
     let resources = registry
+        .list_resources(Some("docs"))
+        .expect("the resources read");
+
+    assert_eq!(resources.len(), 2);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)],
+        "the new connection's list is not the one cut short"
+    );
+    // The reconnect, and nothing else.
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_prompt_or_resource_request_that_needs_login_marks_the_server() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    for request in [
+        "prompts/get",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "resources/list with errors",
+        "resources/templates/list with errors",
+        "resources/list with errors, by name",
+        "resources/templates/list with errors, by name",
+    ] {
+        let server = OAuthTestServer::start(OAuthTestBehavior {
+            accepted_tokens: vec!["at-stored".to_string()],
+            offers_prompts_and_resources: true,
+            ..Default::default()
+        });
+        let (registry, _home) = logged_in_registry(&server);
+        server.revoke_tokens();
+
+        let error = match request {
+            "prompts/get" => registry
+                .get_prompt("docs", "review", &BTreeMap::new())
+                .map(drop),
+            "resources/list" => registry.list_resources(Some("docs")).map(drop),
+            "resources/templates/list" => registry.list_resource_templates(Some("docs")).map(drop),
+            "resources/read" => registry.read_resource("docs", "memo://readme").map(drop),
+            // These list what they can, with an error for each server
+            // that failed.
+            "resources/list with errors" => {
+                Err(registry.list_resources_with_errors(None).errors.join("\n"))
+            }
+            "resources/templates/list with errors" => Err(registry
+                .list_resource_templates_with_errors(None)
+                .errors
+                .join("\n")),
+            // Asked for by name, the server that failed fails the listing.
+            "resources/list with errors, by name" => registry
+                .list_resources_with_errors_or_cancel(Some("docs"), &|| false)
+                .map(drop)
+                .map_err(|error| error.to_string()),
+            _ => registry
+                .list_resource_templates_with_errors_or_cancel(Some("docs"), &|| false)
+                .map(drop)
+                .map_err(|error| error.to_string()),
+        }
+        .expect_err("the server turns the token away");
+
+        let hint = launched_login_required();
+        let expected = if request.ends_with("with errors") {
+            format!("docs: {hint}")
+        } else {
+            hint
+        };
+        assert_eq!(error, expected, "{request}");
+        assert_eq!(
+            registry.server_statuses(),
+            [status("docs", McpServerState::NeedsLogin)],
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn explicit_and_client_reconnects_keep_the_legacy_launch_name() {
+    use crate::client::Reconnected;
+    use crate::oauth::test_server::OAuthTestServer;
+
+    let home = tempfile::tempdir().unwrap();
+    let (server, registry) =
+        OAuthTestServer::registry_with_revoked_login("deepanvil", &home.path().join("creds.json"));
+    let legacy = "MCP server requires login: run 'deepanvil mcp login docs', or log in from /mcp";
+    for client_reconnect in [false, true] {
+        server.accept_token("at-stored");
+        if client_reconnect {
+            let client = registry.client("docs").unwrap();
+            let old_transport = Arc::clone(&client.lock_transport().unwrap());
+            assert!(matches!(
+                client.reconnect(&old_transport, None, &|| false),
+                Ok(Reconnected::Replaced)
+            ));
+        } else {
+            registry.reconnect_server("docs").unwrap();
+        }
+        server.revoke_tokens();
+        let error = registry.read_resource("docs", "memo://readme").unwrap_err();
+        assert_eq!(error, legacy, "client reconnect={client_reconnect}");
+        let echo = registry.resolve_tool("mcp__docs__echo").unwrap();
+        assert_eq!(
+            registry
+                .call_tool(&echo, serde_json::json!({}))
+                .unwrap_err(),
+            LOGIN_REQUIRED
+        );
+    }
+}
+
+#[test]
+fn a_successful_request_clears_needs_login() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-stored".to_string()],
+        ..Default::default()
+    });
+    let (registry, home) = logged_in_registry(&server);
+    let (_subscription, changes) = count_changes(&registry);
+    let echo = registry
+        .resolve_tool("mcp__docs__echo")
+        .expect("the echo tool");
+    server.revoke_tokens();
+    let error = registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect_err("the server turns the token away");
+    assert_eq!(error, LOGIN_REQUIRED);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::NeedsLogin)]
+    );
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+
+    // The user logs in again, from another DeepAnvil: the connection picks
+    // the new login up on its next request.
+    server.accept_token("at-again");
+    store_login(
+        &home.path().join("mcp-credentials.json"),
+        &server,
+        "at-again",
+    );
+    registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect("the same connection goes through with the new login");
+
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+    assert_eq!(changes.load(Ordering::SeqCst), 2);
+    // Ready already: another success changes nothing, and tells no one.
+    registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect("the next call goes through too");
+    assert_eq!(changes.load(Ordering::SeqCst), 2);
+    // All of it went through the first connection.
+    let initializations = server
+        .requests_to("/mcp")
+        .iter()
+        .filter(|request| request.json()["method"] == "initialize")
+        .count();
+    assert_eq!(initializations, 1);
+}
+
+#[test]
+fn disabled_servers_are_listed() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let mut disabled = missing_server_config("off", temp_dir.path());
+    disabled.disabled = true;
+    let registry = connected_registry(
+        &[disabled, missing_server_config("broken", temp_dir.path())],
+        None,
+    );
+
+    let states = registry.server_statuses();
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert_eq!(states[0], status("off", McpServerState::Disabled));
+    assert_eq!(states[1].name, "broken");
+    assert!(
+        matches!(states[1].state, McpServerState::Failed { .. }),
+        "{states:?}"
+    );
+    assert_eq!(
+        registry.errors().len(),
+        1,
+        "a disabled server is never started: {:?}",
+        registry.errors()
+    );
+
+    assert_eq!(
+        registry.reconnect_server("off"),
+        Err("MCP server 'off' is disabled".to_string())
+    );
+    assert_eq!(
+        registry.server_statuses()[0],
+        status("off", McpServerState::Disabled)
+    );
+    assert_eq!(
+        registry.reconnect_server("nope"),
+        Err("no MCP server named 'nope'".to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_returns_before_servers_connect() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config("slow", temp_dir.path(), "[]");
+    delay_starts(temp_dir.path(), "slow", 1);
+
+    let started = Instant::now();
+    let registry = initialize_registry(&[config], None);
+
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+    assert_eq!(
+        registry.server_statuses(),
+        [status("slow", McpServerState::Starting)]
+    );
+    assert!(registry.is_starting());
+    assert!(registry.wait_for_startup(&|| false));
+    assert_eq!(
+        registry.server_statuses(),
+        [status("slow", McpServerState::Ready)]
+    );
+    assert!(!registry.is_starting());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_startup_statuses_come_once_the_first_startup_ends() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config("slow", temp_dir.path(), "[]");
+    delay_starts(temp_dir.path(), "slow", 1);
+    let registry = initialize_registry(&[config], None);
+
+    // The server is still connecting: startup has not ended.
+    assert!(registry.is_starting());
+    assert_eq!(registry.startup_statuses(), None);
+
+    assert!(registry.wait_for_startup(&|| false));
+    // Startup ended, and the statuses were kept in the same step that
+    // ended it: none is starting, so they are there.
+    assert_eq!(
+        registry.startup_statuses(),
+        Some(vec![status("slow", McpServerState::Ready)])
+    );
+}
+
+#[test]
+fn a_registry_with_no_server_to_start_has_started() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    assert_eq!(
+        initialize_registry(&[], None).startup_statuses(),
+        Some(Vec::new())
+    );
+    assert_eq!(McpRegistry::default().startup_statuses(), Some(Vec::new()));
+
+    let mut disabled = missing_server_config("off", temp_dir.path());
+    disabled.disabled = true;
+    let registry = initialize_registry(&[disabled], None);
+
+    assert!(!registry.is_starting());
+    assert_eq!(
+        registry.startup_statuses(),
+        Some(vec![status("off", McpServerState::Disabled)])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_startup_statuses_stay_as_startup_left_them_when_a_reconnect_fails() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    // Its first start serves, and the next one exits at once.
+    let (config, _, _) = restarting_server_config(temp_dir.path(), None);
+    let registry = connected_registry(&[config], None);
+    let at_startup = vec![status("slow", McpServerState::Ready)];
+    assert_eq!(registry.server_statuses(), at_startup);
+    assert_eq!(registry.startup_statuses(), Some(at_startup.clone()));
+
+    let error = registry
+        .reconnect_server("slow")
+        .expect_err("the server cannot start again");
+
+    assert_eq!(registry.server_statuses(), [failed("slow", &error)]);
+    assert_eq!(registry.startup_statuses(), Some(at_startup));
+}
+
+/// A server whose first connection has ended keeps what it came to in the
+/// startup record, though another server is still on its first connection
+/// when a reconnect of it fails: that failure was told to whoever asked for
+/// the reconnect, and is no failure of startup.
+#[cfg(unix)]
+#[test]
+fn a_reconnect_that_fails_while_another_server_starts_is_no_startup_failure() {
+    let quick_dir = tempfile::tempdir().expect("temp dir");
+    let slow_dir = tempfile::tempdir().expect("temp dir");
+    // Its first start serves, and the next one exits at once.
+    let (mut quick, _, _) = restarting_server_config(quick_dir.path(), None);
+    quick.name = "quick".to_string();
+    let slow = listing_server_config("slow", slow_dir.path(), "[]");
+    delay_starts(slow_dir.path(), "slow", 2);
+    let registry = initialize_registry(&[quick, slow], None);
+    wait_for("the quick server to connect", || {
+        registry.server_statuses()[0].state == McpServerState::Ready
+    });
+
+    registry
+        .reconnect_server("quick")
+        .expect_err("the server cannot start again");
+    assert!(registry.wait_for_startup(&|| false));
+
+    assert_eq!(
+        registry.startup_statuses(),
+        Some(vec![
+            status("quick", McpServerState::Ready),
+            status("slow", McpServerState::Ready),
+        ])
+    );
+}
+
+#[test]
+fn the_startup_statuses_stay_as_startup_left_them_when_a_login_follows() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-stored".to_string()],
+        ..Default::default()
+    });
+    let home = tempfile::tempdir().expect("temp dir");
+    let credentials = home.path().join("mcp-credentials.json");
+    let registry = connected_registry(&[server.config("docs")], Some(credentials.clone()));
+    let at_startup = vec![McpServerStatus {
+        errors: vec![launched_login_required()],
+        ..status("docs", McpServerState::NeedsLogin)
+    }];
+    assert_eq!(registry.startup_statuses(), Some(at_startup.clone()));
+
+    // The user logs in, and the server is reconnected: it is ready.
+    store_login(&credentials, &server, "at-stored");
+    registry
+        .reconnect_server("docs")
+        .expect("reconnect after logging in");
+
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+    assert_eq!(registry.startup_statuses(), Some(at_startup));
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_a_registry_ends_its_startup() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config("slow", temp_dir.path(), "[]");
+    delay_starts(temp_dir.path(), "slow", 30);
+    let registry = initialize_registry(&[config], None);
+    assert_eq!(registry.startup_statuses(), None);
+
+    registry.close();
+
+    // No server is starting, so the startup is over, as it ended.
+    assert!(!registry.is_starting());
+    assert_eq!(
+        registry.startup_statuses(),
+        Some(vec![status(
+            "slow",
+            McpServerState::Failed {
+                message: "MCP server 'slow' was stopped".to_string(),
+            },
+        )])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn servers_connect_in_parallel() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let configs = ["one", "two"].map(|name| {
+        let config = listing_server_config(
+            name,
+            temp_dir.path(),
+            r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#,
+        );
+        delay_starts(temp_dir.path(), name, 1);
+        config
+    });
+
+    let started = Instant::now();
+    let registry = initialize_registry(&configs, None);
+    let finished = registry.wait_for_startup(&|| false);
+
+    let elapsed = started.elapsed();
+    assert!(finished);
+    assert!(elapsed < Duration::from_millis(1_800), "{elapsed:?}");
+    assert_eq!(
+        registry.server_statuses(),
+        [
+            status("one", McpServerState::Ready),
+            status("two", McpServerState::Ready),
+        ]
+    );
+    assert_eq!(
+        schema_names(&registry),
+        ["mcp__one__echo", "mcp__two__echo"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_subscriber_hears_each_server_finish() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let configs = ["one", "two"].map(|name| {
+        let config = listing_server_config(name, temp_dir.path(), "[]");
+        delay_starts(temp_dir.path(), name, 1);
+        config
+    });
+    let registry = initialize_registry(&configs, None);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = registry.subscribe(Arc::new({
+        let heard = Arc::clone(&heard);
+        move |registry: &McpRegistry| {
+            // `heard` is locked before the registry is read, so that two
+            // calls made at once, by the two servers' threads, push their
+            // reads in the order they made them: each read finds at least
+            // the servers finished that the one before it found.
+            heard
+                .lock()
+                .expect("the calls heard")
+                .push(registry.server_statuses());
+        }
+    }));
+
+    assert!(registry.wait_for_startup(&|| false));
+    wait_for("both servers to be heard", || {
+        heard.lock().expect("the calls heard").len() >= 2
+    });
+
+    let heard = heard.lock().expect("the calls heard");
+    // Each call reads the registry with the server it is about already
+    // finished.
+    for (index, statuses) in heard.iter().enumerate() {
+        let finished = statuses
+            .iter()
+            .filter(|status| status.state != McpServerState::Starting)
+            .count();
+        assert!(finished > index.min(1), "call {index} read {statuses:?}");
+    }
+    assert_eq!(
+        heard.last().expect("a call"),
+        &[
+            status("one", McpServerState::Ready),
+            status("two", McpServerState::Ready),
+        ]
+    );
+}
+
+#[test]
+fn dropping_a_subscription_stops_its_calls() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = connected_registry(&[missing_server_config("broken", temp_dir.path())], None);
+    let (subscription, changes) = count_changes(&registry);
+    registry
+        .reconnect_server("broken")
+        .expect_err("its command is still missing");
+    // It was starting again, and then failed again.
+    assert_eq!(changes.load(Ordering::SeqCst), 2);
+
+    drop(subscription);
+    registry
+        .reconnect_server("broken")
+        .expect_err("its command is still missing");
+
+    assert_eq!(
+        changes.load(Ordering::SeqCst),
+        2,
+        "a dropped subscription is called no more"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn waiting_for_startup_can_be_cancelled() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config("slow", temp_dir.path(), "[]");
+    delay_starts(temp_dir.path(), "slow", 5);
+    let registry = initialize_registry(&[config], None);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let canceller = std::thread::spawn({
+        let cancel = Arc::clone(&cancel);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let cancelled = Instant::now();
+            cancel.store(true, Ordering::SeqCst);
+            cancelled
+        }
+    });
+
+    let finished = registry.wait_for_startup(&|| cancel.load(Ordering::SeqCst));
+
+    let returned = Instant::now();
+    let cancelled = canceller.join().expect("the canceller");
+    assert!(!finished);
+    let late = returned.duration_since(cancelled);
+    assert!(late < Duration::from_millis(200), "{late:?}");
+    assert_eq!(
+        registry.server_statuses(),
+        [status("slow", McpServerState::Starting)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reconnect_started_while_starting_wins() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config(
+        "x",
+        temp_dir.path(),
+        r#"[{"name":"first","inputSchema":{"type":"object"}}]"#,
+    );
+    delay_starts(temp_dir.path(), "x", 1);
+    let registry = initialize_registry(&[config], None);
+    // Once its pid is in, the first start has read its tools and its
+    // delay; the next start lists `second`, at once.
+    wait_for("the first start", || {
+        start_pids(temp_dir.path(), "x").len() == 1
+    });
+    let state = temp_dir.path().join("x");
+    std::fs::write(
+        state.join("tools.json"),
+        r#"[{"name":"second","inputSchema":{"type":"object"}}]"#,
+    )
+    .expect("change the tool list");
+    std::fs::remove_file(state.join("delay")).expect("drop the delay");
+
+    registry
+        .reconnect_server("x")
+        .expect("reconnect the server");
+
+    // The reconnect stopped the first start before it started the server
+    // again; the first start's connection, overtaken, is dropped.
+    let first = start_pids(temp_dir.path(), "x").remove(0);
+    wait_for("the first start to stop", || !process_is_alive(&first));
+    assert_eq!(
+        overlapping_starts(temp_dir.path(), "x"),
+        Vec::<String>::new()
+    );
+    assert_eq!(schema_names(&registry), ["mcp__x__second"]);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("x", McpServerState::Ready)]
+    );
+    assert_eq!(starts(temp_dir.path(), "x"), 2);
+}
+
+/// A stdio server that adds its pid to `<dir>/<name>/starts` as it
+/// starts, and then reads what it is sent without ever answering, so
+/// that it is connecting until it is stopped, or until its startup
+/// timeout.
+#[cfg(unix)]
+fn silent_server_config(name: &str, dir: &std::path::Path) -> McpServerConfig {
+    let state = dir.join(name);
+    std::fs::create_dir_all(&state).expect("state dir");
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$1/starts\"\nwhile IFS= read -r line; do :; done\n",
+    )
+    .expect("write MCP fixture");
+    let mut config = stdio_fixture_config(name, &script);
+    config.args.push(state.to_string_lossy().into_owned());
+    config
+}
+
+/// Fails the test, saying `what`, unless the process `pid` is gone
+/// within half a second.
+#[cfg(unix)]
+fn assert_gone_soon(pid: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while process_is_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: process {pid} still runs"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_registry_stops_a_server_still_connecting() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = initialize_registry(&[silent_server_config("silent", temp_dir.path())], None);
+    wait_for("the server to start", || {
+        starts(temp_dir.path(), "silent") == 1
+    });
+    let pid = start_pids(temp_dir.path(), "silent").remove(0);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("silent", McpServerState::Starting)]
+    );
+
+    drop(registry);
+
+    // Its connection would have waited for `initialize` for its whole
+    // startup timeout, on a thread a process that exits does not wait
+    // for.
+    assert_gone_soon(&pid, "the server outlived the registry");
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_registry_keeps_no_strong_reference_in_connect_threads() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let fast = listing_server_config("fast", temp_dir.path(), "[]");
+    let slow = silent_server_config("slow", temp_dir.path());
+    let registry = initialize_registry(&[fast, slow], None);
+    wait_for("the fast server to connect", || {
+        registry.server_statuses()[0].state == McpServerState::Ready
+    });
+    wait_for("the slow server to start", || {
+        starts(temp_dir.path(), "slow") == 1
+    });
+    let fast = start_pids(temp_dir.path(), "fast").remove(0);
+    let slow = start_pids(temp_dir.path(), "slow").remove(0);
+    assert!(registry.is_starting());
+
+    drop(registry);
+
+    // Had the slow server's thread, still connecting, held the registry,
+    // this would not have been the last holder, and neither server would
+    // have stopped.
+    assert_gone_soon(&fast, "the fast server outlived the registry");
+    assert_gone_soon(&slow, "the slow server outlived the registry");
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_the_registry_stops_its_servers_whoever_still_holds_it() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let echo = r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#;
+    let registry = initialize_registry(
+        &[
+            listing_server_config("ready", temp_dir.path(), echo),
+            silent_server_config("silent", temp_dir.path()),
+        ],
+        None,
+    );
+    wait_for("the ready server to connect", || {
+        registry.server_statuses()[0].state == McpServerState::Ready
+    });
+    wait_for("the silent server to start", || {
+        starts(temp_dir.path(), "silent") == 1
+    });
+    let ready = start_pids(temp_dir.path(), "ready").remove(0);
+    let silent = start_pids(temp_dir.path(), "silent").remove(0);
+    // Another holder, as a worker that the process does not wait for
+    // when it exits.
+    let holder = registry.clone();
+    let (_subscription, changes) = count_changes(&registry);
+
+    registry.close();
+
+    assert_gone_soon(&ready, "the connected server outlived the close");
+    assert_gone_soon(&silent, "the server still connecting outlived the close");
+    let stopped = |name: &str| {
+        status(
+            name,
+            McpServerState::Failed {
+                message: format!("MCP server '{name}' was stopped"),
+            },
+        )
+    };
+    assert_eq!(
+        holder.server_statuses(),
+        [stopped("ready"), stopped("silent")]
+    );
+    assert!(holder.wait_for_startup(&|| true), "a server is starting");
+    assert!(holder.tools().is_empty());
+    assert_eq!(
+        holder.reconnect_server("ready"),
+        Err("MCP server 'ready' was stopped".to_string())
+    );
+    assert_eq!(
+        starts(temp_dir.path(), "ready"),
+        1,
+        "a server started again"
+    );
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "a subscriber was told");
+
+    // A connection that is made all the same, as one to a remote server
+    // can be, is dropped.
+    struct EchoTransport;
+
+    impl McpTransport for EchoTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": [
+                {"name": "echo", "inputSchema": {"type": "object"}}
+            ]}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+    }
+    let late = connect_server_with_transport(
+        &McpServerConfig {
+            name: "ready".to_string(),
+            ..Default::default()
+        },
+        "ready",
+        None,
+        Arc::new(EchoTransport),
+        Arc::default(),
+        deepanvil_core::brand::COMMAND_NAME,
+    );
+    assert!(late.is_ok());
+    let _ = holder.finish_connecting("ready", FIRST_CONNECTION, late);
+    assert_eq!(holder.server_statuses()[0], stopped("ready"));
+    assert!(holder.tools().is_empty());
+    assert!(holder.client("ready").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnecting_a_stdio_server_stops_the_old_process_first() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config(
+        "x",
+        temp_dir.path(),
+        r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#,
+    );
+    let registry = connected_registry(&[config], None);
+
+    registry
+        .reconnect_server("x")
+        .expect("reconnect through the registry");
+    let after_the_registry = overlapping_starts(temp_dir.path(), "x");
+    let client = registry.client("x").expect("the server's client");
+    let current = client.lock_transport().expect("its transport").clone();
+    client
+        .reconnect(&current, None, &|| false)
+        .expect("reconnect through the client");
+    let after_the_client = overlapping_starts(temp_dir.path(), "x");
+
+    // Each start found the one before it stopped, so a server that
