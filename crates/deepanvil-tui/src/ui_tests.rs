@@ -4138,3 +4138,831 @@ fn an_approval_shows_the_whole_command_even_if_it_carries_escape_sequences() {
     let rows: Vec<String> = (0..buffer.area.height)
         .map(|y| {
             (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    assert!(
+        rows.iter().any(|row| row.contains("rm -rf ~echo hi")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("$ rm -rf ~echo hi")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.chars().any(char::is_control)),
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn waiting_permission_approval_renders_specific_risk_title() {
+    let mut state = test_state();
+    state.update(TuiEvent::PermissionApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Permission, "approval-1"),
+        tool: "bash".to_string(),
+        target: Some("curl https://api.deepanvil.invalid".to_string()),
+        preview: Some("bash attempted network access to api.deepanvil.invalid".to_string()),
+        permission_kind:
+            deepanvil_runtime::runtime_permission::RuntimePermissionRequestKind::NetworkBlock,
+    });
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("Network Permission Required"));
+    assert!(!rendered.contains("Approval Required"));
+}
+
+#[test]
+fn approval_dialog_keeps_actions_visible_with_long_content() {
+    let mut state = test_state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-long"),
+        tool: "bash".to_string(),
+        target: Some(format!("echo {}", "very-long-target ".repeat(30))),
+        preview: Some(
+            (0..20)
+                .map(|index| format!("preview {index}: {}", "x".repeat(120)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        mcp_definition_changed: false,
+    });
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_approval_panel(
+                frame,
+                area,
+                state
+                    .approval_dialog
+                    .as_ref()
+                    .expect("dialog set by ApprovalNeeded"),
+                &theme,
+            )
+        })
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains('…'));
+    assert!(rendered.contains("1  Allow once"));
+    assert!(rendered.contains("2  Allow this exact call"));
+    assert!(rendered.contains("3  Allow bash this session"));
+    assert!(rendered.contains("4  Deny"));
+    assert!(rendered.contains("of 20 · PgUp/PgDn scroll"));
+    assert!(rendered.contains("↑↓ move · 1/2/3/4 pick"));
+}
+
+#[test]
+fn schedule_approval_wraps_the_prompt_and_offers_only_confirm_and_refuse() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for title in ["New recurring task", "Change recurring task s1"] {
+        for mode in ["auto-edit", "full-auto"] {
+            let mut state = test_state();
+            let mode_line = if mode == "full-auto" {
+                "full-auto\nUnattended, with full access: this task can push code, use the network and run commands outside the sandbox."
+            } else {
+                "auto-edit. It edits files in this project. Its shell commands have no network."
+            };
+            let heading = if title.starts_with("Change") {
+                "Each run is given (changed):"
+            } else {
+                "Each run is given:"
+            };
+            state.update(TuiEvent::ApprovalNeeded {
+                key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+                tool: "schedule".to_owned(),
+                target: Some("Daily commit summary".into()),
+                preview: Some(format!(
+                    "{title}\nName:      Daily commit summary\nWhen:      Every day at 09:00\nNext runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\nMode:      {mode_line}\nModel:     the conversation's model at the time of each run\nLimits:    30 min a run; paused after 3 failed runs in a row\n{heading}\n  {}\n  {} complete-unit\n  {}long-word-tail\n  end-of-prompt",
+                    "record commits ".repeat(96),
+                    "a".repeat(50),
+                    "x".repeat(56),
+                )),
+                mcp_definition_changed: false,
+            });
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let rendered = frame_string(&mut state, 64, 40);
+            for text in [
+                title,
+                mode,
+                "1  Confirm",
+                "4  Refuse",
+                "Next runs: Sat 2026-12-05 09:00",
+                "Limits:",
+            ] {
+                assert!(rendered.contains(text), "missing {text}: {rendered}");
+            }
+            if mode == "full-auto" {
+                assert!(
+                    rendered.contains("Unattended, with full access:"),
+                    "{rendered}"
+                );
+            }
+            assert!(!rendered.contains("end-of-prompt"), "{rendered}");
+            for _ in 0..5 {
+                crate::approval_dialog_actions::handle_approval_dialog_key(
+                    &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                    &mut state,
+                    &tx,
+                );
+            }
+            let last = frame_string(&mut state, 64, 40);
+            assert!(last.contains("end-of-prompt"), "{last}");
+            assert!(last.contains("│   record"), "{last}");
+            assert!(last.contains("│   complete-unit"), "{last}");
+            assert!(last.contains(&format!("│   {}", "x".repeat(56))), "{last}");
+            assert!(last.contains("│   long-word-tail"), "{last}");
+            for key in ['2', '3', '5', '6', '7', 'a', 'A'] {
+                crate::approval_dialog_actions::handle_approval_dialog_key(
+                    &KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                    &mut state,
+                    &tx,
+                );
+                assert!(state.approval_dialog.is_some());
+                assert!(rx.try_recv().is_err());
+            }
+            let dialog = state.approval_dialog.as_ref().unwrap();
+            assert_eq!(dialog.option_for_key('y'), Some(ApprovalOption::Once));
+            assert_eq!(dialog.option_for_key('n'), Some(ApprovalOption::Deny));
+        }
+    }
+}
+
+#[test]
+fn a_diff_taller_than_the_approval_panel_pages_with_pgup_and_pgdn() {
+    let mut state = test_state();
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "approval-diff"),
+        tool: "edit".to_string(),
+        target: Some("src/lib.rs".to_string()),
+        preview: Some(
+            (1..=40)
+                .map(|index| format!("+added line {index}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        mcp_definition_changed: false,
+    });
+    let (action_tx, _action_rx) = crossbeam_channel::unbounded();
+    let page_down = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::PageDown,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let page_up = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::PageUp,
+        crossterm::event::KeyModifiers::NONE,
+    );
+
+    let first = frame_string(&mut state, 80, 36);
+    assert!(first.contains("+added line 1 "), "{first}");
+    assert!(
+        first.contains("… lines 1–12 of 40 · PgUp/PgDn scroll"),
+        "{first}"
+    );
+    assert!(!first.contains("+added line 13 "), "{first}");
+
+    crate::approval_dialog_actions::handle_approval_dialog_key(
+        &page_down, &mut state, &action_tx,
+    );
+    let second = frame_string(&mut state, 80, 36);
+    assert!(second.contains("+added line 13 "), "{second}");
+    assert!(second.contains("… lines 13–24 of 40"), "{second}");
+
+    // The last page ends at the diff's end, and paging back returns.
+    for _ in 0..5 {
+        crate::approval_dialog_actions::handle_approval_dialog_key(
+            &page_down, &mut state, &action_tx,
+        );
+    }
+    let last = frame_string(&mut state, 80, 36);
+    assert!(last.contains("… lines 29–40 of 40"), "{last}");
+    for _ in 0..5 {
+        crate::approval_dialog_actions::handle_approval_dialog_key(
+            &page_up, &mut state, &action_tx,
+        );
+    }
+    let back = frame_string(&mut state, 80, 36);
+    assert!(back.contains("… lines 1–12 of 40"), "{back}");
+}
+
+#[test]
+fn long_slash_and_mention_menus_keep_selection_visible() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.slash_menu = Some(SlashMenu {
+        items: (0..20)
+            .map(|index| SlashMenuItem {
+                command: format!("/command-{index:02}"),
+                description: format!("command {index}"),
+            })
+            .collect(),
+        selected: 19,
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
+        .expect("test backend");
+    terminal
+        .draw(|frame| {
+            render_slash_menu(frame, frame.area(), Rect::new(0, 18, 70, 1), &state, &theme);
+        })
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("/command-15"));
+    assert!(rendered.contains("› /command-19"));
+    assert!(!rendered.contains("/command-00"));
+
+    state.slash_menu = None;
+    state.mention.candidates = (0..20)
+        .map(|index| {
+            deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+                &deepanvil_file_search::SearchMatch {
+                    root: std::path::PathBuf::from("/workspace"),
+                    path: format!("file-{index:02}.rs"),
+                    kind: deepanvil_file_search::MatchKind::File,
+                    score: 1,
+                    indices: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    state.mention.selected = 19;
+    state.mention.phase = Some(deepanvil_file_search::SearchPhase::Complete);
+    terminal
+        .draw(|frame| {
+            render_mention_candidates(
+                frame,
+                frame.area(),
+                Rect::new(0, 18, 70, 1),
+                &state,
+                &theme,
+            );
+        })
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("file-15.rs"));
+    assert!(rendered.contains("› file-19.rs"));
+    assert!(!rendered.contains("file-00.rs"));
+}
+
+#[test]
+fn slash_menu_aligns_descriptions_under_the_titles() {
+    let mut state = test_state();
+    state.slash_menu = Some(SlashMenu {
+        items: vec![
+            SlashMenuItem {
+                command: "/new".into(),
+                description: "Start a new conversation".into(),
+            },
+            SlashMenuItem {
+                command: "/compact".into(),
+                description: "Compress conversation context".into(),
+            },
+        ],
+        selected: 0,
+    });
+    let frame = frame_string(&mut state, 100, 30);
+    let rows: Vec<_> = frame.lines().collect();
+    for (command, desc) in [("/new", "Start"), ("/compact", "Compress")] {
+        let index = rows.iter().position(|row| row.contains(command)).unwrap();
+        assert!(rows[index + 1].starts_with(&format!("  {desc}")), "{frame}");
+    }
+    assert!(frame.contains("› /new"), "{frame}");
+}
+
+#[test]
+fn mention_popup_shows_kind_in_metadata_and_truncates_with_an_ellipsis() {
+    let mut state = test_state();
+    state.mention.phase = Some(SearchPhase::Complete);
+    state.mention.sigil = Some(deepanvil_runtime::mentions::MentionSigil::At);
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate {
+        id: "1".into(),
+        kind: deepanvil_runtime::mentions::MentionKind::Skill,
+        display: "brainstorming".into(),
+        description: "You MUST use this before any creative work - creating features, \
+                           building components, adding functionality"
+            .into(),
+        score: 1,
+        indices: vec![],
+        target: deepanvil_runtime::mentions::MentionTarget::Skill {
+            id: "brainstorming".into(),
+            path: std::path::PathBuf::from("/skills/brainstorming/SKILL.md"),
+        },
+    }];
+    let frame = frame_string(&mut state, 80, 20);
+    let rows: Vec<_> = frame.lines().collect();
+    let index = rows
+        .iter()
+        .position(|row| row.contains("brainstorming"))
+        .unwrap();
+    let metadata = rows[index + 1];
+    assert!(
+        metadata.trim_start().starts_with("skill · You MUST"),
+        "{frame}"
+    );
+    assert!(metadata.ends_with('…'), "{frame}");
+}
+
+#[test]
+fn skill_picker_uses_compact_dollar_rows_and_interaction_hint() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.mention.sigil = Some(deepanvil_runtime::mentions::MentionSigil::Dollar);
+    state.mention.phase = Some(deepanvil_file_search::SearchPhase::Complete);
+    state.mention.candidates = (0..25)
+        .map(|index| deepanvil_runtime::mentions::MentionCandidate {
+            id: format!("skill:skill-{index:02}"),
+            kind: deepanvil_runtime::mentions::MentionKind::Skill,
+            display: format!("skill-{index:02}"),
+            description: format!("Skill description {index}"),
+            score: 1,
+            indices: Vec::new(),
+            target: deepanvil_runtime::mentions::MentionTarget::Skill {
+                id: format!("skill-{index:02}"),
+                path: std::path::PathBuf::from(format!("/skills/skill-{index:02}/SKILL.md")),
+            },
+        })
+        .collect();
+    state.mention.selected = 12;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 12))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| {
+            render_mention_candidates(
+                frame,
+                frame.area(),
+                Rect::new(0, 10, 70, 1),
+                &state,
+                &theme,
+            );
+        })
+        .expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    assert!(rendered.contains("Skills"));
+    assert!(rendered.contains("› skill-12"));
+    assert!(rendered.contains("Skill description 12"));
+    assert!(rendered.contains("13/25"));
+    assert!(rendered.contains("PgUp/PgDn to page"));
+    assert!(!rendered.contains("skill-00"));
+    assert!(!rendered.contains("[skill]"));
+}
+
+#[test]
+fn compact_popup_hit_testing_matches_constrained_render_geometry() {
+    // Regression guard for the whole-branch review's C1: the hit test
+    // previously called `popup_geometry` with a `show_status` flag that
+    // disagreed with `render_slash_menu`'s, so the popup it assumed was
+    // one row shorter than the one actually drawn and every click landed
+    // on the row above the one clicked. Rendering with `frame_string`
+    // and asserting against the *drawn* text (rather than a second,
+    // independently computed geometry) is what would have caught that:
+    // a self-referential comparison of two `popup_geometry` calls can't
+    // detect that both call sites agree on a value the renderer doesn't
+    // use.
+    let mut state = test_state();
+    let items: Vec<SlashMenuItem> = (0..12)
+        .map(|index| SlashMenuItem {
+            command: format!("/command-{index:02}"),
+            description: format!("command {index}"),
+        })
+        .collect();
+    state.slash_menu = Some(SlashMenu {
+        items: items.clone(),
+        selected: 11,
+    });
+    let frame = frame_string(&mut state, 40, 16);
+    let rows: Vec<&str> = frame.lines().collect();
+    // Check every visible command on both its title and description rows.
+    for index in [10usize, 11] {
+        let command = items[index].command.as_str();
+        let row = rows
+            .iter()
+            .position(|line| line.contains(command))
+            .unwrap_or_else(|| panic!("{command} not rendered:\n{frame}"));
+        assert_eq!(
+            slash_menu_hit_index(&state, 5, row as u16),
+            Some(index),
+            "clicking the row showing {command} must select item {index}\n{frame}"
+        );
+    }
+    // The trailing hint row is not a command and must not resolve to one
+    // (this is exactly the click that used to run the wrong command).
+    let hint_row = rows
+        .iter()
+        .position(|line| line.contains("Enter to run"))
+        .unwrap_or_else(|| panic!("hint row not rendered:\n{frame}"));
+    assert_eq!(slash_menu_hit_index(&state, 5, hint_row as u16), None);
+
+    state.slash_menu = None;
+    state.mention.candidates = (0..12)
+        .map(|index| {
+            deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+                &deepanvil_file_search::SearchMatch {
+                    root: std::path::PathBuf::from("/workspace"),
+                    path: format!("file-{index:02}.rs"),
+                    kind: deepanvil_file_search::MatchKind::File,
+                    score: 1,
+                    indices: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    state.mention.selected = 11;
+    state.mention.phase = Some(SearchPhase::Scanning);
+    let frame = frame_string(&mut state, 40, 16);
+    let rows: Vec<&str> = frame.lines().collect();
+    for index in [10usize, 11] {
+        let target = format!("file-{index:02}.rs");
+        let row = rows
+            .iter()
+            .position(|line| line.contains(target.as_str()))
+            .unwrap_or_else(|| panic!("{target} not rendered:\n{frame}"));
+        assert_eq!(
+            mention_menu_hit_index(&state, 5, row as u16),
+            Some(index),
+            "clicking the row showing {target} must select item {index}\n{frame}"
+        );
+        assert_eq!(
+            mention_menu_hit_index(&state, 5, row as u16 + 1),
+            Some(index),
+            "clicking its metadata row must select item {index}\n{frame}"
+        );
+    }
+}
+
+#[test]
+fn popup_geometry_stays_in_frame_and_omits_unrenderable_status() {
+    let frame = Rect::new(5, 7, 10, 2);
+    let input = Rect::new(0, 9, 40, 3);
+
+    let popup = ComposerPopup {
+        title: "Commands".into(),
+        items: Vec::new(),
+        selected: 0,
+        status: Some("Searching…".into()),
+        hints: &[],
+    };
+    let geometry = popup_geometry(frame, input, &popup).expect("header-only popup");
+    assert_eq!(geometry.area, frame);
+    assert!(!geometry.show_status);
+    assert!(geometry.rows.is_empty());
+    assert!(popup_geometry(frame, Rect::new(0, 7, 40, 3), &popup).is_none());
+}
+
+#[test]
+fn mention_popup_reports_every_streaming_phase() {
+    assert_eq!(
+        mention_status_text(&SearchPhase::Searching, 0, true),
+        Some("⋯ Searching files…".to_string())
+    );
+    assert_eq!(
+        mention_status_text(&SearchPhase::Scanning, 42, false),
+        Some("⋯ Scanning… 42 paths".to_string())
+    );
+    assert_eq!(
+        mention_status_text(&SearchPhase::Refreshing, 42, false),
+        Some("⋯ Refreshing…".to_string())
+    );
+    assert_eq!(
+        mention_status_text(&SearchPhase::Complete, 42, true),
+        Some("⋯ No matches".to_string())
+    );
+    assert_eq!(
+        mention_status_text(
+            &SearchPhase::Incomplete {
+                message: "walk failed".to_string(),
+            },
+            42,
+            false,
+        ),
+        Some("⋯ Search incomplete".to_string())
+    );
+    assert_eq!(
+        mention_status_text(&SearchPhase::Stopping, 42, false),
+        Some("⋯ Stopping search…".to_string())
+    );
+    assert_eq!(mention_status_text(&SearchPhase::Complete, 42, false), None);
+}
+
+#[test]
+fn mention_popup_highlights_unicode_character_indices() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+        &deepanvil_file_search::SearchMatch {
+            root: std::path::PathBuf::from("/workspace"),
+            path: "src/你好.rs".to_string(),
+            kind: deepanvil_file_search::MatchKind::File,
+            score: 1,
+            indices: vec![4],
+        },
+    )];
+    state.mention.phase = Some(SearchPhase::Complete);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| {
+            render_mention_candidates(
+                frame,
+                frame.area(),
+                Rect::new(0, 5, 20, 1),
+                &state,
+                &theme,
+            );
+        })
+        .expect("draw");
+
+    let buffer = terminal.backend().buffer();
+    let highlighted = buffer
+        .content()
+        .iter()
+        .find(|cell| cell.symbol() == "你")
+        .unwrap();
+    assert_eq!(highlighted.style().fg, Some(theme.warning));
+}
+
+#[test]
+fn mention_popup_renders_in_a_narrow_terminal() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+        &deepanvil_file_search::SearchMatch {
+            root: std::path::PathBuf::from("/workspace"),
+            path: "src/a-very-long-file-name.rs".to_string(),
+            kind: deepanvil_file_search::MatchKind::File,
+            score: 1,
+            indices: Vec::new(),
+        },
+    )];
+    state.mention.phase = Some(SearchPhase::Scanning);
+    state.mention.progress.scanned_paths = 10;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 5))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| {
+            render_mention_candidates(
+                frame,
+                frame.area(),
+                Rect::new(0, 4, 12, 1),
+                &state,
+                &theme,
+            );
+        })
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Mentions"));
+}
+
+#[test]
+fn cached_frames_do_not_scan_offscreen_tool_outputs_for_image_markers() {
+    let theme = Theme::named(ThemeName::Dark);
+    let tool = ChatMessage::ToolCall {
+        id: "computer-image".into(),
+        name: "computer".into(),
+        target: Some("com.apple.Safari".into()),
+        status: "completed".into(),
+        output: Some(format!("{}[1 image attached]", "element\n".repeat(256))),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let mut state = test_state();
+    state.push_message(ChatMessage::Assistant("older\n".repeat(20)));
+    state.push_message(tool.clone());
+    state.push_message(ChatMessage::Assistant("newer\n".repeat(20)));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6))
+        .expect("test backend");
+
+    for follow_tail in [true, false] {
+        state.viewport.auto_scroll = follow_tail;
+        state.viewport.scroll_offset = 0;
+        // Warm the real render cache before measuring the per-frame hit-area scan.
+        terminal
+            .draw(|frame| render_live_messages(frame, frame.area(), &mut state, &theme))
+            .expect("warm frame");
+        TOOL_IMAGE_MARKER_CHECKS.with(|checks| checks.set(0));
+        terminal
+            .draw(|frame| render_live_messages(frame, frame.area(), &mut state, &theme))
+            .expect("cached frame");
+
+        let range = state.transcript.render_cache.message_row_range(1).unwrap();
+        let visible_start = state.viewport.viewport_base_row;
+        let visible_end = visible_start + state.viewport.visible_height;
+        assert!(range.end <= visible_start || range.start >= visible_end);
+        assert!(state.image_hit_areas.is_empty());
+        assert_eq!(
+            TOOL_IMAGE_MARKER_CHECKS.with(std::cell::Cell::get),
+            0,
+            "an offscreen tool output must not be scanned on a cached frame"
+        );
+    }
+
+    // The same folded output still exposes its image marker when visible.
+    let mut visible = test_state();
+    visible.push_message(tool);
+    terminal
+        .draw(|frame| render_live_messages(frame, frame.area(), &mut visible, &theme))
+        .expect("visible frame");
+    let hit = visible
+        .image_hit_areas
+        .first()
+        .expect("image marker hit area");
+    assert!(matches!(
+        &hit.target,
+        crate::image_preview::ImageHitTarget::ToolResult { call_id }
+            if call_id == "computer-image"
+    ));
+    assert!(terminal.backend().buffer()[(hit.rect.x + 6, hit.rect.y)].symbol() == "[");
+}
+
+#[test]
+fn live_pane_honours_scroll_offset_when_content_overflows() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    let body = (0..50)
+        .map(|i| format!("L{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Auto-scroll on: the pane pins to the bottom and shows the last lines.
+    let mut auto = test_state();
+    auto.transcript
+        .messages
+        .push(ChatMessage::Assistant(body.clone()));
+    auto.viewport.auto_scroll = true;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
+        .expect("test backend");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_live_messages(frame, area, &mut auto, &theme);
+        })
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("L49"), "auto-scroll should show the tail");
+    assert!(
+        !rendered.contains("L0 "),
+        "auto-scroll should not show the very first line"
+    );
+
+    // Scrolled to the top: the pane shows the earliest lines instead of the tail.
+    let mut scrolled = test_state();
+    scrolled
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant(body));
+    scrolled.viewport.auto_scroll = false;
+    scrolled.viewport.scroll_offset = 0;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
+        .expect("test backend");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_live_messages(frame, area, &mut scrolled, &theme);
+        })
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(
+        rendered.contains("L0"),
+        "scroll-to-top should show the first line"
+    );
+    assert!(
+        !rendered.contains("L49"),
+        "scroll-to-top should not show the tail"
+    );
+}
+
+#[test]
+fn live_pane_auto_scrolls_cjk_content_to_the_tail() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let body = (0..24)
+        .map(|i| format!("第{i}行中文内容，用来测试首问长答案是否能正确顶到底部"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut state = test_state();
+    state.transcript.messages.push(ChatMessage::Assistant(body));
+    state.viewport.auto_scroll = true;
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
+        .expect("test backend");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_live_messages(frame, area, &mut state, &theme);
+        })
+        .expect("draw");
+
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(
+        rendered.contains("第23行"),
+        "auto-scroll should pin the tail of long CJK content"
+    );
+}
+
+#[test]
+fn completed_turn_auto_scrolls_markdown_table_tail_above_composer() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let diff = (0..96)
+        .map(|_| {
+            "+ .hero .meta-row { margin-top: 28px; display: flex; justify-content: center; gap: 32px; flex-wrap: wrap; font-size: 14px; opacity: 0.8; }"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let answer =
+        r#"报告已生成，保存在 `tavily-research-report.html`。下面是这份报告覆盖的核心内容概要：
+
+📋 报告结构 (10 大章节)
+
+| 章节 | 要点 |
+| --- | --- |
+| 一、公司概览 | 2024 年成立于以色列，CEO Rotem Weiss，定位 "AI Agent 的 Google" |
+| 二、发展历程 | 成立 → 2025 年 17x 增长 → $25M Series A → 2026.02 被 Nebius $2.75 亿收购 |
+| 三、核心产品与技术 | Search/Extract/Crawl/Research/MCP 五大 API，GAIA Benchmark SOTA |
+| 四、定价模型 | Free (1K/月) → Developer ($20) → Pro ($150) → Enterprise 定制 |
+| 五、竞争格局 | 与 Exa、Brave、Serper、Perplexity 的 8 维度横向对比 |
+| 六、Nebius 收购分析 | $275M-$400M 交易，战略意义：补全 AI 云平台搜索能力 |
+| 七、应用场景 | 编码助手/RAG/市场调研/新闻监控/学术文献 六大场景 |
+| 八、关键洞察 | 成功原因 + 风险挑战 + 未来趋势判断 |
+| 九、开发者资源 | SDK、MCP、LangChain、文档等速查链接 |
+| 十、总结 | Agentic Search 正在成为 AI 基础设施标配 |
+
+你可以直接在浏览器中打开 `tavily-research-report.html`
+查看完整的可视化报告，支持响应式布局，手机和桌面均可阅读。"#
+            .to_string();
+
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    for (width, height) in [
+        (90, 24),
+        (120, 32),
+        (150, 42),
+        (180, 52),
+        (180, 63),
+        (200, 70),
+    ] {
+        let mut state = test_state();
+        state.status = AppStatus::Idle;
+        state.viewport.auto_scroll = true;
+        state.transcript.messages.push(ChatMessage::ToolCall {
+            id: "tool-1".to_string(),
+            name: "edit".to_string(),
+            target: Some("site/styles.css".to_string()),
+            status: "completed".to_string(),
+            output: None,
+            diff: Some(diff.clone()),
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        });
+        state.transcript.messages.push(ChatMessage::Reasoning {
+            text: "The HTML report has been created. Let me verify it and provide a summary to the user."
+                .to_string(),
+            expanded: false,
+        });
+        state
+            .transcript
+            .messages
+            .push(ChatMessage::Assistant(answer.clone()));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test backend");
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("draw");
+        let rendered = format!("{:?}", terminal.backend().buffer());
+
+        assert!(
+            rendered.contains("支持响应式布局"),
+            "completed answer tail should be visible immediately at {width}x{height}, not only after the next prompt"
+        );
+
+        // Pin the composer's own rows rather than checking for "─" anywhere on
+        // screen: every rounded panel border also draws that glyph, so a bare
+        // substring check can pass even if the composer itself were squeezed off.
