@@ -5794,3 +5794,831 @@ fn copy_notice_overlays_input_border_and_expires() {
         format!("{:?}", terminal.backend().buffer())
     };
 
+    // Fresh: the notice overlays the input box's top border, on the right.
+    let fresh = draw(&mut state);
+    assert!(fresh.contains("copied 5 chars to clipboard"));
+
+    // Status line never carries the notice anymore.
+    assert!(
+        !status_line(&state, &theme, 120)
+            .to_string()
+            .contains("copied")
+    );
+
+    // Expired: gone again.
+    state.viewport.copy_notice = state.viewport.copy_notice.take().map(|mut notice| {
+        notice.at = staged_at
+            .checked_sub(crate::types::AppState::COPY_NOTICE_TTL)
+            .expect("test instant");
+        notice
+    });
+    let expired = draw(&mut state);
+    assert!(!expired.contains("copied"));
+
+    // Oversized for OSC 52: the notice admits only the local clipboard
+    // saw it instead of overclaiming a remote copy.
+    state.stage_clipboard_copy(
+        "x".repeat(crate::clipboard::OSC52_MAX_TEXT_BYTES + 1),
+        staged_at,
+    );
+    let degraded = draw(&mut state);
+    assert!(degraded.contains("(local clipboard only)"));
+}
+
+#[test]
+fn welcome_notices_move_into_the_transcript_in_order() {
+    let mut state = test_state();
+    state.push_action_receipt("Model changed.");
+    state.update(TuiEvent::Notice(
+        "Stopped 1 run of a recurring task.".into(),
+    ));
+    let welcome = frame_string(&mut state, 100, 40);
+    let rows: Vec<_> = welcome.lines().map(str::trim).collect();
+    let keys = rows
+        .iter()
+        .position(|row| row.starts_with("? keys"))
+        .unwrap();
+    assert_eq!(rows[keys + 1], "");
+    assert_eq!(rows[keys + 2], "ℹ Model changed.");
+    assert_eq!(rows[keys + 3], "ℹ Stopped 1 run of a recurring task.");
+
+    state.push_message(ChatMessage::User("First prompt".into()));
+    let transcript = frame_string(&mut state, 100, 40);
+    assert!(!transcript.contains("DeepAnvil  v"), "{transcript}");
+    let first = transcript.find("ℹ Model changed.").unwrap();
+    let second = transcript.find("ℹ Stopped 1 run").unwrap();
+    assert!(first < second && second < transcript.find("First prompt").unwrap());
+}
+
+#[test]
+fn overflowing_welcome_notices_keep_the_title_in_view_and_can_be_scrolled() {
+    let mut state = test_state();
+    for n in 1..=12 {
+        state.push_action_receipt(&format!("Early notice {n}"));
+    }
+
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("DeepAnvil  v0.0.0"), "{frame}");
+    assert!(frame.contains("ℹ Early notice 1"), "{frame}");
+    assert!(!frame.contains("ℹ Early notice 12"), "{frame}");
+
+    state.scroll_to_bottom();
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("ℹ Early notice 12"), "{frame}");
+}
+
+#[test]
+fn restored_history_is_rendered_after_early_notices_without_the_welcome() {
+    let mut state = test_state();
+    state.push_action_receipt("Early notice.");
+    state.startup_history_pending = true;
+    let loading = frame_string(&mut state, 100, 40);
+    assert!(!loading.contains("DeepAnvil  v"), "{loading}");
+    state.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::Assistant("Restored reply".into())],
+        plan: None,
+        label: "Resumed saved conversation.".into(),
+    });
+    let frame = frame_string(&mut state, 100, 40);
+    assert!(!frame.contains("DeepAnvil  v"), "{frame}");
+    assert!(
+        frame.find("ℹ Early notice.").unwrap() < frame.find("Restored reply").unwrap(),
+        "{frame}"
+    );
+}
+
+#[test]
+fn a_fresh_welcome_does_not_inherit_the_previous_transcripts_scroll_height() {
+    let mut state = test_state();
+    for n in 1..=24 {
+        state.push_message(ChatMessage::User(format!("Previous prompt {n}")));
+    }
+    frame_string(&mut state, 80, 12);
+    assert!(state.viewport.scroll_offset > 0);
+
+    state.reset_session_projection();
+    state.update(TuiEvent::NewSessionStarted);
+    // Runtime events can request the bottom before the next draw.
+    state.scroll_to_bottom();
+    for n in 1..=12 {
+        state.push_action_receipt(&format!("Early notice {n}"));
+    }
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("DeepAnvil  v0.0.0"), "{frame}");
+    assert!(frame.contains("ℹ Early notice 1"), "{frame}");
+}
+
+#[test]
+fn welcome_screen_text_is_selectable_and_copyable() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    state.push_action_receipt("Model changed.");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let area = state
+        .viewport
+        .transcript_area
+        .expect("transcript area recorded");
+
+    let notice_row = (area.y..area.bottom())
+        .find(|&row| {
+            (area.x..area.right())
+                .map(|col| terminal.backend().buffer()[(col, row)].symbol())
+                .collect::<String>()
+                .contains("ℹ Model changed.")
+        })
+        .expect("notice below the welcome");
+    let mut scratch = TextArea::default();
+    let now = std::time::Instant::now();
+    let event_at = |kind, column, row| {
+        crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        })
+    };
+    crate::input_event_actions::handle_mouse_event(
+        &event_at(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            area.x,
+            area.y,
+        ),
+        &mut state,
+        &mut scratch,
+        now,
+    );
+    crate::input_event_actions::handle_mouse_event(
+        &event_at(
+            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            area.x + area.width - 1,
+            notice_row,
+        ),
+        &mut state,
+        &mut scratch,
+        now,
+    );
+    crate::input_event_actions::handle_mouse_event(
+        &event_at(
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            area.x + area.width - 1,
+            notice_row,
+        ),
+        &mut state,
+        &mut scratch,
+        now,
+    );
+
+    let copied = state
+        .viewport
+        .pending_clipboard_copy
+        .as_deref()
+        .expect("welcome text should be copyable");
+    assert!(copied.contains("DeepAnvil  v0.0.0"), "{copied}");
+    assert!(copied.contains("ℹ Model changed."), "{copied}");
+}
+
+#[test]
+fn long_plan_steps_and_tool_targets_stay_on_single_rows() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.replace_plan_for_test(Some((
+        None,
+        vec![
+            PlanItem {
+                step: "inspect the complete workspace topology and every package boundary"
+                    .repeat(3),
+                status: PlanStatus::InProgress,
+            },
+            PlanItem {
+                step: "run verification".to_string(),
+                status: PlanStatus::Pending,
+            },
+        ],
+    )));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 4))
+        .expect("test backend");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_plan_panel(frame, area, &state, &theme);
+        })
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let first_step = (0..40).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+    let second_step = (0..40).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+    assert!(first_step.contains('…'));
+    assert!(second_step.contains("run verification"));
+
+    let tool = ChatMessage::ToolCall {
+        id: "tool-long".to_string(),
+        name: "bash".to_string(),
+        target: Some("cargo test --workspace --all-features ".repeat(20)),
+        status: "completed".to_string(),
+        output: None,
+        diff: None,
+        kind: Some("success".to_string()),
+        memory_heading: None,
+        expanded: false,
+    };
+    let rendered = build_lines_for_messages(&[tool], &theme, 40, 0, false);
+    // The target is truncated to a fixed budget rather than filling the row exactly,
+    // so only bound the width here; the row must still stay on a single line.
+    assert!(rendered[0].width() <= 40);
+    assert!(rendered[0].to_string().contains('…'));
+    assert!(rendered[0].to_string().starts_with("    ✓ "));
+    assert!(!rendered[0].to_string().contains("(completed)"));
+}
+
+fn rendered_memory_heading(
+    tool: &str,
+    args: serde_json::Value,
+    status: &str,
+    width: usize,
+) -> String {
+    let theme = Theme::named(ThemeName::Dark);
+    let row = ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: tool.into(),
+        target: None,
+        memory_heading: deepanvil_core::memory_display::memory_row(
+            tool,
+            &args.to_string(),
+            status == "completed",
+        ),
+        status: status.into(),
+        output: None,
+        diff: None,
+        kind: None,
+        expanded: false,
+    };
+    let lines = build_lines_for_message(&row, &theme, width, 0, false, None);
+    let [line] = lines.as_slice() else {
+        panic!("expected one row: {lines:?}");
+    };
+    assert!(
+        line.width() <= width,
+        "{} columns used at width {width}",
+        line.width()
+    );
+    line.to_string()
+}
+
+#[test]
+fn memory_write_heading_fits_the_description_before_shortening_the_name() {
+    let name = "a".repeat(64);
+    let args =
+        serde_json::json!({"action": "create", "name": name, "description": "汉".repeat(120)});
+    for (width, expected) in [
+        (
+            120,
+            format!("    ✓ Remembered {name} · {}…", "汉".repeat(17)),
+        ),
+        (86, format!("    ✓ Remembered {name}")),
+        (81, format!("    ✓ Remembered {name}")),
+        (60, format!("    ✓ Remembered {}…", "a".repeat(42))),
+    ] {
+        assert_eq!(
+            rendered_memory_heading("memory_write", args.clone(), "completed", width),
+            expected
+        );
+    }
+    let delete = serde_json::json!({"action": "delete", "name": name});
+    assert_eq!(
+        rendered_memory_heading("memory_write", delete, "completed", 60),
+        format!("    ✓ Forgot {}…", "a".repeat(46))
+    );
+}
+
+#[test]
+fn memory_read_heading_fits_the_names_or_query_and_status_on_one_line() {
+    let names = serde_json::json!({"names": ["release", "a".repeat(64)]});
+    assert_eq!(
+        rendered_memory_heading("memory_read", names, "completed", 60),
+        format!("    ✓ Read memory release, {}…", "a".repeat(32))
+    );
+    let query = serde_json::json!({"query": format!("CI · {}", "汉".repeat(40))});
+    let text = rendered_memory_heading("memory_read", query, "failed", 60);
+    assert!(
+        text.starts_with(r#"    ✗ Searched memory "CI · 汉"#),
+        "{text}"
+    );
+    assert!(text.contains('…') && text.ends_with(" · failed"), "{text}");
+}
+
+#[test]
+fn running_activity_line_names_the_current_tool_and_how_to_interrupt() {
+    let mut state = test_state();
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(12));
+    state.tick = 0;
+    state.push_message(ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: "bash".into(),
+        target: Some("cargo test -p deepanvil-tui".into()),
+        status: "running".into(),
+        output: None,
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+    let text = activity_line(&state, &Theme::named(ThemeName::Dark)).expect("activity");
+    assert_eq!(
+        text,
+        " ⠋ Running 12s · bash cargo test -p deepanvil-tui · Esc interrupt"
+    );
+}
+
+#[test]
+fn running_child_activity_line_after_live_turn_start_does_not_offer_interrupt() {
+    let mut state = test_state();
+    state.update(crate::protocol::TuiEvent::ChildFocusChanged {
+        task_id: Some("child".into()),
+    });
+    state.update(crate::protocol::TuiEvent::SideParentStatusChanged(
+        crate::types::SideParentStatus::Running,
+    ));
+    state.update(crate::protocol::TuiEvent::TurnStarted {
+        turn: 1,
+        task: None,
+        started_at_ms: None,
+    });
+    assert_running_child_escape_hints(&state);
+}
+
+#[test]
+fn running_child_activity_line_after_projection_rebuild_does_not_offer_interrupt() {
+    use crate::protocol::TuiEvent;
+    use crate::surface_projection::{SurfaceProjectionState, TuiSurfaceProjection};
+
+    crate::hosted_child::tests::with_streaming_main(|_, snapshot| {
+        let mut state = test_state();
+        let projection = SurfaceProjectionState::from_surface_snapshot(&snapshot);
+        assert!(projection.foreground_operation_id.is_some());
+        state.update(TuiEvent::ChildProjectionReset {
+            task_id: "child".into(),
+            main_status: Some(crate::types::SideParentStatus::Running),
+            input_context: None,
+            projection: Box::new(projection),
+        });
+        for event in
+            TuiSurfaceProjection::for_conversation(&snapshot, None).hydrate_open_streams()
+        {
+            state.update(event);
+        }
+        assert_running_child_escape_hints(&state);
+    });
+}
+
+fn assert_running_child_escape_hints(state: &AppState) {
+    let theme = Theme::named(ThemeName::Dark);
+    assert_eq!(state.conversation_target().task_id(), Some("child"));
+    assert_eq!(state.status, AppStatus::Running);
+    assert_eq!(
+        main_behind_child_line(state, &theme).unwrap().to_string(),
+        " ● Main is running · Esc return"
+    );
+    let row = activity_line(state, &theme).expect("running child activity row");
+    assert!(row.contains("Running ") && !row.contains("Esc"), "{row}");
+    assert!(row.ends_with(" · /stop"), "{row}");
+}
+
+#[test]
+fn running_activity_line_for_computer_names_the_app() {
+    let mut state = test_state();
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(3));
+    state.tick = 0;
+    state.push_message(ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: "computer".into(),
+        target: Some("com.apple.Safari".into()),
+        status: "running".into(),
+        output: None,
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+    assert_eq!(
+        activity_line(&state, &Theme::named(ThemeName::Dark)).as_deref(),
+        Some(" ⠋ Running 3s · computer com.apple.Safari · Esc interrupt")
+    );
+}
+
+#[test]
+fn running_activity_line_without_a_tool_reports_the_stream_phase() {
+    let mut state = test_state();
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(3));
+    state.push_message(ChatMessage::Reasoning {
+        text: "hmm".into(),
+        expanded: false,
+    });
+    let text = activity_line(&state, &Theme::named(ThemeName::Dark)).expect("activity");
+    assert_eq!(text, " ⠋ Running 3s · thinking · Esc interrupt");
+}
+
+#[test]
+fn the_status_line_says_connecting_while_servers_start() {
+    use crate::surface_projection::{McpCatalogView, McpServerStatusView, McpServerView};
+    let theme = Theme::named(ThemeName::Dark);
+    let mut state = test_state();
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(3));
+    let catalog = |status| McpCatalogView {
+        servers: vec![
+            McpServerView {
+                name: "docs".to_string(),
+                status: McpServerStatusView::Connected,
+                prompts_error: None,
+            },
+            McpServerView {
+                name: "slow".to_string(),
+                status,
+                prompts_error: None,
+            },
+        ],
+        ..McpCatalogView::default()
+    };
+    state.push_message(ChatMessage::User("hello".to_string()));
+    state.mcp_catalog = catalog(McpServerStatusView::Starting);
+
+    // The turn waits for the server before its first model request.
+    assert_eq!(
+        activity_line(&state, &theme).as_deref(),
+        Some(" ⠋ Running 3s · connecting MCP servers · Esc interrupt")
+    );
+    // A notice in between is no model output.
+    state.push_message(ChatMessage::System {
+        text: "running MCP prompt /mcp__docs__review_pr…".to_string(),
+        expanded: false,
+    });
+    assert_eq!(
+        activity_line(&state, &theme).as_deref(),
+        Some(" ⠋ Running 3s · connecting MCP servers · Esc interrupt")
+    );
+
+    // Once the model has answered, the turn is past that wait.
+    state.push_message(ChatMessage::Reasoning {
+        text: "hmm".into(),
+        expanded: false,
+    });
+    assert_eq!(
+        activity_line(&state, &theme).as_deref(),
+        Some(" ⠋ Running 3s · thinking · Esc interrupt")
+    );
+    state.push_message(ChatMessage::ToolCall {
+        id: "call-1".to_string(),
+        name: "mcp__docs__search".to_string(),
+        target: None,
+        status: "done".to_string(),
+        output: Some("found".to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    });
+    assert_eq!(
+        activity_line(&state, &theme).as_deref(),
+        Some(" ⠋ Running 3s · working · Esc interrupt")
+    );
+
+    // With every server connected, it is just working.
+    let mut state = test_state();
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(3));
+    state.push_message(ChatMessage::User("hello".to_string()));
+    state.mcp_catalog = catalog(McpServerStatusView::Connected);
+    assert_eq!(
+        activity_line(&state, &theme).as_deref(),
+        Some(" ⠋ Running 3s · working · Esc interrupt")
+    );
+}
+
+#[test]
+fn running_activity_line_shows_elapsed_time() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Running;
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(65));
+
+    let text = activity_line(&state, &theme).expect("running shows an activity line");
+    assert_eq!(text, " ⠋ Running 1m 05s · working · Esc interrupt");
+}
+
+#[test]
+fn active_goal_activity_line_adds_persisted_and_live_elapsed_time() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Running;
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(
+        ThreadGoalStatus::Active,
+        13 * 60,
+    )));
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
+
+    let text = activity_line(&state, &theme).expect("running shows an activity line");
+
+    assert_eq!(text, " ⠋ Running 13m 10s · working · Esc interrupt");
+}
+
+#[test]
+fn active_goal_activity_line_never_decreases_across_continuations() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Running;
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(
+        ThreadGoalStatus::Active,
+        13 * 60,
+    )));
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
+    let first = activity_line(&state, &theme).unwrap();
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(
+        ThreadGoalStatus::Active,
+        13 * 60 + 20,
+    )));
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 2,
+        task: None,
+    });
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(5));
+    let second = activity_line(&state, &theme).unwrap();
+
+    assert_eq!(first, " ⠋ Running 13m 10s · working · Esc interrupt");
+    assert_eq!(second, " ⠋ Running 13m 25s · working · Esc interrupt");
+}
+
+#[test]
+fn inactive_goal_does_not_change_the_current_turn_timer() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    for status in [
+        ThreadGoalStatus::Paused,
+        ThreadGoalStatus::Blocked,
+        ThreadGoalStatus::UsageLimited,
+        ThreadGoalStatus::BudgetLimited,
+        ThreadGoalStatus::Complete,
+    ] {
+        let mut state = test_state();
+        state.status = AppStatus::Running;
+        state.replace_current_goal_for_test(Some(goal_with_elapsed(status, 13 * 60)));
+        state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
+
+        assert_eq!(
+            activity_line(&state, &theme).unwrap(),
+            " ⠋ Running 10s · working · Esc interrupt"
+        );
+    }
+}
+
+#[test]
+fn active_goal_activity_line_clamps_negative_persisted_time() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Running;
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, -20)));
+    state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
+
+    assert_eq!(
+        activity_line(&state, &theme).unwrap(),
+        " ⠋ Running 10s · working · Esc interrupt"
+    );
+}
+
+#[test]
+fn compacting_activity_line_shows_context_status() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Compacting;
+
+    let text = activity_line(&state, &theme).expect("compacting shows an activity line");
+
+    assert_eq!(text, " ⠋ Compacting context…");
+}
+
+#[test]
+fn idle_has_no_activity_line() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    state.status = AppStatus::Idle;
+
+    assert!(
+        activity_line(&state, &theme).is_none(),
+        "idle sessions must not render an activity line above the composer"
+    );
+}
+
+#[test]
+fn compact_agent_labels_collapse_multiline_activity_before_clamping() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    for (activity, expected) in [
+        ("line1\nline2".to_string(), "line1 line2"),
+        (
+            format!("bash: cat <<'EOF'\r\n{}hello\r\nEOF", "\t ".repeat(40)),
+            "bash: cat <<'EOF' hello EOF",
+        ),
+    ] {
+        let mut task = workflow_task_for_agent_dashboard(
+            "child",
+            "agent",
+            deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+        );
+        task.task_type = TaskType::Subagent;
+        task.workflow_agents.clear();
+        task.subagent_current_activity = Some(activity.clone());
+        task.subagent_activity_history = vec![deepanvil_core::task_types::SubagentActivityEntry {
+            occurred_at_ms: 1,
+            activity: activity.clone(),
+            turn: None,
+        }];
+        let row = AgentWorkspaceRow::Subagent {
+            task: &task,
+            parent: None,
+        };
+        let list = format!("{:?}", agent_workspace_list_item(row, &theme, 80, 0));
+        let focus = agent_workspace_focus_lines(row, &theme, 160, 0);
+        let mut state = test_state();
+        state.replace_workflow_tasks_for_test(vec![task]);
+        let dock = format!("{:?}", activity_lines(&state, &theme, 120));
+
+        assert!(
+            focus[2].spans[0]
+                .content
+                .ends_with(&format!("now {activity}")),
+            "{focus:?}"
+        );
+        assert!(
+            focus[3].spans[0]
+                .content
+                .ends_with(&format!("history {activity}")),
+            "{focus:?}"
+        );
+        assert!(
+            list.contains(expected) && dock.contains(expected),
+            "{list}\n{dock}"
+        );
+    }
+}
+
+#[test]
+fn surface_agent_dock_renders_main_and_child_activity() {
+    let mut state = test_state();
+    let mut task = workflow_task_for_agent_dashboard(
+        "backend analysis",
+        "agent",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.task_type = TaskType::Subagent;
+    task.workflow_agents.clear();
+    task.subagent_current_activity = Some("bash: cargo test".to_string());
+    task.subagent_turn = Some(1);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let rendered = activity_lines(&state, &theme, 120)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(rendered.contains("Main [default]"));
+    assert!(rendered.contains("backend analysis"));
+    assert!(rendered.contains("bash: cargo test"));
+}
+
+#[test]
+fn idle_foreground_keeps_active_background_tasks_visible() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut task = workflow_task_for_agent_dashboard(
+        "audit",
+        "agent-1",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.status = TaskStatus::Running;
+    state.enter_running();
+    state.replace_workflow_tasks_for_test(vec![task]);
+    state.update(crate::protocol::TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    let text = activity_line(&state, &theme).expect("active background task remains visible");
+
+    assert_eq!(state.status, AppStatus::Idle);
+    assert_eq!(text, " ● 1 background task running");
+}
+
+#[test]
+fn idle_foreground_prioritizes_background_tasks_needing_attention() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut running = workflow_task_for_agent_dashboard(
+        "audit",
+        "agent-1",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    running.status = TaskStatus::Running;
+    let mut approval = workflow_task_for_agent_dashboard(
+        "deploy",
+        "agent-2",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    approval.status = TaskStatus::ApprovalRequired;
+    state.status = AppStatus::Idle;
+    state.replace_workflow_tasks_for_test(vec![running, approval]);
+
+    let text = activity_line(&state, &theme).expect("task attention remains visible");
+
+    assert_eq!(text, " ● 1 background task running · 1 needs approval");
+}
+
+#[test]
+fn a_finished_agent_shows_no_current_activity() {
+    // The last activity an agent reported stayed on screen after it
+    // finished: "reviewer · completed · subagent · phase: Thinking" and
+    // "● now phase: Thinking".
+    let mut state = test_state();
+    state.status = AppStatus::Idle;
+    let mut done = workflow_task_for_agent_dashboard(
+        "reviewer",
+        "rev",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Completed,
+    );
+    done.task_type = TaskType::Subagent;
+    done.status = TaskStatus::Completed;
+    done.workflow_agents.clear();
+    done.subagent_current_activity = Some("bash: cargo test".to_string());
+    let mut running = done.clone();
+    running.id = "task-running".to_string();
+    running.name = Some("builder".to_string());
+    running.status = TaskStatus::Running;
+    running.subagent_current_activity = Some("read: build.rs".to_string());
+    state.replace_workflow_tasks_for_test(vec![done, running]);
+    state.panel_mode = PanelMode::Agents;
+
+    let screen = frame_string(&mut state, 100, 24);
+    assert!(!screen.contains("cargo test"), "{screen}");
+    assert!(screen.contains("read: build.rs"), "{screen}");
+    assert!(!screen.contains("waiting for activity"), "{screen}");
+    let progress = subagent_progress_label(&state.workflow_tasks()[0]);
+    assert!(!progress.contains("cargo test"), "{progress}");
+}
+
+#[test]
+fn idle_default_view_renders_each_active_subagent_activity() {
+    let mut state = test_state();
+    state.status = AppStatus::Idle;
+    let mut auth = workflow_task_for_agent_dashboard(
+        "auth audit",
+        "auth",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    auth.task_type = TaskType::Subagent;
+    auth.workflow_agents.clear();
+    auth.subagent_turn = Some(2);
+    auth.subagent_current_activity = Some("bash: cargo test auth".to_string());
+    auth.last_activity_at_ms = Some(2_000);
+
+    let mut sandbox = workflow_task_for_agent_dashboard(
+        "sandbox review",
+        "sandbox",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    sandbox.task_type = TaskType::Subagent;
+    sandbox.workflow_agents.clear();
+    sandbox.subagent_turn = Some(3);
+    sandbox.subagent_current_activity = Some("read: sandbox_policy.rs".to_string());
+    sandbox.last_activity_at_ms = Some(3_000);
+    state.replace_workflow_tasks_for_test(vec![auth, sandbox]);
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(rendered.contains("auth audit"));
+    assert!(rendered.contains("bash: cargo test auth"));
+    assert!(rendered.contains("sandbox review"));
+    assert!(rendered.contains("read: sandbox_policy.rs"));
+}
+
