@@ -3062,3 +3062,769 @@ fn a_screenshot_sized_png_arrives_through_the_stdio_transport() {
         "jsonrpc": "2.0",
         "id": 3,
         "result": {
+            "content": [
+                {"type": "text", "text": "screenshot taken"},
+                {"type": "image", "data": &data, "mimeType": "image/png"}
+            ],
+            "isError": false
+        }
+    });
+    std::fs::write(&response_file, format!("{response}\n")).expect("write MCP response");
+    std::fs::write(
+            &server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"screen","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"capture","description":"captures the screen","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      cat "$1"
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config("screen", &server);
+    config
+        .args
+        .push(response_file.to_string_lossy().into_owned());
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    let registry = connected_registry(&[config], None);
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    let tool_ref = registry
+        .resolve_tool("mcp__screen__capture")
+        .expect("screen capture tool ref");
+
+    let result = registry
+        .call_tool(&tool_ref, serde_json::json!({}))
+        .expect("a screenshot-sized image fits in one MCP response");
+
+    assert_eq!(result.output, "screenshot taken\n[1 image attached]");
+    assert_eq!(result.images.len(), 1);
+    assert!(matches!(
+        &result.images[0].source,
+        deepanvil_core::conversation::ImageSource::Base64 { media_type, data: sent }
+            if media_type == "image/png" && *sent == data
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_client_reconnects_after_an_oversized_tool_response() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let state_dir = temp_dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let oversized = temp_dir.path().join("oversized-response.jsonl");
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": "x".repeat(crate::transport::MAX_STDIO_RESPONSE_LINE_BYTES)
+            }],
+            "isError": false
+        }
+    });
+    std::fs::write(&oversized, format!("{response}\n")).expect("write oversized response");
+    let server = temp_dir.path().join("oversized_mcp_server.sh");
+    std::fs::write(
+            &server,
+            r#"#!/bin/sh
+state_dir="$1"
+run_file="$state_dir/run-count"
+run_count=0
+if [ -f "$run_file" ]; then
+  run_count=$(cat "$run_file")
+fi
+run_count=$((run_count + 1))
+printf '%s' "$run_count" > "$run_file"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"oversized","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"capture","description":"captures the screen","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      if [ "$run_count" -eq 1 ]; then
+        cat "$2"
+      else
+        printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"reconnected"}],"isError":false}}\n'
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config("oversized", &server);
+    config.args.extend([
+        state_dir.to_string_lossy().into_owned(),
+        oversized.to_string_lossy().into_owned(),
+    ]);
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    let registry = connected_registry(&[config], None);
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    let tool_ref = registry
+        .resolve_tool("mcp__oversized__capture")
+        .expect("registered MCP tool");
+
+    let first = registry.call_tool(&tool_ref, serde_json::json!({}));
+    let second = registry.call_tool(&tool_ref, serde_json::json!({}));
+
+    let first = first.expect_err("an oversized response fails its call");
+    assert!(
+        first.contains("MCP response exceeded maximum line size"),
+        "unexpected oversized response error: {first}"
+    );
+    assert_eq!(
+        second
+            .expect("the next call must reach a reconnected server")
+            .output,
+        "reconnected"
+    );
+    let runs = std::fs::read_to_string(state_dir.join("run-count")).expect("run count");
+    assert_eq!(runs, "2");
+}
+
+/// A stdio server that lists the tools in `<dir>/<name>/tools.json`, and
+/// never answers a tool call. Each time it starts, it reads its tools
+/// and the seconds in `<dir>/<name>/delay`, if there is one, adds its
+/// pid to `<dir>/<name>/starts`, and to `<dir>/<name>/overlaps` too when
+/// the start before it is still running, and then waits that long
+/// before it answers anything, `initialize` included. Each message it
+/// gets is added to `<dir>/<name>/requests`.
+#[cfg(unix)]
+fn listing_server_config(name: &str, dir: &std::path::Path, tools: &str) -> McpServerConfig {
+    let state = dir.join(name);
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::write(state.join("tools.json"), tools).expect("write the tool list");
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state_dir="$1"
+tools=$(cat "$state_dir/tools.json")
+delay=$(cat "$state_dir/delay" 2>/dev/null)
+previous=$(tail -n 1 "$state_dir/starts" 2>/dev/null)
+if [ -n "$previous" ] && kill -0 "$previous" 2>/dev/null; then
+  printf '%s\n' "$$" >> "$state_dir/overlaps"
+fi
+printf '%s\n' "$$" >> "$state_dir/starts"
+if [ -n "$delay" ]; then
+  sleep "$delay"
+fi
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$state_dir/requests"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"listing","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":%s}}\n' "$tools"
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config(name, &script);
+    config.args.push(state.to_string_lossy().into_owned());
+    config
+}
+
+#[cfg(unix)]
+fn starts(dir: &std::path::Path, name: &str) -> usize {
+    start_pids(dir, name).len()
+}
+
+/// The pid of each start of the listing server `name`, in order.
+#[cfg(unix)]
+fn start_pids(dir: &std::path::Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(dir.join(name).join("starts"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The pid of each start of the listing server `name` that found the
+/// start before it still running.
+#[cfg(unix)]
+fn overlapping_starts(dir: &std::path::Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(dir.join(name).join("overlaps"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Has the listing server `name` wait `seconds` before it answers, from
+/// its next start on.
+#[cfg(unix)]
+fn delay_starts(dir: &std::path::Path, name: &str, seconds: u32) {
+    std::fs::write(dir.join(name).join("delay"), seconds.to_string())
+        .expect("write the start delay");
+}
+
+/// Waits up to ten seconds for `condition`, and fails the test, saying
+/// it was waiting for `what`, if it never holds.
+#[cfg(unix)]
+fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `name` in `state`, with its prompts listed, and nothing gone wrong
+/// when it was last connected.
+fn status(name: &str, state: McpServerState) -> McpServerStatus {
+    McpServerStatus {
+        name: name.to_string(),
+        state,
+        prompts_error: None,
+        errors: Vec::new(),
+    }
+}
+
+/// `name`, which `error` kept from connecting.
+fn failed(name: &str, error: &str) -> McpServerStatus {
+    McpServerStatus {
+        errors: vec![error.to_string()],
+        ..status(
+            name,
+            McpServerState::Failed {
+                message: error.to_string(),
+            },
+        )
+    }
+}
+
+fn schema_names(registry: &McpRegistry) -> Vec<String> {
+    registry
+        .tools()
+        .into_iter()
+        .map(|tool| tool.schema_name)
+        .collect()
+}
+
+/// A stdio server whose command does not exist.
+fn missing_server_config(name: &str, dir: &std::path::Path) -> McpServerConfig {
+    McpServerConfig {
+        name: name.to_string(),
+        command: Some(dir.join("missing-server").to_string_lossy().into_owned()),
+        startup_timeout_ms: Some(STDIO_TEST_STARTUP_TIMEOUT_MS),
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_tool_named_load_tools_is_skipped_with_a_warning() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = listing_server_config(
+        "docs",
+        temp_dir.path(),
+        r#"[{"name":"load_tools","inputSchema":{"type":"object"}},{"name":"search","inputSchema":{"type":"object"}}]"#,
+    );
+    let mut raw = serde_json::to_value(config).unwrap();
+    raw["tool_loading"] = serde_json::json!("on-demand");
+    let config = serde_json::from_value(raw).unwrap();
+    let registry = connected_registry(&[config], None);
+    assert_eq!(schema_names(&registry), ["mcp__docs__search"]);
+    assert!(
+        registry
+            .errors()
+            .iter()
+            .any(|error| error.contains("load_tools") && error.contains("skipping")),
+        "{:?}",
+        registry.errors()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnecting_a_server_replaces_only_its_tools() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let first = listing_server_config(
+        "first",
+        temp_dir.path(),
+        r#"[{"name":"old_tool","inputSchema":{"type":"object"}}]"#,
+    );
+    let second = listing_server_config(
+        "second",
+        temp_dir.path(),
+        r#"[{"name":"stable","inputSchema":{"type":"object"}}]"#,
+    );
+    let registry = connected_registry(&[first, second], None);
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    assert_eq!(
+        schema_names(&registry),
+        ["mcp__first__old_tool", "mcp__second__stable"]
+    );
+    // A tool registry holds a clone; it must see the new tools too.
+    let held = registry.clone();
+    std::fs::write(
+        temp_dir.path().join("first").join("tools.json"),
+        r#"[{"name":"new_tool","inputSchema":{"type":"object"}}]"#,
+    )
+    .expect("change the first server's tools");
+
+    registry
+        .reconnect_server("first")
+        .expect("reconnect the first server");
+
+    assert_eq!(
+        schema_names(&held),
+        ["mcp__first__new_tool", "mcp__second__stable"]
+    );
+    assert!(held.resolve_tool("mcp__first__old_tool").is_none());
+    assert!(held.resolve_tool("mcp__first__new_tool").is_some());
+    assert!(held.resolve_tool("mcp__second__stable").is_some());
+    assert_eq!(starts(temp_dir.path(), "first"), 2);
+    assert_eq!(
+        starts(temp_dir.path(), "second"),
+        1,
+        "the second server keeps its connection"
+    );
+    assert_eq!(
+        held.server_statuses(),
+        [
+            status("first", McpServerState::Ready),
+            status("second", McpServerState::Ready),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_server_is_listed_with_its_error() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = connected_registry(&[missing_server_config("broken", temp_dir.path())], None);
+
+    let errors = registry.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("failed to start MCP server 'broken'"),
+        "{errors:?}"
+    );
+    assert_eq!(registry.server_statuses(), [failed("broken", &errors[0])]);
+
+    let error = registry
+        .reconnect_server("broken")
+        .expect_err("the server's command is still missing");
+    assert!(
+        error.starts_with("failed to start MCP server 'broken'"),
+        "{error}"
+    );
+    assert_eq!(registry.server_statuses(), [failed("broken", &error)]);
+    assert!(registry.tools().is_empty());
+}
+
+#[test]
+fn a_server_that_needs_login_reports_needs_login() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+    use deepanvil_core::config::mcp_credentials::{McpCredential, save_mcp_credential};
+
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-stored".to_string()],
+        ..Default::default()
+    });
+    let home = tempfile::tempdir().expect("temp dir");
+    let credentials = home.path().join("mcp-credentials.json");
+    let registry = connected_registry(&[server.config("docs")], Some(credentials.clone()));
+
+    assert_eq!(
+        registry.server_statuses(),
+        [McpServerStatus {
+            errors: vec![launched_login_required()],
+            ..status("docs", McpServerState::NeedsLogin)
+        }]
+    );
+    assert_eq!(registry.errors(), [launched_login_required()]);
+    assert!(registry.tools().is_empty());
+
+    // After `deepanvil mcp login`, a reconnect sends the stored token.
+    save_mcp_credential(
+        &credentials,
+        "docs",
+        &McpCredential {
+            server_url: server.mcp_url(),
+            access_token: "at-stored".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: format!("{}/token", server.url()),
+            client_id: "configured-client".to_string(),
+            resource: server.mcp_url(),
+            scope: None,
+        },
+    )
+    .expect("store a login");
+    registry
+        .reconnect_server("docs")
+        .expect("reconnect after logging in");
+
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    assert_eq!(schema_names(&registry), ["mcp__docs__echo"]);
+}
+
+#[test]
+fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+    use deepanvil_core::config::mcp_credentials::{McpCredential, save_mcp_credential};
+
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-stored".to_string()],
+        refuse_refresh: true,
+        ..Default::default()
+    });
+    let home = tempfile::tempdir().expect("temp dir");
+    let credentials = home.path().join("mcp-credentials.json");
+    save_mcp_credential(
+        &credentials,
+        "docs",
+        &McpCredential {
+            server_url: server.mcp_url(),
+            access_token: "at-stored".to_string(),
+            refresh_token: Some("rt-1".to_string()),
+            expires_at: None,
+            token_endpoint: format!("{}/token", server.url()),
+            client_id: "configured-client".to_string(),
+            resource: server.mcp_url(),
+            scope: None,
+        },
+    )
+    .expect("store a login");
+    let registry = connected_registry(&[server.config("docs")], Some(credentials));
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+
+    // The login is revoked, and the refresh token is turned away too.
+    server.revoke_tokens();
+    let echo = registry
+        .resolve_tool("mcp__docs__echo")
+        .expect("the echo tool");
+    let error = registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect_err("the server turns the token away");
+
+    assert_eq!(
+        error,
+        "MCP server requires login: run 'deepanvil mcp login docs', or log in from /mcp"
+    );
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::NeedsLogin)]
+    );
+}
+
+/// What a request to the OAuth test server, as "docs", fails with once
+/// its login is gone.
+const LOGIN_REQUIRED: &str =
+    "MCP server requires login: run 'deepanvil mcp login docs', or log in from /mcp";
+
+fn launched_login_required() -> String {
+    crate::auth::login_required_message(deepanvil_core::brand::launched_command_name(), "docs")
+}
+
+/// Stores a login with `access_token`, and no refresh token, for the
+/// OAuth test server as "docs".
+fn store_login(
+    credentials: &std::path::Path,
+    server: &crate::oauth::test_server::OAuthTestServer,
+    access_token: &str,
+) {
+    use deepanvil_core::config::mcp_credentials::{McpCredential, save_mcp_credential};
+
+    save_mcp_credential(
+        credentials,
+        "docs",
+        &McpCredential {
+            server_url: server.mcp_url(),
+            access_token: access_token.to_string(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: format!("{}/token", server.url()),
+            client_id: "configured-client".to_string(),
+            resource: server.mcp_url(),
+            scope: None,
+        },
+    )
+    .expect("store a login");
+}
+
+/// The OAuth test server as "docs", connected with the stored login
+/// `at-stored`, which the server must take, and the directory that
+/// holds the login, in `mcp-credentials.json`.
+fn logged_in_registry(
+    server: &crate::oauth::test_server::OAuthTestServer,
+) -> (McpRegistry, tempfile::TempDir) {
+    let home = tempfile::tempdir().expect("temp dir");
+    let credentials = home.path().join("mcp-credentials.json");
+    store_login(&credentials, server, "at-stored");
+    let registry = connected_registry(&[server.config("docs")], Some(credentials));
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+    (registry, home)
+}
+
+/// Counts the changes `registry` tells a subscriber of, for as long as
+/// the subscription lasts.
+fn count_changes(registry: &McpRegistry) -> (McpChangeSubscription, Arc<AtomicUsize>) {
+    let changes = Arc::new(AtomicUsize::new(0));
+    let subscription = registry.subscribe(Arc::new({
+        let changes = Arc::clone(&changes);
+        move |_: &McpRegistry| {
+            changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    (subscription, changes)
+}
+
+/// A client of the server `config` describes, talking through
+/// `transport`.
+fn client_with(config: McpServerConfig, transport: impl McpTransport + 'static) -> Arc<McpClient> {
+    Arc::new(McpClient {
+        server_name: canonical_mcp_name(&config.name),
+        config,
+        credentials_path: None,
+        launch_command: deepanvil_core::brand::COMMAND_NAME,
+        capabilities: McpServerCapabilities::default(),
+        instructions: Mutex::default(),
+        reconnected_tools: Mutex::default(),
+        connection_tools: Mutex::default(),
+        reconnect_failure: Mutex::default(),
+        stop: Arc::default(),
+        transport: Mutex::new(Arc::new(transport)),
+    })
+}
+
+#[test]
+fn marking_needs_login_notifies_subscribers() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-stored".to_string()],
+        ..Default::default()
+    });
+    let (registry, _home) = logged_in_registry(&server);
+    let (_subscription, changes) = count_changes(&registry);
+    let echo = registry
+        .resolve_tool("mcp__docs__echo")
+        .expect("the echo tool");
+    server.revoke_tokens();
+
+    registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect_err("the server turns the token away");
+
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::NeedsLogin)]
+    );
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+    // Marked already: another refusal changes nothing, and tells no one.
+    registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect_err("the server still turns the token away");
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_failure_on_a_replaced_connection_does_not_mark_the_new_one() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    /// A connection whose tool calls run `during_call`, and then find
+    /// the login gone.
+    struct LoginGoneDuringCall {
+        during_call: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl McpTransport for LoginGoneDuringCall {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            (self.during_call)();
+            Err(LOGIN_REQUIRED.to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+    }
+
+    // The server takes the configured token, so each connection to it
+    // works.
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-configured".to_string()],
+        ..Default::default()
+    });
+    let mut config = server.config("docs");
+    config.headers.insert(
+        "Authorization".to_string(),
+        "Bearer at-configured".to_string(),
+    );
+    let registry = connected_registry(std::slice::from_ref(&config), None);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)]
+    );
+    // A call is under way on the server's connection when the server is
+    // reconnected, and then finds the login gone.
+    let reconnect = {
+        let registry = Arc::downgrade(&registry.shared);
+        move || {
+            let shared = registry.upgrade().expect("the registry");
+            McpRegistry {
+                shared,
+                tool_scope: Default::default(),
+            }
+            .reconnect_server("docs")
+            .expect("reconnect the server");
+        }
+    };
+    let old = client_with(
+        config,
+        LoginGoneDuringCall {
+            during_call: Box::new(reconnect),
+        },
+    );
+    let replaced = registry.write().clients.insert("docs".to_string(), old);
+    drop(replaced);
+    let echo = registry
+        .resolve_tool("mcp__docs__echo")
+        .expect("the echo tool");
+
+    let error = registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect_err("the old connection finds the login gone");
+
+    assert_eq!(error, LOGIN_REQUIRED);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("docs", McpServerState::Ready)],
+        "the new connection's login works"
+    );
+    let echo = registry
+        .resolve_tool("mcp__docs__echo")
+        .expect("the echo tool from the new connection");
+    registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect("the new connection serves the next call");
+}
+
+#[test]
+fn a_list_cut_short_on_a_replaced_connection_is_not_noted_on_the_new_one() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    /// A connection that names the same cursor on every page, and runs
+    /// `during_second_page` while it reads the second.
+    struct RepeatingCursor {
+        during_second_page: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl McpTransport for RepeatingCursor {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+
+        fn list_resources(&self, cursor: Option<&str>) -> Result<Value, String> {
+            if cursor.is_some() {
+                (self.during_second_page)();
+            }
+            Ok(serde_json::json!({
+                "resources": [{"uri": "memo://1", "name": "one"}],
+                "nextCursor": "c1"
+            }))
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not asked for".to_string())
+        }
+    }
+
+    // The server takes the configured token, so each connection to it
+    // works.
+    let server = OAuthTestServer::start(OAuthTestBehavior {
+        accepted_tokens: vec!["at-configured".to_string()],
+        ..Default::default()
+    });
+    let mut config = server.config("docs");
+    config.headers.insert(
+        "Authorization".to_string(),
+        "Bearer at-configured".to_string(),
+    );
+    let registry = connected_registry(std::slice::from_ref(&config), None);
+    // A listing is under way on the server's connection when the server
+    // is reconnected, and then finds the list cut short.
+    let reconnect = {
+        let registry = Arc::downgrade(&registry.shared);
+        move || {
+            let shared = registry.upgrade().expect("the registry");
+            McpRegistry {
+                shared,
+                tool_scope: Default::default(),
+            }
+            .reconnect_server("docs")
+            .expect("reconnect the server");
+        }
+    };
+    let old = client_with(
+        config,
+        RepeatingCursor {
+            during_second_page: Box::new(reconnect),
+        },
+    );
+    let replaced = registry.write().clients.insert("docs".to_string(), old);
+    drop(replaced);
+    let (_subscription, changes) = count_changes(&registry);
+
+    let resources = registry
