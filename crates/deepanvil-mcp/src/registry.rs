@@ -2479,3 +2479,829 @@ impl McpRegistry {
             Ok(_) => self.mark_ready_after_success(server, client),
             Err(error) if is_auth_required(&error.to_string()) => {
                 self.mark_needs_login(server, client);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn refresh_reconnected_tools(&self, server: &str, client: &Arc<McpClient>) {
+        let mut inner = self.write();
+        if !inner
+            .clients
+            .get(server)
+            .is_some_and(|current| Arc::ptr_eq(current, client))
+        {
+            return;
+        }
+        if let Some(index) = inner.servers.iter().position(|entry| entry.name == server)
+            && let Some(tools) = client.take_reconnected_tools()
+        {
+            inner.renewed_tool_list = true;
+            inner.replace_tools(index, tools);
+            inner.index_tools();
+            drop(inner);
+            self.notify_subscribers();
+        }
+    }
+
+    /// Marks `server` (its canonical name) as failed with `error`, once a
+    /// reconnect of `client`, a stdio server's, could not start the server
+    /// again, and then tells the subscribers. As after a failed connection,
+    /// the server has no client, tools or prompts until it is reconnected,
+    /// and its state says why. A client that a reconnect of the registry's
+    /// has replaced since speaks for a connection that is gone, so its
+    /// failure changes nothing.
+    fn fail_through(&self, server: &str, client: &Arc<McpClient>, error: String) {
+        let replaced = {
+            let mut inner = self.write();
+            let current = inner
+                .clients
+                .get(server)
+                .is_some_and(|current| Arc::ptr_eq(current, client));
+            let index = inner.servers.iter().position(|entry| entry.name == server);
+            match index {
+                Some(index) if current => inner.apply_connection(index, Err(error)),
+                _ => return,
+            }
+        };
+        self.notify_subscribers();
+        drop(replaced);
+    }
+
+    /// Marks `server` (its canonical name) as needing a login, once a
+    /// request sent through `client` finds that its login no longer works,
+    /// and tells the subscribers. Its client and tools stay until it is
+    /// reconnected, which a login does.
+    fn mark_needs_login(&self, server: &str, client: &Arc<McpClient>) {
+        self.change_state_through(
+            server,
+            client,
+            McpServerState::Ready,
+            McpServerState::NeedsLogin,
+        );
+    }
+
+    /// Marks `server` (its canonical name) ready again, when it was marked
+    /// as needing a login, once a request sent through `client` goes
+    /// through: its login works again, as when the user has logged in
+    /// elsewhere since. Tells the subscribers.
+    fn mark_ready_after_success(&self, server: &str, client: &Arc<McpClient>) {
+        // Most requests find the server ready, which takes no write lock.
+        let needs_login = self
+            .read()
+            .servers
+            .iter()
+            .any(|entry| entry.name == server && entry.state == McpServerState::NeedsLogin);
+        if needs_login {
+            self.change_state_through(
+                server,
+                client,
+                McpServerState::NeedsLogin,
+                McpServerState::Ready,
+            );
+        }
+    }
+
+    /// Changes the state of `server` (its canonical name) from `from` to
+    /// `to`, while `client` is still its client, and then tells the
+    /// subscribers. A client that a reconnect has replaced since speaks for
+    /// a connection that is gone, so what its requests find changes nothing.
+    fn change_state_through(
+        &self,
+        server: &str,
+        client: &Arc<McpClient>,
+        from: McpServerState,
+        to: McpServerState,
+    ) {
+        let changed = {
+            let mut inner = self.write();
+            let current = inner
+                .clients
+                .get(server)
+                .is_some_and(|current| Arc::ptr_eq(current, client));
+            match inner.servers.iter_mut().find(|entry| entry.name == server) {
+                Some(entry) if current && entry.state == from => {
+                    entry.state = to;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.notify_subscribers();
+        }
+    }
+
+    /// Adds `note` to the errors of `server` (its canonical name), unless
+    /// they hold it already, while `client` is still its client, and then
+    /// tells the subscribers. A client that a reconnect has replaced since
+    /// speaks for a connection that is gone, and so do its notes.
+    fn note_server_error(&self, server: &str, client: &Arc<McpClient>, note: String) {
+        let changed = {
+            let mut inner = self.write();
+            let current = inner
+                .clients
+                .get(server)
+                .is_some_and(|current| Arc::ptr_eq(current, client));
+            match inner.servers.iter_mut().find(|entry| entry.name == server) {
+                Some(entry) if current && !entry.errors.contains(&note) => {
+                    entry.errors.push(note);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.notify_subscribers();
+        }
+    }
+
+    pub fn resolve_tool(&self, schema_name: &str) -> Option<McpToolRef> {
+        self.read().lookup.get(schema_name).cloned()
+    }
+
+    pub fn call_tool(
+        &self,
+        tool_ref: &McpToolRef,
+        arguments: Value,
+    ) -> Result<McpCallOutput, String> {
+        self.call_tool_inner(tool_ref, arguments, None, None)
+    }
+
+    pub fn call_tool_with_elicitation_handler(
+        &self,
+        tool_ref: &McpToolRef,
+        arguments: Value,
+        handler: Option<&dyn McpElicitationHandler>,
+    ) -> Result<McpCallOutput, String> {
+        self.call_tool_inner(tool_ref, arguments, handler, None)
+    }
+
+    pub fn call_tool_with_elicitation_handler_or_cancel(
+        &self,
+        tool_ref: &McpToolRef,
+        arguments: Value,
+        handler: Option<&dyn McpElicitationHandler>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<McpCallOutput, String> {
+        if should_cancel() {
+            return Err("MCP tool call cancelled".to_string());
+        }
+        self.call_tool_inner(tool_ref, arguments, handler, Some(should_cancel))
+    }
+
+    pub fn call_tool_or_cancel(
+        &self,
+        tool_ref: &McpToolRef,
+        arguments: Value,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<McpCallOutput, String> {
+        if should_cancel() {
+            return Err("MCP tool call cancelled".to_string());
+        }
+        self.call_tool_inner(tool_ref, arguments, None, Some(should_cancel))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_resource_listing_for_test(
+        resources: Vec<McpResource>,
+        errors: Vec<String>,
+    ) -> Self {
+        struct StaticResourceListingTransport {
+            resources: Vec<McpResource>,
+            error: Option<String>,
+        }
+
+        impl McpTransport for StaticResourceListingTransport {
+            fn initialize(&self) -> Result<Value, String> {
+                Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+            }
+
+            fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({"tools": []}))
+            }
+
+            fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+                Err("static resource listing transport does not support tool calls".to_string())
+            }
+
+            fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                if let Some(error) = &self.error {
+                    return Err(error.clone());
+                }
+                let resources = self
+                    .resources
+                    .iter()
+                    .map(|resource| {
+                        serde_json::json!({
+                            "uri": resource.uri,
+                            "name": resource.name,
+                            "description": resource.description,
+                            "mimeType": resource.mime_type,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "resources": resources }))
+            }
+
+            fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({ "resourceTemplates": [] }))
+            }
+
+            fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"contents": []}))
+            }
+        }
+
+        let mut clients = HashMap::new();
+        let mut grouped: HashMap<String, Vec<McpResource>> = HashMap::new();
+        for resource in resources {
+            grouped
+                .entry(resource.server.clone())
+                .or_default()
+                .push(resource);
+        }
+        for (server, resources) in grouped {
+            clients.insert(
+                server.clone(),
+                Arc::new(McpClient {
+                    config: McpServerConfig {
+                        name: server.clone(),
+                        ..Default::default()
+                    },
+                    server_name: server,
+                    credentials_path: None,
+                    launch_command: deepanvil_core::brand::COMMAND_NAME,
+                    capabilities: McpServerCapabilities::resource_capable_for_test(),
+                    instructions: Mutex::default(),
+                    reconnected_tools: Mutex::default(),
+                    connection_tools: Mutex::default(),
+                    reconnect_failure: Mutex::default(),
+                    stop: Arc::default(),
+                    transport: Mutex::new(Arc::new(StaticResourceListingTransport {
+                        resources,
+                        error: None,
+                    })),
+                }),
+            );
+        }
+        for error in &errors {
+            let server = error
+                .split_once(':')
+                .map(|(server, _)| server.trim())
+                .filter(|server| !server.is_empty())
+                .unwrap_or("error")
+                .to_string();
+            clients.insert(
+                server.clone(),
+                Arc::new(McpClient {
+                    config: McpServerConfig {
+                        name: server.clone(),
+                        ..Default::default()
+                    },
+                    server_name: server,
+                    credentials_path: None,
+                    launch_command: deepanvil_core::brand::COMMAND_NAME,
+                    capabilities: McpServerCapabilities::resource_capable_for_test(),
+                    instructions: Mutex::default(),
+                    reconnected_tools: Mutex::default(),
+                    connection_tools: Mutex::default(),
+                    reconnect_failure: Mutex::default(),
+                    stop: Arc::default(),
+                    transport: Mutex::new(Arc::new(StaticResourceListingTransport {
+                        resources: Vec::new(),
+                        error: Some(
+                            error
+                                .split_once(':')
+                                .map(|(_, message)| message.trim().to_string())
+                                .unwrap_or_else(|| error.clone()),
+                        ),
+                    })),
+                }),
+            );
+        }
+
+        Self::from_inner(McpRegistryInner {
+            clients,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_resource_template_listing_for_test(
+        resource_templates: Vec<McpResourceTemplate>,
+        errors: Vec<String>,
+    ) -> Self {
+        struct StaticResourceTemplateListingTransport {
+            resource_templates: Vec<McpResourceTemplate>,
+            error: Option<String>,
+        }
+
+        impl McpTransport for StaticResourceTemplateListingTransport {
+            fn initialize(&self) -> Result<Value, String> {
+                Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+            }
+
+            fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({"tools": []}))
+            }
+
+            fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+                Err(
+                    "static resource template listing transport does not support tool calls"
+                        .to_string(),
+                )
+            }
+
+            fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({ "resources": [] }))
+            }
+
+            fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                if let Some(error) = &self.error {
+                    return Err(error.clone());
+                }
+                let resource_templates = self
+                    .resource_templates
+                    .iter()
+                    .map(|template| {
+                        serde_json::json!({
+                            "uriTemplate": template.uri_template,
+                            "name": template.name,
+                            "description": template.description,
+                            "mimeType": template.mime_type,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "resourceTemplates": resource_templates }))
+            }
+
+            fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"contents": []}))
+            }
+        }
+
+        let mut clients = HashMap::new();
+        let mut grouped: HashMap<String, Vec<McpResourceTemplate>> = HashMap::new();
+        for template in resource_templates {
+            grouped
+                .entry(template.server.clone())
+                .or_default()
+                .push(template);
+        }
+        for (server, resource_templates) in grouped {
+            clients.insert(
+                server.clone(),
+                Arc::new(McpClient {
+                    config: McpServerConfig {
+                        name: server.clone(),
+                        ..Default::default()
+                    },
+                    server_name: server,
+                    credentials_path: None,
+                    launch_command: deepanvil_core::brand::COMMAND_NAME,
+                    capabilities: McpServerCapabilities::resource_capable_for_test(),
+                    instructions: Mutex::default(),
+                    reconnected_tools: Mutex::default(),
+                    connection_tools: Mutex::default(),
+                    reconnect_failure: Mutex::default(),
+                    stop: Arc::default(),
+                    transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
+                        resource_templates,
+                        error: None,
+                    })),
+                }),
+            );
+        }
+        for error in &errors {
+            let server = error
+                .split_once(':')
+                .map(|(server, _)| server.trim())
+                .filter(|server| !server.is_empty())
+                .unwrap_or("error")
+                .to_string();
+            clients.insert(
+                server.clone(),
+                Arc::new(McpClient {
+                    config: McpServerConfig {
+                        name: server.clone(),
+                        ..Default::default()
+                    },
+                    server_name: server,
+                    credentials_path: None,
+                    launch_command: deepanvil_core::brand::COMMAND_NAME,
+                    capabilities: McpServerCapabilities::resource_capable_for_test(),
+                    instructions: Mutex::default(),
+                    reconnected_tools: Mutex::default(),
+                    connection_tools: Mutex::default(),
+                    reconnect_failure: Mutex::default(),
+                    stop: Arc::default(),
+                    transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
+                        resource_templates: Vec::new(),
+                        error: Some(
+                            error
+                                .split_once(':')
+                                .map(|(_, message)| message.trim().to_string())
+                                .unwrap_or_else(|| error.clone()),
+                        ),
+                    })),
+                }),
+            );
+        }
+
+        Self::from_inner(McpRegistryInner {
+            clients,
+            ..Default::default()
+        })
+    }
+
+    fn call_tool_inner(
+        &self,
+        tool_ref: &McpToolRef,
+        arguments: Value,
+        elicitation_handler: Option<&dyn McpElicitationHandler>,
+        should_cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<McpCallOutput, String> {
+        let client = self
+            .client(&tool_ref.server)
+            .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
+        // The definition the call was allowed for: the one the registry
+        // holds, as the gate read it. One the registry took in place of it
+        // since, as from a server connected again, is asked about first.
+        let gated = self
+            .read()
+            .definition_digest(&tool_ref.server, &tool_ref.tool);
+        if self.definition_change(&tool_ref.schema_name).is_some()
+            || self
+                .read()
+                .definition_digest(&tool_ref.server, &tool_ref.tool)
+                != gated
+        {
+            return Err(client.changed_tools_error());
+        }
+        let result = client.call_tool(
+            tool_ref,
+            gated.as_deref(),
+            arguments,
+            elicitation_handler,
+            should_cancel,
+        );
+        self.note_answer(&tool_ref.server, &client, &result);
+        let result = result.map_err(model_auth_error);
+        let result: CallToolResult = serde_json::from_value(result?)
+            .map_err(|error| format!("invalid MCP tool result: {error}"))?;
+
+        let mut texts = Vec::new();
+        let mut rejected_notes = Vec::new();
+        let mut images = Vec::new();
+        for content in result.content {
+            match content {
+                McpContent::Text { text } if text.is_empty() => {}
+                McpContent::Text { text } => texts.push(text),
+                McpContent::Image { data, mime_type } => match tool_image(&mime_type, data) {
+                    Ok(image) => images.push(image),
+                    Err(rejected) => rejected_notes.push(rejected.note()),
+                },
+                McpContent::Other => {}
+            }
+        }
+
+        let mut parts = Vec::new();
+        if !texts.is_empty() {
+            parts.push(texts.join("\n"));
+        }
+        parts.extend(rejected_notes);
+        if !images.is_empty() {
+            parts.push(if images.len() == 1 {
+                "[1 image attached]".to_string()
+            } else {
+                format!("[{} images attached]", images.len())
+            });
+        }
+
+        Ok(McpCallOutput {
+            output: if parts.is_empty() {
+                "(MCP tool returned no text content)".to_string()
+            } else {
+                parts.join("\n")
+            },
+            images,
+            is_error: result.is_error,
+        })
+    }
+
+    pub fn list_resources(&self, server: Option<&str>) -> Result<Vec<McpResource>, String> {
+        self.list_resources_or_cancel(server, &|| false)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list_resources_or_cancel(
+        &self,
+        server: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<McpResource>, McpRequestError> {
+        let clients = match server {
+            Some(server) => vec![(
+                server.to_string(),
+                self.client(server).ok_or_else(|| {
+                    McpRequestError::Failed(format!("MCP server '{server}' is not connected"))
+                })?,
+            )],
+            None => self.resource_clients(),
+        };
+
+        let mut resources = Vec::new();
+        for (server, client) in clients {
+            let (listed, warning) = self
+                .listed_resources(&server, &client, should_cancel)
+                .map_err(McpRequestError::from_message)?;
+            // What the server gave of a list it cut short is kept, and noted
+            // on the server, as the listing has no errors of its own.
+            if let Some(warning) = warning {
+                let note = incomplete_list(&server, "resources/list", &warning);
+                self.note_server_error(&server, &client, note);
+            }
+            resources.extend(listed);
+        }
+
+        Ok(resources)
+    }
+
+    pub fn list_resources_with_errors(&self, server: Option<&str>) -> McpResourceListing {
+        self.list_resources_with_errors_or_cancel(server, &|| false)
+            .unwrap_or_else(|error| McpResourceListing {
+                resources: Vec::new(),
+                errors: vec![error.to_string()],
+            })
+    }
+
+    /// The resources of `server`, or of every server that has resources,
+    /// with an error for each server that could not be listed. A list a
+    /// server cut short, at its page limit or by naming a cursor it had
+    /// named before, keeps what the server gave until then, and the errors
+    /// say that it is incomplete, and why, in the words of the server's own
+    /// errors, once should they hold the note already. Asked for by name, a
+    /// server that cannot be listed, or is not connected, fails the call
+    /// instead: there is no other server for it to go on with, and a
+    /// request for one server is as strict as [`Self::list_resources`].
+    pub fn list_resources_with_errors_or_cancel(
+        &self,
+        server: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<McpResourceListing, McpRequestError> {
+        let clients = match server {
+            Some(server) => vec![(
+                server.to_string(),
+                self.client(server).ok_or_else(|| {
+                    McpRequestError::Failed(format!("MCP server '{server}' is not connected"))
+                })?,
+            )],
+            None => self.resource_clients(),
+        };
+
+        let named = server.is_some();
+        let mut listing = McpResourceListing {
+            resources: Vec::new(),
+            errors: if named { Vec::new() } else { self.errors() },
+        };
+        for (server, client) in clients {
+            match self
+                .listed_resources(&server, &client, should_cancel)
+                .map_err(McpRequestError::from_message)
+            {
+                Ok((listed, warning)) => {
+                    listing.resources.extend(listed);
+                    note_incomplete_list(&mut listing.errors, &server, "resources/list", warning);
+                }
+                Err(error) if named => return Err(error),
+                Err(McpRequestError::Cancelled) => return Err(McpRequestError::Cancelled),
+                Err(McpRequestError::Failed(error)) => {
+                    listing.errors.push(format!("{server}: {error}"));
+                }
+            }
+        }
+
+        Ok(listing)
+    }
+
+    /// The resources `server` lists through `client`, read a page at a time,
+    /// and a warning when it gave only part of them (see
+    /// [`collect_pages`]).
+    fn listed_resources(
+        &self,
+        server: &str,
+        client: &Arc<McpClient>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<(Vec<McpResource>, Option<String>), String> {
+        let (listed, warning) = collect_pages(|cursor| {
+            let result = client.list_resources_or_cancel(cursor, should_cancel);
+            self.note_answer(server, client, &result);
+            let list: ResourcesListResult =
+                serde_json::from_value(result.map_err(|error| error.to_string())?)
+                    .map_err(|error| format!("invalid MCP resources/list result: {error}"))?;
+            Ok((list.resources, list.next_cursor))
+        })?;
+        let resources = listed
+            .into_iter()
+            .map(|resource| McpResource {
+                server: server.to_string(),
+                uri: resource.uri,
+                name: resource.name,
+                description: resource.description,
+                mime_type: resource.mime_type,
+            })
+            .collect();
+        Ok((resources, warning))
+    }
+
+    pub fn list_resource_templates(
+        &self,
+        server: Option<&str>,
+    ) -> Result<Vec<McpResourceTemplate>, String> {
+        self.list_resource_templates_or_cancel(server, &|| false)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list_resource_templates_or_cancel(
+        &self,
+        server: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<McpResourceTemplate>, McpRequestError> {
+        let clients = match server {
+            Some(server) => vec![(
+                server.to_string(),
+                self.client(server).ok_or_else(|| {
+                    McpRequestError::Failed(format!("MCP server '{server}' is not connected"))
+                })?,
+            )],
+            None => self.resource_clients(),
+        };
+
+        let mut resource_templates = Vec::new();
+        for (server, client) in clients {
+            let (listed, warning) = self
+                .listed_resource_templates(&server, &client, should_cancel)
+                .map_err(McpRequestError::from_message)?;
+            // What the server gave of a list it cut short is kept, and noted
+            // on the server, as the listing has no errors of its own.
+            if let Some(warning) = warning {
+                let note = incomplete_list(&server, "resources/templates/list", &warning);
+                self.note_server_error(&server, &client, note);
+            }
+            resource_templates.extend(listed);
+        }
+
+        Ok(resource_templates)
+    }
+
+    pub fn list_resource_templates_with_errors(
+        &self,
+        server: Option<&str>,
+    ) -> McpResourceTemplateListing {
+        self.list_resource_templates_with_errors_or_cancel(server, &|| false)
+            .unwrap_or_else(|error| McpResourceTemplateListing {
+                resource_templates: Vec::new(),
+                errors: vec![error.to_string()],
+            })
+    }
+
+    /// The resource templates of `server`, or of every server that has
+    /// resources, with an error for each server that could not be listed. A
+    /// list a server cut short, at its page limit or by naming a cursor it
+    /// had named before, keeps what the server gave until then, and the
+    /// errors say that it is incomplete, and why, in the words of the
+    /// server's own errors, once should they hold the note already. Asked
+    /// for by name, a server that cannot be listed, or is not connected,
+    /// fails the call instead: there is no other server for it to go on
+    /// with, and a request for one server is as strict as
+    /// [`Self::list_resource_templates`].
+    pub fn list_resource_templates_with_errors_or_cancel(
+        &self,
+        server: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<McpResourceTemplateListing, McpRequestError> {
+        let clients = match server {
+            Some(server) => vec![(
+                server.to_string(),
+                self.client(server).ok_or_else(|| {
+                    McpRequestError::Failed(format!("MCP server '{server}' is not connected"))
+                })?,
+            )],
+            None => self.resource_clients(),
+        };
+
+        let named = server.is_some();
+        let mut listing = McpResourceTemplateListing {
+            resource_templates: Vec::new(),
+            errors: if named { Vec::new() } else { self.errors() },
+        };
+        for (server, client) in clients {
+            match self
+                .listed_resource_templates(&server, &client, should_cancel)
+                .map_err(McpRequestError::from_message)
+            {
+                Ok((listed, warning)) => {
+                    listing.resource_templates.extend(listed);
+                    note_incomplete_list(
+                        &mut listing.errors,
+                        &server,
+                        "resources/templates/list",
+                        warning,
+                    );
+                }
+                Err(error) if named => return Err(error),
+                Err(McpRequestError::Cancelled) => return Err(McpRequestError::Cancelled),
+                Err(McpRequestError::Failed(error)) => {
+                    listing.errors.push(format!("{server}: {error}"));
+                }
+            }
+        }
+
+        Ok(listing)
+    }
+
+    /// The resource templates `server` lists through `client`, read a page
+    /// at a time, and a warning when it gave only part of them (see
+    /// [`collect_pages`]).
+    fn listed_resource_templates(
+        &self,
+        server: &str,
+        client: &Arc<McpClient>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<(Vec<McpResourceTemplate>, Option<String>), String> {
+        let (listed, warning) = collect_pages(|cursor| {
+            let result = client.list_resource_templates_or_cancel(cursor, should_cancel);
+            self.note_answer(server, client, &result);
+            let list: ResourceTemplatesListResult = serde_json::from_value(
+                result.map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("invalid MCP resources/templates/list result: {error}"))?;
+            Ok((list.resource_templates, list.next_cursor))
+        })?;
+        let templates = listed
+            .into_iter()
+            .map(|template| McpResourceTemplate {
+                server: server.to_string(),
+                uri_template: template.uri_template,
+                name: template.name,
+                description: template.description,
+                mime_type: template.mime_type,
+            })
+            .collect();
+        Ok((templates, warning))
+    }
+
+    pub fn read_resource(&self, server: &str, uri: &str) -> Result<ReadResourceResult, String> {
+        self.read_resource_or_cancel(server, uri, &|| false)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn read_resource_or_cancel(
+        &self,
+        server: &str,
+        uri: &str,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<ReadResourceResult, McpRequestError> {
+        let client = self.client(server).ok_or_else(|| {
+            McpRequestError::Failed(format!("MCP server '{server}' is not connected"))
+        })?;
+        let result = client.read_resource_or_cancel(uri, should_cancel);
+        self.note_answer(server, &client, &result);
+        serde_json::from_value(result?).map_err(|error| {
+            McpRequestError::Failed(format!("invalid MCP resources/read result: {error}"))
+        })
+    }
+}
+
+/// The number of the connection attempt each server starts with.
+const FIRST_CONNECTION: u64 = 1;
+/// How often [`McpRegistry::wait_for_startup`] looks again.
+const STARTUP_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Debug)]
+pub struct McpCallOutput {
+    pub output: String,
+    pub images: Vec<ImageInput>,
+    pub is_error: bool,
+}
+
+fn normalize_schema(schema: Value) -> Value {
+    if schema.get("type").is_some() {
+        schema
+    } else {
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "required": []
+        })
+    }
+}
+
+/// The name DeepAnvil gives the server configured as `name`, the one in its
+/// tools' names (see [`canonical_mcp_name`]).
+pub fn canonical_server_name(name: &str) -> String {
+    canonical_mcp_name(name)
+}
+
+#[cfg(test)]
+mod tests;
