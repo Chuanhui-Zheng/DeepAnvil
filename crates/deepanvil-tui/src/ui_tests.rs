@@ -9933,3 +9933,830 @@ fn streaming_table_holdback_reveals_the_whole_table_at_one_boundary() {
         "| Name | Value |\n|---|---|\n| B | 2 |\n".to_string(),
     ));
     completed.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    terminal
+        .draw(|frame| render(frame, &mut completed, &textarea, &theme))
+        .expect("completed table draw");
+    let completed_frame = format!("{:?}", terminal.backend().buffer());
+    assert!(completed_frame.contains("Name"));
+    assert!(completed_frame.contains("Value"));
+    assert!(completed_frame.contains("B"));
+}
+
+#[test]
+fn streaming_auto_follow_tracks_checkpoints_without_showing_partial_tail() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
+        .expect("test backend");
+
+    for index in 0..100 {
+        state.update(TuiEvent::MessageDelta(format!("block {index:03}\n\n")));
+    }
+    state.update(TuiEvent::MessageDelta("HIDDEN_PARTIAL_TAIL".to_string()));
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("streaming checkpoints draw");
+    let streaming = format!("{:?}", terminal.backend().buffer());
+    assert!(streaming.contains("block 099"));
+    assert!(!streaming.contains("HIDDEN_PARTIAL_TAIL"));
+    assert!(state.viewport.auto_scroll);
+
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("completed checkpoints draw");
+    let completed = format!("{:?}", terminal.backend().buffer());
+    assert!(completed.contains("HIDDEN_PARTIAL_TAIL"));
+    assert!(state.viewport.auto_scroll);
+}
+
+#[test]
+fn completed_turn_keeps_tail_marker_visible_after_large_diff() {
+    let mut state = test_state();
+    state.transcript.messages.push(ChatMessage::User(
+        "生成一份长报告，并在最后输出固定尾部标记。".to_string(),
+    ));
+    let diff = (0..96)
+        .map(|index| {
+            format!(
+                "+     .summary-card-{index:02} {{ grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-bottom: 30px; border-radius: 12px; }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.transcript.messages.push(ChatMessage::ToolCall {
+        id: "tool-write".to_string(),
+        name: "write_file".to_string(),
+        target: Some("stock_report_20260702.html".to_string()),
+        status: "completed".to_string(),
+        output: Some("wrote report".to_string()),
+        diff: Some(diff),
+        kind: Some("success".to_string()),
+        memory_heading: None,
+        expanded: false,
+    });
+    let mut answer = String::new();
+    answer.push_str("HTML 报告已生成：`/tmp/stock_report_20260702.html`\n\n");
+    answer.push_str("📊 7月2日早市速览\n");
+    for index in 1..=32 {
+        answer.push_str(&format!(
+            "• 第 {index:02} 条：板块分化剧烈，资金偏好在高股息、防御资产与成长题材之间快速切换，需要关注成交量、波动率和风险偏好变化。\n"
+        ));
+    }
+    answer.push_str("EXACT_TAIL_VISIBLE_20260702");
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant(answer));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let rendered = format!("{:?}", terminal.backend().buffer());
+
+    assert!(
+        rendered.contains("EXACT_TAIL_VISIBLE_20260702"),
+        "completed assistant tail marker should be visible above the composer; rendered buffer:\n{rendered}"
+    );
+}
+
+#[test]
+fn completed_turn_keeps_tail_marker_visible_after_large_diff_and_markdown_table() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut failures = Vec::new();
+    for width in [92, 120, 160, 210, 260] {
+        for height in [24, 36, 48, 64, 72] {
+            let mut state = completed_table_tail_state();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("test backend");
+
+            terminal
+                .draw(|frame| render(frame, &mut state, &textarea, &theme))
+                .expect("draw");
+            let rendered = format!("{:?}", terminal.backend().buffer());
+            if !rendered.contains("EXACT_TABLE_TAIL_VISIBLE_20260702") {
+                failures.push(format!("{width}x{height}"));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "completed assistant tail marker after a wide markdown table should be visible above the composer; missing at: {}",
+        failures.join(", ")
+    );
+}
+
+fn completed_table_tail_state() -> AppState {
+    let mut state = test_state();
+    state.transcript.messages.push(ChatMessage::User(
+        "生成一份包含宽表格的市场报告，并在最后输出固定尾部标记。".to_string(),
+    ));
+    let diff = (0..96)
+        .map(|index| {
+            format!(
+                "+     .index-card-{index:02} {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); padding: 60px 40px 50px; border-radius: 14px; }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.transcript.messages.push(ChatMessage::ToolCall {
+        id: "tool-write".to_string(),
+        name: "write_file".to_string(),
+        target: Some("market_table_report_20260702.html".to_string()),
+        status: "completed".to_string(),
+        output: Some("wrote report".to_string()),
+        diff: Some(diff),
+        kind: Some("success".to_string()),
+        memory_heading: None,
+        expanded: false,
+    });
+    let mut answer = String::new();
+    answer.push_str(
+        "[thinking] The HTML report has been created. Let me provide a summary to the user.\n",
+    );
+    answer.push_str(
+        "报告已生成，保存至 `/Users/bytedance/美股走势分析报告_2026年7月.html`。\n\n",
+    );
+    answer.push_str("📊 报告核心亮点\n\n");
+    answer.push_str("| 章节 | 内容 |\n");
+    answer.push_str("| --- | --- |\n");
+    answer.push_str(
+        "| 指数速览 | S&P 500 -0.62%、纳指 -1.21%、道指 -0.18%，盘中曾创新高但尾盘回落 |\n",
+    );
+    answer.push_str(
+        "| Q2 回顾 | 纳指 Q2 狂飙 +21%，六年最佳；费半 +81%，历史最佳，但季末急跌预警 |\n",
+    );
+    answer.push_str("| 板块轮动 | 科技成长仍是主线，能源、金融和防御板块出现明显分化 |\n");
+    answer.push_str("| 风险提示 | 估值扩张、流动性预期和财报窗口同时影响短线风险偏好 |\n");
+    answer.push_str("| 后市展望 | 维持中性偏多，但需要观察成交量、波动率和资金流向的确认 |\n");
+    answer.push_str("| 操作建议 | 仓位控制在 6-7 成，保留机动资金应对外围不确定性 |\n\n");
+    for index in 1..=24 {
+        answer.push_str(&format!(
+            "• 第 {index:02} 条：表格之后的补充要点需要完整可见，不能停在表格开头或摘要中段。\n"
+        ));
+    }
+    answer.push_str("EXACT_TABLE_TAIL_VISIBLE_20260702");
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::Assistant(answer));
+    state.update(TuiEvent::SessionCompleted {
+        status: "success".to_string(),
+    });
+    state
+}
+
+#[test]
+fn completed_turn_keeps_tail_marker_visible_with_mixed_width_cjk_runs() {
+    // Long runs mixing 2-cell CJK and 1-cell ASCII are the worst case for wrap-height
+    // accounting: when a row has 1 cell left and the next char is 2 cells wide,
+    // ratatui wraps early and "wastes" the cell, so a cells/width estimate undercounts
+    // rows. The undercount accumulates across paragraphs and used to push the newest
+    // lines below the viewport. Each width's paragraphs were found by fuzzing the old
+    // estimator against ratatui's real word wrapper (estimate < actual at that width).
+    let cases: &[(u16, &[&str])] = &[
+        (
+            34,
+            &[
+                "，d能dA栈首d全2芯业是、型环训（练力栈全3首b3/片闭b）芯a全d%b是型训）模d1闭2（I型、（能型模：/1首c模能训参fd芯，型）。栈闭a首闭力-3e环 a",
+                "I-（a片%首栈界）型型数参闭）界A栈d环力1ffI型参c训环数d能闭cI，模首界gb/片闭参22业f，）（e片2业能。闭是-数A。是d闭首数数%能是（2能1gga首是A是2模个（/c环f栈全栈片全-Ia能3环训 能是芯cb栈b环 是-力%d，f1A3a片%",
+                "是模1界：（模训a，数be环、cd全/b/这闭参c，能能e2。g，A业1力能环gIb全个能bb闭首1训芯：界）模Ic力界g芯首A全型数。e （-c模首A）环首-a）、）",
+            ],
+        ),
+        (
+            61,
+            &[
+                "能模型2栈环型b能-AAA数（/c2（e-环/A栈A：、力栈。闭c环界个AA力b全这个d%bbI/力这闭数A数g、bb：1芯界Ie（-I环-（、：力，片a（（。g闭能：）A（是I练 3%练模界栈界能（%力能-%：/e片a%个界c练a2",
+                "，这数%首是（/1全业b是个型闭I片栈I、能（/环数环栈力片。cg数练（全是2业。训模芯闭1界）业是%业I数栈、个。个/-界参闭e环f个首，型：能、，-栈力栈全，是个 环f（练是力闭芯数栈1环芯，c模训业I",
+                "模/个Ie练A参/栈力全Ic。 型A）A界是c片fI练2全全a：能模（gb环模，芯：f片首，）/全1a型A环%这全片模：）：这3aA 、个训Ia参芯。e2这数：：c界fggg2训是3fa",
+            ],
+        ),
+        (
+            92,
+            &[
+                "%这e全练、闭。环A，、-（参I这型g（能全界参环Ag3ba模g型，21Ac训界环c。g/练个2片片全1闭：能（片%闭a片g能）环业数eb闭%首栈）d3（I型I数a能片，参1界练1训（d栈e力-A 模数栈是c1数是个力3I%、ea",
+                "个2）芯片A闭d3业（闭2这数训1。数/界全c练型训能%A1）练型训2训首是芯%，数d界c闭是练栈b、片片/练芯训d2能数-数是f（3，模Ic -：数个这这、ecgI力：型是bd环b-，界，个23片环（，片片）。3ca3e参I",
+                "能全e是栈闭。型业模力数2模：d。这、2个32首、g片数闭芯界/练模界a-。：，，1是b栈闭模e训能，这。个个全力31能型界力能a是参个、3栈环参是（1（练dc、首（g片/个栈参闭训），I 1A闭c 芯首-业：，c",
+            ],
+        ),
+    ];
+
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut failures = Vec::new();
+    for &(width, paragraphs) in cases {
+        for height in [24u16, 36, 48] {
+            let mut state = test_state();
+            state.transcript.messages.push(ChatMessage::User(
+                "输出多段中英混排长文本，并在最后输出固定尾部标记。".to_string(),
+            ));
+            let mut answer = String::new();
+            for _ in 0..4 {
+                for paragraph in paragraphs {
+                    answer.push_str(paragraph);
+                    answer.push_str("\n\n");
+                }
+            }
+            // Kept short enough to fit one wrapped row even after the role gutter
+            // claims `GUTTER_WIDTH` columns from the narrowest case tested here
+            // (34 - 4 = 30 available; the marker is 23 cells): the point of this
+            // marker is "is the true tail visible", not stressing the wrapper by
+            // itself, so it must not add its own, unrelated wrap point.
+            answer.push_str("EXACT_CJK_TAIL_20260702");
+            state
+                .transcript
+                .messages
+                .push(ChatMessage::Assistant(answer));
+            state.update(TuiEvent::SessionCompleted {
+                status: "success".to_string(),
+            });
+
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("test backend");
+            terminal
+                .draw(|frame| render(frame, &mut state, &textarea, &theme))
+                .expect("draw");
+            let rendered = format!("{:?}", terminal.backend().buffer());
+            if !rendered.contains("EXACT_CJK_TAIL_20260702") {
+                failures.push(format!("{width}x{height}"));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "auto-scrolled tail must stay visible for mixed-width CJK/ASCII runs; missing at: {}",
+        failures.join(", ")
+    );
+}
+
+#[test]
+fn streaming_deltas_keep_the_newest_line_visible_without_user_input() {
+    // Mirrors the app loop: each TuiEvent is applied, then `scroll_to_bottom()` runs
+    // while auto_scroll is on, then a frame is drawn. The newest streamed text must
+    // be on screen after every frame — no manual scrolling.
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("流式输出一篇长文".to_string()));
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+
+    for index in 0..120u32 {
+        state.update(TuiEvent::MessageDelta(format!(
+            "第{index:03}段:混排AI模型栈能力闭环片全2芯业是、型环训（练力栈全3首b3/片闭b）尾标{index:03}\n\n"
+        )));
+        if state.viewport.auto_scroll {
+            state.scroll_to_bottom();
+        }
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("draw");
+        let rendered = format!("{:?}", terminal.backend().buffer());
+        assert!(
+            rendered.contains(&format!("尾标{index:03}")),
+            "delta {index} scrolled out of view; auto_scroll={} scroll_offset={} total={} visible={}",
+            state.viewport.auto_scroll,
+            state.viewport.scroll_offset,
+            state.viewport.total_lines,
+            state.viewport.visible_height,
+        );
+    }
+}
+
+#[test]
+fn stray_wheel_up_on_first_screen_does_not_break_streaming_follow() {
+    // Reported regression: after the first screenful, new streamed content stopped
+    // being followed. Trigger: a wheel-up (trackpad inertia counts) while the
+    // transcript still fit on one screen disarmed auto-follow with no visual
+    // feedback, so the pane silently stopped tracking once content overflowed.
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("流式输出一篇长文".to_string()));
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+
+    for index in 0..60u32 {
+        state.update(TuiEvent::MessageDelta(format!(
+            "第{index:03}段:混排AI模型栈能力闭环片全2芯业是、型环训（练力栈全3首b3/片闭b）尾标{index:03}\n\n"
+        )));
+        if state.viewport.auto_scroll {
+            state.scroll_to_bottom();
+        }
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .expect("draw");
+        // A stray wheel tick lands while everything still fits on the first screen.
+        if index == 2 {
+            state.scroll_up(3);
+        }
+        let rendered = format!("{:?}", terminal.backend().buffer());
+        assert!(
+            rendered.contains(&format!("尾标{index:03}")),
+            "delta {index} scrolled out of view; auto_scroll={} scroll_offset={} total={} visible={}",
+            state.viewport.auto_scroll,
+            state.viewport.scroll_offset,
+            state.viewport.total_lines,
+            state.viewport.visible_height,
+        );
+    }
+}
+
+#[test]
+fn scrolling_back_to_bottom_mid_stream_re_arms_follow() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::default();
+    let mut state = test_state();
+    state
+        .transcript
+        .messages
+        .push(ChatMessage::User("流式输出一篇长文".to_string()));
+    state.update(TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn: 1,
+        task: None,
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
+        .expect("test backend");
+
+    let mut draw = |state: &mut AppState| {
+        if state.viewport.auto_scroll {
+            state.scroll_to_bottom();
+        }
+        terminal
+            .draw(|frame| render(frame, state, &textarea, &theme))
+            .expect("draw");
+        format!("{:?}", terminal.backend().buffer())
+    };
+
+    // Stream well past one screen, then deliberately scroll up: follow disarms.
+    for index in 0..40u32 {
+        state.update(TuiEvent::MessageDelta(format!(
+            "第{index:03}段:内容片全芯业型环训练力栈全首片闭\n\n"
+        )));
+        draw(&mut state);
+    }
+    state.scroll_up(6);
+    draw(&mut state);
+    assert!(
+        !state.viewport.auto_scroll,
+        "deliberate scroll-up should disarm follow"
+    );
+
+    // Wheel back down until the bottom is reached: follow re-arms and new
+    // deltas are tracked again without further input.
+    while !state.viewport.auto_scroll {
+        state.scroll_down(3);
+        draw(&mut state);
+    }
+    state.update(TuiEvent::MessageDelta(
+        "重新跟随后的新内容尾标RESUME\n\n".to_string(),
+    ));
+    let rendered = draw(&mut state);
+    assert!(
+        rendered.contains("尾标RESUME"),
+        "after re-arming, new deltas must be visible again"
+    );
+}
+
+#[test]
+fn ground_truth_ratatui_wraps_hyphenated_token_on_whitespace_only() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Widget;
+
+    // Render through the real widget at the same width the scroll math uses and count
+    // rows that received any glyph. This pins `Paragraph::line_count` (an unstable
+    // ratatui feature) to actual render behavior, so a semantic change in a ratatui
+    // upgrade shows up here instead of as a mis-scrolled transcript.
+    let area = Rect::new(0, 0, 6, 8);
+    let mut buffer = Buffer::empty(area);
+    Paragraph::new(Line::from("aa bb-cc-dd"))
+        .wrap(Wrap { trim: false })
+        .render(area, &mut buffer);
+
+    let used_rows = (0..area.height)
+        .filter(|&y| (0..area.width).any(|x| !buffer[(x, y)].symbol().trim().is_empty()))
+        .count();
+
+    assert_eq!(used_rows, 3);
+    assert_eq!(measured_rows("aa bb-cc-dd", 6), used_rows);
+}
+
+#[test]
+fn overflowing_transcript_keeps_input_and_status_pinned() {
+    // Regression: a transcript taller than the screen must NOT squeeze the input box or
+    // status line off-screen. The fixed chrome stays; the transcript yields. (Previously
+    // the messages area used `Constraint::Min(5)`, which has higher solver priority than
+    // the `Length` chrome and stole its rows when content overflowed.)
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut state = test_state();
+    state.status = AppStatus::Idle;
+    let body = (0..80)
+        .map(|i| format!("数据行内容{i}测试"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.transcript.messages.push(ChatMessage::Assistant(body));
+    state.viewport.auto_scroll = true;
+    // Real composer: two rules around a prompt (3 rows tall), like make_textarea.
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let h = 24u16;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, h))
+        .expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let buf = terminal.backend().buffer().clone();
+    let row_text =
+        |y: u16| -> String { (0..50).map(|x| buf[(x, y)].symbol().to_string()).collect() };
+    let has = |needle: &str| (0..h).any(|y| row_text(y).contains(needle));
+
+    // Pin the composer's own rows rather than checking for "─" anywhere on
+    // screen: every rounded panel border also draws that glyph, so a bare
+    // substring check can pass even if the composer itself were squeezed off.
+    let input = state.viewport.input_area.expect("composer area");
+    assert_eq!(
+        row_text(input.y),
+        "─".repeat(input.width as usize),
+        "composer top rule must stay visible when the transcript overflows"
+    );
+    assert_eq!(
+        row_text(input.y + input.height - 1),
+        "─".repeat(input.width as usize),
+        "composer bottom rule must stay visible when the transcript overflows"
+    );
+    assert!(
+        row_text(input.y + 1).starts_with(" › "),
+        "composer prompt must stay visible when the transcript overflows"
+    );
+    assert!(
+        has("auto-edit"),
+        "status line must stay visible when the transcript overflows"
+    );
+    // The composer (input) needs its full height; the messages area is everything above
+    // the input + status, so visible_height must leave room for them.
+    assert!(
+        state.viewport.visible_height <= (h - 2) as usize,
+        "messages area ({}) must not consume the input/status rows (term {h})",
+        state.viewport.visible_height
+    );
+}
+
+#[test]
+fn workflow_draft_tool_output_renders_a_compact_preview_and_expandable_script() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let output = serde_json::json!({
+        "draftId": "workflow-draft-1",
+        "sessionId": "session-1",
+        "cwd": "/tmp/project",
+        "name": "parallel-audit",
+        "description": "Audit auth and sandbox behavior in parallel.",
+        "phases": ["scan", "review", "report"],
+        "script": "export const meta = { name: 'parallel-audit' };\nexport default await phase('scan', async () => []);",
+        "scriptPath": "/tmp/project/.deepanvil/workflow-drafts/workflow-draft-1/script.js",
+        "estimatedAgentCount": 4,
+        "maxConfiguredConcurrentAgents": 3,
+        "sourceMutationRisk": "read_only_likely",
+        "createdAtMs": 1
+    })
+    .to_string();
+
+    let mut collapsed = Vec::new();
+    assert!(append_workflow_draft_preview_lines(
+        &mut collapsed,
+        &output,
+        false,
+        false,
+        &theme,
+    ));
+    let collapsed_text = collapsed
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(collapsed_text.contains("Workflow preview · parallel-audit"));
+    assert!(collapsed_text.contains("scan → review → report"));
+    assert!(collapsed_text.contains("4 agents · concurrency 3 · read only likely"));
+    assert!(!collapsed_text.contains("export default"));
+    let one_agent = output.replace("\"estimatedAgentCount\":4", "\"estimatedAgentCount\":1");
+    let mut single = Vec::new();
+    assert!(append_workflow_draft_preview_lines(
+        &mut single,
+        &one_agent,
+        false,
+        false,
+        &theme,
+    ));
+    assert!(
+        single
+            .iter()
+            .any(|line| line.to_string().contains("│ 1 agent · concurrency 3")),
+        "{single:?}"
+    );
+
+    let mut expanded = Vec::new();
+    assert!(append_workflow_draft_preview_lines(
+        &mut expanded,
+        &output,
+        true,
+        false,
+        &theme,
+    ));
+    let expanded_text = expanded
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded_text.contains("JavaScript"));
+    assert!(expanded_text.contains("export default await phase"));
+}
+
+#[test]
+fn ui_sources_do_not_hardcode_ansi_colors() {
+    for (name, source) in [
+        ("ui.rs", include_str!("ui.rs")),
+        ("chrome.rs", include_str!("chrome.rs")),
+        ("console/view.rs", include_str!("console/view.rs")),
+        ("console/threads.rs", include_str!("console/threads.rs")),
+        ("console/preview.rs", include_str!("console/preview.rs")),
+        ("console/review.rs", include_str!("console/review.rs")),
+        ("console/details.rs", include_str!("console/details.rs")),
+        ("console/overview.rs", include_str!("console/overview.rs")),
+        ("console/terminal.rs", include_str!("console/terminal.rs")),
+        ("shortcuts.rs", include_str!("shortcuts.rs")),
+        ("recap_view.rs", include_str!("recap_view.rs")),
+        ("surface_view.rs", include_str!("surface_view.rs")),
+        ("surfaces/mcp.rs", include_str!("surfaces/mcp.rs")),
+        (
+            "surfaces/model_mode.rs",
+            include_str!("surfaces/model_mode.rs"),
+        ),
+        ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
+        ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
+        ("surfaces/rewind.rs", include_str!("surfaces/rewind.rs")),
+        ("surfaces/help.rs", include_str!("surfaces/help.rs")),
+        (
+            "surfaces/goals_workflows.rs",
+            include_str!("surfaces/goals_workflows.rs"),
+        ),
+        (
+            "surfaces/usage_status.rs",
+            include_str!("surfaces/usage_status.rs"),
+        ),
+        (
+            "surfaces/work_location.rs",
+            include_str!("surfaces/work_location.rs"),
+        ),
+    ] {
+        // A Windows checkout has CRLF line endings; the test-module
+        // marker must still end the production part.
+        let source = source.replace("\r\n", "\n");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&source);
+        let offenders: Vec<&str> = production
+            .lines()
+            .filter(|line| {
+                line.contains("Color::")
+                    && !line.contains("Color::Reset")
+                    && !line.trim_start().starts_with("//")
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "{name} hardcodes colors:\n{}",
+            offenders.join("\n")
+        );
+    }
+}
+
+#[test]
+fn monochrome_welcome_keeps_the_centred_text() {
+    let state = test_state();
+    let mut theme = Theme::named(ThemeName::Dark);
+    theme.color_level = crate::terminal_capabilities::TerminalColorLevel::Monochrome;
+    let text = lines_text(&build_welcome_lines(&state, &theme, 100, 40));
+    let start = (40 - 7) * 42 / 100;
+    assert_eq!(text.len(), start + 7, "{text:?}");
+    assert_eq!(text[start], format!("{}DeepAnvil  v0.0.0", " ".repeat(43)));
+    assert!(text.iter().all(|row| !row.contains(['▀', '▄'])), "{text:?}");
+}
+
+#[test]
+fn golden_welcome() {
+    let mut state = golden_state();
+    assert_golden("welcome", &frame_string(&mut state, 100, 34));
+}
+
+#[test]
+fn golden_transcript_with_tools_thinking_and_notices() {
+    let mut state = golden_state();
+    state.push_message(ChatMessage::User("你会用 ego-browser skill 吗".into()));
+    state.push_message(ChatMessage::Assistant(
+        "让我看看有哪些可用的 skill。".into(),
+    ));
+    state.push_message(ChatMessage::Reasoning {
+        text: "The user asks if I can use the skill.\nCheck the list.".into(),
+        expanded: false,
+    });
+    state.push_message(tool_call(
+        "list_skills",
+        None,
+        "completed",
+        Some(
+            "baoyu-comic [user] - Knowledge comic creator\nego-browser [user] - Browser automation\nplaywright [user] - Browser automation\nzeta [user] - misc",
+        ),
+        false,
+    ));
+    state.push_message(tool_call(
+        "read_skill",
+        Some("ego-browser"),
+        "completed",
+        Some("# ego-browser\nsource: user"),
+        false,
+    ));
+    state.push_message(ChatMessage::Assistant(
+        "有 ego-browser skill，我读一下它的使用说明。".into(),
+    ));
+    state.push_message(ChatMessage::System {
+        text: "Resumed saved conversation.\nmodel deepseek-flash\ncwd /Users/dev/Documents/GitHub/Chuanhui Zheng".into(),
+        expanded: false,
+    });
+    state.push_message(ChatMessage::Error(
+        "DeepSeek provider error: 429 rate limit exceeded".into(),
+    ));
+    assert_golden("transcript", &frame_string(&mut state, 100, 34));
+}
+
+#[test]
+fn golden_approval_dialog() {
+    let mut state = golden_state();
+    state.push_message(ChatMessage::User("跑一下测试".into()));
+    state.status = AppStatus::WaitingApproval;
+    // Built through the production constructor rather than a hand-rolled
+    // `options` vec, so this golden can never enshrine an ordering the
+    // real app cannot produce (`bash` isn't in `DYNAMIC_TARGET_TOOLS`, so
+    // a target here always yields `[Once, AlwaysTarget, AlwaysTool, Deny]`).
+    let target = "cargo test -p deepanvil-tui";
+    state.approval_dialog = Some(ApprovalDialog {
+        id: "1".into(),
+        interaction: None,
+        tool: "bash".into(),
+        target: Some(target.into()),
+        permission_kind: None,
+        background_task_id: None,
+        shown_mcp_definition_digest: None,
+        selected: 0,
+        options: ApprovalDialog::options_for("bash", Some(target)),
+        diff: None,
+        diff_scroll: 0,
+    });
+    assert_golden("approval", &frame_string(&mut state, 100, 30));
+}
+
+#[test]
+fn golden_rewind_confirm_dialog() {
+    let mut state = golden_state();
+    state.rewind = Some(RewindState {
+        mode: deepanvil_core::rewind::RewindMode::Both,
+        report: deepanvil_core::rewind::RewindReport {
+            target_message_id: "item_0".into(),
+            ordinal: 0,
+            mode: "both".into(),
+            dry_run: true,
+            files: deepanvil_core::rewind::RewindFilesReport {
+                changed: 3,
+                deleted: 1,
+                unchanged: 5,
+                skipped: vec![deepanvil_core::rewind::RewindSkip {
+                    path: "assets/logo.bin".into(),
+                    reason: "blob_unreadable: gone".into(),
+                }],
+            },
+            stats: deepanvil_core::rewind::RewindStats {
+                insertions: 41,
+                deletions: 7,
+                omitted: false,
+            },
+            warnings: vec![deepanvil_core::rewind::RewindWarning {
+                kind: "untracked_change".into(),
+                paths: vec!["docs/x.md".into()],
+                detail: None,
+            }],
+            conversation: Some(deepanvil_core::rewind::ConversationRewindReport {
+                kind: "truncate".into(),
+                kept_messages: 12,
+            }),
+            rewind_id: None,
+            op_id: None,
+            previews: Vec::new(),
+        },
+        selected: 0,
+        show_preview: false,
+        preview_scroll: 0,
+        checkpoint: Some(deepanvil_core::rewind::RewindCheckpointView {
+            message_id: "item_0".into(),
+            ordinal: 0,
+            prompt_preview: "fix the parser".into(),
+            recorded_at: None,
+            files_changed: 4,
+            insertions: 48,
+            deletions: 7,
+            has_snapshot: true,
+            snapshot_evicted: false,
+            conversation_available: true,
+            files_available: true,
+            unavailable_reasons: Vec::new(),
+            before_compaction: false,
+        }),
+        pending: false,
+        error: None,
+    });
+    assert_golden("rewind-confirm", &frame_string(&mut state, 100, 30));
+}
+
+#[test]
+fn golden_help_panel() {
+    let mut state = golden_state();
+    crate::surfaces::help::open(&mut state);
+    let frame = frame_string(&mut state, 110, 40);
+    assert!(frame.contains("Search shortcuts"), "{frame}");
+    assert_golden("help", &frame);
+}
+#[test]
+fn slash_list_shows_two_line_items_grouped() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let vim = crate::vim::VimState::new(false);
+    let textarea = crate::composer_textarea::make_textarea_with_text("/", &vim, &theme);
+    crate::slash_menu_actions::update_slash_menu(
+        &textarea,
+        &mut state,
+        &crate::test_support::test_run_config(),
+    );
+    let frame = frame_string(&mut state, 100, 46);
+    let rows: Vec<_> = frame.lines().map(str::trim).collect();
+    assert!(rows.contains(&"Session"), "{frame}");
+    assert!(rows.contains(&"Model"), "{frame}");
+    let new = rows.iter().position(|row| row.contains("› /new")).unwrap();
+    assert_eq!(rows[new + 1], "Start a new conversation");
+    assert!(frame.contains("Enter to run · Tab to complete · Esc to close"));
+}
+
+#[test]
+fn skill_candidates_show_the_name_once() {
+    let mut state = test_state();
+    state.mention.phase = Some(SearchPhase::Complete);
+    state.mention.sigil = Some(deepanvil_runtime::mentions::MentionSigil::Dollar);
+    state.mention.candidates = vec![deepanvil_runtime::mentions::MentionCandidate {
+        id: "skill:release-notes".into(),
+        kind: deepanvil_runtime::mentions::MentionKind::Skill,
+        display: "release-notes".into(),
+        description: "release-notes — Prepare a release summary".into(),
+        score: 1,
+        indices: vec![],
+        target: deepanvil_runtime::mentions::MentionTarget::Skill {
+            id: "release-notes".into(),
+            path: "/skills/release-notes/SKILL.md".into(),
+        },
+    }];
+    let frame = frame_string(&mut state, 100, 24);
+    assert_eq!(frame.matches("release-notes").count(), 1, "{frame}");
+    assert!(frame.contains("Prepare a release summary"), "{frame}");
+}
