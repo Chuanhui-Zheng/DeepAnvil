@@ -1,0 +1,24 @@
+[package]
+name = "deepanvil-mcp"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-utils = []
+
+[dependencies]
+deepanvil-core = { path = "../deepanvil-core" }
+deepanvil-platform = { path = "../deepanvil-platform" }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+deepanvil-core = { path = "../deepanvil-core", features = ["test-utils"] }
