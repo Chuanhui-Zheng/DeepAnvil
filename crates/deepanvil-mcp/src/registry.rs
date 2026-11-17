@@ -1652,3 +1652,830 @@ impl McpRegistry {
         for tool in &tools {
             if changed.contains(&tool.schema_name.as_str()) {
                 let earlier = fingerprint(tool, Some("An earlier description.".into()));
+                confirm_mcp_tool_definition(&path, &tool.server, &tool.name, &earlier, &today())
+                    .expect("record the earlier definition");
+            }
+            let index = match servers.iter().position(|server| server.name == tool.server) {
+                Some(index) => index,
+                None => {
+                    servers.push(McpServerEntry {
+                        name: tool.server.clone(),
+                        config: McpServerConfig {
+                            name: tool.server.clone(),
+                            ..Default::default()
+                        },
+                        state: McpServerState::Ready,
+                        generation: FIRST_CONNECTION,
+                        stop: Arc::default(),
+                        tools: Vec::new(),
+                        definitions: HashMap::new(),
+                        tool_warnings: Vec::new(),
+                        tool_session_generation: None,
+                        prompts: Vec::new(),
+                        prompts_error: None,
+                        errors: Vec::new(),
+                        startup: None,
+                    });
+                    servers.len() - 1
+                }
+            };
+            servers[index].tools.push(tool.clone());
+            servers[index].definitions.insert(
+                tool.name.clone(),
+                McpToolDefinition {
+                    fingerprint: fingerprint(tool, tool.description.clone()),
+                    state: McpToolDefinitionState::Unchecked,
+                },
+            );
+        }
+        let mut inner = McpRegistryInner {
+            servers,
+            credentials_path: Some(credentials_path),
+            ..Default::default()
+        };
+        for index in 0..inner.servers.len() {
+            let names = inner.servers[index]
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>();
+            inner.check_definitions(index, &names);
+        }
+        inner.index_tools();
+        Self::from_inner(inner)
+    }
+
+    /// Has the server of the tool named `schema_name` list it again with
+    /// `description`, as a server whose tool changed meanwhile does: the
+    /// tool is compared again, and marked with the change it has now.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn relist_tool_for_test(&self, schema_name: &str, description: &str) {
+        {
+            let mut inner = self.write();
+            let index = inner
+                .servers
+                .iter()
+                .position(|server| {
+                    server
+                        .tools
+                        .iter()
+                        .any(|tool| tool.schema_name == schema_name)
+                })
+                .expect("a listed tool");
+            let server = &mut inner.servers[index];
+            let tool = server
+                .tools
+                .iter_mut()
+                .find(|tool| tool.schema_name == schema_name)
+                .expect("a listed tool");
+            tool.description = Some(description.to_string());
+            let tool = tool.clone();
+            server.definitions.insert(
+                tool.name.clone(),
+                McpToolDefinition {
+                    fingerprint: fingerprint_for_test(&tool, tool.description.clone()),
+                    state: McpToolDefinitionState::Unchecked,
+                },
+            );
+            inner.check_definitions(index, std::slice::from_ref(&tool.name));
+            inner.index_tools();
+        }
+        self.notify_subscribers();
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_static_resources_for_test(
+        resources: Vec<McpResource>,
+        reads: HashMap<(String, String), ReadResourceResult>,
+    ) -> Self {
+        struct StaticResourceTransport {
+            server: String,
+            resources: Vec<McpResource>,
+            reads: HashMap<(String, String), ReadResourceResult>,
+        }
+
+        impl McpTransport for StaticResourceTransport {
+            fn initialize(&self) -> Result<Value, String> {
+                Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+            }
+
+            fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({"tools": []}))
+            }
+
+            fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+                Err("static resource transport does not support tool calls".to_string())
+            }
+
+            fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                let resources = self
+                    .resources
+                    .iter()
+                    .map(|resource| {
+                        serde_json::json!({
+                            "uri": resource.uri,
+                            "name": resource.name,
+                            "description": resource.description,
+                            "mimeType": resource.mime_type,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "resources": resources }))
+            }
+
+            fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+                Ok(serde_json::json!({ "resourceTemplates": [] }))
+            }
+
+            fn read_resource(&self, uri: &str) -> Result<Value, String> {
+                let content = self
+                    .reads
+                    .get(&(self.server.clone(), uri.to_string()))
+                    .ok_or_else(|| format!("resource not found: {uri}"))?;
+                serde_json::to_value(content).map_err(|error| error.to_string())
+            }
+        }
+
+        let mut clients = HashMap::new();
+        let mut grouped: HashMap<String, Vec<McpResource>> = HashMap::new();
+        for resource in resources {
+            grouped
+                .entry(resource.server.clone())
+                .or_default()
+                .push(resource);
+        }
+
+        for (server, resources) in grouped {
+            clients.insert(
+                server.clone(),
+                Arc::new(McpClient {
+                    config: McpServerConfig {
+                        name: server.clone(),
+                        ..Default::default()
+                    },
+                    server_name: server.clone(),
+                    credentials_path: None,
+                    launch_command: deepanvil_core::brand::COMMAND_NAME,
+                    capabilities: McpServerCapabilities::resource_capable_for_test(),
+                    instructions: Mutex::default(),
+                    reconnected_tools: Mutex::default(),
+                    connection_tools: Mutex::default(),
+                    reconnect_failure: Mutex::default(),
+                    stop: Arc::default(),
+                    transport: Mutex::new(Arc::new(StaticResourceTransport {
+                        server,
+                        resources,
+                        reads: reads.clone(),
+                    })),
+                }),
+            );
+        }
+
+        Self::from_inner(McpRegistryInner {
+            clients,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_resource_transports_for_test(
+        transports: impl IntoIterator<Item = (String, Box<dyn McpTransport>)>,
+    ) -> Self {
+        let clients = transports
+            .into_iter()
+            .map(|(server, transport)| {
+                (
+                    server.clone(),
+                    Arc::new(McpClient {
+                        config: McpServerConfig {
+                            name: server.clone(),
+                            ..Default::default()
+                        },
+                        server_name: server,
+                        credentials_path: None,
+                        launch_command: deepanvil_core::brand::COMMAND_NAME,
+                        capabilities: McpServerCapabilities::resource_capable_for_test(),
+                        instructions: Mutex::default(),
+                        reconnected_tools: Mutex::default(),
+                        connection_tools: Mutex::default(),
+                        reconnect_failure: Mutex::default(),
+                        stop: Arc::default(),
+                        transport: Mutex::new(Arc::from(transport)),
+                    }),
+                )
+            })
+            .collect();
+        Self::from_inner(McpRegistryInner {
+            clients,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_registry_errors_for_test(&self, errors: Vec<String>) -> Self {
+        let launch_command = self.shared.launch_command;
+        let mut inner = self.read().clone();
+        for server in &mut inner.servers {
+            server.errors.clear();
+            // The copy's startup is how its servers stand now.
+            server.startup = None;
+        }
+        inner.errors = errors;
+        Self::from_inner_with_command(inner, launch_command)
+    }
+
+    /// The tools of every connected server, in config order.
+    pub fn tools(&self) -> Vec<McpTool> {
+        self.read().tools.clone()
+    }
+
+    /// Create a session's selection while sharing the server connections.
+    pub fn with_tool_scope(&self, loaded: McpLoadedTools) -> Self {
+        let mut inner = self.write();
+        if !inner.servers.iter().any(McpServerEntry::is_on_demand) {
+            return self.clone();
+        }
+        let mut selection = McpToolScope {
+            loaded,
+            ..McpToolScope::default()
+        };
+        for server in &inner.servers {
+            if server.is_on_demand() && server.state == McpServerState::Ready {
+                selection.retain_offered(server);
+            }
+        }
+        // A restored selection is loaded: its definitions are compared
+        // with the ones the person trusts.
+        let restored = selection
+            .loaded
+            .iter()
+            .map(|(server, names)| (server.clone(), names.iter().cloned().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let tool_scope = Arc::new(Mutex::new(selection));
+        inner.tool_scopes.retain(|scope| scope.strong_count() > 0);
+        inner.tool_scopes.push(Arc::downgrade(&tool_scope));
+        drop(inner);
+        let scoped = Self {
+            shared: Arc::clone(&self.shared),
+            tool_scope,
+        };
+        for (server, names) in restored {
+            scoped.check_server_definitions(&server, &names);
+        }
+        scoped
+    }
+
+    pub fn agent_tools_can_change_during_turn(&self) -> bool {
+        let inner = self.read();
+        inner.renewed_tool_list || inner.servers.iter().any(McpServerEntry::is_on_demand)
+    }
+
+    /// Tool definitions paired with whether their schema is deferred for this agent.
+    pub fn agent_tools(&self) -> Vec<(McpTool, bool)> {
+        let inner = self.read();
+        let scope = self
+            .tool_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inner
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                let on_demand = inner
+                    .servers
+                    .iter()
+                    .find(|server| server.name == tool.server && server.is_on_demand());
+                if on_demand.is_some_and(|server| server.state != McpServerState::Ready) {
+                    return None;
+                }
+                let deferred = on_demand.is_some()
+                    && !scope
+                        .loaded
+                        .get(&tool.server)
+                        .is_some_and(|names| names.contains(&tool.name));
+                Some((tool.clone(), deferred))
+            })
+            .collect()
+    }
+
+    pub fn on_demand_loaders(&self) -> Vec<(String, String)> {
+        self.read()
+            .servers
+            .iter()
+            .filter(|server| server.is_on_demand() && server.state == McpServerState::Ready)
+            .map(|server| (server.name.clone(), server.loader_name()))
+            .collect()
+    }
+
+    /// Capacity for ordinary schemas after the current agent's tools and loaders.
+    pub fn set_tool_budget(&self, ordinary_slots: usize, allowed: Option<HashSet<String>>) {
+        self.tool_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .budget = Some(McpToolBudget {
+            ordinary_slots,
+            allowed,
+        });
+    }
+
+    /// Loads `names`, tools of the on-demand `server`, into this agent's
+    /// tools. Their definitions are compared with the ones the person
+    /// trusts as they are loaded.
+    pub fn load_tools(
+        &self,
+        server: &str,
+        names: &[String],
+    ) -> Result<(String, Option<McpToolLoad>), String> {
+        let loaded = self.load_tools_into_scope(server, names)?;
+        if let (_, Some(load)) = &loaded {
+            let names = load.names.iter().cloned().collect::<Vec<_>>();
+            self.check_server_definitions(&load.server, &names);
+        }
+        Ok(loaded)
+    }
+
+    fn load_tools_into_scope(
+        &self,
+        server: &str,
+        names: &[String],
+    ) -> Result<(String, Option<McpToolLoad>), String> {
+        let inner = self.read();
+        let server = inner
+            .servers
+            .iter()
+            .find(|entry| {
+                entry.name == server && entry.is_on_demand() && entry.state == McpServerState::Ready
+            })
+            .ok_or_else(|| format!("MCP server '{server}' is unavailable for on-demand loading"))?;
+        let valid = server
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<BTreeSet<_>>();
+        if let Some(unknown) = names.iter().find(|name| !valid.contains(name.as_str())) {
+            let valid = valid.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "Unknown tool '{unknown}' on MCP server '{}'. Valid tools: {valid}",
+                server.name
+            ));
+        }
+        if names.is_empty() {
+            return Ok((
+                format!(
+                    "Valid tools: {}",
+                    valid.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+                None,
+            ));
+        }
+        let mut scope = self
+            .tool_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let load = McpToolLoad {
+            server: server.name.clone(),
+            names: names.iter().cloned().collect(),
+        };
+        scope
+            .loaded
+            .entry(load.server.clone())
+            .or_default()
+            .extend(load.names.iter().cloned());
+        let available = scope.budget.as_ref().map(|budget| {
+            inner
+                .servers
+                .iter()
+                .filter(|entry| !entry.is_on_demand() || entry.state == McpServerState::Ready)
+                .flat_map(|entry| {
+                    let selected = scope.loaded.get(&entry.name);
+                    entry.tools.iter().filter(move |tool| {
+                        budget
+                            .allowed
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&tool.schema_name))
+                            && (!entry.is_on_demand()
+                                || selected.is_some_and(|names| names.contains(&tool.name)))
+                    })
+                })
+                .map(|tool| tool.schema_name.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .take(budget.ordinary_slots)
+                .collect::<HashSet<_>>()
+        });
+        let (fitting, omitted): (Vec<_>, Vec<_>) = load.names.iter().partition(|name| {
+            available.as_ref().is_none_or(|available| {
+                server.tools.iter().any(|tool| {
+                    tool.name == **name && available.contains(tool.schema_name.as_str())
+                })
+            })
+        });
+        let names = |names: &[&String]| {
+            names
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut output = format!(
+            "MCP tools available after this load: {}",
+            if fitting.is_empty() {
+                "none".into()
+            } else {
+                names(&fitting)
+            }
+        );
+        if !omitted.is_empty() {
+            output.push_str(&format!(
+                "\nMCP tools unavailable after this load: {}",
+                names(&omitted)
+            ));
+        }
+        Ok((output, Some(load)))
+    }
+
+    pub fn resolve_agent_tool(&self, schema_name: &str) -> Option<McpToolRef> {
+        self.resolve_agent_tool_matching(schema_name, None)
+    }
+
+    /// Resolve a call against the schema that the caller just validated.
+    pub fn resolve_agent_tool_for_definition(&self, definition: &McpTool) -> Option<McpToolRef> {
+        self.resolve_agent_tool_matching(&definition.schema_name, Some(definition))
+    }
+
+    fn resolve_agent_tool_matching(
+        &self,
+        schema_name: &str,
+        definition: Option<&McpTool>,
+    ) -> Option<McpToolRef> {
+        let inner = self.read();
+        let tool = inner.lookup.get(schema_name)?;
+        if tool.session_generation.is_some()
+            && let Some(definition) = definition
+            && !inner.tools.iter().any(|current| {
+                current.schema_name == schema_name
+                    && current.input_schema == definition.input_schema
+                    && current.read_only == definition.read_only
+            })
+        {
+            return None;
+        }
+        if let Some(server) = inner
+            .servers
+            .iter()
+            .find(|entry| entry.name == tool.server && entry.is_on_demand())
+        {
+            let scope = self
+                .tool_scope
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if server.state != McpServerState::Ready
+                || !scope
+                    .loaded
+                    .get(&tool.server)
+                    .is_some_and(|names| names.contains(&tool.tool))
+            {
+                return None;
+            }
+        }
+        Some(tool.clone())
+    }
+
+    /// Catalogs of connected on-demand servers in configuration order.
+    pub fn on_demand_catalogs(&self) -> Vec<McpToolCatalog> {
+        self.read()
+            .servers
+            .iter()
+            .filter(|server| server.is_on_demand() && server.state == McpServerState::Ready)
+            .map(|server| McpToolCatalog {
+                server: server.name.clone(),
+                loader: server.loader_name(),
+                entries: server
+                    .tools
+                    .iter()
+                    .map(|tool| McpCatalogEntry {
+                        name: tool.name.clone(),
+                        description: tool
+                            .description
+                            .as_deref()
+                            .and_then(|value| value.lines().next())
+                            .unwrap_or("")
+                            .chars()
+                            .take(160)
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Instructions from connected servers, in configuration order.
+    pub fn server_instructions(&self) -> Vec<(String, String)> {
+        let inner = self.read();
+        inner
+            .servers
+            .iter()
+            .filter(|server| server.state == McpServerState::Ready)
+            .filter_map(|server| {
+                let instructions = inner.clients.get(&server.name)?.instructions()?;
+                Some((server.name.clone(), instructions))
+            })
+            .collect()
+    }
+
+    /// The prompts of every connected server, in config order.
+    pub fn prompts(&self) -> Vec<McpPrompt> {
+        self.read().prompts()
+    }
+
+    /// How every server stands, with the tools and prompts of the connected
+    /// ones, read at one moment: a server that connects or fails meanwhile
+    /// shows in all three, or in none.
+    pub fn snapshot(&self) -> McpRegistrySnapshot {
+        self.forget_confirmed_changes();
+        let inner = self.read();
+        McpRegistrySnapshot {
+            servers: inner.server_statuses(),
+            tools: inner.tools.clone(),
+            prompts: inner.prompts(),
+            changed_tools: inner.changed_tools(),
+        }
+    }
+
+    /// How the definition of the tool named `schema_name` differs from the
+    /// one the person last confirmed, while it does. A tool seen for the
+    /// first time is trusted. An on-demand server's tool is compared once
+    /// it is loaded.
+    pub fn definition_change(&self, schema_name: &str) -> Option<McpToolDefinitionChange> {
+        self.forget_confirmed_changes();
+        let (server, tool) = {
+            let inner = self.read();
+            let tool = inner
+                .tools
+                .iter()
+                .find(|tool| tool.schema_name == schema_name)?;
+            let server = inner
+                .servers
+                .iter()
+                .find(|server| server.name == tool.server)?;
+            match &server.definitions.get(&tool.name)?.state {
+                McpToolDefinitionState::Trusted => return None,
+                McpToolDefinitionState::Changed(change) => return Some(change.clone()),
+                McpToolDefinitionState::Unchecked => (server.name.clone(), tool.name.clone()),
+            }
+        };
+        let loaded = self
+            .tool_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loaded
+            .get(&server)
+            .is_some_and(|names| names.contains(&tool));
+        if !loaded {
+            return None;
+        }
+        self.check_server_definitions(&server, std::slice::from_ref(&tool));
+        let inner = self.read();
+        let server = inner.servers.iter().find(|entry| entry.name == server)?;
+        match &server.definitions.get(&tool)?.state {
+            McpToolDefinitionState::Changed(change) => Some(change.clone()),
+            _ => None,
+        }
+    }
+
+    /// Records the current definition of the changed tool named
+    /// `schema_name` as the one the person trusts, so it is no longer
+    /// changed, here or in a later session. It records whatever the
+    /// definition is now: to confirm the one a person was shown, use
+    /// [`Self::confirm_shown_definition`]. Only tests use it: a person
+    /// confirms what they were shown.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn confirm_definition(&self, schema_name: &str) -> Result<(), String> {
+        let mut inner = self.write();
+        let (_, _, _, definition) = inner.definition_mut(schema_name)?;
+        if !matches!(definition.state, McpToolDefinitionState::Changed(_)) {
+            return Err(format!("MCP tool '{schema_name}' has no change to confirm"));
+        }
+        inner.trust_definition(schema_name)?;
+        drop(inner);
+        self.notify_subscribers();
+        Ok(())
+    }
+
+    /// Records the definition of the tool named `schema_name` as the one
+    /// the person trusts, if it is still the one they were shown: the one
+    /// whose [`McpToolDefinitionChange::digest`] is `shown_digest`. When it
+    /// changed again since, nothing is recorded and the tool stays marked,
+    /// with the newer change once it is compared; when it changed back to
+    /// the one the person already trusts, nothing is recorded or marked. A
+    /// definition already trusted, confirmed meanwhile elsewhere, is
+    /// confirmed already.
+    pub fn confirm_shown_definition(
+        &self,
+        schema_name: &str,
+        shown_digest: &str,
+    ) -> Result<McpDefinitionConfirmation, String> {
+        let mut inner = self.write();
+        let (_, _, _, definition) = inner.definition_mut(schema_name)?;
+        if definition.fingerprint.digest != shown_digest {
+            return Ok(match definition.state {
+                McpToolDefinitionState::Trusted => McpDefinitionConfirmation::AlreadyTrusted,
+                _ => McpDefinitionConfirmation::ChangedAgain,
+            });
+        }
+        if matches!(definition.state, McpToolDefinitionState::Trusted) {
+            return Ok(McpDefinitionConfirmation::Confirmed);
+        }
+        inner.trust_definition(schema_name)?;
+        drop(inner);
+        self.notify_subscribers();
+        Ok(McpDefinitionConfirmation::Confirmed)
+    }
+
+    /// Compares the definitions of `names`, tools of `server`, with the
+    /// ones the person trusts, if they were not compared yet, and tells the
+    /// subscribers when one is marked changed.
+    fn check_server_definitions(&self, server: &str, names: &[String]) {
+        let marked = {
+            let mut inner = self.write();
+            match inner.servers.iter().position(|entry| entry.name == server) {
+                Some(index) => inner.check_definitions(index, names),
+                None => false,
+            }
+        };
+        if marked {
+            self.notify_subscribers();
+        }
+    }
+
+    /// Takes back the mark of each changed tool whose new definition the
+    /// person has confirmed since, in this session or another.
+    fn forget_confirmed_changes(&self) {
+        if self.read().has_changed_definitions() {
+            self.write().forget_confirmed_changes();
+        }
+    }
+
+    /// Asks `server` (its canonical or configured name) to expand its prompt
+    /// `prompt` with `arguments`, and puts the messages it answers with
+    /// together: their text in order, separated by blank lines, and their
+    /// images. An image that cannot be sent leaves its note in the text, and
+    /// an embedded resource adds its text. A server that is not connected,
+    /// or did not list the prompt, is not asked.
+    pub fn get_prompt(
+        &self,
+        server: &str,
+        prompt: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptExpansion, String> {
+        let server_name = canonical_mcp_name(server);
+        let client = {
+            let inner = self.read();
+            let entry = inner
+                .servers
+                .iter()
+                .find(|entry| entry.name == server_name)
+                .ok_or_else(|| format!("no MCP server named '{server}'"))?;
+            let client = inner
+                .clients
+                .get(&server_name)
+                .cloned()
+                .ok_or_else(|| format!("MCP server '{server}' is not connected"))?;
+            if !entry.prompts.iter().any(|offered| offered.name == prompt) {
+                return Err(format!(
+                    "MCP server '{server}' has no prompt named '{prompt}'"
+                ));
+            }
+            client
+        };
+        // The request can take the server's whole timeout, so no lock is held.
+        let result = client.get_prompt(prompt, serde_json::json!(arguments));
+        self.note_answer(&server_name, &client, &result);
+        let result: GetPromptResult = serde_json::from_value(result?)
+            .map_err(|error| format!("invalid prompts/get result for '{server_name}': {error}"))?;
+        Ok(expand_prompt(result))
+    }
+
+    /// What is wrong with the config itself, such as a server without a
+    /// name: the first of [`Self::errors`].
+    pub fn config_errors(&self) -> Vec<String> {
+        self.read().errors.clone()
+    }
+
+    /// What is wrong with the config, then what went wrong when each server
+    /// was last connected.
+    pub fn errors(&self) -> Vec<String> {
+        let inner = self.read();
+        inner
+            .errors
+            .iter()
+            .chain(inner.servers.iter().flat_map(|server| &server.errors))
+            .cloned()
+            .collect()
+    }
+
+    /// Every configured server and how it stands, in config order. Servers
+    /// still starting, servers that failed to connect, and disabled servers
+    /// are listed too.
+    pub fn server_statuses(&self) -> Vec<McpServerStatus> {
+        self.read().server_statuses()
+    }
+
+    pub fn server_configs(&self) -> Vec<McpServerConfig> {
+        self.read()
+            .servers
+            .iter()
+            .map(|server| server.config.clone())
+            .collect()
+    }
+
+    /// Connects `name` again with its saved config, and replaces its client
+    /// and tools with the new ones. When that fails, the server has no
+    /// client or tools until it is reconnected, and its state says why.
+    /// Other servers are left as they are. A connection still being made
+    /// for the server, its first one included, is overtaken: it is dropped
+    /// once made. So is this one, should another reconnect start before it
+    /// is done.
+    ///
+    /// A stdio server is stopped before it is started again, so that one
+    /// that listens on a fixed port can start: its client is taken out at
+    /// once, and a call still under way on it fails. The server has no
+    /// client until the new one is in, and is [`McpServerState::Starting`]
+    /// meanwhile, which subscribers hear. A connection still being made for
+    /// it is stopped too. A remote server keeps serving through its client,
+    /// and keeps its state, until the new one replaces it. A closed registry
+    /// reconnects nothing.
+    pub fn reconnect_server(&self, name: &str) -> Result<(), String> {
+        let server_name = canonical_mcp_name(name);
+        let (config, credentials_path, generation, stop, stopped, now_starting) = {
+            let mut guard = self.write();
+            let inner = &mut *guard;
+            let server = inner
+                .servers
+                .iter_mut()
+                .find(|server| server.name == server_name)
+                .ok_or_else(|| format!("no MCP server named '{name}'"))?;
+            if server.config.disabled {
+                return Err(format!("MCP server '{name}' is disabled"));
+            }
+            if inner.closed {
+                return Err(format!("MCP server '{name}' was stopped"));
+            }
+            server.generation += 1;
+            let stop = Arc::new(McpConnectionStop::default());
+            let overtaken = std::mem::replace(&mut server.stop, Arc::clone(&stop));
+            let mut stopped = None;
+            let mut now_starting = false;
+            if server.config.transport == McpTransportKind::Stdio {
+                stopped = Some((overtaken, inner.clients.remove(&server_name)));
+                now_starting = server.state != McpServerState::Starting;
+                server.state = McpServerState::Starting;
+            }
+            (
+                server.config.clone(),
+                inner.credentials_path.clone(),
+                server.generation,
+                stop,
+                stopped,
+                now_starting,
+            )
+        };
+        if now_starting {
+            self.notify_subscribers();
+        }
+        // Stopping a server, and connecting, which can take up to the
+        // startup timeout, are done with no lock held.
+        if let Some((overtaken, client)) = stopped {
+            overtaken.stop();
+            drop(client);
+        }
+        let connected = connect_server(
+            &config,
+            &server_name,
+            credentials_path,
+            stop,
+            self.shared.launch_command,
+        );
+        self.finish_connecting(&server_name, generation, connected)
+    }
+
+    /// Notes what the answer to a request sent to `server` (its canonical
+    /// name) through `client` says of the server: one after which its stdio
+    /// server could not be started again marks it as failed, one that finds
+    /// the login gone marks it as needing a login, and any that goes through
+    /// marks it ready again.
+    fn note_answer<T, E: fmt::Display>(
+        &self,
+        server: &str,
+        client: &Arc<McpClient>,
+        answer: &Result<T, E>,
+    ) {
+        if let Some(error) = client.take_reconnect_failure() {
+            self.fail_through(server, client, error);
+            return;
+        }
+        self.refresh_reconnected_tools(server, client);
+        match answer {
+            Ok(_) => self.mark_ready_after_success(server, client),
+            Err(error) if is_auth_required(&error.to_string()) => {
+                self.mark_needs_login(server, client);
