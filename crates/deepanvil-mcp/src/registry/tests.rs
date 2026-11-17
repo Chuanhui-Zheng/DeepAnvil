@@ -4594,3 +4594,768 @@ fn reconnecting_a_stdio_server_stops_the_old_process_first() {
     let after_the_client = overlapping_starts(temp_dir.path(), "x");
 
     // Each start found the one before it stopped, so a server that
+    // listens on a fixed port could start again.
+    assert_eq!(starts(temp_dir.path(), "x"), 3);
+    assert!(
+        after_the_registry.is_empty() && after_the_client.is_empty(),
+        "starts that found the one before still running: {after_the_registry:?} through the registry, then {after_the_client:?} through the client"
+    );
+    assert_eq!(
+        registry.server_statuses(),
+        [status("x", McpServerState::Ready)]
+    );
+    assert_eq!(schema_names(&registry), ["mcp__x__echo"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnecting_a_stdio_server_fails_a_call_still_under_way() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let mut config = listing_server_config(
+        "x",
+        temp_dir.path(),
+        r#"[{"name":"wait","inputSchema":{"type":"object"}}]"#,
+    );
+    // The server never answers a call, which would wait this long.
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    let registry = connected_registry(&[config], None);
+    let wait = registry
+        .resolve_tool("mcp__x__wait")
+        .expect("the wait tool");
+    let call = std::thread::spawn({
+        let registry = registry.clone();
+        move || registry.call_tool(&wait, serde_json::json!({}))
+    });
+    let state = temp_dir.path().join("x");
+    wait_for("the call to reach the server", || {
+        logged_methods(&state)
+            .iter()
+            .any(|method| method == "tools/call")
+    });
+    let reconnecting = Instant::now();
+
+    registry
+        .reconnect_server("x")
+        .expect("reconnect the server");
+
+    let error = call
+        .join()
+        .expect("the call's thread")
+        .expect_err("the call's server was stopped");
+    let waited = reconnecting.elapsed();
+    assert_eq!(error, "MCP server closed stdout");
+    assert!(
+        waited < Duration::from_secs(5),
+        "the call went on {waited:?} after the reconnect began"
+    );
+    // Its server stopped before the new one started, and its connection,
+    // stopped, started no other.
+    assert_eq!(
+        overlapping_starts(temp_dir.path(), "x"),
+        Vec::<String>::new()
+    );
+    assert_eq!(starts(temp_dir.path(), "x"), 2);
+    assert_eq!(
+        registry.server_statuses(),
+        [status("x", McpServerState::Ready)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_is_starting_while_it_reconnects() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = listing_server_config(
+        "slow",
+        temp_dir.path(),
+        r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#,
+    );
+    let registry = connected_registry(&[config], None);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = registry.subscribe(Arc::new({
+        let heard = Arc::clone(&heard);
+        move |registry: &McpRegistry| {
+            heard
+                .lock()
+                .expect("the states heard")
+                .push(registry.server_statuses()[0].state.clone());
+        }
+    }));
+    delay_starts(temp_dir.path(), "slow", 1);
+
+    let reconnect = std::thread::spawn({
+        let registry = registry.clone();
+        move || registry.reconnect_server("slow")
+    });
+
+    // Stopped, and not yet started again, it has no client, so a turn
+    // waits for it, as for a server still making its first connection.
+    wait_for("the reconnect to begin", || registry.is_starting());
+    assert_eq!(
+        registry.server_statuses(),
+        [status("slow", McpServerState::Starting)]
+    );
+    assert!(registry.wait_for_startup(&|| false));
+    assert_eq!(
+        registry.server_statuses(),
+        [status("slow", McpServerState::Ready)]
+    );
+    assert_eq!(schema_names(&registry), ["mcp__slow__echo"]);
+    reconnect
+        .join()
+        .expect("the reconnect's thread")
+        .expect("reconnect the server");
+    assert_eq!(
+        *heard.lock().expect("the states heard"),
+        [McpServerState::Starting, McpServerState::Ready]
+    );
+    assert_eq!(starts(temp_dir.path(), "slow"), 2);
+}
+
+#[test]
+fn a_server_that_needs_login_ends_startup_as_needs_login() {
+    use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    // It answers `initialize` with a 401, and no login is stored.
+    let server = OAuthTestServer::start(OAuthTestBehavior::default());
+    let registry = initialize_registry(&[server.config("docs")], None);
+
+    assert!(registry.wait_for_startup(&|| false));
+    assert_eq!(
+        registry.server_statuses(),
+        [McpServerStatus {
+            errors: vec![launched_login_required()],
+            ..status("docs", McpServerState::NeedsLogin)
+        }]
+    );
+    assert!(registry.tools().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_list_failure_is_kept_on_the_server_status() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = broken_prompt_list_server(
+        temp_dir.path(),
+        Some(r#"{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}"#),
+    );
+    let registry = initialize_registry(&[config], None);
+
+    assert!(registry.wait_for_startup(&|| false));
+    assert_eq!(
+            registry.server_statuses(),
+            [McpServerStatus {
+                name: "broken".to_string(),
+                state: McpServerState::Ready,
+                prompts_error: Some(
+                    r#"MCP request 'prompts/list' failed: {"code":-32601,"message":"Method not found"}"#
+                        .to_string()
+                ),
+                errors: Vec::new(),
+            }]
+        );
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    assert!(registry.resolve_tool("mcp__broken__echo").is_some());
+}
+
+/// A stdio server that offers prompts. It declares the capabilities in
+/// `<dir>/<name>/capabilities.json`, lists the prompts in
+/// `<dir>/<name>/prompts.json`, and answers each `prompts/get` with the
+/// result in `<dir>/<name>/get.json`, or with the error in
+/// `<dir>/<name>/get-error.json` once that exists. Each message it gets
+/// is added to `<dir>/<name>/requests`.
+#[cfg(unix)]
+fn prompt_server_config(
+    name: &str,
+    dir: &std::path::Path,
+    capabilities: &str,
+    prompts: &str,
+    get_result: &str,
+) -> McpServerConfig {
+    let state = dir.join(name);
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::write(state.join("capabilities.json"), capabilities).expect("write the capabilities");
+    std::fs::write(state.join("prompts.json"), prompts).expect("write the prompt list");
+    std::fs::write(state.join("get.json"), get_result).expect("write the prompt");
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state_dir="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$state_dir/requests"
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":%s,"serverInfo":{"name":"prompts","version":"1"}}}\n' "$id" "$(cat "$state_dir/capabilities.json")"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":%s}}\n' "$id" "$(cat "$state_dir/prompts.json")"
+      ;;
+    *'"method":"prompts/get"'*)
+      if [ -f "$state_dir/get-error.json" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$(cat "$state_dir/get-error.json")"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(cat "$state_dir/get.json")"
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config(name, &script);
+    config.args.push(state.to_string_lossy().into_owned());
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    config
+}
+
+/// The messages with `method` that the prompt server `name` got.
+#[cfg(unix)]
+fn prompt_server_requests(dir: &std::path::Path, name: &str, method: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(name).join("requests"))
+        .expect("read the request log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON-RPC message"))
+        .filter(|message| message["method"] == method)
+        .collect()
+}
+
+#[cfg(unix)]
+fn prompt_names(registry: &McpRegistry) -> Vec<String> {
+    registry
+        .prompts()
+        .into_iter()
+        .map(|prompt| prompt.name)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn prompts_are_listed_for_servers_that_offer_them() {
+    use deepanvil_core::mcp_types::McpPromptArgument;
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    // Its prompts are listed under "docs", the name in its tools' names.
+    let offering = prompt_server_config(
+        "Docs",
+        temp_dir.path(),
+        r#"{"prompts":{}}"#,
+        r#"[{"name":"review_pr","description":"Reviews a pull request","arguments":[{"name":"pr","description":"The pull request","required":true},{"name":"branch"}]},{"name":"summarize"}]"#,
+        r#"{"messages":[]}"#,
+    );
+    // It would list a prompt, but it does not declare the capability.
+    let silent = prompt_server_config(
+        "plain",
+        temp_dir.path(),
+        "{}",
+        r#"[{"name":"hidden"}]"#,
+        r#"{"messages":[]}"#,
+    );
+
+    let registry = connected_registry(&[offering, silent], None);
+
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    assert_eq!(
+        registry.prompts(),
+        [
+            McpPrompt {
+                server: "docs".to_string(),
+                name: "review_pr".to_string(),
+                description: Some("Reviews a pull request".to_string()),
+                arguments: vec![
+                    McpPromptArgument {
+                        name: "pr".to_string(),
+                        description: Some("The pull request".to_string()),
+                        required: true,
+                    },
+                    McpPromptArgument {
+                        name: "branch".to_string(),
+                        description: None,
+                        required: false,
+                    },
+                ],
+            },
+            McpPrompt {
+                server: "docs".to_string(),
+                name: "summarize".to_string(),
+                description: None,
+                arguments: Vec::new(),
+            },
+        ]
+    );
+    assert!(
+        prompt_server_requests(temp_dir.path(), "plain", "prompts/list").is_empty(),
+        "a server that does not offer prompts is not asked for them"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_expands_to_text_and_images() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let prompt = serde_json::json!({
+        "description": "Reviews a pull request",
+        "messages": [
+            {
+                "role": "user",
+                "content": {"type": "text", "text": "Review pull request 123 against main."}
+            },
+            {
+                "role": "user",
+                "content": {"type": "image", "data": BASE64_1X1_PNG, "mimeType": "image/png"}
+            }
+        ]
+    });
+    let config = prompt_server_config(
+        "docs",
+        temp_dir.path(),
+        r#"{"prompts":{}}"#,
+        r#"[{"name":"review_pr","arguments":[{"name":"pr","required":true},{"name":"branch"}]}]"#,
+        &prompt.to_string(),
+    );
+    let registry = connected_registry(&[config], None);
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+
+    let expansion = registry
+        .get_prompt(
+            "docs",
+            "review_pr",
+            &BTreeMap::from([
+                ("pr".to_string(), "123".to_string()),
+                ("branch".to_string(), "main".to_string()),
+            ]),
+        )
+        .expect("expand the prompt");
+
+    assert_eq!(
+        expansion,
+        McpPromptExpansion {
+            text: "Review pull request 123 against main.".to_string(),
+            images: vec![tool_image("image/png", BASE64_1X1_PNG.to_string()).expect("a valid PNG")],
+        }
+    );
+    let asked = prompt_server_requests(temp_dir.path(), "docs", "prompts/get");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        asked[0]["params"],
+        serde_json::json!({"name": "review_pr", "arguments": {"pr": "123", "branch": "main"}})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unknown_prompt_is_an_error() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = connected_registry(
+        &[
+            prompt_server_config(
+                "docs",
+                temp_dir.path(),
+                r#"{"prompts":{}}"#,
+                r#"[{"name":"review_pr"}]"#,
+                r#"{"messages":[]}"#,
+            ),
+            missing_server_config("broken", temp_dir.path()),
+        ],
+        None,
+    );
+    let no_arguments = BTreeMap::new();
+
+    assert_eq!(
+        registry.get_prompt("docs", "deploy", &no_arguments),
+        Err("MCP server 'docs' has no prompt named 'deploy'".to_string())
+    );
+    assert_eq!(
+        registry.get_prompt("wiki", "review_pr", &no_arguments),
+        Err("no MCP server named 'wiki'".to_string())
+    );
+    assert_eq!(
+        registry.get_prompt("broken", "review_pr", &no_arguments),
+        Err("MCP server 'broken' is not connected".to_string())
+    );
+    assert!(
+        prompt_server_requests(temp_dir.path(), "docs", "prompts/get").is_empty(),
+        "a prompt the server does not list is not asked for"
+    );
+
+    // A prompt the server listed, then no longer knows.
+    std::fs::write(
+        temp_dir.path().join("docs").join("get-error.json"),
+        r#"{"code":-32602,"message":"Unknown prompt: review_pr"}"#,
+    )
+    .expect("make the server refuse the prompt");
+    let error = registry
+        .get_prompt("docs", "review_pr", &no_arguments)
+        .expect_err("the server refuses the prompt");
+    assert!(error.contains("Unknown prompt: review_pr"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnecting_a_server_refreshes_its_prompts() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = connected_registry(
+        &[prompt_server_config(
+            "docs",
+            temp_dir.path(),
+            r#"{"prompts":{}}"#,
+            r#"[{"name":"before"}]"#,
+            r#"{"messages":[]}"#,
+        )],
+        None,
+    );
+    assert_eq!(prompt_names(&registry), ["before"]);
+    std::fs::write(
+        temp_dir.path().join("docs").join("prompts.json"),
+        r#"[{"name":"after"}]"#,
+    )
+    .expect("change the prompt list");
+
+    registry
+        .reconnect_server("docs")
+        .expect("reconnect the server");
+    assert_eq!(prompt_names(&registry), ["after"]);
+
+    // A server that cannot be reached offers no prompts.
+    std::fs::remove_file(temp_dir.path().join("docs.sh")).expect("remove the server");
+    registry
+        .reconnect_server("docs")
+        .expect_err("the server is gone");
+    assert!(registry.prompts().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_whose_prompt_list_fails_stays_connected() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let registry = connected_registry(
+        &[prompt_server_config(
+            "docs",
+            temp_dir.path(),
+            r#"{"prompts":{}}"#,
+            r#""not a list""#,
+            r#"{"messages":[]}"#,
+        )],
+        None,
+    );
+
+    let statuses = registry.server_statuses();
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    assert_eq!(statuses[0].state, McpServerState::Ready);
+    assert!(
+        statuses[0]
+            .prompts_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("invalid prompts/list result for 'docs'")),
+        "{statuses:?}"
+    );
+    assert!(registry.prompts().is_empty());
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+}
+
+#[test]
+fn a_prompt_expansion_keeps_its_messages_in_order() {
+    let result = serde_json::from_value::<GetPromptResult>(serde_json::json!({
+            "messages": [
+                {"role": "user", "content": {"type": "text", "text": "Intro"}},
+                {"role": "assistant", "content": {"type": "image", "data": "PHN2Zz4=", "mimeType": "image/svg+xml"}},
+                {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///notes.md", "mimeType": "text/markdown", "text": "Notes"}}},
+                {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///logo.png", "blob": BASE64_1X1_PNG}}},
+                {"role": "user", "content": {"type": "resource_link", "uri": "file:///elsewhere.md", "name": "elsewhere"}},
+                {"role": "user", "content": {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}},
+                {"role": "user", "content": {"type": "image", "data": BASE64_1X1_PNG, "mimeType": "image/png"}},
+                {"role": "user", "content": {"type": "text", "text": ""}},
+                {"role": "assistant", "content": {"type": "text", "text": "Outro"}}
+            ]
+        }))
+        .expect("a prompts/get result");
+
+    let expansion = expand_prompt(result);
+
+    assert_eq!(
+        expansion.text,
+        "Intro\n\n[image omitted: unsupported type image/svg+xml]\n\nNotes\n\nOutro"
+    );
+    assert_eq!(
+        expansion.images,
+        [tool_image("image/png", BASE64_1X1_PNG.to_string()).expect("a valid PNG")]
+    );
+}
+
+#[test]
+fn prompts_without_a_name_are_left_out() {
+    let mut errors = Vec::new();
+    let listed: PromptsListResult = serde_json::from_value(serde_json::json!({"prompts": [
+        {"name": "review_pr", "arguments": [{"name": "pr"}]},
+        {"name": " "},
+        {"name": "summarize", "arguments": [{"name": ""}]}
+    ]}))
+    .expect("a prompts/list result");
+
+    let prompts = listed_prompts("docs", listed.prompts, &mut errors);
+
+    assert_eq!(
+        prompts
+            .iter()
+            .map(|prompt| prompt.name.as_str())
+            .collect::<Vec<_>>(),
+        ["review_pr"]
+    );
+    assert_eq!(
+        errors,
+        [
+            "MCP prompt without a name, skipping from 'docs'",
+            "MCP prompt 'summarize' has an argument without a name, skipping from 'docs'",
+        ]
+    );
+}
+
+/// A stdio server that declares prompts and serves the tool `echo`, but
+/// answers `prompts/list` with `prompt_list_reply`, a JSON-RPC message
+/// in which `%s` stands for the request id, or never when there is none.
+/// Each message it gets is added to `<dir>/requests`.
+#[cfg(unix)]
+fn broken_prompt_list_server(
+    dir: &std::path::Path,
+    prompt_list_reply: Option<&str>,
+) -> McpServerConfig {
+    if let Some(reply) = prompt_list_reply {
+        std::fs::write(dir.join("prompt-list-reply"), reply).expect("write the prompts/list reply");
+    }
+    let script = dir.join("broken_prompt_list.sh");
+    std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state_dir="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$state_dir/requests"
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"prompts":{}},"serverInfo":{"name":"broken","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      if [ -f "$state_dir/prompt-list-reply" ]; then
+        printf "$(cat "$state_dir/prompt-list-reply")\n" "$id"
+      fi
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echoed"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config("broken", &script);
+    config.args.push(dir.to_string_lossy().into_owned());
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    config
+}
+
+/// The method of each message the server logged to `<dir>/requests`, in
+/// the order they arrived.
+#[cfg(unix)]
+fn logged_methods(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("requests"))
+        .expect("read the request log")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).expect("a JSON-RPC message")["method"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_that_never_lists_its_prompts_still_serves_its_tools() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let mut config = broken_prompt_list_server(temp_dir.path(), None);
+    // `prompts/list` waits this long; the server answers everything else
+    // at once.
+    config.startup_timeout_ms = Some(1_000);
+
+    let registry = connected_registry(&[config], None);
+
+    assert_eq!(
+        registry.server_statuses(),
+        [McpServerStatus {
+            name: "broken".to_string(),
+            state: McpServerState::Ready,
+            prompts_error: Some("MCP request 'prompts/list' timed out after 1s".to_string()),
+            errors: Vec::new(),
+        }]
+    );
+    assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+    assert!(registry.prompts().is_empty());
+    let echo = registry
+        .resolve_tool("mcp__broken__echo")
+        .expect("the echo tool is registered");
+    let first = registry
+        .call_tool(&echo, serde_json::json!({}))
+        .expect("the first call reaches a live server");
+    assert_eq!(first.output, "echoed");
+    // The server was started again once and not asked for its prompts
+    // again, so the unanswered request cost one start-up timeout.
+    assert_eq!(
+        logged_methods(temp_dir.path()),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "prompts/list",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_list_failure_restarts_the_server_only_when_it_stopped_the_server() {
+    for (reply, error, restarted) in [
+        // An answer without a result stops the stdio transport.
+        (
+            r#"{"jsonrpc":"2.0","id":%s}"#,
+            "MCP request 'prompts/list' missing result",
+            true,
+        ),
+        // An error answer leaves it running.
+        (
+            r#"{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}"#,
+            r#"MCP request 'prompts/list' failed: {"code":-32601,"message":"Method not found"}"#,
+            false,
+        ),
+    ] {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config = broken_prompt_list_server(temp_dir.path(), Some(reply));
+
+        let registry = connected_registry(&[config], None);
+
+        assert_eq!(
+            registry.server_statuses(),
+            [McpServerStatus {
+                name: "broken".to_string(),
+                state: McpServerState::Ready,
+                prompts_error: Some(error.to_string()),
+                errors: Vec::new(),
+            }],
+            "{reply}"
+        );
+        assert!(
+            registry.errors().is_empty(),
+            "{reply}: {:?}",
+            registry.errors()
+        );
+        let echo = registry
+            .resolve_tool("mcp__broken__echo")
+            .expect("the echo tool is registered");
+        let first = registry
+            .call_tool(&echo, serde_json::json!({}))
+            .unwrap_or_else(|error| panic!("the first call failed after {reply}: {error}"));
+        assert_eq!(first.output, "echoed", "{reply}");
+        let restart: &[&str] = if restarted {
+            &["initialize", "notifications/initialized", "tools/list"]
+        } else {
+            &[]
+        };
+        let expected = [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "prompts/list",
+        ]
+        .iter()
+        .chain(restart)
+        .chain(&["tools/call"])
+        .map(|method| method.to_string())
+        .collect::<Vec<_>>();
+        assert_eq!(logged_methods(temp_dir.path()), expected, "{reply}");
+    }
+}
+
+/// A stdio server that serves the tool `echo`, and answers the first
+/// call to it with no result, which stops the stdio transport; it
+/// answers the calls after that. Each message it gets is added to
+/// `<dir>/requests`.
+#[cfg(unix)]
+fn tool_server_that_breaks_once(dir: &std::path::Path) -> McpServerConfig {
+    let script = dir.join("breaks_once.sh");
+    std::fs::write(
+            &script,
+            r#"#!/bin/sh
+state_dir="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$state_dir/requests"
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"breaks","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      if [ -f "$state_dir/reconnected-tools.json" ] && [ -f "$state_dir/broke" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$(cat "$state_dir/reconnected-tools.json")"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id"
+      fi
+      ;;
+    *'"method":"tools/call"'*)
+      if [ -f "$state_dir/broke" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echoed"}],"isError":false}}\n' "$id"
+      else
+        : > "$state_dir/broke"
+        printf '{"jsonrpc":"2.0","id":%s}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    let mut config = stdio_fixture_config("breaks", &script);
+    config.args.push(dir.to_string_lossy().into_owned());
+    config.tool_timeout_ms = Some(STDIO_TEST_STARTUP_TIMEOUT_MS);
+    config
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restarted_on_demand_server_refreshes_its_tools_before_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = tool_server_that_breaks_once(dir.path());
+    config.tool_loading = McpToolLoading::OnDemand;
+    let registry = connected_registry(&[config], None);
+    registry
+        .load_tools("breaks", &["echo".to_string()])
+        .unwrap();
+    let echo = registry.resolve_agent_tool("mcp__breaks__echo").unwrap();
+    std::fs::write(
+        dir.path().join("reconnected-tools.json"),
+        r#"[{"name":"find","inputSchema":{"type":"object"}}]"#,
+    )
+    .unwrap();
+
+    assert!(registry.call_tool(&echo, serde_json::json!({})).is_err());
+    assert_eq!(schema_names(&registry), ["mcp__breaks__find"]);
+    assert!(registry.resolve_agent_tool("mcp__breaks__echo").is_none());
+    assert!(registry.resolve_agent_tool("mcp__breaks__find").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tool_call_that_stops_the_server_reconnects_before_returning() {
