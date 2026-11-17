@@ -8278,3 +8278,831 @@ fn the_dock_keeps_the_selected_agent_past_the_cap() {
 }
 
 #[test]
+fn the_dock_draws_every_agent_in_start_order_under_the_cap() {
+    let cap = 4;
+    let mut tasks: Vec<_> = (0..cap)
+        .map(|i| dock_agent(&format!("a{i}"), TaskStatus::Running))
+        .collect();
+    tasks[cap - 1].status = TaskStatus::ApprovalRequired;
+    let visible: Vec<_> = tasks.iter().collect();
+    let rows = super::dock_rows(
+        &visible,
+        crate::workflow_panel::AgentDockFocus {
+            selected: Some("a1"),
+            ..Default::default()
+        },
+        cap,
+    );
+    assert_eq!(dock_ids(&rows), ["a0", "a1", "a2", "a3"]);
+}
+
+fn workflow_task_for_agent_dashboard(
+    workflow_name: &str,
+    call_suffix: &str,
+    status: deepanvil_core::workflow_types::WorkflowAgentStatus,
+) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        id: format!("task-{workflow_name}"),
+        parent_task_id: None,
+        task_type: TaskType::Workflow,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: workflow_name.to_string(),
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: Some(workflow_name.to_string()),
+        workflow_run_id: Some(format!("run-{workflow_name}")),
+        phase_count: Some(1),
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: vec![deepanvil_core::task_types::WorkflowAgentTaskSummary {
+            call_id: format!("agent-{call_suffix}"),
+            call_path: format!("root:{call_suffix}"),
+            team: Some(call_suffix.to_string()),
+            status,
+            attempt: 1,
+            max_attempts: 2,
+            previous_errors: Vec::new(),
+            error: None,
+            transcript_path: None,
+            started_at_ms: Some(1_000),
+            completed_at_ms: Some(4_000),
+            usage: Some(deepanvil_core::cost_types::UsageTotals {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_tokens: 10,
+                estimated_cost_usd: 0.0000252,
+                service: Default::default(),
+            }),
+            continuation: None,
+        }],
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: None,
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        created_at_ms: 1_000,
+        sequence: 0,
+        started_at_ms: Some(1_000),
+        completed_at_ms: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: None,
+    }
+}
+
+#[test]
+fn workflow_panel_labels_retry_and_truncated_output() {
+    let mut task = workflow_task_for_agent_dashboard(
+        "audit",
+        "agent-1",
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Running,
+    );
+    task.retry_count = 2;
+    task.output_truncated = true;
+
+    let detail = task_detail_label(&task);
+    assert!(detail.contains("retried 2"));
+    assert!(detail.contains("output truncated"));
+}
+
+#[test]
+fn composer_layout_counts_soft_wrapped_visual_lines() {
+    let textarea = TextArea::from(vec!["alpha bravo charlie".to_string()]);
+    let theme = Theme::named(ThemeName::Dark);
+
+    let layout = composer_visual_layout(12, &textarea, &theme);
+    assert_eq!(composer_input_height(&layout), 5);
+}
+
+#[test]
+fn composer_renders_two_rules_and_a_prompt_without_side_borders() {
+    let mut state = test_state();
+    let theme = Theme::named(ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12))
+        .expect("test backend");
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let input = state.viewport.input_area.expect("composer area");
+    assert_eq!(input.height, 3);
+    let row = |y: u16| -> String {
+        (0..input.width)
+            .map(|x| buffer[(input.x + x, y)].symbol().to_string())
+            .collect()
+    };
+    assert_eq!(row(input.y), "─".repeat(60));
+    assert_eq!(row(input.y + 2), "─".repeat(60));
+    assert!(row(input.y + 1).starts_with(" › "));
+    assert!(!row(input.y + 1).contains('│'));
+    assert!(!format!("{:?}", buffer).contains("Input"));
+}
+
+#[test]
+fn composer_click_target_accounts_for_prompt_and_top_rule() {
+    let textarea = TextArea::from(["hello world"]);
+    let area = Rect::new(0, 20, 60, 3);
+    assert_eq!(composer_click_target(&textarea, area, 3, 21), Some((0, 0)));
+    assert_eq!(composer_click_target(&textarea, area, 9, 21), Some((0, 6)));
+    assert_eq!(composer_click_target(&textarea, area, 9, 20), None);
+    assert_eq!(composer_click_target(&textarea, area, 1, 21), None);
+}
+
+#[test]
+fn composer_cursor_layout_tracks_ascii_and_cjk_display_columns() {
+    let mut textarea = TextArea::from(["ab界c"]);
+    textarea.move_cursor(ratatui_textarea::CursorMove::Jump(0, 3));
+
+    let layout = textarea_visual_layout(&textarea, 20);
+
+    assert_eq!(layout.cursor_visual_row, 0);
+    assert_eq!(layout.cursor_display_col, 4);
+    assert_eq!(layout.lines[0].to_string(), "ab界c");
+}
+
+#[test]
+fn composer_cursor_layout_tracks_combining_and_emoji_widths() {
+    let mut textarea = TextArea::from(["e\u{301}🙂x"]);
+    textarea.move_cursor(ratatui_textarea::CursorMove::Jump(0, 3));
+
+    let layout = textarea_visual_layout(&textarea, 20);
+
+    assert_eq!(
+        layout.cursor_display_col,
+        UnicodeWidthStr::width("e\u{301}🙂")
+    );
+}
+
+#[test]
+fn composer_grapheme_layout_tracks_extended_emoji_widths() {
+    for grapheme in ["👍🏽", "👨‍👩‍👧‍👦", "1️⃣"] {
+        let text = format!("a{grapheme}b");
+        let mut textarea = TextArea::from([text.as_str()]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Jump(
+            0,
+            (1 + grapheme.chars().count()) as u16,
+        ));
+
+        let layout = textarea_visual_layout(&textarea, 20);
+
+        assert_eq!(layout.cursor_visual_row, 0, "{grapheme:?}");
+        assert_eq!(
+            layout.cursor_display_col,
+            1 + UnicodeWidthStr::width(grapheme),
+            "{grapheme:?}"
+        );
+        assert_eq!(layout.lines[0].to_string(), text, "{grapheme:?}");
+    }
+}
+
+#[test]
+fn composer_internal_grapheme_cursor_uses_rendered_lead_column() {
+    for grapheme in ["e\u{301}", "👍🏽", "1️⃣"] {
+        let mut textarea = TextArea::from([grapheme]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+
+        let layout = textarea_visual_layout(&textarea, 20);
+
+        assert_eq!(textarea.cursor(), (0, 1), "{grapheme:?}");
+        assert_eq!(layout.cursor_visual_row, 0, "{grapheme:?}");
+        assert_eq!(layout.cursor_display_col, 0, "{grapheme:?}");
+    }
+}
+
+#[test]
+fn composer_internal_grapheme_keeps_intact_width_and_cursor_cell() {
+    for (text, width, cursor_grapheme) in [("e\u{301}x", 2, "e\u{301}"), ("👍🏽x", 3, "👍🏽")]
+    {
+        let mut textarea = TextArea::from([text]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+
+        let layout = textarea_visual_layout(&textarea, width);
+        let area = Rect::new(0, 0, width as u16, 1);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(
+            Paragraph::new(layout.lines.clone()),
+            area,
+            &mut buffer,
+        );
+
+        assert_eq!(layout.lines.len(), 1, "{text:?}");
+        assert_eq!(layout.lines[0].to_string(), text, "{text:?}");
+        assert_eq!(layout.lines[0].width(), width, "{text:?}");
+        assert_eq!(layout.cursor_display_col, 0, "{text:?}");
+        assert_eq!(buffer[(0, 0)].symbol(), cursor_grapheme, "{text:?}");
+        assert!(
+            buffer[(0, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn composer_internal_grapheme_exact_width_uses_rendered_lead_cell() {
+    for (grapheme, width) in [("e\u{301}", 1), ("👍🏽", 2), ("1️⃣", 2)] {
+        let mut textarea = TextArea::from([grapheme]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+
+        let layout = textarea_visual_layout(&textarea, width);
+        let inner = Rect::new(7, 9, width as u16, 1);
+
+        assert_eq!(layout.lines.len(), 1, "{grapheme:?}");
+        assert_eq!(layout.lines[0].to_string(), grapheme, "{grapheme:?}");
+        assert_eq!(layout.lines[0].width(), width, "{grapheme:?}");
+        assert_eq!(layout.lines[0].spans.len(), 1, "{grapheme:?}");
+        assert_eq!(layout.lines[0].spans[0].content.as_ref(), grapheme);
+        assert_eq!(layout.lines[0].spans[0].style, textarea.cursor_style());
+        assert_eq!(layout.cursor_visual_row, 0, "{grapheme:?}");
+        assert_eq!(layout.cursor_display_col, 0, "{grapheme:?}");
+        assert_eq!(
+            visible_textarea_cursor(&layout, inner),
+            Some(Position::new(inner.x, inner.y)),
+            "{grapheme:?}"
+        );
+    }
+}
+
+#[test]
+fn composer_click_on_internal_grapheme_cursor_cell_preserves_logical_index() {
+    for grapheme in ["e\u{301}", "👍🏽", "1️⃣"] {
+        let width = 4;
+        let mut textarea = TextArea::from([grapheme]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+        let layout = textarea_visual_layout(&textarea, width);
+        // `composer_click_target` always carves the prompt/rule chrome out of
+        // `area`; pad the outer rect so the resulting inner rect keeps the
+        // same width x 1 shape this test exercises, then click its origin.
+        let area = Rect::new(10, 5, width as u16 + 3, 1 + 2);
+        let inner = composer_inner(area);
+
+        assert_eq!(layout.cursor_display_col, 0, "{grapheme:?}");
+        assert_eq!(
+            composer_click_target(&textarea, area, inner.x, inner.y),
+            Some((0, 1)),
+            "{grapheme:?}"
+        );
+    }
+}
+
+#[test]
+fn composer_grapheme_wrap_keeps_extended_emoji_clusters_intact() {
+    for grapheme in ["👍🏽", "👨‍👩‍👧‍👦", "1️⃣"] {
+        let text = grapheme.repeat(2);
+        let mut textarea = TextArea::from([text.as_str()]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Jump(
+            0,
+            grapheme.chars().count() as u16,
+        ));
+
+        let layout = textarea_visual_layout(&textarea, 2);
+
+        assert_eq!(
+            rendered_text(&layout.lines),
+            [grapheme, grapheme],
+            "{grapheme:?}"
+        );
+        assert_eq!(layout.cursor_visual_row, 1, "{grapheme:?}");
+        assert_eq!(layout.cursor_display_col, 0, "{grapheme:?}");
+    }
+}
+
+#[test]
+fn composer_grapheme_exact_width_end_uses_styled_synthetic_row() {
+    for grapheme in ["👍🏽", "👨‍👩‍👧‍👦", "1️⃣"] {
+        let mut textarea = TextArea::from([grapheme]);
+        textarea.move_cursor(ratatui_textarea::CursorMove::End);
+
+        let layout = textarea_visual_layout(&textarea, UnicodeWidthStr::width(grapheme));
+
+        assert_eq!(layout.lines.len(), 2, "{grapheme:?}");
+        assert_eq!(layout.lines[0].to_string(), grapheme, "{grapheme:?}");
+        assert_eq!(layout.cursor_visual_row, 1, "{grapheme:?}");
+        assert_eq!(layout.cursor_display_col, 0, "{grapheme:?}");
+        assert_eq!(layout.lines[1].to_string(), " ", "{grapheme:?}");
+        assert_eq!(
+            layout.lines[1].spans[0].style,
+            textarea.cursor_style(),
+            "{grapheme:?}"
+        );
+    }
+}
+
+#[test]
+fn composer_combining_only_grapheme_keeps_cursor_and_click_target() {
+    let text = "\u{301}";
+    let mut textarea = TextArea::from([text]);
+    textarea.move_cursor(ratatui_textarea::CursorMove::End);
+
+    let layout = textarea_visual_layout(&textarea, 4);
+
+    assert_eq!(textarea.cursor(), (0, 1));
+    assert_eq!(layout.lines[0].to_string(), format!(" {text}"));
+    assert_eq!(layout.cursor_visual_row, 0);
+    assert_eq!(layout.cursor_display_col, 0);
+    assert_eq!(
+        layout.lines[0].spans.last().unwrap().style,
+        textarea.cursor_style()
+    );
+    let area = Rect::new(0, 0, 4 + 3, 1 + 2);
+    let inner = composer_inner(area);
+    assert_eq!(
+        composer_click_target(&textarea, area, inner.x, inner.y),
+        Some((0, 1))
+    );
+}
+
+#[test]
+fn composer_combining_only_grapheme_survives_buffer_render_with_cursor() {
+    let text = "\u{301}";
+    let mut textarea = TextArea::from([text]);
+    textarea.move_cursor(ratatui_textarea::CursorMove::End);
+    let layout = textarea_visual_layout(&textarea, 4);
+    let area = Rect::new(0, 0, 4, 1);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+
+    ratatui::widgets::Widget::render(Paragraph::new(layout.lines), area, &mut buffer);
+
+    assert_eq!(buffer[(0, 0)].symbol(), format!(" {text}"));
+    assert!(
+        buffer[(0, 0)]
+            .style()
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+}
+
+#[test]
+fn composer_leading_combining_mark_attaches_without_losing_logical_start() {
+    let text = "\u{301}a";
+    let mut textarea = TextArea::from([text]);
+
+    let start_layout = textarea_visual_layout(&textarea, 4);
+    textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+    let after_mark_layout = textarea_visual_layout(&textarea, 4);
+
+    assert_eq!(start_layout.lines[0].to_string(), text);
+    assert_eq!(start_layout.cursor_display_col, 0);
+    assert_eq!(after_mark_layout.cursor_display_col, 0);
+    let click_area = Rect::new(0, 0, 4 + 3, 1 + 2);
+    let click_inner = composer_inner(click_area);
+    assert_eq!(
+        composer_click_target(&textarea, click_area, click_inner.x, click_inner.y),
+        Some((0, 1))
+    );
+    let area = Rect::new(0, 0, 4, 1);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(Paragraph::new(start_layout.lines), area, &mut buffer);
+    assert_eq!(buffer[(0, 0)].symbol(), "a");
+}
+
+#[test]
+fn composer_zero_width_controls_preserve_source_order() {
+    for text in [
+        "a\u{200f}b",
+        "a\u{200e}b",
+        "a\u{200b}b",
+        "a\u{2060}b",
+        "\u{301}a",
+    ] {
+        let textarea = TextArea::from([text]);
+
+        let layout = textarea_visual_layout(&textarea, 10);
+
+        assert_eq!(layout.lines[0].to_string(), text, "{text:?}");
+    }
+}
+
+#[test]
+fn composer_layout_tokenizes_each_logical_line_once() {
+    let textarea = TextArea::from(["x".repeat(50_000)]);
+    reset_textarea_grapheme_tokenization_count();
+
+    let layout = textarea_visual_layout(&textarea, 10);
+
+    assert!(layout.lines.len() > 1_000);
+    assert_eq!(textarea_grapheme_tokenization_count(), 1);
+}
+
+#[test]
+fn composer_frame_reuses_the_height_layout_for_rendering() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = TextArea::from(["x".repeat(500)]);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+    reset_textarea_grapheme_tokenization_count();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    assert_eq!(textarea_grapheme_tokenization_count(), 1);
+}
+
+#[test]
+fn hardware_cursor_matches_idle_composer_software_cursor() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    textarea.insert_str("ab界");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    terminal
+        .backend_mut()
+        .assert_cursor_position(Position::new(7, 7));
+    assert!(
+        terminal.backend().buffer()[(7, 7)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+}
+
+#[test]
+fn hardware_cursor_matches_wrapped_cjk_composer_software_cursor() {
+    let mut state = test_state();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    textarea.insert_str("界界界界");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 10)).unwrap();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    terminal
+        .backend_mut()
+        .assert_cursor_position(Position::new(7, 7));
+    assert!(
+        terminal.backend().buffer()[(7, 7)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+}
+
+#[test]
+fn main_composer_internal_grapheme_cursor_uses_rendered_lead_cell() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    for grapheme in ["1️⃣", "👍🏽", "e\u{301}"] {
+        let mut state = test_state();
+        let mut textarea =
+            crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+        textarea.insert_str(grapheme);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Head);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Forward);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+
+        let cursor = Position::new(3, 7);
+        assert_eq!(textarea.cursor(), (0, 1), "{grapheme:?}");
+        assert_eq!(textarea.lines(), &[grapheme.to_string()], "{grapheme:?}");
+        terminal.backend_mut().assert_cursor_position(cursor);
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer[cursor].modifier.contains(Modifier::REVERSED),
+            "{grapheme:?}: {:?}",
+            buffer[cursor]
+        );
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains(grapheme),
+            "{grapheme:?}"
+        );
+    }
+}
+
+#[test]
+fn unrenderable_wide_cursor_grapheme_hides_hardware_cursor() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let visible = TextArea::from(["a"]);
+    let unrenderable = TextArea::from(["界"]);
+    let (backend, events) = RecordingBackend::new(1, 1);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+    terminal
+        .draw(|frame| {
+            render_textarea_surface(frame, frame.area(), &visible, None, &theme, true);
+        })
+        .unwrap();
+    assert_eq!(
+        take_cursor_events(&events),
+        [CursorEvent::Show, CursorEvent::Move(Position::new(0, 0))]
+    );
+
+    terminal
+        .draw(|frame| {
+            render_textarea_surface(frame, frame.area(), &unrenderable, None, &theme, true);
+        })
+        .unwrap();
+
+    let cursor_events = take_cursor_events(&events);
+    assert_eq!(cursor_events, [CursorEvent::Hide]);
+    assert!(
+        terminal
+            .backend()
+            .inner
+            .buffer()
+            .content()
+            .iter()
+            .all(|cell| !cell.modifier.contains(Modifier::REVERSED))
+    );
+}
+
+#[test]
+fn exact_width_synthetic_row_completed_draw_uses_next_row_first_cell() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let mut textarea = TextArea::from(["界"]);
+    textarea.move_cursor(ratatui_textarea::CursorMove::End);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(2, 2)).unwrap();
+
+    terminal
+        .draw(|frame| {
+            render_textarea_surface(frame, frame.area(), &textarea, None, &theme, true);
+        })
+        .unwrap();
+
+    let cursor = Position::new(0, 1);
+    terminal.backend_mut().assert_cursor_position(cursor);
+    let cursor_cell = &terminal.backend().buffer()[cursor];
+    assert_eq!(cursor_cell.symbol(), " ");
+    assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn editable_conversation_states_expose_the_hardware_cursor() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+
+    for status in [
+        AppStatus::Idle,
+        AppStatus::Running,
+        AppStatus::Compacting,
+        AppStatus::WaitingUserInput,
+    ] {
+        let mut state = test_state();
+        state.status = status.clone();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(3, 7));
+        assert!(
+            terminal.backend().buffer()[(3, 7)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn composer_popups_keep_the_hardware_cursor() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+
+    for popup in ["slash", "mention"] {
+        let mut state = test_state();
+        match popup {
+            "slash" => {
+                state.slash_menu = Some(SlashMenu {
+                    items: vec![SlashMenuItem {
+                        command: "/help".to_string(),
+                        description: "show help".to_string(),
+                    }],
+                    selected: 0,
+                });
+            }
+            "mention" => {
+                state.mention.phase = Some(SearchPhase::Scanning);
+            }
+            _ => unreachable!(),
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(3, 7));
+    }
+}
+
+#[test]
+fn compact_tall_slash_menu_keeps_cursor_on_reversed_composer_cell() {
+    let mut state = test_state();
+    state.slash_menu = Some(SlashMenu {
+        items: (0..12)
+            .map(|index| SlashMenuItem {
+                command: format!("/command-{index:02}"),
+                description: format!("command {index}"),
+            })
+            .collect(),
+        selected: 11,
+    });
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    let cursor = Position::new(3, 13);
+    terminal.backend_mut().assert_cursor_position(cursor);
+    let cursor_cell = &terminal.backend().buffer()[cursor];
+    assert_eq!(cursor_cell.symbol(), " ");
+    assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Commands"));
+    assert!(rendered.contains("/command-10"));
+    assert!(rendered.contains("› /command-11"));
+    assert!(!rendered.contains("/command-09"));
+    assert!(rendered.contains("Enter to run · Tab to complete"));
+}
+
+#[test]
+fn compact_tall_mention_menu_keeps_cursor_on_reversed_composer_cell() {
+    let mut state = test_state();
+    state.mention.candidates = (0..12)
+        .map(|index| {
+            deepanvil_runtime::mentions::MentionCandidate::from_file_match(
+                &deepanvil_file_search::SearchMatch {
+                    root: std::path::PathBuf::from("/workspace"),
+                    path: format!("file-{index:02}.rs"),
+                    kind: deepanvil_file_search::MatchKind::File,
+                    score: 1,
+                    indices: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    state.mention.selected = 11;
+    state.mention.phase = Some(SearchPhase::Scanning);
+    state.mention.progress.scanned_paths = 42;
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+
+    let cursor = Position::new(3, 13);
+    terminal.backend_mut().assert_cursor_position(cursor);
+    let cursor_cell = &terminal.backend().buffer()[cursor];
+    assert_eq!(cursor_cell.symbol(), " ");
+    assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
+    let rendered = format!("{:?}", terminal.backend().buffer());
+    assert!(rendered.contains("Mentions"));
+    assert!(rendered.contains("file-10.rs"));
+    assert!(rendered.contains("› file-11.rs"));
+    assert!(!rendered.contains("file-09.rs"));
+    assert!(rendered.contains("Scanning… 42 paths"));
+}
+
+#[test]
+fn vim_modes_keep_the_hardware_cursor_on_the_software_cursor() {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+
+    for (mode, cursor_color) in [
+        (crate::vim::VimMode::Insert, theme.border),
+        (crate::vim::VimMode::Normal, theme.warning),
+        (crate::vim::VimMode::Visual, theme.approval),
+    ] {
+        let mut state = test_state();
+        let mut vim = crate::vim::VimState::new(true);
+        vim.mode = mode;
+        let textarea = crate::composer_textarea::make_textarea(&vim, &theme);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(3, 7));
+        let cursor_cell = &terminal.backend().buffer()[(3, 7)];
+        let cursor_style = cursor_cell.style();
+        assert_eq!(cursor_style.fg, Some(cursor_color), "{mode:?}");
+        assert_eq!(cursor_style.bg, Some(Color::Reset), "{mode:?}");
+        assert_eq!(cursor_style.underline_color, Some(Color::Reset), "{mode:?}");
+        assert_eq!(cursor_style.add_modifier, Modifier::REVERSED, "{mode:?}");
+        assert_eq!(cursor_style.sub_modifier, Modifier::empty(), "{mode:?}");
+    }
+}
+
+fn assert_hidden_frame_does_not_move_composer_cursor(mut configure: impl FnMut(&mut AppState)) {
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea =
+        crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
+    let (backend, events) = RecordingBackend::new(40, 10);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let mut state = test_state();
+
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    let editable_events = take_cursor_events(&events);
+    assert!(editable_events.contains(&CursorEvent::Show));
+    assert!(
+        editable_events
+            .iter()
+            .any(|event| matches!(event, CursorEvent::Move(_))),
+        "{editable_events:?}"
+    );
+
+    configure(&mut state);
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    let hidden_events = take_cursor_events(&events);
+
+    assert!(
+        hidden_events.contains(&CursorEvent::Hide),
+        "{hidden_events:?}"
+    );
+    assert!(
+        !hidden_events
+            .iter()
+            .any(|event| matches!(event, CursorEvent::Move(_))),
+        "{hidden_events:?}"
+    );
+}
+
+#[test]
+fn waiting_approval_frame_hides_the_hardware_cursor_without_moving_it() {
+    assert_hidden_frame_does_not_move_composer_cursor(|state| {
+        state.update(TuiEvent::ApprovalNeeded {
+            key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
+            tool: "web_search".to_string(),
+            target: Some("query".to_string()),
+            preview: None,
+            mcp_definition_changed: false,
+        });
+    });
+}
+
+#[test]
+fn the_api_key_field_has_the_rounded_border_every_panel_has() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 1;
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = crate::composer_textarea::make_setup_textarea(&theme);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
