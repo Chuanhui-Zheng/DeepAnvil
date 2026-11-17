@@ -2296,3 +2296,769 @@ fn registry_call_tool_routes_elicitation_handler_to_transport() {
             Some(&AcceptingHandler),
         )
         .expect("tool result");
+
+    assert_eq!(result.output, "accepted");
+}
+
+#[test]
+fn registry_aggregates_mcp_resource_list_errors_without_losing_successes() {
+    struct ResourceListTransport {
+        result: Result<Value, String>,
+    }
+
+    impl McpTransport for ResourceListTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            self.result.clone()
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resourceTemplates": []}))
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+    }
+
+    let registry = McpRegistry::from_resource_transports_for_test([
+        (
+            "notes".to_string(),
+            Box::new(ResourceListTransport {
+                result: Ok(serde_json::json!({
+                    "resources": [
+                        {
+                            "uri": "memo://deepanvil/one",
+                            "name": "memo one",
+                            "description": "A test memo",
+                            "mimeType": "text/plain"
+                        }
+                    ]
+                })),
+            }) as Box<dyn McpTransport>,
+        ),
+        (
+            "broken".to_string(),
+            Box::new(ResourceListTransport {
+                result: Err("resources/list timed out".to_string()),
+            }) as Box<dyn McpTransport>,
+        ),
+    ]);
+
+    let listing = registry.list_resources_with_errors(None);
+
+    assert_eq!(listing.resources.len(), 1);
+    assert_eq!(listing.resources[0].server, "notes");
+    assert_eq!(listing.resources[0].uri, "memo://deepanvil/one");
+    assert_eq!(
+        listing.errors,
+        vec!["broken: resources/list timed out".to_string()]
+    );
+
+    let single_server_error = registry
+        .list_resources(Some("broken"))
+        .expect_err("single-server resource list should stay strict");
+    assert_eq!(single_server_error, "resources/list timed out");
+
+    // Asked for by name, a server that cannot be listed fails a listing with
+    // errors too, as it does the one without: there is no other server for
+    // the listing to go on with.
+    assert_eq!(
+        registry
+            .list_resources_with_errors_or_cancel(Some("broken"), &|| false)
+            .expect_err("a server that cannot be listed fails the listing"),
+        McpRequestError::Failed("resources/list timed out".to_string())
+    );
+    assert_eq!(
+        registry
+            .list_resources_with_errors_or_cancel(Some("gone"), &|| false)
+            .expect_err("a server that is not connected fails the listing"),
+        McpRequestError::Failed("MCP server 'gone' is not connected".to_string())
+    );
+    let listing = registry
+        .list_resources_with_errors_or_cancel(Some("notes"), &|| false)
+        .expect("a server that can be listed");
+    assert_eq!(listing.resources.len(), 1);
+    assert!(listing.errors.is_empty(), "{:?}", listing.errors);
+}
+
+#[test]
+fn registry_includes_initialization_errors_in_all_server_resource_listing() {
+    struct ResourceListTransport;
+
+    impl McpTransport for ResourceListTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({
+                "resources": [
+                    {
+                        "uri": "memo://deepanvil/one",
+                        "name": "memo one",
+                        "description": "A test memo",
+                        "mimeType": "text/plain"
+                    }
+                ]
+            }))
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resourceTemplates": []}))
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+    }
+
+    let registry = McpRegistry::from_resource_transports_for_test([(
+        "notes".to_string(),
+        Box::new(ResourceListTransport) as Box<dyn McpTransport>,
+    )])
+    .with_registry_errors_for_test(vec![
+        "failed to start MCP server 'broken': boom".to_string(),
+    ]);
+
+    let listing = registry.list_resources_with_errors(None);
+
+    assert_eq!(listing.resources.len(), 1);
+    assert_eq!(listing.resources[0].server, "notes");
+    assert_eq!(
+        listing.errors,
+        vec!["failed to start MCP server 'broken': boom".to_string()]
+    );
+
+    let single_server_listing = registry
+        .list_resources(Some("notes"))
+        .expect("single-server resource listing");
+    assert_eq!(single_server_listing.len(), 1);
+}
+
+#[test]
+fn registry_aggregates_mcp_resource_template_errors_without_losing_successes() {
+    struct TemplateListTransport {
+        result: Result<Value, String>,
+    }
+
+    impl McpTransport for TemplateListTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resources": []}))
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            self.result.clone()
+        }
+    }
+
+    let registry = McpRegistry::from_resource_transports_for_test([
+        (
+            "docs".to_string(),
+            Box::new(TemplateListTransport {
+                result: Ok(serde_json::json!({
+                    "resourceTemplates": [
+                        {
+                            "uriTemplate": "file:///{path}",
+                            "name": "workspace file",
+                            "description": "A file exposed by path",
+                            "mimeType": "text/plain"
+                        }
+                    ]
+                })),
+            }) as Box<dyn McpTransport>,
+        ),
+        (
+            "broken".to_string(),
+            Box::new(TemplateListTransport {
+                result: Err("resources/templates/list timed out".to_string()),
+            }) as Box<dyn McpTransport>,
+        ),
+    ]);
+
+    let listing = registry.list_resource_templates_with_errors(None);
+
+    assert_eq!(listing.resource_templates.len(), 1);
+    assert_eq!(listing.resource_templates[0].server, "docs");
+    assert_eq!(listing.resource_templates[0].uri_template, "file:///{path}");
+    assert_eq!(
+        listing.errors,
+        vec!["broken: resources/templates/list timed out".to_string()]
+    );
+
+    let single_server_error = registry
+        .list_resource_templates(Some("broken"))
+        .expect_err("single-server resource template list should stay strict");
+    assert_eq!(single_server_error, "resources/templates/list timed out");
+
+    // Asked for by name, a server that cannot be listed fails a listing with
+    // errors too, as it does the one without: there is no other server for
+    // the listing to go on with.
+    assert_eq!(
+        registry
+            .list_resource_templates_with_errors_or_cancel(Some("broken"), &|| false)
+            .expect_err("a server that cannot be listed fails the listing"),
+        McpRequestError::Failed("resources/templates/list timed out".to_string())
+    );
+    assert_eq!(
+        registry
+            .list_resource_templates_with_errors_or_cancel(Some("gone"), &|| false)
+            .expect_err("a server that is not connected fails the listing"),
+        McpRequestError::Failed("MCP server 'gone' is not connected".to_string())
+    );
+    let listing = registry
+        .list_resource_templates_with_errors_or_cancel(Some("docs"), &|| false)
+        .expect("a server that can be listed");
+    assert_eq!(listing.resource_templates.len(), 1);
+    assert!(listing.errors.is_empty(), "{:?}", listing.errors);
+}
+
+#[test]
+fn registry_includes_initialization_errors_in_all_server_resource_template_listing() {
+    struct TemplateListTransport;
+
+    impl McpTransport for TemplateListTransport {
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"tools": []}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({"resources": []}))
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Ok(serde_json::json!({
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "file:///{path}",
+                        "name": "workspace file",
+                        "description": "A file exposed by path",
+                        "mimeType": "text/plain"
+                    }
+                ]
+            }))
+        }
+    }
+
+    let registry = McpRegistry::from_resource_transports_for_test([(
+        "docs".to_string(),
+        Box::new(TemplateListTransport) as Box<dyn McpTransport>,
+    )])
+    .with_registry_errors_for_test(vec![
+        "failed to start MCP server 'broken': boom".to_string(),
+    ]);
+
+    let listing = registry.list_resource_templates_with_errors(None);
+
+    assert_eq!(listing.resource_templates.len(), 1);
+    assert_eq!(listing.resource_templates[0].server, "docs");
+    assert_eq!(
+        listing.errors,
+        vec!["failed to start MCP server 'broken': boom".to_string()]
+    );
+
+    let single_server_listing = registry
+        .list_resource_templates(Some("docs"))
+        .expect("single-server resource template listing");
+    assert_eq!(single_server_listing.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn all_server_resource_listing_skips_servers_without_resource_capability() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let resources_server = temp_dir.path().join("resources_server.sh");
+    std::fs::write(
+            &resources_server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{}},"serverInfo":{"name":"resources","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"resources":[{"uri":"memo://deepanvil/one","name":"memo one","description":"A test memo","mimeType":"text/plain"}]}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write resource MCP fixture");
+    let tools_only_server = temp_dir.path().join("tools_only_server.sh");
+    std::fs::write(
+            &tools_only_server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"tools-only","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"resources/list unsupported"}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write tools-only MCP fixture");
+    for server in [&resources_server, &tools_only_server] {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(server, permissions).expect("chmod MCP fixture");
+    }
+
+    let registry = connected_registry(
+        &[
+            stdio_fixture_config("resources", &resources_server),
+            stdio_fixture_config("tools_only", &tools_only_server),
+        ],
+        None,
+    );
+
+    let listing = registry.list_resources_with_errors(None);
+
+    assert_eq!(listing.resources.len(), 1);
+    assert_eq!(listing.resources[0].server, "resources");
+    assert_eq!(listing.resources[0].uri, "memo://deepanvil/one");
+    assert!(
+        listing.errors.is_empty(),
+        "tools-only server should be skipped, got {:?}",
+        listing.errors
+    );
+
+    let explicit_error = registry
+        .list_resources(Some("tools_only"))
+        .expect_err("explicit server filter should still call the selected server");
+    assert!(explicit_error.contains("resources/list unsupported"));
+}
+
+#[cfg(unix)]
+#[test]
+fn all_server_resource_template_listing_skips_servers_without_resource_capability() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let resources_server = temp_dir.path().join("resource_templates_server.sh");
+    std::fs::write(
+            &resources_server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{}},"serverInfo":{"name":"resources","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/templates/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"resourceTemplates":[{"uriTemplate":"file:///{path}","name":"workspace file","description":"A file exposed by path","mimeType":"text/plain"}]}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write resource templates MCP fixture");
+    let tools_only_server = temp_dir.path().join("tools_only_templates_server.sh");
+    std::fs::write(
+            &tools_only_server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"tools-only","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/templates/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"resources/templates/list unsupported"}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write tools-only MCP fixture");
+    for server in [&resources_server, &tools_only_server] {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(server, permissions).expect("chmod MCP fixture");
+    }
+
+    let registry = connected_registry(
+        &[
+            stdio_fixture_config("resources", &resources_server),
+            stdio_fixture_config("tools_only", &tools_only_server),
+        ],
+        None,
+    );
+
+    let listing = registry.list_resource_templates_with_errors(None);
+
+    assert_eq!(listing.resource_templates.len(), 1);
+    assert_eq!(listing.resource_templates[0].server, "resources");
+    assert_eq!(listing.resource_templates[0].uri_template, "file:///{path}");
+    assert!(
+        listing.errors.is_empty(),
+        "tools-only server should be skipped, got {:?}",
+        listing.errors
+    );
+
+    let explicit_error = registry
+        .list_resource_templates(Some("tools_only"))
+        .expect_err("explicit server filter should still call the selected server");
+    assert!(explicit_error.contains("resources/templates/list unsupported"));
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_lists_and_reads_mcp_resources_from_stdio_server() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let server = temp_dir.path().join("resource_mcp_server.sh");
+    std::fs::write(
+            &server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{}},"serverInfo":{"name":"resources","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"resources":[{"uri":"memo://deepanvil/one","name":"memo one","description":"A test memo","mimeType":"text/plain"}]}}\n'
+      ;;
+    *'"method":"resources/read"'*)
+      printf '{"jsonrpc":"2.0","id":4,"result":{"contents":[{"uri":"memo://deepanvil/one","mimeType":"text/plain","text":"resource body"}]}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+
+    let registry = connected_registry(&[stdio_fixture_config("resources", &server)], None);
+    assert!(
+        registry.errors().is_empty(),
+        "registry errors: {:?}",
+        registry.errors()
+    );
+
+    let resources = registry
+        .list_resources(None)
+        .expect("list all MCP resources");
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].server, "resources");
+    assert_eq!(resources[0].uri, "memo://deepanvil/one");
+    assert_eq!(resources[0].name, "memo one");
+    assert_eq!(resources[0].mime_type.as_deref(), Some("text/plain"));
+
+    let content = registry
+        .read_resource("resources", "memo://deepanvil/one")
+        .expect("read MCP resource");
+    assert_eq!(content.contents.len(), 1);
+    assert_eq!(content.contents[0].text.as_deref(), Some("resource body"));
+    assert_eq!(content.contents[0].mime_type.as_deref(), Some("text/plain"));
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_lists_mcp_resource_templates_from_stdio_server() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let server = temp_dir.path().join("resource_template_mcp_server.sh");
+    std::fs::write(
+            &server,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{}},"serverInfo":{"name":"templates","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/templates/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"resourceTemplates":[{"uriTemplate":"file:///{path}","name":"workspace file","description":"A file exposed by path","mimeType":"text/plain"}]}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+
+    let registry = connected_registry(&[stdio_fixture_config("templates", &server)], None);
+    assert!(
+        registry.errors().is_empty(),
+        "registry errors: {:?}",
+        registry.errors()
+    );
+
+    let templates = registry
+        .list_resource_templates(None)
+        .expect("list all MCP resource templates");
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].server, "templates");
+    assert_eq!(templates[0].uri_template, "file:///{path}");
+    assert_eq!(templates[0].name, "workspace file");
+    assert_eq!(templates[0].mime_type.as_deref(), Some("text/plain"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_client_reconnects_after_timed_out_tool_call() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let state_dir = temp_dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let server = temp_dir.path().join("reconnecting_mcp_server.sh");
+    std::fs::write(
+            &server,
+            r#"#!/bin/sh
+state_dir="$1"
+run_file="$state_dir/run-count"
+call_file="$state_dir/call-count"
+run_count=0
+if [ -f "$run_file" ]; then
+  run_count=$(cat "$run_file")
+fi
+run_count=$((run_count + 1))
+printf '%s' "$run_count" > "$run_file"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"slow","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      call_count=0
+      if [ -f "$call_file" ]; then
+        call_count=$(cat "$call_file")
+      fi
+      call_count=$((call_count + 1))
+      printf '%s' "$call_count" > "$call_file"
+      if [ "$call_count" -eq 1 ]; then
+        sleep 5
+        printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"too late"}],"isError":false}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"reconnected"}],"isError":false}}\n'
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+    let registry = connected_registry(
+        &[McpServerConfig {
+            name: "slow".to_string(),
+            transport: deepanvil_core::mcp_types::McpTransportKind::Stdio,
+            command: Some("/bin/sh".to_string()),
+            args: vec![
+                server.to_string_lossy().into_owned(),
+                state_dir.to_string_lossy().into_owned(),
+            ],
+            url: None,
+            env: Default::default(),
+            headers: Default::default(),
+            disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(STDIO_TEST_STARTUP_TIMEOUT_MS),
+            tool_timeout_ms: Some(100),
+            ..Default::default()
+        }],
+        None,
+    );
+    assert!(
+        registry.errors().is_empty(),
+        "registry errors: {:?}",
+        registry.errors()
+    );
+    let tool_ref = registry
+        .resolve_tool("mcp__slow__wait")
+        .expect("registered MCP tool");
+
+    let first = registry.call_tool(&tool_ref, serde_json::json!({}));
+    assert!(
+        first
+            .unwrap_err()
+            .contains("MCP request 'tools/call' timed out after 100ms")
+    );
+
+    let second = registry
+        .call_tool(&tool_ref, serde_json::json!({}))
+        .expect("second call should reconnect");
+
+    assert_eq!(second.output, "reconnected");
+    let runs = std::fs::read_to_string(state_dir.join("run-count")).expect("run count");
+    assert_eq!(runs, "2");
+}
+
+/// Builds a valid RGBA PNG whose pixel rows are stored uncompressed
+/// (deflate "stored" blocks), so its size tracks `width * height` the way
+/// a detailed screenshot's does.
+#[cfg(unix)]
+fn uncompressed_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let table = (0..256u32)
+            .map(|entry| {
+                (0..8).fold(entry, |crc, _| {
+                    if crc & 1 == 1 {
+                        0xEDB8_8320 ^ (crc >> 1)
+                    } else {
+                        crc >> 1
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        !bytes.iter().fold(!0u32, |crc, byte| {
+            table[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8)
+        })
+    }
+    fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        let length = u32::try_from(data.len()).expect("PNG chunk length");
+        png.extend_from_slice(&length.to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        let crc = crc32(&png[start..]);
+        png.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut rows = Vec::new();
+    for y in 0..height {
+        rows.push(0); // filter type: none
+        for x in 0..width {
+            rows.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8, 0xFF]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = rows.chunks(usize::from(u16::MAX)).collect::<Vec<_>>();
+    for (index, block) in blocks.iter().enumerate() {
+        // BFINAL on the last block; BTYPE 00 means stored.
+        zlib.push(u8::from(index + 1 == blocks.len()));
+        let length = u16::try_from(block.len()).expect("stored block length");
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (a, b) = rows.iter().fold((1u32, 0u32), |(a, b), byte| {
+        let a = (a + u32::from(*byte)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    // 8-bit RGBA, deflate, adaptive filtering, no interlace.
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    push_chunk(&mut png, b"IHDR", &header);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[cfg(unix)]
+#[test]
+fn a_screenshot_sized_png_arrives_through_the_stdio_transport() {
+    use base64::Engine as _;
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let server = temp_dir.path().join("screenshot_mcp_server.sh");
+    let response_file = temp_dir.path().join("screenshot-response.jsonl");
+    // 1024x768 RGBA stored uncompressed: about 3 MiB, the size of a
+    // detailed Retina screenshot.
+    let png = uncompressed_png(1024, 768);
+    assert!(png.len() > 3 * 1024 * 1024, "PNG is {} bytes", png.len());
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
