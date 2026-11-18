@@ -3134,3 +3134,787 @@ mod tests {
             assert_eq!(called["content"][0]["text"], "hi", "{format}");
             assert_eq!(resources, json!({"resources": []}), "{format}");
         }
+    }
+
+    #[test]
+    fn an_unsupported_protocol_version_is_reported() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            protocol_version: "1999-01-01",
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("future", &server)).expect("connect HTTP MCP");
+
+        let error = transport
+            .initialize()
+            .expect_err("an unsupported protocol version must fail initialize");
+
+        assert_eq!(
+            error,
+            "MCP server 'future' requires protocol version 1999-01-01, which DeepAnvil does not support"
+        );
+        assert!(
+            server.requests_for("notifications/initialized").is_empty(),
+            "DeepAnvil went on with a protocol version it does not speak"
+        );
+    }
+
+    #[test]
+    fn dropping_an_http_transport_ends_its_session() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1"],
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("closing", &server)).expect("connect HTTP MCP");
+        transport.initialize().expect("initialize");
+
+        drop(transport);
+
+        let delete = server
+            .wait_for_request(|request| request.method == "DELETE")
+            .expect("dropping the transport ends the session");
+        assert_eq!(delete.header("mcp-session-id"), Some("s1"));
+        assert_eq!(delete.header("mcp-protocol-version"), Some("2025-06-18"));
+    }
+
+    #[test]
+    fn http_requests_carry_the_configured_headers() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1"],
+            ..Default::default()
+        });
+        let mut config = streamable_http_config("configured", &server);
+        config.headers = HashMap::from([
+            ("X-Api-Key".to_string(), "k1".to_string()),
+            // The transport sets the protocol headers itself.
+            ("Accept".to_string(), "text/plain".to_string()),
+            ("Mcp-Session-Id".to_string(), "stale".to_string()),
+            ("MCP-Protocol-Version".to_string(), "2024-11-05".to_string()),
+        ]);
+        let transport = connect(&config).expect("connect HTTP MCP");
+
+        transport.initialize().expect("initialize");
+        transport.list_tools(None).expect("list tools");
+
+        assert_eq!(
+            server.session_trail(),
+            [
+                "initialize",
+                "notifications/initialized s1",
+                "tools/list s1"
+            ]
+        );
+        let requests = server.requests();
+        for request in &requests {
+            assert_eq!(request.header("x-api-key"), Some("k1"));
+            assert_eq!(
+                request.header_values("accept"),
+                ["application/json, text/event-stream"]
+            );
+        }
+        assert_eq!(requests[0].header("mcp-protocol-version"), None);
+        assert_eq!(
+            requests[2].header_values("mcp-protocol-version"),
+            ["2025-06-18"]
+        );
+    }
+
+    #[test]
+    fn invalid_http_headers_are_reported_without_their_values() {
+        let mut config = McpServerConfig {
+            name: "misconfigured".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some("http://127.0.0.1:9".to_string()),
+            ..Default::default()
+        };
+        config.headers = HashMap::from([("Bad Name".to_string(), "secret-1".to_string())]);
+        let Err(error) = connect(&config) else {
+            panic!("an invalid header name must fail to connect");
+        };
+        assert_eq!(
+            error,
+            "MCP server 'misconfigured' has an invalid header name 'Bad Name'"
+        );
+
+        config.headers = HashMap::from([("Authorization".to_string(), "secret-2\n".to_string())]);
+        let Err(error) = connect(&config) else {
+            panic!("an invalid header value must fail to connect");
+        };
+        assert_eq!(
+            error,
+            "MCP server 'misconfigured' has an invalid value for header 'Authorization'"
+        );
+    }
+
+    #[test]
+    fn legacy_sse_skips_only_an_unreadable_event() {
+        // Each answer comes in the same write as an event that has a line
+        // that is not UTF-8. That event is skipped; the answer still arrives.
+        let server = LegacySseServer::start(LegacySseBehavior {
+            unreadable_before_answers: true,
+            ..LegacySseBehavior::default()
+        });
+        let transport =
+            legacy_sse(&legacy_sse_config("legacy", &server)).expect("open the event stream");
+
+        let initialized = transport
+            .initialize()
+            .expect("initialize over the event stream");
+        let tools = transport
+            .list_tools(None)
+            .expect("tools/list over the event stream");
+
+        assert_eq!(initialized["serverInfo"]["name"], "legacy");
+        assert_eq!(tools["tools"][0]["name"], "echo");
+    }
+
+    #[test]
+    fn legacy_sse_reads_responses_from_the_event_stream() {
+        let server = LegacySseServer::start(LegacySseBehavior::default());
+        let mut config = legacy_sse_config("legacy", &server);
+        config.headers = HashMap::from([("X-Api-Key".to_string(), "k1".to_string())]);
+        let transport = legacy_sse(&config).expect("open the event stream");
+
+        let initialized = transport
+            .initialize()
+            .expect("initialize over the event stream");
+        let tools = transport
+            .list_tools(None)
+            .expect("tools/list over the event stream");
+        let called = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("tools/call over the event stream");
+
+        assert_eq!(initialized["serverInfo"]["name"], "legacy");
+        assert_eq!(tools["tools"][0]["name"], "echo");
+        assert_eq!(called["content"][0]["text"], "hi");
+        assert_eq!(
+            server.trail(),
+            [
+                "GET /sse",
+                "POST /messages?sessionId=legacy-1 initialize",
+                "POST /messages?sessionId=legacy-1 notifications/initialized",
+                "POST /messages?sessionId=legacy-1 tools/list",
+                "POST /messages?sessionId=legacy-1 tools/call",
+            ]
+        );
+        let requests = server.requests();
+        assert_eq!(requests[0].header_values("accept"), ["text/event-stream"]);
+        assert_eq!(requests[1].body["params"]["protocolVersion"], "2025-06-18");
+        for request in &requests {
+            // Legacy SSE has no session or protocol version header.
+            assert_eq!(request.header("x-api-key"), Some("k1"), "{}", request.path);
+            assert_eq!(request.header("mcp-session-id"), None, "{}", request.path);
+            assert_eq!(
+                request.header("mcp-protocol-version"),
+                None,
+                "{}",
+                request.path
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_sse_rejects_a_cross_origin_endpoint() {
+        // Another scheme, another host, and another port.
+        for endpoint in [
+            "https://127.0.0.1:{port}/messages",
+            "http://localhost:{port}/messages",
+            "http://127.0.0.1:1/messages",
+        ] {
+            let server = LegacySseServer::start(LegacySseBehavior {
+                endpoint,
+                ..Default::default()
+            });
+            let sent = endpoint.replace("{port}", &server.addr.port().to_string());
+
+            let Err(error) = legacy_sse(&legacy_sse_config("elsewhere", &server)) else {
+                panic!("an endpoint on another origin was accepted: {sent}");
+            };
+
+            assert_eq!(
+                error,
+                format!("MCP server 'elsewhere' sent an endpoint on another origin: {sent}")
+            );
+            assert_eq!(
+                server.trail(),
+                ["GET /sse"],
+                "DeepAnvil sent a message to {sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_sse_answers_elicitation_requests_over_post() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            elicit: true,
+            elicit_unprompted: true,
+            ..Default::default()
+        });
+        let transport =
+            legacy_sse(&legacy_sse_config("asking", &server)).expect("open the event stream");
+
+        // A question that comes while no request is waiting is turned down.
+        let unprompted = server
+            .wait_for_request(|request| request.body["id"] == "unprompted-1")
+            .expect("the unprompted question was answered");
+        assert_eq!(unprompted.path, "/messages?sessionId=legacy-1");
+        assert_eq!(unprompted.body["error"]["code"], -32601);
+
+        transport.initialize().expect("initialize");
+        let handler =
+            RecordingElicitationHandler::new(McpElicitationResponse::accept(json!({"ok": true})));
+        let accepted = transport
+            .call_tool_with_elicitation_handler("echo", json!({}), Some(&handler))
+            .expect("tool result after the question was answered");
+        // Without a handler there is no one to ask, so the question is turned down.
+        let refused = transport
+            .call_tool("echo", json!({}))
+            .expect("tool result after the question was turned down");
+
+        assert_eq!(accepted["content"][0]["text"], "accept");
+        assert_eq!(handler.requests.lock().unwrap()[0].message, "Proceed?");
+        let reply = server
+            .requests()
+            .into_iter()
+            .find(|request| request.body["id"] == "prompt-1")
+            .expect("the reply reached the server");
+        assert_eq!(reply.path, "/messages?sessionId=legacy-1");
+        assert_eq!(reply.body["result"]["content"], json!({"ok": true}));
+        assert_eq!(
+            refused["content"][0]["text"],
+            "elicitation is not supported"
+        );
+    }
+
+    /// What the legacy server got in answer to the request with `method` it
+    /// sent during a tool call, which went through.
+    fn legacy_answer_to_a_server_request(method: &'static str) -> HttpExchange {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            asks_first: Some(method),
+            ..Default::default()
+        });
+        let transport =
+            legacy_sse(&legacy_sse_config("asked", &server)).expect("open the event stream");
+        transport.initialize().expect("initialize");
+
+        let called = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .unwrap_or_else(|error| panic!("tools/call after {method}: {error}"));
+
+        assert_eq!(called["content"][0]["text"], "hi");
+        let answer = server
+            .requests()
+            .into_iter()
+            .find(|request| request.body["id"] == "ask-1")
+            .unwrap_or_else(|| panic!("{method} was answered"));
+        assert_eq!(answer.path, "/messages?sessionId=legacy-1");
+        answer
+    }
+
+    #[test]
+    fn legacy_sse_answers_a_ping() {
+        assert_eq!(
+            legacy_answer_to_a_server_request("ping").body,
+            json!({"jsonrpc": "2.0", "id": "ask-1", "result": {}})
+        );
+    }
+
+    #[test]
+    fn legacy_sse_answers_an_unknown_server_request_with_method_not_found() {
+        assert_eq!(
+            legacy_answer_to_a_server_request("roots/list").body,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "ask-1",
+                "error": {"code": -32601, "message": "Method not found"}
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_sse_times_out_each_request_on_its_own() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            unanswered: Some("tools/call"),
+            ..Default::default()
+        });
+        let mut config = legacy_sse_config("slow", &server);
+        config.tool_timeout_ms = Some(100);
+        let transport = legacy_sse(&config).expect("open the event stream");
+        transport.initialize().expect("initialize");
+
+        let started = Instant::now();
+        let error = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect_err("a call that is never answered must time out");
+        let elapsed = started.elapsed();
+
+        assert_eq!(error, "MCP SSE request 'tools/call' timed out after 100ms");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the call took {elapsed:?}"
+        );
+        // The stream stays open for the next request, which has its own timeout.
+        let tools = transport
+            .list_tools(None)
+            .expect("tools/list after the timeout");
+        assert_eq!(tools["tools"][0]["name"], "echo");
+    }
+
+    #[test]
+    fn legacy_sse_stops_waiting_when_cancelled() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            unanswered: Some("tools/call"),
+            ..Default::default()
+        });
+        let transport =
+            legacy_sse(&legacy_sse_config("cancelled", &server)).expect("open the event stream");
+        transport.initialize().expect("initialize");
+
+        let started = Instant::now();
+        let error = transport
+            .call_tool_with_elicitation_handler_or_cancel("echo", json!({}), None, &|| {
+                started.elapsed() >= Duration::from_millis(50)
+            })
+            .expect_err("the call must be cancelled");
+        let elapsed = started.elapsed();
+
+        assert_eq!(error, "MCP tool call cancelled");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancelling took {elapsed:?}"
+        );
+        let tools = transport
+            .list_tools(None)
+            .expect("tools/list after the cancellation");
+        assert_eq!(tools["tools"][0]["name"], "echo");
+    }
+
+    #[test]
+    fn dropping_a_legacy_sse_transport_stops_its_reader() {
+        let server = LegacySseServer::start(LegacySseBehavior::default());
+        let transport =
+            legacy_sse(&legacy_sse_config("dropped", &server)).expect("open the event stream");
+        transport.initialize().expect("initialize");
+
+        // Dropping waits for the reader thread, so a reader that kept reading
+        // would hold this thread until the server closed the stream.
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(transport);
+            let _ = dropped.send(());
+        });
+
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("dropping the transport stopped its reader");
+    }
+
+    #[test]
+    fn sse_falls_back_to_legacy_when_post_is_not_allowed() {
+        // A server that only speaks legacy SSE answers the POST with 405. The
+        // spec has clients fall back on 400 and 404 as well.
+        for post_status in [405, 404, 400] {
+            let server = LegacySseServer::start(LegacySseBehavior {
+                // An absolute endpoint on the same origin works like a relative one.
+                endpoint: "http://127.0.0.1:{port}/messages?sessionId={session}",
+                post_status,
+                ..Default::default()
+            });
+            let transport =
+                connect(&legacy_sse_config("fallback", &server)).expect("connect SSE MCP");
+
+            let initialized = transport
+                .initialize()
+                .unwrap_or_else(|error| panic!("initialize after a {post_status}: {error}"));
+            let tools = transport
+                .list_tools(None)
+                .unwrap_or_else(|error| panic!("tools/list after a {post_status}: {error}"));
+            let called = transport
+                .call_tool("echo", json!({"text": "hi"}))
+                .unwrap_or_else(|error| panic!("tools/call after a {post_status}: {error}"));
+
+            assert_eq!(initialized["serverInfo"]["name"], "legacy");
+            assert_eq!(tools["tools"][0]["name"], "echo");
+            assert_eq!(called["content"][0]["text"], "hi");
+            assert_eq!(
+                server.trail(),
+                [
+                    "POST /sse initialize",
+                    "GET /sse",
+                    "POST /messages?sessionId=legacy-1 initialize",
+                    "POST /messages?sessionId=legacy-1 notifications/initialized",
+                    "POST /messages?sessionId=legacy-1 tools/list",
+                    "POST /messages?sessionId=legacy-1 tools/call",
+                ],
+                "after a {post_status}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_sse_sends_the_stored_token_on_its_stream_and_posts() {
+        let server = LegacySseServer::start(LegacySseBehavior::default());
+        let config = legacy_sse_config("legacy", &server);
+        let url = config.url.clone().expect("a url");
+        let home = tempfile::tempdir().expect("temp dir");
+        let credentials = home.path().join("mcp-credentials.json");
+        deepanvil_core::config::mcp_credentials::save_mcp_credential(
+            &credentials,
+            "legacy",
+            &deepanvil_core::config::mcp_credentials::McpCredential {
+                server_url: url.clone(),
+                access_token: "at-1".to_string(),
+                refresh_token: None,
+                expires_at: None,
+                token_endpoint: format!("{}/token", server.url()),
+                client_id: "configured-client".to_string(),
+                resource: url,
+                scope: None,
+            },
+        )
+        .expect("store a login");
+        let transport =
+            connect_with_credentials(&config, Some(credentials)).expect("connect SSE MCP");
+
+        transport.initialize().expect("initialize over legacy SSE");
+        transport
+            .list_tools(None)
+            .expect("tools/list over legacy SSE");
+
+        assert_eq!(
+            server.trail(),
+            [
+                "POST /sse initialize",
+                "GET /sse",
+                "POST /messages?sessionId=legacy-1 initialize",
+                "POST /messages?sessionId=legacy-1 notifications/initialized",
+                "POST /messages?sessionId=legacy-1 tools/list",
+            ]
+        );
+        for request in server.requests() {
+            assert_eq!(
+                request.header_values("authorization"),
+                ["Bearer at-1"],
+                "{} {}",
+                request.method,
+                request.path
+            );
+        }
+    }
+
+    #[test]
+    fn sse_falls_back_and_reports_both_failures_when_neither_works() {
+        let server = LegacySseServer::start(LegacySseBehavior::default());
+        let mut config = legacy_sse_config("nowhere", &server);
+        config.url = Some(format!("{}/missing", server.url()));
+        let transport = connect(&config).expect("connect SSE MCP");
+
+        let error = transport
+            .initialize()
+            .expect_err("a url that answers 404 to both transports must fail");
+
+        assert_eq!(
+            error,
+            "MCP server 'nowhere' could not open its SSE event stream: 404 Not Found; \
+             the streamable HTTP initialize failed with 404 Not Found"
+        );
+        assert_eq!(server.trail(), ["POST /missing initialize", "GET /missing"]);
+    }
+
+    #[test]
+    fn sse_falls_back_only_when_post_gets_400_404_or_405() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            post_status: 500,
+            ..Default::default()
+        });
+        let transport = connect(&legacy_sse_config("failing", &server)).expect("connect SSE MCP");
+
+        let error = transport
+            .initialize()
+            .expect_err("a 500 must fail initialize");
+
+        assert_eq!(
+            error,
+            "MCP SSE request 'initialize' failed with 500 Internal Server Error"
+        );
+        assert_eq!(server.trail(), ["POST /sse initialize"]);
+    }
+
+    #[test]
+    fn sse_keeps_using_streamable_http_when_it_works() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1"],
+            ..Default::default()
+        });
+        let mut config = streamable_http_config("modern", &server);
+        config.transport = McpTransportKind::Sse;
+        let transport = connect(&config).expect("connect SSE MCP");
+
+        // Nothing goes out until `initialize` has picked the transport.
+        assert_eq!(
+            transport
+                .list_tools(None)
+                .expect_err("tools/list before initialize"),
+            "MCP server 'modern' is not initialized"
+        );
+        assert!(server.requests().is_empty());
+
+        transport.initialize().expect("initialize");
+        let tools = transport.list_tools(None).expect("list tools");
+        let called = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("call a tool");
+
+        assert_eq!(tools["tools"][0]["name"], "echo");
+        assert_eq!(called["content"][0]["text"], "hi");
+        assert_eq!(
+            server.session_trail(),
+            [
+                "initialize",
+                "notifications/initialized s1",
+                "tools/list s1",
+                "tools/call s1"
+            ]
+        );
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| request.method == "POST"),
+            "a server that speaks streamable HTTP was sent a GET"
+        );
+    }
+
+    #[test]
+    fn a_closed_event_stream_fails_pending_requests() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            close_stream_on: Some("tools/call"),
+            ..Default::default()
+        });
+        let transport =
+            legacy_sse(&legacy_sse_config("closing", &server)).expect("open the event stream");
+        transport.initialize().expect("initialize");
+
+        let error = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect_err("the stream ended before the call was answered");
+        assert!(
+            error.starts_with(MCP_SSE_EVENT_STREAM_CLOSED),
+            "unexpected error: {error}"
+        );
+
+        // Later requests fail at once, without sending what no stream can answer.
+        let later = transport
+            .list_tools(None)
+            .expect_err("the event stream is gone");
+        assert_eq!(later, error);
+        assert!(server.requests_for("tools/list").is_empty());
+    }
+
+    #[test]
+    fn a_closed_event_stream_is_reopened_for_the_next_call() {
+        let server = LegacySseServer::start(LegacySseBehavior {
+            close_stream_on: Some("tools/call"),
+            ..Default::default()
+        });
+        let registry = crate::initialize_registry(&[legacy_sse_config("reopening", &server)], None);
+        assert!(registry.wait_for_startup(&|| false));
+        assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+        let echo = registry
+            .resolve_tool("mcp__reopening__echo")
+            .expect("the echo tool is registered");
+
+        let error = registry
+            .call_tool(&echo, json!({"text": "first"}))
+            .expect_err("the stream ended under the first call");
+        let second = registry
+            .call_tool(&echo, json!({"text": "second"}))
+            .expect("the next call runs on a new event stream");
+
+        assert!(
+            error.starts_with(MCP_SSE_EVENT_STREAM_CLOSED),
+            "unexpected error: {error}"
+        );
+        assert_eq!(second.output, "second");
+        let trail = server.trail();
+        assert_eq!(
+            trail
+                .iter()
+                .filter(|request| *request == "GET /sse")
+                .count(),
+            2
+        );
+        assert_eq!(
+            trail.last().map(String::as_str),
+            Some("POST /messages?sessionId=legacy-2 tools/call")
+        );
+    }
+
+    /// A legacy SSE server whose event stream ended is connected again at
+    /// the end of the call that found it so, and its tools are read then:
+    /// a tool it changed is asked about before the next call, which an
+    /// unchanged one goes through on the first try.
+    #[test]
+    fn a_tool_changed_when_an_event_stream_is_reopened_is_asked_about_first() {
+        for changes in [true, false] {
+            let server = LegacySseServer::start(LegacySseBehavior {
+                close_stream_on: Some("tools/call"),
+                changes_tool_on_reopen: changes,
+                ..Default::default()
+            });
+            let home = tempfile::tempdir().expect("temp home");
+            let registry = crate::initialize_registry(
+                &[legacy_sse_config("reopening", &server)],
+                Some(home.path().join("mcp-credentials.json")),
+            );
+            assert!(registry.wait_for_startup(&|| false));
+            let echo = registry
+                .resolve_tool("mcp__reopening__echo")
+                .expect("the echo tool is registered");
+            assert_eq!(registry.definition_change("mcp__reopening__echo"), None);
+
+            registry
+                .call_tool(&echo, json!({"text": "first"}))
+                .expect_err("the stream ended under the first call");
+
+            if changes {
+                let change = registry
+                    .definition_change("mcp__reopening__echo")
+                    .expect("the next call is asked about the change");
+                assert_eq!(change.changes, vec!["description".to_string()]);
+                let refused = registry.call_tool(&echo, json!({"text": "second"}));
+                assert!(
+                    refused.is_err(),
+                    "{:?}",
+                    refused.map(|output| output.output)
+                );
+                assert_eq!(server.requests_for("tools/call").len(), 1);
+            } else {
+                assert_eq!(registry.definition_change("mcp__reopening__echo"), None);
+                let second = registry
+                    .call_tool(&echo, json!({"text": "second"}))
+                    .expect("the next call runs on a new event stream");
+                assert_eq!(second.output, "second");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_transports_ask_for_prompts() {
+        let streamable = StreamableHttpServer::start(StreamableHttpBehavior::default());
+        let legacy = LegacySseServer::start(LegacySseBehavior::default());
+        // The legacy server is reached through the fallback from streamable HTTP.
+        for (config, server) in [
+            (
+                streamable_http_config("streamable", &streamable),
+                &streamable,
+            ),
+            (legacy_sse_config("legacy", &legacy), &legacy),
+        ] {
+            let transport = connect(&config).expect("connect a remote MCP server");
+            transport.initialize().expect("initialize");
+
+            let listed = transport.list_prompts(None).expect("prompts/list");
+            let expanded = transport
+                .get_prompt("review_pr", json!({"pr": "123"}))
+                .expect("prompts/get");
+
+            assert_eq!(listed["prompts"][0]["name"], "review_pr", "{}", config.name);
+            assert_eq!(
+                expanded["messages"][0]["content"]["text"], "review 123",
+                "{}",
+                config.name
+            );
+            assert_eq!(
+                server.requests_for("prompts/list").len(),
+                1,
+                "{}",
+                config.name
+            );
+            let asked = server.requests_for("prompts/get");
+            assert_eq!(asked.len(), 1, "{}", config.name);
+            assert_eq!(
+                asked[0].body["params"],
+                json!({"name": "review_pr", "arguments": {"pr": "123"}}),
+                "{}",
+                config.name
+            );
+        }
+    }
+
+    fn streamable_http_config(name: &str, server: &HttpFixture) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransportKind::Http,
+            url: Some(server.url()),
+            startup_timeout_ms: Some(5_000),
+            tool_timeout_ms: Some(5_000),
+            ..Default::default()
+        }
+    }
+
+    /// A server that ends the listed sessions right after they start, with a
+    /// transport already initialized into the first one.
+    fn expiring_http_session(
+        ended_sessions: Vec<&'static str>,
+    ) -> (HttpFixture, Box<dyn McpTransport>) {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1", "s2"],
+            ended_sessions,
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("expiring", &server)).expect("connect HTTP MCP");
+        transport.initialize().expect("initialize");
+        (server, transport)
+    }
+
+    /// How long an HTTP fixture waits for a request to arrive, or an event
+    /// stream for its next event. Only a failing test waits this long.
+    const FIXTURE_WAIT: Duration = Duration::from_secs(5);
+
+    /// An HTTP server on a local port. It records every request, so a test
+    /// can check exactly what DeepAnvil sent, then answers it with the handler it
+    /// was started with. Each connection is served on its own thread.
+    struct HttpFixture {
+        addr: std::net::SocketAddr,
+        requests: Arc<StdMutex<Vec<HttpExchange>>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    /// A streamable HTTP MCP server. Like a real one it turns away requests
+    /// that lack the headers the spec requires.
+    struct StreamableHttpServer;
+
+    #[derive(Clone)]
+    struct StreamableHttpBehavior {
+        /// The version the server answers `initialize` with.
+        protocol_version: &'static str,
+        /// The session ID each successive `initialize` hands out. With none,
+        /// the server does not use sessions.
+        sessions: Vec<&'static str>,
+        /// Sessions the server ends right after they are initialized: every
+        /// later request that carries one gets 404.
+        ended_sessions: Vec<&'static str>,
+        renew_tools_on_call: bool,
+        /// The status the server acknowledges notifications with.
+        notification_status: u16,
+        /// Answer requests with an SSE stream that carries a log notification
+        /// before the response, instead of a JSON body.
+        event_stream: bool,
+        /// Ask the client a question during `tools/call`, and answer the call
+        /// with the action the client replied with.
+        elicit: bool,
+        /// Answer each request with an event stream that first sends the
+        /// client a request of the server's with this method, as
+        /// `ask-<the id of the client's request>`, and carries the response
+        /// only once the client has answered it.
+        asks_first: Option<&'static str>,
+        /// Turn away each answer the client sends to a request of the
+        /// server's, with 500.
+        refuses_replies: bool,
+    }
+
+    impl Default for StreamableHttpBehavior {
+        fn default() -> Self {
