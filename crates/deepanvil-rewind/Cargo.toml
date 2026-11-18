@@ -1,0 +1,17 @@
+[package]
+name = "deepanvil-rewind"
+version = "0.1.0"
+edition = "2024"
+description = "Content-addressed file checkpoints for DeepAnvil /rewind: blob store, restore planner and crash-safe applier"
+license = "MIT"
+
+[dependencies]
+deepanvil-platform = { path = "../deepanvil-platform" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zstd = { workspace = true }
+similar = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
