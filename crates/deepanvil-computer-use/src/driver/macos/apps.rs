@@ -889,3 +889,893 @@ mod tests {
             vec![9, 10, 11]
         );
     }
+
+    fn application_fixture(root: &std::path::Path, folder: &str, id: &str) {
+        let contents = root.join(format!("{folder}.app/Contents"));
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleName</key><string>TextEdit</string>
+<key>CFBundleDisplayName</key><string>Localized Editor</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn running_fixture(id: &str, name: &str, pid: i32) -> AppInfo {
+        AppInfo {
+            bundle_id: id.into(),
+            name: name.into(),
+            pid: Some(pid),
+            category: None,
+            windows: vec![],
+        }
+    }
+
+    #[test]
+    fn part6_launch_prefers_the_running_instances_own_exact_bundle() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let installed = temp.path().join("Applications");
+        let running = temp.path().join("RunningCopy");
+        application_fixture(&installed, "TextEdit", "dev.deepanvil.launch-copy");
+        application_fixture(&running, "TextEdit", "dev.deepanvil.launch-copy");
+        let running_path = running.join("TextEdit.app");
+        let running_url =
+            NSURL::fileURLWithPath(&NSString::from_str(&running_path.to_string_lossy()));
+        let bundle = find_exact_launch_bundle(
+            "dev.deepanvil.launch-copy",
+            std::slice::from_ref(&installed),
+            Some(running_url.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            bundle.bundleURL().path().unwrap().to_string(),
+            running_path.to_string_lossy(),
+            "an installed second copy must not displace the running bundle"
+        );
+        assert!(
+            find_exact_launch_bundle("dev.deepanvil.launch-copy", &[], Some(running_url))
+                .unwrap()
+                .is_some(),
+            "a running copy need not live in the application roots"
+        );
+        // A running URL with a different canonical ID cannot substitute for approval.
+        application_fixture(temp.path(), "WrongCopy", "DEV.DEEPANVIL.LAUNCH-COPY");
+        let wrong_url = NSURL::fileURLWithPath(&NSString::from_str(
+            &temp.path().join("WrongCopy.app").to_string_lossy(),
+        ));
+        for url in [None, Some(wrong_url)] {
+            let bundle = find_exact_launch_bundle(
+                "dev.deepanvil.launch-copy",
+                std::slice::from_ref(&installed),
+                url,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                bundle.bundleURL().path().unwrap().to_string(),
+                installed.join("TextEdit.app").to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn part5_launch_binding_refuses_name_and_case_fallbacks() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "TextEdit", "dev.deepanvil.launch");
+        for input in ["TextEdit", "DEV.DEEPANVIL.LAUNCH", "dev.deepanvil.missing"] {
+            assert!(
+                find_exact_launch_bundle(input, &[temp.path().into()], None)
+                    .unwrap()
+                    .is_none(),
+                "launch must not re-resolve {input}"
+            );
+        }
+        let exact = find_exact_launch_bundle("dev.deepanvil.launch", &[temp.path().into()], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exact.bundleIdentifier().unwrap().to_string(),
+            "dev.deepanvil.launch"
+        );
+    }
+
+    #[test]
+    fn folder_only_alias_is_allowed_when_neither_bundle_name_is_declared() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "dev.deepanvil.alias", "dev.deepanvil.running");
+        let plist = temp.path().join("dev.deepanvil.alias.app/Contents/Info.plist");
+        let body = std::fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<key>CFBundleName</key><string>TextEdit</string>", "")
+            .replace(
+                "<key>CFBundleDisplayName</key><string>Localized Editor</string>",
+                "",
+            );
+        std::fs::write(plist, body).unwrap();
+        let running = running_fixture("dev.deepanvil.running", "Localized UI Name", 42);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.alias",
+                false,
+                vec![running],
+                &[temp.path().into()]
+            )
+            .unwrap()
+            .bundle_id,
+            "dev.deepanvil.running"
+        );
+        assert_eq!(
+            resolve_with_apps("dev.deepanvil.alias", true, vec![], &[temp.path().into()])
+                .unwrap()
+                .bundle_id,
+            "dev.deepanvil.running"
+        );
+    }
+
+    #[test]
+    fn part6_dotted_folder_alias_cannot_hide_a_declared_display_name() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "dev.deepanvil.alias", "dev.deepanvil.display-name");
+        let plist = temp.path().join("dev.deepanvil.alias.app/Contents/Info.plist");
+        let text = std::fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<key>CFBundleName</key><string>TextEdit</string>", "");
+        std::fs::write(plist, text).unwrap();
+        let running = running_fixture("dev.deepanvil.display-name", "dev.deepanvil.alias", 42);
+        for (allow, apps) in [(true, vec![]), (false, vec![running])] {
+            assert_eq!(
+                resolve_with_apps("dev.deepanvil.alias", allow, apps, &[temp.path().into()])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::AppNotFound,
+                "a declared CFBundleDisplayName rules out a dotted folder alias"
+            );
+        }
+    }
+
+    #[test]
+    fn part5_renamed_folder_alias_is_rejected_on_both_running_and_installed_paths() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "dev.deepanvil.alias", "dev.deepanvil.running");
+        let running = running_fixture("dev.deepanvil.running", "dev.deepanvil.alias", 42);
+        for (allow, apps) in [(false, vec![running]), (true, vec![])] {
+            assert_eq!(
+                resolve_with_apps("dev.deepanvil.alias", allow, apps, &[temp.path().into()])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::AppNotFound
+            );
+        }
+    }
+
+    #[test]
+    fn part5_same_id_instances_choose_frontmost_or_first() {
+        let first = running_fixture("dev.deepanvil.multi", "Multi", 42);
+        let second = running_fixture("dev.deepanvil.multi", "Multi", 43);
+        assert_eq!(
+            select_instance("dev.deepanvil.multi", vec![&first, &second], Some(43)).unwrap(),
+            Some(&second)
+        );
+        assert_eq!(
+            select_instance("dev.deepanvil.multi", vec![&first, &second], Some(99)).unwrap(),
+            Some(&first)
+        );
+        assert_eq!(
+            select_instance("dev.deepanvil.multi", vec![&first, &second], None).unwrap(),
+            Some(&first)
+        );
+        let variant = running_fixture("DEV.DEEPANVIL.MULTI", "Variant", 44);
+        assert_eq!(
+            select_instance("Dev.DeepAnvil.Multi", vec![&first, &variant], Some(44))
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppAmbiguous
+        );
+    }
+
+    #[test]
+    fn part5_same_id_instances_resolve_as_one_app() {
+        let first = running_fixture("dev.deepanvil.multi", "Multi", 42);
+        let second = running_fixture("dev.deepanvil.multi", "Multi", 43);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.multi",
+                false,
+                vec![first.clone(), second.clone()],
+                &[]
+            )
+            .unwrap()
+            .bundle_id,
+            "dev.deepanvil.multi"
+        );
+        assert_eq!(
+            resolve_with_apps(
+                "DEV.DEEPANVIL.MULTI",
+                false,
+                vec![first.clone(), second.clone()],
+                &[]
+            )
+            .unwrap()
+            .bundle_id,
+            "dev.deepanvil.multi"
+        );
+        assert_eq!(
+            resolve_with_apps("Multi", false, vec![first, second], &[])
+                .unwrap()
+                .bundle_id,
+            "dev.deepanvil.multi"
+        );
+    }
+
+    #[test]
+    fn part4_identity_launch_guard_keeps_the_selected_canonical_id() {
+        let impostor = running_fixture("com.apple.passwords", "Passwords", 42);
+        assert_eq!(
+            require_bundle_identity("com.apple.Passwords", &impostor)
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+        let canonical = running_fixture("com.apple.Passwords", "Passwords", 43);
+        assert!(require_bundle_identity("com.apple.Passwords", &canonical).is_ok());
+    }
+
+    #[test]
+    fn part4_dotted_inputs_cannot_use_a_running_localized_name_alone() {
+        let impostor = running_fixture("dev.deepanvil.impostor", "dev.deepanvil.wanted", 42);
+        assert_eq!(
+            resolve_with_apps("dev.deepanvil.wanted", false, vec![impostor.clone()], &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+        assert_eq!(
+            resolve_with_apps("dev.deepanvil.wanted", true, vec![impostor], &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+    }
+
+    #[test]
+    fn part4_dotted_display_name_is_not_a_declared_running_alias() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "OtherFolder", "dev.deepanvil.impostor");
+        let plist = temp.path().join("OtherFolder.app/Contents/Info.plist");
+        std::fs::write(
+            &plist,
+            std::fs::read_to_string(&plist)
+                .unwrap()
+                .replace("Localized Editor", "dev.deepanvil.wanted"),
+        )
+        .unwrap();
+        let impostor = running_fixture("dev.deepanvil.impostor", "Localized UI Name", 42);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.wanted",
+                false,
+                vec![impostor],
+                &[temp.path().into()]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+    }
+
+    #[test]
+    fn part4_dotted_running_folder_alias_belongs_to_the_exact_same_bundle() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "dev.deepanvil.alias", "dev.deepanvil.running");
+        let declared = running_fixture("dev.deepanvil.running", "Localized UI Name", 42);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.alias",
+                false,
+                vec![declared],
+                &[temp.path().into()]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+        let variant = running_fixture("DEV.DEEPANVIL.RUNNING", "dev.deepanvil.alias", 43);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.alias",
+                false,
+                vec![variant],
+                &[temp.path().into()]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+    }
+
+    #[test]
+    fn part4_dotted_installed_id_never_aliases_a_different_running_app() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "Installed", "dev.deepanvil.wanted");
+        application_fixture(temp.path(), "dev.deepanvil.wanted", "dev.deepanvil.other");
+        let other = running_fixture("dev.deepanvil.other", "dev.deepanvil.wanted", 42);
+        assert_eq!(
+            resolve_with_apps(
+                "dev.deepanvil.wanted",
+                false,
+                vec![other.clone()],
+                &[temp.path().into()]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+        assert_eq!(
+            resolve_with_apps("dev.deepanvil.wanted", true, vec![other], &[temp.path().into()])
+                .unwrap()
+                .bundle_id,
+            "dev.deepanvil.wanted"
+        );
+    }
+
+    #[test]
+    fn part4_identity_running_exact_match_precedes_case_folded_match() {
+        let impostor = running_fixture("com.apple.passwords", "Passwords", 42);
+        let canonical = running_fixture("com.apple.Passwords", "Passwords", 43);
+        assert_eq!(
+            resolve_with_apps(
+                "com.apple.Passwords",
+                false,
+                vec![impostor, canonical.clone()],
+                &[]
+            )
+            .unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn part4_identity_approved_id_never_accepts_a_case_variant() {
+        let impostor = running_fixture("com.apple.passwords", "Passwords", 42);
+        assert_eq!(
+            resolve_approved_from_apps("com.apple.Passwords", vec![impostor])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+        let canonical = running_fixture("com.apple.Passwords", "Passwords", 43);
+        assert_eq!(
+            resolve_approved_from_apps("com.apple.Passwords", vec![canonical.clone()]).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn part4_identity_installed_canonical_passwords_cannot_be_lowered_by_a_running_impostor() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "Passwords", "com.apple.Passwords");
+        let impostor = running_fixture("com.apple.passwords", "Passwords", 42);
+        let resolved = resolve_with_apps(
+            "com.apple.Passwords",
+            true,
+            vec![impostor.clone()],
+            &[temp.path().into()],
+        )
+        .unwrap();
+        assert_eq!(resolved.bundle_id, "com.apple.Passwords");
+        assert_eq!(
+            crate::apps::risk_tier(&resolved.bundle_id, resolved.category.as_deref(), None),
+            crate::apps::RiskTier::Forbidden
+        );
+        assert_eq!(
+            resolve_with_apps(
+                "com.apple.Passwords",
+                false,
+                vec![impostor],
+                &[temp.path().into()]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+    }
+
+    #[test]
+    fn part4_identity_running_case_variants_are_ambiguous_without_an_exact_match() {
+        let lower = running_fixture("dev.deepanvil.case-app", "Lower", 42);
+        let upper = running_fixture("dev.deepanvil.Case-App", "Upper", 43);
+        assert_eq!(
+            resolve_with_apps(
+                "DEV.DEEPANVIL.CASE-APP",
+                false,
+                vec![lower.clone(), upper.clone()],
+                &[]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppAmbiguous
+        );
+        assert_eq!(
+            resolve_with_apps("dev.deepanvil.Case-App", false, vec![lower, upper.clone()], &[]).unwrap(),
+            upper
+        );
+    }
+
+    #[test]
+    fn part4_identity_installed_case_variants_are_ambiguous_without_an_exact_match() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "Lower", "dev.deepanvil.case-app");
+        application_fixture(temp.path(), "Upper", "dev.deepanvil.Case-App");
+        assert_eq!(
+            resolve_with_apps("DEV.DEEPANVIL.CASE-APP", true, vec![], &[temp.path().into()])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppAmbiguous
+        );
+        for id in ["dev.deepanvil.case-app", "dev.deepanvil.Case-App"] {
+            assert_eq!(
+                resolve_with_apps(id, true, vec![], &[temp.path().into()])
+                    .unwrap()
+                    .bundle_id,
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_id_resolution_is_case_insensitive_and_retains_canonical_identity() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "CaseApp", "dev.deepanvil.case-app");
+        let running = AppInfo {
+            bundle_id: "dev.deepanvil.case-app".into(),
+            name: "CaseApp".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        assert_eq!(
+            resolve_with_apps("DEV.DEEPANVIL.CASE-APP", false, vec![running.clone()], &[]).unwrap(),
+            running
+        );
+        assert_eq!(
+            resolve_with_apps("DEV.DEEPANVIL.CASE-APP", true, vec![], &[temp.path().into()])
+                .unwrap()
+                .bundle_id,
+            "dev.deepanvil.case-app"
+        );
+        assert!(require_bundle_identity(&running.bundle_id, &running).is_ok());
+    }
+
+    #[test]
+    fn dotted_app_names_resolve_only_when_the_bundle_owns_the_name() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "zoom.us", "dev.deepanvil.zoom");
+        let plist = temp.path().join("zoom.us.app/Contents/Info.plist");
+        let text = std::fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<string>TextEdit</string>", "<string>zoom.us</string>");
+        std::fs::write(&plist, text).unwrap();
+        application_fixture(temp.path(), "OtherFolder", "dev.deepanvil.draw");
+        let plist = temp.path().join("OtherFolder.app/Contents/Info.plist");
+        let text = std::fs::read_to_string(&plist)
+            .unwrap()
+            .replace(
+                "<string>Localized Editor</string>",
+                "<string>draw.io</string>",
+            )
+            .replace("<string>TextEdit</string>", "<string>draw.io</string>");
+        std::fs::write(&plist, text).unwrap();
+        for (name, id) in [("zoom.us", "dev.deepanvil.zoom"), ("draw.io", "dev.deepanvil.draw")] {
+            assert_eq!(
+                resolve_with_apps(name, true, vec![], &[temp.path().into()])
+                    .unwrap()
+                    .bundle_id,
+                id
+            );
+            let running = AppInfo {
+                bundle_id: id.into(),
+                name: name.into(),
+                pid: Some(42),
+                category: None,
+                windows: vec![],
+            };
+            assert_eq!(
+                resolve_with_apps(name, false, vec![running.clone()], &[temp.path().into()])
+                    .unwrap(),
+                running
+            );
+        }
+        let localized = AppInfo {
+            bundle_id: "dev.deepanvil.zoom".into(),
+            name: "本地名称".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        assert_eq!(
+            resolve_with_apps(
+                "zoom.us",
+                false,
+                vec![localized.clone()],
+                &[temp.path().into()]
+            )
+            .unwrap(),
+            localized
+        );
+        application_fixture(temp.path(), "folder.only", "dev.deepanvil.folder");
+        let plist = temp.path().join("folder.only.app/Contents/Info.plist");
+        let text = std::fs::read_to_string(&plist)
+            .unwrap()
+            .replace("<key>CFBundleName</key><string>TextEdit</string>", "")
+            .replace(
+                "<key>CFBundleDisplayName</key><string>Localized Editor</string>",
+                "",
+            );
+        std::fs::write(&plist, text).unwrap();
+        assert_eq!(
+            resolve_with_apps("folder.only", true, vec![], &[temp.path().into()])
+                .unwrap()
+                .bundle_id,
+            "dev.deepanvil.folder"
+        );
+        // Exact IDs still win over another app which owns that display name.
+        let real = AppInfo {
+            bundle_id: "zoom.us".into(),
+            name: "Real identity".into(),
+            pid: Some(43),
+            category: None,
+            windows: vec![],
+        };
+        let named = AppInfo {
+            bundle_id: "dev.deepanvil.zoom".into(),
+            name: "zoom.us".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        assert_eq!(
+            resolve_with_apps("zoom.us", false, vec![named, real.clone()], &[]).unwrap(),
+            real
+        );
+    }
+
+    #[test]
+    fn installed_name_resolution_reads_case_insensitive_bundles_in_each_application_root() {
+        for folder in [
+            "Applications",
+            "System/Applications",
+            "System/Applications/Utilities",
+            "Home/Applications",
+        ] {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let root = temp.path().join(folder);
+            application_fixture(&root, "TeXtEdIt", "dev.deepanvil.test.installed.textedit");
+            let roots = [temp.path().join("missing"), root];
+            for name in [
+                "TextEdit",
+                "textedit",
+                "TEXTEDIT",
+                "dev.deepanvil.test.installed.textedit",
+            ] {
+                let resolved = resolve_with_apps(name, true, vec![], &roots).unwrap();
+                assert_eq!(resolved.bundle_id, "dev.deepanvil.test.installed.textedit");
+                assert_eq!(resolved.name, "Localized Editor");
+                assert_eq!(
+                    resolved.category.as_deref(),
+                    Some("public.app-category.productivity")
+                );
+                assert_eq!(resolved.pid, None);
+                assert!(resolved.windows.is_empty());
+            }
+            assert_eq!(
+                resolve_with_apps("TextEdit", false, vec![], &roots)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::AppNotFound
+            );
+        }
+    }
+
+    #[test]
+    fn installed_name_resolution_preserves_running_bundle_id_and_name_precedence() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "TextEdit", "dev.deepanvil.test.installed.textedit");
+        let running = AppInfo {
+            bundle_id: "dev.deepanvil.test.running.textedit".into(),
+            name: "TextEdit".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        for name in ["textedit", "dev.deepanvil.test.running.textedit"] {
+            assert_eq!(
+                resolve_with_apps(name, true, vec![running.clone()], &[temp.path().into()])
+                    .unwrap(),
+                running
+            );
+        }
+    }
+
+    #[test]
+    fn installed_name_resolution_does_not_invent_ids_for_invalid_or_missing_bundles() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (name, plist) in [
+            (
+                "NoId",
+                "<plist version=\"1.0\"><dict><key>CFBundleName</key><string>NoId</string></dict></plist>",
+            ),
+            ("Invalid", "invalid plist"),
+        ] {
+            let contents = temp.path().join(format!("{name}.app/Contents"));
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        }
+        std::fs::create_dir(temp.path().join("MissingInfo.app")).unwrap();
+        for name in ["NoId", "Invalid", "MissingInfo", "Absent", "../NoId"] {
+            assert_eq!(
+                resolve_with_apps(name, true, vec![], &[temp.path().into()])
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::AppNotFound
+            );
+        }
+    }
+
+    #[test]
+    fn installed_name_resolution_reports_duplicate_names_instead_of_choosing_an_identity() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let roots = [
+            temp.path().join("Applications"),
+            temp.path().join("Home/Applications"),
+        ];
+        application_fixture(&roots[0], "TextEdit", "dev.deepanvil.test.first.textedit");
+        application_fixture(&roots[1], "textedit", "dev.deepanvil.test.second.textedit");
+        let error = resolve_with_apps("TEXTEDIT", true, vec![], &roots).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::AppAmbiguous);
+        assert_eq!(
+            error
+                .candidates
+                .iter()
+                .map(|a| a.bundle_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "dev.deepanvil.test.first.textedit",
+                "dev.deepanvil.test.second.textedit"
+            ]
+        );
+        let by_id =
+            resolve_with_apps("dev.deepanvil.test.second.textedit", true, vec![], &roots).unwrap();
+        assert_eq!(by_id.bundle_id, "dev.deepanvil.test.second.textedit");
+    }
+
+    #[test]
+    fn a_bundle_id_input_cannot_resolve_a_differently_named_app_by_a_renamed_folder() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "com.real.app", "dev.deepanvil.other-app");
+        assert_eq!(
+            resolve_with_apps("com.real.app", true, vec![], &[temp.path().into()])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+        let impostor = AppInfo {
+            bundle_id: "dev.deepanvil.other-app".into(),
+            name: "com.real.app".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        assert_eq!(
+            resolve_with_apps("com.real.app", false, vec![impostor], &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::AppNotFound
+        );
+        let real = AppInfo {
+            bundle_id: "com.real.app".into(),
+            name: "Real".into(),
+            pid: Some(43),
+            category: None,
+            windows: vec![],
+        };
+        assert_eq!(
+            resolve_with_apps("com.real.app", false, vec![real.clone()], &[]).unwrap(),
+            real
+        );
+    }
+
+    #[test]
+    fn running_app_names_accept_raw_bundle_and_folder_names_as_well_as_localized_name() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        application_fixture(temp.path(), "EditorFolder", "dev.deepanvil.localized-editor");
+        let app = AppInfo {
+            bundle_id: "dev.deepanvil.localized-editor".into(),
+            name: "文本编辑".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        for name in [
+            "TextEdit",
+            "textedit",
+            "EditorFolder",
+            "editorfolder",
+            "文本编辑",
+        ] {
+            assert_eq!(
+                resolve_with_apps(name, false, vec![app.clone()], &[temp.path().into()]).unwrap(),
+                app
+            );
+        }
+    }
+
+    #[test]
+    fn an_unavailable_ax_window_uses_the_remaining_launch_deadline() {
+        let started = Instant::now();
+        assert!(!wait_for_accessibility_window(
+            i32::MAX,
+            started + Duration::from_millis(100)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_regular_app_without_shareable_windows_stays_in_the_list() {
+        let app = AppInfo {
+            bundle_id: "dev.deepanvil.windowless".into(),
+            name: "Windowless".into(),
+            pid: Some(42),
+            category: None,
+            windows: vec![],
+        };
+        let facts = CaptureWindowFacts {
+            id: 7,
+            title: "Visible".into(),
+            frame: [0.0, 0.0, 800.0, 600.0],
+            on_screen: true,
+        };
+        let mut visible = app.clone();
+        visible.pid = Some(43);
+        let merged = merge_apps(
+            vec![app.clone(), visible],
+            HashMap::from([(43, vec![facts])]),
+            |_| None,
+        );
+        assert_eq!(merged.iter().find(|info| info.pid == Some(42)), Some(&app));
+        assert_eq!(
+            merged
+                .iter()
+                .find(|info| info.pid == Some(43))
+                .unwrap()
+                .windows,
+            vec![WindowInfo {
+                id: 7,
+                title: "Visible".into(),
+                minimized: false
+            }]
+        );
+    }
+
+    #[test]
+    fn merge_asks_accessibility_only_for_apps_with_capture_windows() {
+        let app = |pid: i32| AppInfo {
+            bundle_id: format!("dev.deepanvil.{pid}"),
+            name: pid.to_string(),
+            pid: Some(pid),
+            category: None,
+            windows: vec![],
+        };
+        let mut asked = vec![];
+        let facts = CaptureWindowFacts {
+            id: 9,
+            title: "Doc".into(),
+            frame: [0.0, 0.0, 800.0, 600.0],
+            on_screen: true,
+        };
+        let merged = merge_apps(
+            vec![app(1), app(2)],
+            HashMap::from([(2, vec![facts])]),
+            |pid| {
+                asked.push(pid);
+                Some(vec![AxWindowFacts {
+                    id: None,
+                    frame: [0.0, 0.0, 800.0, 600.0],
+                    subrole: Some("AXStandardWindow".into()),
+                    minimized: false,
+                }])
+            },
+        );
+        assert_eq!(asked, vec![2]);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|info| info.pid == Some(2))
+                .unwrap()
+                .windows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn slow_window_reads_stop_at_the_listing_deadline() {
+        // Five windows whose reads each take 30 ms, with 50 ms left: the app is
+        // abandoned at the deadline instead of finishing all five reads.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        let mut reads = 0;
+        let facts = read_within(deadline, 0..5, |_, timeout| {
+            assert!(timeout <= APP_AX_TIMEOUT_SECS);
+            reads += 1;
+            std::thread::sleep(Duration::from_millis(30));
+            Some(AxWindowFacts {
+                id: None,
+                frame: [0.0, 0.0, 800.0, 600.0],
+                subrole: None,
+                minimized: false,
+            })
+        });
+        assert_eq!(facts, None);
+        assert!(reads <= 2, "{reads} reads");
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn ax_window_facts_skip_apps_once_the_listing_budget_is_spent() {
+        // A spent deadline returns before any accessibility call, so a hung app
+        // cannot extend list_apps.
+        let started = Instant::now();
+        assert_eq!(
+            ax_window_facts(
+                std::process::id() as i32,
+                started - Duration::from_millis(1)
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_delayed_native_launch_error_is_preserved() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let expected = error(ErrorKind::Failed, "The requested file does not exist");
+        let sent = expected.clone();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            sender.send(Err(sent)).unwrap();
+        });
+        assert_eq!(
+            wait_for_launch(receiver, Instant::now() + Duration::from_secs(1)),
+            Err(expected)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn native_launch_completion_must_arrive_within_the_deadline() {
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        let failure =
+            wait_for_launch(receiver, Instant::now() + Duration::from_millis(10)).unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Failed);
+        assert_eq!(failure.message, "App launch timed out");
+    }
+}
+
+/// Native acceptance uses real running processes with owned application roots.
+#[cfg(feature = "test-utils")]
+pub fn test_resolve_with_running_from_roots(
+    name: &str,
+    allow_not_running: bool,
+    roots: &[std::path::PathBuf],
+) -> Result<AppInfo, DriverError> {
+    resolve_with_apps(name, allow_not_running, list()?, roots)
+}
