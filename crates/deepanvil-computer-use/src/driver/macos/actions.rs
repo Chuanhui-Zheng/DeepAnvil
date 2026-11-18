@@ -995,3 +995,1000 @@ fn focus(
     boundary: &RecipientBoundary<'_>,
 ) -> Result<AxElement, DriverError> {
     if let Some(target) = target {
+        let element = target_element(table, application, target)?;
+        if matches!(target, Target::Point { .. }) {
+            boundary.check(&element, "point")?;
+        }
+        if element.attribute_string("AXRole")?.as_deref() == Some("AXWindow")
+            && application
+                .attribute_element("AXFocusedUIElement")?
+                .is_none()
+        {
+            return Err(foreground("The app has no focused element"));
+        }
+        if let Err(err) = element.set_bool("AXFocused", true) {
+            if err.kind == ErrorKind::Stale {
+                return Err(err);
+            }
+            return Err(foreground(format!(
+                "Could not focus the target: {}",
+                err.message
+            )));
+        }
+        // A successful AX setter on a window can leave no keyboard recipient.
+        // Establish this before sending any text/key event, so fallback cannot
+        // repeat keyboard delivery whose effects are merely unconfirmed.
+        if keyboard_recipient(application, Some(&element))?.is_none() {
+            return Err(foreground("The app has no focused element"));
+        }
+        Ok(element)
+    } else {
+        let element = application
+            .attribute_element("AXFocusedUIElement")?
+            .ok_or_else(|| foreground("The app has no focused element"))?;
+        boundary.check(&element, "focus")?;
+        Ok(element)
+    }
+}
+
+// Share the candidate scan with fake accessibility reads in unit tests.
+fn nearest_offscreen_scroll_target<T: Clone + PartialEq>(
+    entries: impl IntoIterator<Item = T>,
+    scroll_area: &T,
+    deadline: std::time::Instant,
+    mut distance: impl FnMut(&T) -> Result<f64, DriverError>,
+    mut read_parent: impl FnMut(&T) -> Result<Option<T>, DriverError>,
+    mut supports_scroll: impl FnMut(&T) -> Result<bool, DriverError>,
+) -> Result<T, DriverError> {
+    let mut nearest: Option<(f64, T)> = None;
+    'entries: for entry in entries {
+        check_scroll_deadline(deadline)?;
+        let Ok(distance) = distance(&entry) else {
+            continue;
+        };
+        check_scroll_deadline(deadline)?;
+        if distance < 0.0 || nearest.as_ref().is_some_and(|(d, _)| *d <= distance) {
+            continue;
+        }
+        let Ok(mut parent) = read_parent(&entry) else {
+            continue;
+        };
+        while let Some(node) = parent {
+            check_scroll_deadline(deadline)?;
+            if &node == scroll_area {
+                if supports_scroll(&entry).unwrap_or(false) {
+                    nearest = Some((distance, entry.clone()));
+                }
+                break;
+            }
+            parent = match read_parent(&node) {
+                Ok(parent) => parent,
+                Err(_) => continue 'entries,
+            };
+        }
+    }
+    check_scroll_deadline(deadline)?;
+    nearest.map(|(_, target)| target).ok_or_else(|| {
+        foreground("No scroll bar or offscreen element supports background scrolling")
+    })
+}
+
+fn check_scroll_deadline(deadline: std::time::Instant) -> Result<(), DriverError> {
+    if std::time::Instant::now() >= deadline {
+        return Err(error(
+            ErrorKind::Failed,
+            "The background scroll timed out; observe again",
+        ));
+    }
+    Ok(())
+}
+
+fn scroll(
+    table: &ElementTable,
+    mut element: AxElement,
+    direction: Direction,
+    amount: u32,
+    deadline: std::time::Instant,
+) -> Result<Option<f64>, DriverError> {
+    loop {
+        check_scroll_deadline(deadline)?;
+        if element.attribute_string("AXRole")?.as_deref() == Some("AXScrollArea") {
+            break;
+        }
+        element = element
+            .attribute_element("AXParent")?
+            .ok_or_else(|| foreground("No scroll area contains the target"))?;
+    }
+    let vertical = matches!(direction, Direction::Up | Direction::Down);
+    let sign = if matches!(direction, Direction::Up | Direction::Left) {
+        -1.0
+    } else {
+        1.0
+    };
+    if let Some(bar) = element.attribute_element(if vertical {
+        "AXVerticalScrollBar"
+    } else {
+        "AXHorizontalScrollBar"
+    })? {
+        let value = bar
+            .attribute_string("AXValue")?
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| error(ErrorKind::Failed, "The scroll bar has no numeric value"))?;
+        let area = element.position_size()?;
+        let contents = element.elements("AXContents")?;
+        let ratio = contents
+            .first()
+            .map(|c| c.position_size())
+            .transpose()?
+            .map(|c| area[3] / c[3])
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0);
+        let step = ratio.map_or(0.03, |r| 0.1 * r / (1.0 - r));
+        let position = (value + sign * f64::from(amount) * step).clamp(0.0, 1.0);
+        bar.set_number("AXValue", position)?;
+        return Ok(Some(position));
+    }
+    let area = element.position_size()?;
+    let axis = if vertical { 1 } else { 0 };
+    let target = nearest_offscreen_scroll_target(
+        table.entries.iter().map(|entry| entry.element.clone()),
+        &element,
+        deadline,
+        |entry| {
+            let frame = entry.position_size()?;
+            Ok(if sign > 0.0 {
+                frame[axis] - area[axis] - area[axis + 2]
+            } else {
+                area[axis] - frame[axis] - frame[axis + 2]
+            })
+        },
+        |entry| entry.attribute_element("AXParent"),
+        |entry| Ok(entry.actions()?.iter().any(|a| a == "AXScrollToVisible")),
+    )?;
+    target.perform("AXScrollToVisible")?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::CaptureGeometry;
+
+    fn shortcut(keys: &[&str]) -> Action {
+        Action::Key {
+            keys: keys.iter().map(|key| (*key).into()).collect(),
+            target: None,
+        }
+    }
+
+    #[test]
+    fn an_unusable_ax_window_allows_only_lone_cmd_n_recovery() {
+        let missing = error(
+            ErrorKind::WindowNotFound,
+            crate::messages::no_window("Finder"),
+        );
+        let new_window = shortcut(&["cmd", "n"]);
+        assert!(recover_with_app_shortcut(None, &new_window, &missing));
+        assert!(app_shortcut_allowed(
+            parse_combo(&["cmd".into(), "n".into()]).unwrap(),
+            false
+        ));
+        for keys in [
+            &["cmd", "shift", "n"][..],
+            &["cmd", "delete"],
+            &["cmd", "a"],
+            &["cmd", "o"],
+            &["cmd", "down"],
+            &["cmd", "d"],
+            &["cmd", "l"],
+            &["escape"],
+            &["ctrl", "a"],
+        ] {
+            let action = shortcut(keys);
+            assert!(
+                !recover_with_app_shortcut(None, &action, &missing),
+                "{keys:?}"
+            );
+            let Action::Key { keys: combo, .. } = action else {
+                unreachable!()
+            };
+            assert!(
+                !app_shortcut_allowed(parse_combo(&combo).unwrap(), false),
+                "{keys:?}"
+            );
+        }
+        assert!(!recover_with_app_shortcut(Some(45), &new_window, &missing));
+        let targeted = Action::Key {
+            keys: vec!["cmd".into(), "n".into()],
+            target: Some(Target::Element { element: 1 }),
+        };
+        assert!(!recover_with_app_shortcut(None, &targeted, &missing));
+        assert!(!recover_with_app_shortcut(
+            None,
+            &new_window,
+            &error(ErrorKind::Failed, "AX read failed")
+        ));
+    }
+
+    #[test]
+    fn a_genuinely_windowless_app_keeps_general_shortcuts() {
+        // TextEdit's system Open panel belongs to another process; its AX
+        // application lists no window and there are no real user captures.
+        assert!(super::super::windows::windowless(7, &[], Some(&[]), &[]));
+        for keys in [
+            &["cmd", "n"][..],
+            &["cmd", "o"],
+            &["ctrl", "a"],
+            &["escape"],
+        ] {
+            let combo = keys.iter().map(|key| (*key).into()).collect::<Vec<_>>();
+            assert!(
+                app_shortcut_allowed(parse_combo(&combo).unwrap(), true),
+                "{keys:?}"
+            );
+        }
+        assert!(!app_shortcut_allowed(
+            parse_combo(&["cmd".into(), "v".into()]).unwrap(),
+            true
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_windowless_probe_leaves_cmd_n_recovery_to_the_resolver() {
+        assert!(!super::super::windows::windowless(7, &[], None, &[]));
+        let theirs = error(ErrorKind::UserWindow, "only user windows remain");
+        assert!(recover_with_app_shortcut(
+            None,
+            &shortcut(&["cmd", "n"]),
+            &theirs
+        ));
+        assert!(!recover_with_app_shortcut(
+            None,
+            &shortcut(&["cmd", "a"]),
+            &theirs
+        ));
+    }
+
+    #[test]
+    fn typing_into_an_already_focused_element_keeps_its_selection() {
+        assert!(!should_collapse_type_selection(true));
+    }
+
+    #[test]
+    fn typing_into_an_unfocused_element_collapses_its_selection() {
+        assert!(should_collapse_type_selection(false));
+    }
+
+    #[test]
+    fn type_focus_recheck_requires_refocus_and_collapse_after_focus_moves() {
+        for recipient in [None, Some(7)] {
+            let keep_selection = type_target_is_still_focused(true, &42, recipient.as_ref());
+            assert!(
+                !keep_selection,
+                "initial focus alone cannot skip refocusing"
+            );
+            assert!(should_collapse_type_selection(keep_selection));
+        }
+    }
+
+    #[test]
+    fn type_focus_recheck_preserves_selection_only_for_continuous_target_focus() {
+        assert!(type_target_is_still_focused(true, &42, Some(&42)));
+        // Newly acquired focus must still collapse any selection made by Cocoa.
+        assert!(!type_target_is_still_focused(false, &42, Some(&42)));
+        assert!(!type_target_is_still_focused(false, &42, None));
+    }
+
+    #[test]
+    fn a_target_focus_flag_preserves_selection_when_app_focus_is_missing() {
+        for (flag, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let focused = keyboard_target_is_focused(Some(&42), |target| {
+                focused_or_verified_target(None, target, |_| Ok(flag))
+            })
+            .unwrap();
+            assert_eq!(focused, expected);
+            assert_eq!(should_collapse_type_selection(focused), !expected);
+        }
+    }
+
+    #[test]
+    fn another_app_recipient_prevents_skipping_target_focus_or_click() {
+        for (recipient, expected) in [(42, true), (7, false)] {
+            assert_eq!(
+                keyboard_target_is_focused(Some(&42), |target| {
+                    focused_or_verified_target(Some(recipient), target, |_| {
+                        panic!("the application recipient must take precedence")
+                    })
+                })
+                .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_shortcuts_require_a_target_and_preserve_read_errors() {
+        assert!(!keyboard_target_is_focused::<u32>(None, |_| panic!("no element target")).unwrap());
+        let failure = stale();
+        assert_eq!(
+            keyboard_target_is_focused(Some(&42), |_| Err(failure.clone())).unwrap_err(),
+            failure
+        );
+    }
+
+    fn offscreen_target_with_stale_read(stage: &str) -> Result<u32, DriverError> {
+        nearest_offscreen_scroll_target(
+            [1, 2],
+            &9,
+            std::time::Instant::now() + crate::timing::FOREGROUND_ACTION_LIMIT,
+            |entry| {
+                if *entry == 1 && stage == "frame" {
+                    Err(stale())
+                } else {
+                    Ok(f64::from(*entry))
+                }
+            },
+            |entry| match (*entry, stage) {
+                (1, "parent") | (5, "ancestor") => Err(stale()),
+                (1, "ancestor") => Ok(Some(5)),
+                _ => Ok(Some(9)),
+            },
+            |_| Ok(true),
+        )
+    }
+
+    #[test]
+    fn offscreen_scroll_skips_stale_position_and_size() {
+        assert_eq!(offscreen_target_with_stale_read("frame").unwrap(), 2);
+    }
+
+    #[test]
+    fn offscreen_scroll_skips_stale_parent() {
+        assert_eq!(offscreen_target_with_stale_read("parent").unwrap(), 2);
+    }
+
+    #[test]
+    fn offscreen_scroll_skips_stale_ancestor() {
+        assert_eq!(offscreen_target_with_stale_read("ancestor").unwrap(), 2);
+    }
+
+    #[test]
+    fn offscreen_scroll_expired_deadline_prevents_all_reads() {
+        let mut reads = 0;
+        let result = nearest_offscreen_scroll_target(
+            [1],
+            &9,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+            |_| {
+                reads += 1;
+                Ok(1.0)
+            },
+            |_| Ok(Some(9)),
+            |_| Ok(true),
+        );
+        assert_eq!(
+            result
+                .expect_err("an expired action must refuse the scan")
+                .kind,
+            ErrorKind::Failed
+        );
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn offscreen_scroll_parent_walk_uses_the_existing_deadline() {
+        let mut action_reads = 0;
+        let result = nearest_offscreen_scroll_target(
+            [1],
+            &9,
+            std::time::Instant::now() + std::time::Duration::from_millis(1),
+            |_| Ok(1.0),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                Ok(Some(9))
+            },
+            |_| {
+                action_reads += 1;
+                Ok(true)
+            },
+        );
+        let failure = result.expect_err("parent reads must not refresh the action budget");
+        assert_eq!(failure.kind, ErrorKind::Failed);
+        assert!(failure.message.contains("timed out"));
+        assert_eq!(action_reads, 0);
+    }
+
+    // Default test budget only; production must receive the existing action deadline.
+    fn modal_ancestry<T: Clone + PartialEq>(
+        current: T,
+        read: impl FnMut(T) -> Result<ModalStep<T>, DriverError>,
+    ) -> Result<bool, DriverError> {
+        super::modal_ancestry(
+            current,
+            read,
+            std::time::Instant::now() + crate::timing::FOREGROUND_ACTION_LIMIT,
+        )
+    }
+
+    #[test]
+    fn recipient_window_boundary_chooses_background_fallback_or_refusal() {
+        assert_eq!(
+            recipient_delivery(Some(&2), &2, false, "focus").unwrap(),
+            RecipientDelivery::Background
+        );
+        for recipient in [Some(&1), None] {
+            for description in ["focus", "point"] {
+                assert_eq!(
+                    recipient_delivery(recipient, &2, true, description).unwrap(),
+                    RecipientDelivery::Foreground
+                );
+                let failure = recipient_delivery(recipient, &2, false, description).unwrap_err();
+                assert_eq!(failure.kind, ErrorKind::NeedsForeground);
+                assert!(failure.message.contains(description));
+                assert!(failure.message.contains("another window of the app"));
+            }
+        }
+    }
+
+    #[test]
+    fn element_target_keyboard_uses_the_actual_recipients_window() {
+        let target = Some(Target::Element { element: 42 });
+        assert_eq!(
+            keyboard_recipient_delivery(target, &2, true, || Ok(Some(1))).unwrap(),
+            RecipientDelivery::Foreground
+        );
+        let failure = keyboard_recipient_delivery(target, &2, false, || Ok(Some(1))).unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::NeedsForeground);
+        assert!(failure.message.contains("focus"));
+        assert!(failure.message.contains("another window of the app"));
+        for fallback in [false, true] {
+            assert_eq!(
+                keyboard_recipient_delivery(target, &2, fallback, || Ok(Some(2))).unwrap(),
+                RecipientDelivery::Background
+            );
+        }
+    }
+
+    #[test]
+    fn background_focus_uses_only_a_verified_target_when_the_app_omits_focus() {
+        assert_eq!(
+            focused_or_verified_target(None, Some(&42), |_| Ok(Some(true))).unwrap(),
+            Some(42)
+        );
+        for flag in [None, Some(false)] {
+            assert_eq!(
+                focused_or_verified_target(None, Some(&42), |_| Ok(flag)).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            focused_or_verified_target(Some(7), Some(&42), |_| panic!("the real focus wins"))
+                .unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            focused_or_verified_target::<u32>(None, None, |_| panic!("no target")).unwrap(),
+            None
+        );
+        let error = stale();
+        assert_eq!(
+            focused_or_verified_target(None, Some(&42), |_| Err(error.clone())).unwrap_err(),
+            error
+        );
+    }
+
+    #[test]
+    fn part5_parent_fallback_cannot_refresh_an_expired_action_budget() {
+        let mut read = false;
+        let result = super::modal_ancestry(
+            0,
+            |_| {
+                read = true;
+                Ok(ModalStep::Root(false))
+            },
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Failed);
+        assert!(!read);
+        assert!(
+            !super::modal_ancestry(
+                0,
+                |_| Ok(ModalStep::Root(false)),
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn part5_sheet_top_level_prevents_background_delivery_through_its_attachment_window() {
+        // AppKit: field -> AXSplitGroup -> AXSheet -> standard AXWindow.
+        let sheet = ("AXSheet", Some("AXSheet"), false);
+        let standard_window = ("AXWindow", Some("AXStandardWindow"), false);
+        let modal = modal_for_recipient(
+            || Ok(Some(sheet)),
+            |top| Ok(top_level_is_sheet(Some(top.0), top.1)),
+            || Ok(Some(standard_window)),
+            |window| Ok(window.2),
+            || panic!("both shortcuts are readable"),
+        )
+        .unwrap();
+        assert_eq!(
+            check_keyboard_recipient(10, 10, 10, modal)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NeedsForeground
+        );
+    }
+
+    #[test]
+    fn part5_sheet_subrole_on_top_level_also_prevents_background_delivery() {
+        let modal = modal_for_recipient(
+            || Ok(Some(("AXWindow", Some("AXSheet")))),
+            |top| Ok(top_level_is_sheet(Some(top.0), top.1)),
+            || Ok(Some(("AXWindow", Some("AXStandardWindow")))),
+            |_| Ok(false),
+            || panic!("shortcuts are readable"),
+        )
+        .unwrap();
+        assert!(modal);
+    }
+
+    #[test]
+    fn parent_fallback_distinguishes_sheet_window_and_application_roots() {
+        assert_eq!(
+            modal_root(
+                "AXSheet",
+                || panic!("not an attachment window"),
+                || panic!("not an application")
+            )
+            .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            modal_root("AXWindow", || Ok(true), || panic!("not an application")).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            modal_root("AXWindow", || Ok(false), || panic!("not an application")).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            modal_root("AXApplication", || panic!("not a window"), || Ok(false)).unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn part6_fallback_window_uses_sheet_subroles_and_sheet_parents() {
+        for (role, subrole, modal, parent_role, expected) in [
+            (
+                "AXWindow",
+                Some("AXSheet"),
+                Some(false),
+                Some("AXApplication"),
+                true,
+            ),
+            (
+                "AXWindow",
+                Some("AXStandardWindow"),
+                Some(false),
+                Some("AXSheet"),
+                true,
+            ),
+            ("AXSheet", None, Some(false), Some("AXWindow"), true),
+            ("AXWindow", None, Some(true), Some("AXApplication"), true),
+            (
+                "AXWindow",
+                Some("AXStandardWindow"),
+                Some(false),
+                Some("AXApplication"),
+                false,
+            ),
+        ] {
+            let result = modal_ancestry(0, |_| {
+                let modal = modal_root(
+                    role,
+                    || {
+                        Ok(window_metadata_is_modal(
+                            Some(role),
+                            subrole,
+                            modal,
+                            parent_role,
+                        ))
+                    },
+                    || panic!("not an application root"),
+                )?
+                .expect("a sheet or window root ends the walk");
+                Ok(ModalStep::Root(modal))
+            })
+            .unwrap();
+            assert_eq!(
+                result, expected,
+                "{role} {subrole:?}, parent {parent_role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn part4_fallback_window_preserves_inspection_errors() {
+        for kind in [
+            ErrorKind::Stale,
+            ErrorKind::Failed,
+            ErrorKind::NeedsForeground,
+        ] {
+            let failure = error(kind, "window inspection failed");
+            assert_eq!(
+                modal_root("AXWindow", || Err(failure.clone()), || Ok(false)).unwrap_err(),
+                failure
+            );
+        }
+    }
+
+    #[test]
+    fn part4_window_unreadable_role_requires_foreground() {
+        assert!(top_level_is_sheet(None, None));
+    }
+
+    #[test]
+    fn part4_window_fallback_timeout_stays_failed_without_reading() {
+        let failure = modal_ancestry_until(
+            0,
+            |_| panic!("expired checks cannot read AX"),
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Failed);
+    }
+
+    #[test]
+    fn part4_window_avoids_ancestry_reads_for_a_deep_nonmodal_field() {
+        let mut fallback_read = false;
+        let modal = modal_for_recipient(
+            || Ok(Some(1)),
+            |_| Ok(false),
+            || Ok(Some(1)),
+            |_| Ok(false),
+            || {
+                fallback_read = true;
+                modal_ancestry(0, |depth| {
+                    Ok(if depth == 40 {
+                        ModalStep::Root(false)
+                    } else {
+                        ModalStep::Parent(depth + 1)
+                    })
+                })
+            },
+        )
+        .unwrap();
+        assert!(
+            !modal,
+            "a known non-modal top-level element stays background regardless of field depth"
+        );
+        assert!(!fallback_read);
+    }
+
+    #[test]
+    fn top_level_sheet_roles_and_ordinary_windows_are_distinct() {
+        assert!(top_level_is_sheet(Some("AXSheet"), None));
+        assert!(top_level_is_sheet(Some("AXWindow"), Some("AXSheet")));
+        assert!(!top_level_is_sheet(
+            Some("AXWindow"),
+            Some("AXStandardWindow")
+        ));
+    }
+
+    #[test]
+    fn part5_sheet_shortcuts_cover_modal_windows_and_absence_without_a_depth_walk() {
+        for (top, window, expected) in [
+            (Some(false), Some(false), false),
+            (Some(false), Some(true), true),
+            (None, Some(false), true),
+            (None, Some(true), true),
+            (Some(false), None, false),
+        ] {
+            assert_eq!(
+                modal_for_recipient(|| Ok(top), Ok, || Ok(window), Ok, || Ok(true)).unwrap(),
+                expected
+            );
+        }
+        assert!(
+            modal_for_recipient::<bool>(|| Ok(None), Ok, || Ok(None), Ok, || Ok(true)).unwrap()
+        );
+        for kind in [
+            ErrorKind::Stale,
+            ErrorKind::Failed,
+            ErrorKind::NeedsForeground,
+        ] {
+            let failure = error(kind, "top-level read failed");
+            let result = modal_for_recipient::<bool>(
+                || Err(failure.clone()),
+                Ok,
+                || panic!("top read failed"),
+                Ok,
+                || panic!("top read failed"),
+            );
+            if kind == ErrorKind::NeedsForeground {
+                assert!(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err(), failure);
+            }
+        }
+    }
+
+    #[test]
+    fn part6_missing_top_level_walks_past_a_nonmodal_attachment_window() {
+        for fallback_modal in [true, false] {
+            let mut walked = false;
+            let modal = modal_for_recipient(
+                || Ok(None),
+                |_| panic!("no top-level element"),
+                || Ok(Some(false)),
+                Ok,
+                || {
+                    walked = true;
+                    modal_ancestry(0, |depth| {
+                        Ok(if depth == 40 {
+                            ModalStep::Root(fallback_modal)
+                        } else {
+                            ModalStep::Parent(depth + 1)
+                        })
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(modal, fallback_modal);
+            assert!(walked, "an attachment window cannot rule out a sheet");
+        }
+    }
+
+    #[test]
+    fn part4_window_preserves_errors_and_only_falls_back_for_absence() {
+        for kind in [ErrorKind::Stale, ErrorKind::Failed] {
+            let failure = error(kind, "required window read failed");
+            let result = modal_for_recipient::<u32>(
+                || Ok(None),
+                |_| panic!("no top-level element"),
+                || Err(failure.clone()),
+                |_| panic!("no window"),
+                || Ok(false),
+            );
+            assert_eq!(result.unwrap_err(), failure);
+        }
+        assert!(
+            modal_for_recipient::<u32>(
+                || Ok(None),
+                |_| panic!("no top-level element"),
+                || Err(error(ErrorKind::NeedsForeground, "AXWindow Failure")),
+                |_| panic!("no window"),
+                || panic!("Failure must require foreground")
+            )
+            .unwrap()
+        );
+        assert!(
+            modal_for_recipient::<u32>(
+                || Ok(None),
+                |_| panic!("no top-level element"),
+                || Ok(None),
+                |_| panic!("no window"),
+                || Ok(true)
+            )
+            .unwrap()
+        );
+        assert!(
+            !modal_for_recipient::<u32>(
+                || Ok(None),
+                |_| panic!("no top-level element"),
+                || Ok(None),
+                |_| panic!("no window"),
+                || Ok(false)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn part4_window_fallback_has_no_eight_level_cutoff() {
+        assert!(
+            !modal_ancestry(0, |depth| Ok(if depth == 40 {
+                ModalStep::Root(false)
+            } else {
+                ModalStep::Parent(depth + 1)
+            }))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn part4_ordinary_type_does_not_require_a_recipient_role_read() {
+        for text in ["", "Hello 🦀", "approved secret"] {
+            let mut read = false;
+            let result = validate_type_with_role(text, || {
+                read = true;
+                Err(stale())
+            });
+            assert!(
+                result.is_ok(),
+                "ordinary typing must not add a required AXRole read: {result:?}"
+            );
+            assert!(!read);
+        }
+    }
+
+    #[test]
+    fn part4_layout_controls_still_require_the_multiline_role() {
+        for text in ["a\tb", "a\nb", "a\rb", "a\r\nb"] {
+            let mut reads = 0;
+            assert!(
+                validate_type_with_role(text, || {
+                    reads += 1;
+                    Ok(Some("AXTextArea".into()))
+                })
+                .is_ok()
+            );
+            assert_eq!(reads, 1);
+            assert!(
+                validate_type_with_role(text, || Ok(Some("AXTextField".into())))
+                    .unwrap_err()
+                    .message
+                    .contains("key")
+            );
+            let failure = stale();
+            assert_eq!(
+                validate_type_with_role(text, || Err(failure.clone())).unwrap_err(),
+                failure
+            );
+        }
+    }
+
+    #[test]
+    fn part4_modal_stale_is_not_a_foreground_fallback() {
+        let failure = stale();
+        assert_eq!(
+            modal_ancestry(0, |_| Err(failure.clone())).unwrap_err(),
+            failure
+        );
+    }
+
+    #[test]
+    fn part4_modal_timeout_is_not_a_foreground_fallback() {
+        let failure = error(ErrorKind::Failed, "Accessibility AXParent timed out");
+        assert_eq!(
+            modal_ancestry(0, |_| Err(failure.clone())).unwrap_err(),
+            failure
+        );
+    }
+
+    #[test]
+    fn modal_uncertainty_requires_foreground() {
+        assert!(modal_ancestry(0, |_| Ok(ModalStep::Unreadable)).unwrap());
+    }
+
+    #[test]
+    fn modal_read_failure_requires_foreground() {
+        assert!(
+            modal_ancestry(0, |_| Err(error(
+                ErrorKind::NeedsForeground,
+                "AXModal Failure"
+            )))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn modal_fallback_cycles_are_unreadable_but_known_roots_remain_nonmodal() {
+        assert!(modal_ancestry(0, |node| Ok(ModalStep::Parent(1 - node))).unwrap());
+        assert!(modal_ancestry(0, |_| Ok(ModalStep::Root(true))).unwrap());
+        assert!(!modal_ancestry(0, |_| Ok(ModalStep::Root(false))).unwrap());
+    }
+
+    #[test]
+    fn foreground_security_checks_both_app_and_system_recipients() {
+        for (target, app, system) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                check_recipient_security(false, target, app, system)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::NeedsSecureApproval
+            );
+            assert!(check_recipient_security(true, target, app, system).is_ok());
+        }
+        assert!(check_recipient_security(false, false, false, false).is_ok());
+    }
+
+    #[test]
+    fn foreign_or_modal_keyboard_recipients_require_foreground_before_delivery() {
+        assert!(check_keyboard_recipient(10, 10, 10, false).is_ok());
+        for (target, focused, modal) in [
+            (20, 10, false),
+            (10, 20, false),
+            (20, 20, false),
+            (10, 10, true),
+        ] {
+            assert_eq!(
+                check_keyboard_recipient(10, target, focused, modal)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::NeedsForeground
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_point_clicks_do_not_attempt_native_hit_testing() {
+        // A real AX application handle for a nonexistent PID cannot be hit
+        // tested. Hidden point clicks must return fallback before that call.
+        let application = AxElement::application(i32::MAX).unwrap();
+        let table = ElementTable {
+            pid: i32::MAX,
+            window_id: 1,
+            window_frame: [0.0, 0.0, 200.0, 200.0],
+            geometry: CaptureGeometry {
+                window_origin: (0.0, 0.0),
+                window_size: (200.0, 200.0),
+                image_size: (200, 200),
+            },
+            entries: vec![],
+        };
+        let control = click_target_element(
+            &table,
+            &application,
+            Target::Point {
+                point: [100.0, 100.0],
+            },
+            false,
+        )
+        .err()
+        .expect("native hit test must reject the nonexistent process");
+        assert!(matches!(control.kind, ErrorKind::Failed | ErrorKind::Stale));
+        let failure = click_target_element(
+            &table,
+            &application,
+            Target::Point {
+                point: [100.0, 100.0],
+            },
+            true,
+        )
+        .err()
+        .expect("hidden point click must need fallback");
+        assert_eq!(failure.kind, ErrorKind::NeedsForeground);
+        assert_eq!(failure.message, "The app is hidden");
+    }
+}
+
+#[cfg(feature = "test-utils")]
+pub fn test_native_modality(
+    element: objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>,
+    remaining: std::time::Duration,
+) -> Result<bool, DriverError> {
+    in_modal_sheet(
+        &AxElement::from_owned(element)?,
+        std::time::Instant::now() + remaining,
+    )
+}
+
+#[cfg(feature = "test-utils")]
+pub fn test_native_type_role(
+    element: objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>,
+    text: &str,
+) -> Result<(), DriverError> {
+    check_type_recipient(&AxElement::from_owned(element)?, text)
+}
+
+#[cfg(feature = "test-utils")]
+pub fn test_native_keyboard_recipient(
+    pid: i32,
+    target: objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>,
+) -> Result<(), DriverError> {
+    let application = AxElement::application(pid)?;
+    check_background_keyboard(
+        pid,
+        &application,
+        &AxElement::from_owned(target)?,
+        std::time::Instant::now() + crate::timing::FOREGROUND_ACTION_LIMIT,
+    )
+}
