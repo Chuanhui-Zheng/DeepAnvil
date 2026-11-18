@@ -655,3 +655,660 @@ mod tests {
         let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
         let CallError::Driver(error) = call(
             &client,
+            Request::ResolveApp {
+                app: "Code".into(),
+                allow_not_running: false,
+            },
+        )
+        .unwrap_err() else {
+            panic!("expected driver error")
+        };
+        assert_eq!(error.kind, ErrorKind::AppAmbiguous);
+        assert_eq!(error.candidates.len(), 2);
+        let id = "com.microsoft.VSCode";
+        launcher.desktop(|desktop| desktop.quit_app(id));
+        assert!(matches!(
+            call(
+                &client,
+                Request::ResolveApp {
+                    app: id.into(),
+                    allow_not_running: false
+                }
+            ),
+            Err(CallError::Driver(DriverError {
+                kind: ErrorKind::AppNotFound,
+                ..
+            }))
+        ));
+        let Reply::Resolved { app } = call(
+            &client,
+            Request::ResolveApp {
+                app: id.into(),
+                allow_not_running: true,
+            },
+        )
+        .unwrap() else {
+            panic!("expected resolved")
+        };
+        assert_eq!(app.pid, None);
+        let Reply::Launched { app } = call(
+            &client,
+            Request::LaunchApp {
+                app: id.into(),
+                open: vec![],
+            },
+        )
+        .unwrap() else {
+            panic!("expected launched")
+        };
+        assert!(app.pid.is_some());
+    }
+
+    #[test]
+    fn fake_observations_filter_elements_and_actions_change_values() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        let params = ObserveParams {
+            app: "com.apple.TextEdit".into(),
+            window: None,
+            query: None,
+            max_elements: 300,
+            include_screenshot: true,
+            user_windows: vec![],
+        };
+        let Reply::Observed { observation } =
+            call(&client, Request::Observe(params.clone())).unwrap()
+        else {
+            panic!("expected observation")
+        };
+        assert_eq!(observation.window.title, "probe.rtf");
+        assert_eq!(
+            observation
+                .elements
+                .iter()
+                .map(|element| element.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 14]
+        );
+        assert!(observation.elements[2].secure);
+        assert!(observation.elements[2].value.is_none());
+        let screenshot = observation.screenshot.unwrap();
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&screenshot.png_base64)
+            .unwrap();
+        let image = image::load_from_memory(&png).unwrap();
+        assert_eq!(
+            (image.width(), image.height()),
+            (screenshot.width, screenshot.height)
+        );
+        assert!(image.width().max(image.height()) <= 1280);
+        let mut action = match click("com.apple.TextEdit", 2) {
+            Request::Act(params) => params,
+            _ => unreachable!(),
+        };
+        action.action = Action::Type {
+            text: "hello".into(),
+            target: Some(Target::Element { element: 2 }),
+        };
+        action.observe_after = true;
+        let Reply::Acted { outcome } = call(&client, Request::Act(action)).unwrap() else {
+            panic!("expected action")
+        };
+        assert_eq!(
+            outcome.observation.unwrap().elements[1].value.as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            launcher.desktop(|desktop| desktop.actions_on("com.apple.TextEdit")),
+            1
+        );
+        let filtered = ObserveParams {
+            query: Some("Bold".into()),
+            max_elements: 1,
+            include_screenshot: false,
+            ..params
+        };
+        let Reply::Observed { observation } =
+            call(&client, Request::Observe(filtered.clone())).unwrap()
+        else {
+            panic!("expected filtered observation")
+        };
+        assert_eq!(observation.elements.len(), 1);
+        assert_eq!(observation.elements[0].id, 1);
+        assert_eq!(observation.omitted, 0);
+        assert!(observation.screenshot.is_none());
+        assert_eq!(
+            launcher.desktop(|desktop| desktop.last_observe.clone()),
+            Some(filtered)
+        );
+    }
+
+    #[test]
+    fn fake_fallback_and_secure_approval_errors_do_not_count_as_actions() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        launcher.desktop(|desktop| desktop.background_fails = true);
+        let mut action = match click("com.apple.TextEdit", 1) {
+            Request::Act(params) => params,
+            _ => unreachable!(),
+        };
+        action.foreground_fallback = false;
+        assert!(matches!(
+            call(&client, Request::Act(action.clone())),
+            Err(CallError::Driver(DriverError {
+                kind: ErrorKind::NeedsForeground,
+                ..
+            }))
+        ));
+        action.foreground_fallback = true;
+        launcher.desktop(|desktop| desktop.user_active = true);
+        assert!(matches!(
+            call(&client, Request::Act(action.clone())),
+            Err(CallError::Driver(DriverError {
+                kind: ErrorKind::UserActive,
+                ..
+            }))
+        ));
+        launcher.desktop(|desktop| desktop.user_active = false);
+        let Reply::Acted { outcome } = call(&client, Request::Act(action.clone())).unwrap() else {
+            panic!("expected action")
+        };
+        assert!(outcome.foreground_used);
+        action.action = Action::Type {
+            text: "secret".into(),
+            target: Some(Target::Element { element: 14 }),
+        };
+        assert!(matches!(
+            call(&client, Request::Act(action.clone())),
+            Err(CallError::Driver(DriverError {
+                kind: ErrorKind::NeedsSecureApproval,
+                ..
+            }))
+        ));
+        assert_eq!(
+            launcher.desktop(|desktop| desktop.actions_on("com.apple.TextEdit")),
+            1
+        );
+        action.secure_approved = true;
+        action.observe_after = true;
+        let Reply::Acted { outcome } = call(&client, Request::Act(action)).unwrap() else {
+            panic!("expected action")
+        };
+        assert!(outcome.observation.unwrap().elements[2].value.is_none());
+    }
+
+    struct TrackedInput {
+        pipe: io::PipeWriter,
+        writing: Arc<AtomicBool>,
+    }
+    impl Write for TrackedInput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > 32 * 1024 {
+                self.writing.store(true, Ordering::SeqCst);
+            }
+            self.pipe.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.pipe.flush()
+        }
+    }
+    #[cfg(unix)]
+    impl std::os::fd::AsFd for TrackedInput {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.pipe.as_fd()
+        }
+    }
+    #[cfg(windows)]
+    impl std::os::windows::io::AsHandle for TrackedInput {
+        fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+            self.pipe.as_handle()
+        }
+    }
+    struct StalledLauncher {
+        input: Mutex<Option<io::PipeReader>>,
+        output: Mutex<Option<crate::serve::LineWriter>>,
+        writing: Arc<AtomicBool>,
+    }
+    impl DriverLauncher for StalledLauncher {
+        fn launch(&self) -> io::Result<LaunchedDriver> {
+            let (input, stdin) = io::pipe()?;
+            let (stdout, output) = io::pipe()?;
+            let output = crate::serve::LineWriter::new(output);
+            output.send(&DriverLine::Response(ResponseLine {
+                id: 1,
+                result: Ok(Reply::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    macos_major: 26,
+                    host_bundle_id: None,
+                    permissions: Permissions::default(),
+                }),
+            }))?;
+            *self.input.lock().unwrap() = Some(input);
+            *self.output.lock().unwrap() = Some(output);
+            Ok(LaunchedDriver {
+                stdin: Box::new(TrackedInput {
+                    pipe: stdin,
+                    writing: self.writing.clone(),
+                }),
+                stdout: Box::new(stdout),
+                child: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_full_stdin_pipe_times_out_both_calls_and_drop_closes_the_pipe() {
+        let launcher = StalledLauncher {
+            input: Mutex::new(None),
+            output: Mutex::new(None),
+            writing: Arc::new(AtomicBool::new(false)),
+        };
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        let client = Arc::new(client);
+        let first_timeout = Duration::from_millis(300);
+        let second_timeout = Duration::from_millis(100);
+        let margin = Duration::from_millis(200);
+        let payload = "x".repeat(4 * 1024 * 1024);
+        let first_request = Request::LaunchApp {
+            app: "com.apple.TextEdit".into(),
+            open: vec![payload],
+        };
+        let (first, second) = thread::scope(|scope| {
+            let (first_sender, first_receiver) = mpsc::channel();
+            let (second_sender, second_receiver) = mpsc::channel();
+            let first_client = client.clone();
+            scope.spawn(move || {
+                let started = Instant::now();
+                let _ = first_sender.send((
+                    first_client.call(first_request, first_timeout),
+                    started.elapsed(),
+                ));
+            });
+            wait_until(|| launcher.writing.load(Ordering::SeqCst));
+            let second_client = client.clone();
+            scope.spawn(move || {
+                let started = Instant::now();
+                let _ = second_sender.send((
+                    second_client.call(Request::ListApps, second_timeout),
+                    started.elapsed(),
+                ));
+            });
+            let second = second_receiver.recv_timeout(second_timeout + margin);
+            let first = first_receiver.recv_timeout(first_timeout + margin);
+            // On RED, release the undrained pipe so the failed test cannot hang
+            // while its scoped call threads are joined.
+            if first.is_err() || second.is_err() {
+                launcher.input.lock().unwrap().take();
+            }
+            (first, second)
+        });
+        let (first_result, first_elapsed) =
+            first.expect("first call exceeded its deadline and margin");
+        let (second_result, second_elapsed) =
+            second.expect("second call waited behind a full pipe");
+        assert!(matches!(first_result, Err(CallError::TimedOut)));
+        assert!(matches!(second_result, Err(CallError::TimedOut)));
+        assert!(first_elapsed <= first_timeout + margin);
+        assert!(second_elapsed <= second_timeout + margin);
+        let started = Instant::now();
+        drop(client);
+        assert!(
+            started.elapsed() < margin,
+            "drop waited for the stalled pipe reader"
+        );
+        let mut input = launcher.input.lock().unwrap().take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).unwrap();
+            sender.send(bytes.len()).unwrap();
+        });
+        let delivered = receiver
+            .recv_timeout(margin)
+            .expect("the writer kept stdin open after Drop");
+        assert!(
+            delivered < 4 * 1024 * 1024,
+            "Drop allowed the blocked request to finish writing"
+        );
+    }
+
+    #[test]
+    fn close_interrupts_a_full_stdin_pipe_and_queued_call_admission() {
+        let launcher = StalledLauncher {
+            input: Mutex::new(None),
+            output: Mutex::new(None),
+            writing: Arc::new(AtomicBool::new(false)),
+        };
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        let client = Arc::new(client);
+        let (finished, results) = mpsc::channel();
+        let mut calls = Vec::new();
+        let first_client = client.clone();
+        let first_finished = finished.clone();
+        calls.push(thread::spawn(move || {
+            let _ = first_finished.send(first_client.call(
+                Request::LaunchApp {
+                    app: "com.apple.TextEdit".into(),
+                    open: vec!["x".repeat(4 * 1024 * 1024)],
+                },
+                Duration::from_secs(60),
+            ));
+        }));
+        wait_until(|| launcher.writing.load(Ordering::SeqCst));
+        for _ in 0..12 {
+            let client = client.clone();
+            let finished = finished.clone();
+            calls.push(thread::spawn(move || {
+                let _ = finished.send(client.call(Request::ListApps, Duration::from_secs(60)));
+            }));
+        }
+        wait_until(|| client.pending.lock().unwrap().len() == 13);
+        let (closed, closing) = mpsc::channel();
+        let closing_client = client.clone();
+        let closer = thread::spawn(move || {
+            closing_client.close();
+            let _ = closed.send(());
+        });
+        closing
+            .recv_timeout(Duration::from_millis(500))
+            .expect("close waited for a full stdin pipe");
+        for _ in 0..13 {
+            let outcome = results.recv_timeout(Duration::from_millis(500));
+            assert!(
+                matches!(outcome, Ok(Err(CallError::Disconnected))),
+                "close did not interrupt queued admission: {outcome:?}"
+            );
+        }
+        let mut input = launcher.input.lock().unwrap().take().unwrap();
+        let (eof, delivered) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).unwrap();
+            let _ = eof.send(bytes.len());
+        });
+        let delivered = delivered
+            .recv_timeout(Duration::from_millis(500))
+            .expect("close kept the stalled driver's stdin open");
+        assert!(
+            delivered < 4 * 1024 * 1024,
+            "close allowed the blocked frame to finish"
+        );
+        reader.join().unwrap();
+        for call in calls {
+            call.join().unwrap();
+        }
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_delivery_retains_only_a_bounded_queue_after_many_timeouts() {
+        let launcher = StalledLauncher {
+            input: Mutex::new(None),
+            output: Mutex::new(None),
+            writing: Arc::new(AtomicBool::new(false)),
+        };
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                client.call(
+                    Request::LaunchApp {
+                        app: "com.apple.TextEdit".into(),
+                        open: vec!["x".repeat(4 * 1024 * 1024)],
+                    },
+                    Duration::from_millis(300),
+                )
+            });
+            wait_until(|| launcher.writing.load(Ordering::SeqCst));
+            assert!(matches!(first.join().unwrap(), Err(CallError::TimedOut)));
+        });
+        let timeout = Duration::from_millis(20);
+        let margin = Duration::from_millis(200);
+        for _ in 0..50 {
+            let request = Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec!["x".repeat(128 * 1024)],
+            };
+            let started = Instant::now();
+            assert!(matches!(
+                client.call(request, timeout),
+                Err(CallError::TimedOut)
+            ));
+            assert!(
+                started.elapsed() <= timeout + margin,
+                "queue admission exceeded the call deadline and margin"
+            );
+        }
+        let retained = client.queued_requests();
+        assert!(client.pending.lock().unwrap().is_empty());
+        assert!(
+            retained <= OUTBOUND_QUEUE_CAPACITY,
+            "stalled delivery retained {retained} queued payloads after their callers timed out; bound is {OUTBOUND_QUEUE_CAPACITY}"
+        );
+    }
+
+    struct PipeLauncher(fn(BufReader<io::PipeReader>, crate::serve::LineWriter));
+    impl DriverLauncher for PipeLauncher {
+        fn launch(&self) -> io::Result<LaunchedDriver> {
+            let (input, stdin) = io::pipe()?;
+            let (stdout, output) = io::pipe()?;
+            let run = self.0;
+            thread::spawn(move || {
+                let mut input = BufReader::new(input);
+                let output = crate::serve::LineWriter::new(output);
+                let hello = read_request(&mut input);
+                assert_eq!(hello.id, 1);
+                assert_eq!(
+                    hello.request,
+                    Request::Hello {
+                        protocol: PROTOCOL_VERSION
+                    }
+                );
+                let reply = Reply::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    macos_major: 26,
+                    host_bundle_id: None,
+                    permissions: Permissions::default(),
+                };
+                output
+                    .send(&DriverLine::Response(ResponseLine {
+                        id: hello.id,
+                        result: Ok(reply),
+                    }))
+                    .unwrap();
+                run(input, output);
+            });
+            Ok(LaunchedDriver {
+                stdin: Box::new(stdin),
+                stdout: Box::new(stdout),
+                child: None,
+            })
+        }
+    }
+
+    fn read_request(input: &mut impl BufRead) -> RequestLine {
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn responses_are_routed_by_id_even_when_the_driver_reverses_them() {
+        let launcher = PipeLauncher(|mut input, output| {
+            let first = read_request(&mut input);
+            let second = read_request(&mut input);
+            let mut ids = [first.id, second.id];
+            ids.sort_unstable();
+            assert_eq!(ids, [2, 3]);
+            for request in [second, first] {
+                let reply = match request.request {
+                    Request::ListApps => Reply::Apps { apps: vec![] },
+                    Request::Turn { .. } => Reply::Done,
+                    _ => panic!("unexpected request"),
+                };
+                output
+                    .send(&DriverLine::Response(ResponseLine {
+                        id: request.id,
+                        result: Ok(reply),
+                    }))
+                    .unwrap();
+            }
+        });
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        thread::scope(|scope| {
+            let apps = scope.spawn(|| call(&client, Request::ListApps).unwrap());
+            let turn = scope.spawn(|| call(&client, Request::Turn { active: true }).unwrap());
+            assert!(matches!(apps.join().unwrap(), Reply::Apps { .. }));
+            assert_eq!(turn.join().unwrap(), Reply::Done);
+        });
+    }
+
+    #[test]
+    fn stdout_eof_wakes_all_waiting_calls_and_rejects_new_calls() {
+        let launcher = PipeLauncher(|mut input, _output| {
+            read_request(&mut input);
+            read_request(&mut input);
+        });
+        let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| call(&client, Request::ListApps));
+            let second = scope.spawn(|| call(&client, Request::Turn { active: true }));
+            assert!(matches!(
+                first.join().unwrap(),
+                Err(CallError::Disconnected)
+            ));
+            assert!(matches!(
+                second.join().unwrap(),
+                Err(CallError::Disconnected)
+            ));
+        });
+        assert!(matches!(
+            call(&client, Request::ListApps),
+            Err(CallError::Disconnected)
+        ));
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_reaps_a_child_that_exits_on_eof_and_kills_one_that_ignores_it() {
+        use std::process::{Command, Stdio};
+        struct ProcessLauncher {
+            ignore_eof: bool,
+            pid: AtomicUsize,
+        }
+        impl DriverLauncher for ProcessLauncher {
+            fn launch(&self) -> io::Result<LaunchedDriver> {
+                let hello = serde_json::to_string(&DriverLine::Response(ResponseLine {
+                    id: 1,
+                    result: Ok(Reply::Hello {
+                        protocol: PROTOCOL_VERSION,
+                        macos_major: 26,
+                        host_bundle_id: None,
+                        permissions: Permissions::default(),
+                    }),
+                }))?;
+                let end = if self.ignore_eof {
+                    "exec sleep 120"
+                } else {
+                    "while IFS= read -r line; do :; done; exit 7"
+                };
+                let script = format!("IFS= read -r line; printf '%s\\n' '{hello}'; {end}");
+                let mut child = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                self.pid.store(child.id() as usize, Ordering::SeqCst);
+                Ok(LaunchedDriver {
+                    stdin: Box::new(child.stdin.take().unwrap()),
+                    stdout: Box::new(child.stdout.take().unwrap()),
+                    child: Some(child),
+                })
+            }
+        }
+        assert!(crate::timing::DRIVER_STOP_GRACE >= Duration::from_secs(37));
+        for ignore_eof in [false, true] {
+            let launcher = ProcessLauncher {
+                ignore_eof,
+                pid: AtomicUsize::new(0),
+            };
+            let (client, _) = DriverClient::start_with_stop_grace(
+                &launcher,
+                Arc::new(|_| {}),
+                Duration::from_millis(150),
+            )
+            .unwrap();
+            let started = Instant::now();
+            drop(client);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            if ignore_eof {
+                assert!(started.elapsed() >= Duration::from_millis(150));
+            }
+            let pid = launcher.pid.load(Ordering::SeqCst).to_string();
+            assert!(
+                !Command::new("/bin/kill")
+                    .args(["-0", &pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success(),
+                "child still exists after drop"
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stop_allows_a_delayed_eof_cleanup_to_finish_before_killing() {
+        use std::process::{Command, Stdio};
+        struct CleanupLauncher {
+            marker: std::path::PathBuf,
+        }
+        impl DriverLauncher for CleanupLauncher {
+            fn launch(&self) -> io::Result<LaunchedDriver> {
+                let hello = serde_json::to_string(&DriverLine::Response(ResponseLine {
+                    id: 1,
+                    result: Ok(Reply::Hello {
+                        protocol: PROTOCOL_VERSION,
+                        macos_major: 26,
+                        host_bundle_id: None,
+                        permissions: Permissions::default(),
+                    }),
+                }))?;
+                let script = format!(
+                    "IFS= read -r line; printf '%s\\n' '{hello}'; while IFS= read -r line; do :; done; sleep 2; printf cleanup > \"$1\""
+                );
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", &script, "cleanup-driver"])
+                    .arg(&self.marker)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                Ok(LaunchedDriver {
+                    stdin: Box::new(child.stdin.take().unwrap()),
+                    stdout: Box::new(child.stdout.take().unwrap()),
+                    child: Some(child),
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("restored");
+        let (client, _) = DriverClient::start(
+            &CleanupLauncher {
+                marker: marker.clone(),
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        drop(client);
+        assert_eq!(
+            std::fs::read_to_string(marker).ok().as_deref(),
+            Some("cleanup"),
+            "driver was killed before its EOF restoration completed"
+        );
+    }
+}
