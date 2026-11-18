@@ -2350,3 +2350,787 @@ mod tests {
             env: Default::default(),
             headers: Default::default(),
             disabled: false,
+            capabilities: Default::default(),
+            startup_timeout_ms: Some(100),
+            tool_timeout_ms: Some(100),
+            ..Default::default()
+        })
+        .expect("connect SSE MCP");
+
+        let started = Instant::now();
+        let error = transport
+            .initialize()
+            .expect_err("stalled initialized notification must time out");
+
+        assert!(started.elapsed() < Duration::from_millis(750));
+        assert!(
+            error.contains("notify 'notifications/initialized' timed out after 100ms"),
+            "unexpected notification timeout: {error}"
+        );
+    }
+
+    struct SlowSseServer {
+        addr: std::net::SocketAddr,
+    }
+
+    impl SlowSseServer {
+        fn start() -> Self {
+            Self::start_with_behavior(false)
+        }
+
+        fn start_with_stalling_notification() -> Self {
+            Self::start_with_behavior(true)
+        }
+
+        fn start_with_behavior(stall_notification: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind SSE fixture");
+            let addr = listener.local_addr().expect("SSE fixture addr");
+            let listener = Arc::new(listener);
+            let acceptor = Arc::clone(&listener);
+            std::thread::spawn(move || {
+                for stream in acceptor.incoming() {
+                    match stream {
+                        Ok(mut stream) => {
+                            handle_sse_fixture_request(&mut stream, stall_notification)
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { addr }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    struct OneShotSseServer {
+        addr: std::net::SocketAddr,
+    }
+
+    impl OneShotSseServer {
+        fn start(handler: impl FnOnce(&mut TcpStream) + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind SSE fixture");
+            let addr = listener.local_addr().expect("SSE fixture addr");
+            std::thread::spawn(move || {
+                if let Ok(mut stream) = listener.accept().map(|(stream, _)| stream) {
+                    handler(&mut stream);
+                }
+            });
+            Self { addr }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum SseWireElicitationMode {
+        Decline,
+        MalformedParams,
+        StallPost,
+    }
+
+    #[cfg(unix)]
+    enum SseWireFixtureObservation {
+        TerminalResponse(Value),
+        PostPeerClosed(bool),
+    }
+
+    #[cfg(unix)]
+    fn start_sse_elicitation_wire_fixture(
+        mode: SseWireElicitationMode,
+    ) -> (String, std::thread::JoinHandle<SseWireFixtureObservation>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind wire SSE fixture");
+        listener
+            .set_nonblocking(true)
+            .expect("set wire SSE fixture nonblocking");
+        let address = listener.local_addr().expect("wire SSE fixture address");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut first = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "wire fixture did not receive call"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept wire SSE call: {error}"),
+                }
+            };
+            first
+                .set_nonblocking(false)
+                .expect("set wire SSE call blocking");
+            let request = read_http_request(&mut first);
+            assert!(request.contains(r#""method":"tools/call""#));
+            first
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write wire SSE headers");
+            let event = match mode {
+                SseWireElicitationMode::Decline => json!({
+                    "jsonrpc": "2.0",
+                    "id": "prompt-decline",
+                    "method": "elicitation/create",
+                    "params": {"message": "Authorize"},
+                }),
+                SseWireElicitationMode::MalformedParams => json!({
+                    "jsonrpc": "2.0",
+                    "id": "prompt-malformed",
+                    "method": "elicitation/create",
+                    "params": null,
+                }),
+                SseWireElicitationMode::StallPost => json!({
+                    "jsonrpc": "2.0",
+                    "id": "prompt-cancel",
+                    "method": "elicitation/create",
+                    "params": {"message": "Authorize"},
+                }),
+            };
+            first
+                .write_all(format!("data: {event}\n\n").as_bytes())
+                .expect("write wire elicitation event");
+            first.flush().expect("flush wire elicitation event");
+
+            let mut response = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "wire fixture did not receive POST"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept wire SSE POST: {error}"),
+                }
+            };
+            response
+                .set_nonblocking(false)
+                .expect("set wire SSE POST blocking");
+            let response_request = read_http_request(&mut response);
+            let body = response_request
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .unwrap_or_default();
+            let body = serde_json::from_str::<Value>(body).expect("parse wire elicitation body");
+            assert_eq!(body["jsonrpc"], "2.0");
+            match mode {
+                SseWireElicitationMode::Decline => {
+                    assert_eq!(body["id"], "prompt-decline");
+                    assert_eq!(body["result"]["action"], "decline");
+                    write_json_response(
+                        &mut response,
+                        r#"{"jsonrpc":"2.0","id":"prompt-decline","result":{}}"#,
+                    );
+                    first
+                        .write_all(
+                            br#"data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"declined"}],"isError":false}}
+
+"#,
+                        )
+                        .expect("write decline terminal event");
+                    first.flush().expect("flush decline terminal event");
+                    SseWireFixtureObservation::TerminalResponse(body)
+                }
+                SseWireElicitationMode::MalformedParams => {
+                    assert_eq!(body["id"], "prompt-malformed");
+                    assert_eq!(body["error"]["code"], -32602);
+                    write_json_response(
+                        &mut response,
+                        r#"{"jsonrpc":"2.0","id":"prompt-malformed","result":{}}"#,
+                    );
+                    first
+                        .write_all(
+                            br#"data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"malformed declined"}],"isError":false}}
+
+"#,
+                        )
+                        .expect("write malformed terminal event");
+                    first.flush().expect("flush malformed terminal event");
+                    SseWireFixtureObservation::TerminalResponse(body)
+                }
+                SseWireElicitationMode::StallPost => {
+                    assert_eq!(body["id"], "prompt-cancel");
+                    assert_eq!(body["result"]["action"], "accept");
+                    response
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .expect("set stalled POST read timeout");
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut byte = [0u8; 1];
+                    let peer_closed = loop {
+                        match response.read(&mut byte) {
+                            Ok(0) => break true,
+                            Ok(_) => {}
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => break true,
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                    };
+                    SseWireFixtureObservation::PostPeerClosed(peer_closed)
+                }
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn handle_sse_fixture_request(stream: &mut TcpStream, stall_notification: bool) {
+        let request = read_http_request(stream);
+        if stall_notification && request.contains(r#""method":"notifications/initialized""#) {
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        if request.contains(r#""method":"tools/call""#) {
+            std::thread::sleep(Duration::from_secs(5));
+            write_json_response(
+                stream,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"too late"}],"isError":false}}"#,
+            );
+            return;
+        }
+        if request.contains(r#""method":"tools/list""#) {
+            write_json_response(
+                stream,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits","inputSchema":{"type":"object","properties":{},"required":[]}}]}}"#,
+            );
+            return;
+        }
+        if request.contains(r#""method":"initialize""#) {
+            write_json_response(
+                stream,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"slow_sse","version":"1"}}}"#,
+            );
+            return;
+        }
+        write_json_response(stream, r#"{"jsonrpc":"2.0","result":{}}"#);
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = stream.read(&mut chunk).expect("read request");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let request = String::from_utf8_lossy(&buffer);
+            if let Some(header_end) = request.find("\r\n\r\n") {
+                let content_length = request
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= header_end + 4 + content_length {
+                    return request.into_owned();
+                }
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    fn write_json_response(stream: &mut TcpStream, body: &str) {
+        write_bytes_response(stream, body.as_bytes());
+    }
+
+    fn write_bytes_response(stream: &mut TcpStream, body: &[u8]) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+        let _ = stream.write_all(body);
+    }
+
+    #[test]
+    fn http_requests_accept_json_and_event_streams() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior::default());
+        for accept in ["*/*", "application/json", "text/event-stream"] {
+            let status = crate::http::blocking_client()
+                .expect("an HTTP client")
+                .post(server.url())
+                .header("accept", accept)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+                .send()
+                .expect("probe the streamable HTTP fixture")
+                .status();
+            assert_eq!(status, 406, "the fixture must turn away Accept: {accept}");
+        }
+        let probes = server.requests().len();
+        let transport =
+            connect(&streamable_http_config("accepting", &server)).expect("connect HTTP MCP");
+
+        transport
+            .initialize()
+            .expect("initialize with both response types accepted");
+        transport.list_tools(None).expect("list tools");
+        transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("call a tool");
+
+        let requests = server.requests().split_off(probes);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.rpc_method().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+            ]
+        );
+        for request in &requests {
+            assert_eq!(
+                request.header_values("accept"),
+                ["application/json, text/event-stream"],
+                "{:?} did not accept both response types",
+                request.rpc_method()
+            );
+        }
+    }
+
+    #[test]
+    fn http_session_id_is_sent_after_initialize() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1"],
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("sessions", &server)).expect("connect HTTP MCP");
+
+        transport.initialize().expect("initialize");
+        transport
+            .list_tools(None)
+            .expect("list tools in the session");
+        transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("call a tool in the session");
+
+        assert_eq!(
+            server.session_trail(),
+            [
+                "initialize",
+                "notifications/initialized s1",
+                "tools/list s1",
+                "tools/call s1"
+            ]
+        );
+    }
+
+    #[test]
+    fn http_elicitation_replies_carry_the_session() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            protocol_version: "2025-03-26",
+            sessions: vec!["s1"],
+            elicit: true,
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("eliciting", &server)).expect("connect HTTP MCP");
+        transport.initialize().expect("initialize");
+        let handler =
+            RecordingElicitationHandler::new(McpElicitationResponse::accept(json!({"ok": true})));
+
+        let result = transport
+            .call_tool_with_elicitation_handler("echo", json!({}), Some(&handler))
+            .expect("tool result after the elicitation");
+
+        assert_eq!(result["content"][0]["text"], "accept");
+        let reply = server
+            .requests()
+            .into_iter()
+            .find(|request| request.body["id"] == "prompt-1")
+            .expect("the elicitation reply reached the server");
+        assert_eq!(
+            reply.header("accept"),
+            Some("application/json, text/event-stream")
+        );
+        assert_eq!(reply.header("mcp-session-id"), Some("s1"));
+        assert_eq!(reply.header("mcp-protocol-version"), Some("2025-03-26"));
+    }
+
+    /// Makes each kind of request a streamable HTTP server may answer with
+    /// an event stream, to a server that first sends a request of its own
+    /// with `method` in each: `initialize` and `tools/list` are read on the
+    /// calling thread, and a tool call and a resource listing that can be
+    /// cancelled on a thread of their own. Each goes through. Returns the
+    /// body of each answer the server got, in order.
+    fn answers_to_server_requests(method: &'static str) -> Vec<Value> {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1"],
+            asks_first: Some(method),
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("asked", &server)).expect("connect HTTP MCP");
+
+        transport
+            .initialize()
+            .unwrap_or_else(|error| panic!("initialize after {method}: {error}"));
+        transport
+            .list_tools(None)
+            .unwrap_or_else(|error| panic!("tools/list after {method}: {error}"));
+        let called = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .unwrap_or_else(|error| panic!("tools/call after {method}: {error}"));
+        let resources = transport
+            .list_resources_or_cancel(None, &|| false)
+            .unwrap_or_else(|error| panic!("resources/list after {method}: {error}"));
+
+        assert_eq!(called["content"][0]["text"], "hi");
+        assert_eq!(resources, json!({"resources": []}));
+        let answers = answers_to_the_server(&server);
+        // Even the answer to the request in the `initialize` response goes
+        // to the session that response started.
+        for answer in &answers {
+            assert_eq!(answer.header("mcp-session-id"), Some("s1"), "{answer:?}");
+        }
+        answers.into_iter().map(|answer| answer.body).collect()
+    }
+
+    /// What the client sent the fixture in answer to its requests.
+    fn answers_to_the_server(server: &HttpFixture) -> Vec<HttpExchange> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.body["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("ask-"))
+                    && request.rpc_method().is_none()
+            })
+            .collect()
+    }
+
+    /// The answers [`answers_to_server_requests`] expects, `answer` for each
+    /// of its four requests, whose ids are 1 to 4.
+    fn answers_for_each_request(answer: impl Fn(String) -> Value) -> Vec<Value> {
+        (1..=4).map(|id| answer(format!("ask-{id}"))).collect()
+    }
+
+    #[test]
+    fn http_answers_a_ping_inside_a_response_stream() {
+        assert_eq!(
+            answers_to_server_requests("ping"),
+            answers_for_each_request(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+        );
+    }
+
+    #[test]
+    fn http_answers_an_unknown_server_request_with_method_not_found() {
+        assert_eq!(
+            answers_to_server_requests("roots/list"),
+            answers_for_each_request(|id| json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": "Method not found"}
+            }))
+        );
+    }
+
+    #[test]
+    fn http_declines_a_question_when_no_one_can_answer_it() {
+        // Only a tool call can have someone to ask, and this one has not.
+        assert_eq!(
+            answers_to_server_requests("elicitation/create"),
+            answers_for_each_request(|id| json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"action": "decline"}
+            }))
+        );
+    }
+
+    #[test]
+    fn a_refused_answer_to_a_ping_does_not_fail_the_request() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            asks_first: Some("ping"),
+            refuses_replies: true,
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("refusing", &server)).expect("connect HTTP MCP");
+
+        // The server turns away each answer to its ping, and then answers
+        // the request all the same.
+        transport.initialize().expect("initialize");
+        transport.list_tools(None).expect("tools/list");
+        let called = transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("the tool call");
+        let resources = transport
+            .list_resources_or_cancel(None, &|| false)
+            .expect("resources/list");
+
+        assert_eq!(called["content"][0]["text"], "hi");
+        assert_eq!(resources, json!({"resources": []}));
+        assert_eq!(answers_to_the_server(&server).len(), 4);
+    }
+
+    #[test]
+    fn a_refused_answer_to_a_question_fails_the_request() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            asks_first: Some("elicitation/create"),
+            refuses_replies: true,
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("refusing", &server)).expect("connect HTTP MCP");
+
+        // The server waits for the answer, which did not reach it.
+        let error = transport
+            .initialize()
+            .expect_err("the answer to the question was turned away");
+
+        assert_eq!(
+            error,
+            "failed to write MCP SSE response: server returned 500 Internal Server Error"
+        );
+    }
+
+    #[test]
+    fn http_requests_carry_the_negotiated_protocol_version() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            protocol_version: "2025-03-26",
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("versioned", &server)).expect("connect HTTP MCP");
+
+        let initialized = transport.initialize().expect("initialize");
+        transport.list_tools(None).expect("list tools");
+        transport
+            .call_tool("echo", json!({"text": "hi"}))
+            .expect("call a tool");
+
+        assert_eq!(initialized["protocolVersion"], "2025-03-26");
+        let requests = server.requests();
+        assert_eq!(requests[0].rpc_method(), Some("initialize"));
+        assert_eq!(requests[0].body["params"]["protocolVersion"], "2025-06-18");
+        assert_eq!(requests[0].header("mcp-protocol-version"), None);
+        assert_eq!(
+            requests[1..]
+                .iter()
+                .map(|request| (request.rpc_method(), request.header("mcp-protocol-version")))
+                .collect::<Vec<_>>(),
+            [
+                (Some("notifications/initialized"), Some("2025-03-26")),
+                (Some("tools/list"), Some("2025-03-26")),
+                (Some("tools/call"), Some("2025-03-26")),
+            ]
+        );
+    }
+
+    #[test]
+    fn http_notifications_accept_202() {
+        for status in [202, 200] {
+            let server = StreamableHttpServer::start(StreamableHttpBehavior {
+                notification_status: status,
+                ..Default::default()
+            });
+            let transport =
+                connect(&streamable_http_config("notified", &server)).expect("connect HTTP MCP");
+
+            transport.initialize().unwrap_or_else(|error| {
+                panic!("a notification answered with {status} failed initialize: {error}")
+            });
+
+            assert_eq!(server.requests_for("notifications/initialized").len(), 1);
+        }
+
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            notification_status: 400,
+            ..Default::default()
+        });
+        let transport =
+            connect(&streamable_http_config("refusing", &server)).expect("connect HTTP MCP");
+        let error = transport
+            .initialize()
+            .expect_err("a refused notification must fail initialize");
+        assert_eq!(
+            error,
+            "MCP SSE notify 'notifications/initialized' failed with 400 Bad Request"
+        );
+    }
+
+    #[test]
+    fn an_expired_http_session_is_reinitialized_once() {
+        // The server ends session s1 as soon as it starts. A tool call returns
+        // to the caller after renewal, while a tool listing retries once.
+        let (server, transport) = expiring_http_session(vec!["s1"]);
+        let error = transport
+            .call_tool("echo", json!({"text": "again"}))
+            .unwrap_err();
+        assert!(error.contains("submit the tool call again"), "{error}");
+        assert_eq!(
+            server.session_trail(),
+            [
+                "initialize",
+                "notifications/initialized s1",
+                "tools/call s1",
+                "initialize",
+                "notifications/initialized s2",
+            ]
+        );
+
+        assert!(
+            server
+                .requests_for("initialize")
+                .iter()
+                .all(|request| request.header("mcp-protocol-version").is_none()),
+            "a new session starts without a protocol version header"
+        );
+
+        let (server, transport) = expiring_http_session(vec!["s1"]);
+        let tools = transport
+            .list_tools(None)
+            .expect("tool list in the new session");
+        assert_eq!(tools["tools"][0]["name"], "echo");
+        assert_eq!(
+            server.session_trail(),
+            [
+                "initialize",
+                "notifications/initialized s1",
+                "tools/list s1",
+                "initialize",
+                "notifications/initialized s2",
+                "tools/list s2"
+            ]
+        );
+
+        // Ended again straight away: one retry, then an error naming the server.
+        let (server, transport) = expiring_http_session(vec!["s1", "s2"]);
+        let error = transport
+            .list_tools(None)
+            .expect_err("a second 404 must fail the listing");
+        assert!(
+            error.contains("MCP server 'expiring'") && error.contains("404 Not Found"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(server.requests_for("initialize").len(), 2);
+        assert_eq!(server.requests_for("tools/list").len(), 2);
+    }
+
+    #[test]
+    fn eager_tools_refresh_when_http_renews_a_session() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1", "s2"],
+            renew_tools_on_call: true,
+            ..Default::default()
+        });
+        let registry = crate::initialize_registry(&[streamable_http_config("docs", &server)], None);
+        assert!(registry.wait_for_startup(&|| false));
+        let echo = registry.resolve_agent_tool("mcp__docs__echo").unwrap();
+        let error = registry.call_tool(&echo, json!({})).unwrap_err();
+        assert!(error.contains("submit the tool call again"), "{error}");
+        assert_eq!(server.requests_for("tools/call").len(), 1);
+        assert!(registry.resolve_agent_tool("mcp__docs__echo").is_none());
+        let search = registry.resolve_agent_tool("mcp__docs__search").unwrap();
+        assert!(
+            registry
+                .call_tool(&search, json!({"text":"new request"}))
+                .is_ok()
+        );
+        assert!(
+            server
+                .session_trail()
+                .ends_with(&["tools/list s2".into(), "tools/call s2".into()])
+        );
+    }
+
+    #[test]
+    fn on_demand_tools_refresh_when_http_renews_a_session() {
+        let server = StreamableHttpServer::start(StreamableHttpBehavior {
+            sessions: vec!["s1", "s2"],
+            renew_tools_on_call: true,
+            ..Default::default()
+        });
+        let mut config = streamable_http_config("docs", &server);
+        config.tool_loading = deepanvil_core::mcp_types::McpToolLoading::OnDemand;
+        let registry = crate::initialize_registry(&[config], None);
+        assert!(registry.wait_for_startup(&|| false));
+        registry.load_tools("docs", &["echo".into()]).unwrap();
+        let echo = registry.resolve_agent_tool("mcp__docs__echo").unwrap();
+        let error = registry
+            .call_tool(&echo, json!({"text":"test"}))
+            .unwrap_err();
+        assert!(error.contains("submit the tool call again"), "{error}");
+        assert_eq!(server.requests_for("tools/call").len(), 1);
+        assert!(registry.call_tool(&echo, json!({})).is_err());
+        assert_eq!(server.requests_for("tools/call").len(), 1);
+        assert_eq!(
+            registry
+                .tools()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>(),
+            ["search"]
+        );
+        assert!(registry.resolve_agent_tool("mcp__docs__echo").is_none());
+        assert!(registry.resolve_agent_tool("mcp__docs__search").is_none());
+        registry.load_tools("docs", &["search".into()]).unwrap();
+        let search = registry.resolve_agent_tool("mcp__docs__search").unwrap();
+        registry
+            .call_tool(&search, json!({"text":"new request"}))
+            .unwrap();
+        assert!(
+            server
+                .session_trail()
+                .ends_with(&["tools/list s2".into(), "tools/call s2".into()])
+        );
+    }
+
+    #[test]
+    fn json_and_event_stream_responses_both_work() {
+        for event_stream in [false, true] {
+            let server = StreamableHttpServer::start(StreamableHttpBehavior {
+                sessions: vec!["s1"],
+                event_stream,
+                ..Default::default()
+            });
+            let transport =
+                connect(&streamable_http_config("formats", &server)).expect("connect HTTP MCP");
+            let format = if event_stream { "event stream" } else { "JSON" };
+
+            let initialized = transport
+                .initialize()
+                .unwrap_or_else(|error| panic!("initialize over {format}: {error}"));
+            let tools = transport
+                .list_tools(None)
+                .unwrap_or_else(|error| panic!("tools/list over {format}: {error}"));
+            let called = transport
+                .call_tool("echo", json!({"text": "hi"}))
+                .unwrap_or_else(|error| panic!("tools/call over {format}: {error}"));
+            let resources = transport
+                .list_resources_or_cancel(None, &|| false)
+                .unwrap_or_else(|error| panic!("resources/list over {format}: {error}"));
+
+            assert_eq!(initialized["serverInfo"]["name"], "fixture", "{format}");
+            assert_eq!(tools["tools"][0]["name"], "echo", "{format}");
+            assert_eq!(called["content"][0]["text"], "hi", "{format}");
+            assert_eq!(resources, json!({"resources": []}), "{format}");
+        }
