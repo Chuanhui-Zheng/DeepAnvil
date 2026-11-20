@@ -1,0 +1,824 @@
+#![cfg(target_os = "macos")]
+
+#[path = "support/live_cleanup.rs"]
+mod cleanup;
+use cleanup::{
+    CleanupAction, cleanup_pids, cleanup_with_probes, fixture_launch_conflicts,
+    fixture_started_pids,
+};
+
+// AppKit must deliver runningApplications updates on the actual main thread.
+pub fn run(cli: super::harness::Cli) -> i32 {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    let workspace = NSWorkspace::sharedWorkspace();
+    let frontmost = workspace
+        .frontmostApplication()
+        .map(|app| app.processIdentifier());
+    let pointer = CGEvent::location(Some(&CGEvent::new(None).expect("read suite pointer")));
+    let harness = std::thread::spawn(move || cli.run(trials()));
+    while !harness.is_finished() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.01, true);
+    }
+    let passed = harness.join().is_ok_and(|result| result.num_failed == 0);
+    let restored = restore_suite_if_live(
+        LIVE_TEST_RAN.load(std::sync::atomic::Ordering::SeqCst),
+        || run_live_test(|| record_restoration(frontmost, pointer)),
+    );
+    let failures = RESTORATION_FAILURES.lock().unwrap();
+    for failure in failures.iter() {
+        eprintln!("GUI restoration failed: {failure}");
+    }
+    if passed && restored && failures.is_empty() {
+        0
+    } else {
+        101
+    }
+}
+
+// The registry owns test names and ignore status now that stable Rust no longer
+// generates this target's harness. All live desktop tests stay opt-in.
+fn trials() -> Vec<libtest_mimic::Trial> {
+    macro_rules! cases {
+        ($ignored:expr; $($name:ident),* $(,)?) => {
+            vec![$(super::harness::trial(stringify!($name), $ignored, $name)),*]
+        };
+    }
+    let mut tests = cases! { false;
+        an_already_restored_frontmost_app_needs_no_activation,
+        hid_activity_distinguishes_user_interference_from_a_regression,
+        a_driver_hid_post_is_not_user_interference,
+        stale_ax_reads_resolve_again_before_retrying,
+        stale_ax_reads_stop_after_five_attempts,
+        successful_and_other_failed_ax_reads_are_not_retried,
+        warp_precision_accepts_rounding_but_rejects_a_moved_pointer,
+        a_suite_without_live_tests_does_not_restore_the_gui,
+    };
+    tests.extend(cases! { true;
+        hello_reports_permissions_the_os_and_the_host_terminal,
+        list_and_resolve_find_the_fixture_by_name_and_bundle_id,
+        a_second_driver_finds_the_session_lock_held,
+        launch_app_opens_a_file_in_textedit,
+        list_apps_shows_only_windows_observe_can_use,
+        a_shortcut_reaches_textedit_before_it_has_a_window,
+        cmd_n_reaches_an_app_with_only_the_users_windows,
+        a_system_settings_click_survives_an_unsupported_raise,
+        opening_a_nonexistent_file_in_already_running_textedit_returns_an_error,
+        cleanup_only_selects_explicitly_launched_processes,
+        cleanup_preserves_an_app_launched_by_another_live_session,
+        launch_attribution_registers_only_pids_that_appeared_during_the_request,
+        observe_lists_the_fixture_controls_in_screenshot_pixels,
+        observe_with_a_query_keeps_matches_and_their_ancestors,
+        observe_captures_a_window_covered_by_another,
+        observe_of_an_electron_app_waits_for_its_tree,
+        observe_stocks_after_dismissing_its_welcome_page,
+        clicking_an_element_presses_it_in_the_background,
+        typing_goes_into_the_focused_field_in_the_background,
+        typing_with_a_chinese_input_method_enters_the_text_exactly,
+        typing_into_the_password_field_needs_approval_first,
+        a_point_on_the_button_presses_it,
+        a_point_on_the_canvas_needs_the_foreground,
+        scrolling_the_list_moves_it_in_the_background,
+        an_action_after_the_window_moved_is_stale,
+        cmd_a_reaches_the_focused_field,
+        cmd_s_saves_textedit_in_the_background,
+        a_point_on_a_hidden_button_needs_the_foreground,
+        a_canvas_with_no_focused_element_receives_an_untargeted_text_key,
+        a_canvas_click_uses_the_foreground_and_restores_it,
+        two_foreground_actions_in_a_row_do_not_count_as_user_activity,
+        the_esc_listener_swallows_a_user_esc_and_reports_it,
+        the_drivers_own_esc_passes_the_listener,
+        the_listener_is_gone_after_the_turn_ends,
+        a_busy_user_makes_the_fallback_give_up,
+        a_double_canvas_click_uses_the_foreground,
+        a_failed_foreground_action_restores_the_app_and_pointer,
+        esc_stops_a_foreground_action_and_releases_it,
+        a_window_moved_during_the_foreground_idle_wait_is_stale,
+        held_input_is_released_through_hid_after_finder_becomes_frontmost,
+        foreground_password_focus_requires_approval_after_the_click,
+        foreground_text_key_checks_password_focus_after_the_click,
+        an_observed_text_area_with_a_failed_description_can_be_targeted_by_id,
+        an_action_after_the_element_label_changed_is_stale,
+        text_keys_into_password_require_approval,
+        paste_into_focused_password_requires_approval,
+        background_type_checks_password_focus_after_a_noop_focus_setter,
+        act_and_observe_choose_the_first_window_when_main_is_absent,
+        approved_actions_and_observations_require_the_exact_bundle_id,
+        closing_a_window_preserves_the_successful_action_outcome,
+        launching_a_cold_app_does_not_activate_it,
+        an_offscreen_row_is_scrolled_in_or_refused_before_hid_clicking,
+        a_finder_window_covering_the_canvas_is_refused_without_posting,
+        a_covered_safari_page_point_is_refused_and_an_uncovered_point_clicks,
+        a_minimized_window_is_clicked_then_minimized_again,
+        a_foreground_scroll_moves_the_target_list_and_restores_the_pointer,
+        background_type_with_a_target_inserts_after_existing_text,
+        background_element_type_preserves_selection_and_appends_when_unfocused,
+        foreground_element_type_preserves_selection_and_appends_when_unfocused,
+        background_element_type_preserves_selection_without_app_focus,
+        foreground_element_type_preserves_selection_without_app_focus_or_click,
+        unreported_password_focus_refuses_unapproved_text_keys,
+        foreground_type_at_a_point_keeps_the_clicked_caret,
+        foreground_type_with_an_element_target_inserts_after_existing_text,
+        targeted_type_without_ax_value_uses_the_character_count,
+        targeted_type_without_a_readable_length_still_delivers_text,
+        targeted_type_with_an_unwritable_selection_still_delivers_text,
+        foreground_point_click_double_skips_the_pre_activation_hit_test,
+        foreground_point_click_right_skips_the_pre_activation_hit_test,
+        foreground_point_click_modified_skips_the_pre_activation_hit_test,
+        foreground_point_click_hidden_skips_the_pre_activation_hit_test,
+        calculator_observe_survives_failed_subroles_and_digit_press_changes_display,
+        finder_observe_survives_failed_subroles_and_scrolls_own_300_file_list_to_bottom,
+        a_failed_text_subrole_is_secure_and_needs_approval,
+        a_missing_text_subrole_is_ordinary,
+        an_unsupported_text_subrole_is_ordinary,
+        one_failed_role_does_not_abort_observation,
+        one_failed_frame_does_not_abort_observation,
+        one_failed_children_read_does_not_abort_observation,
+        textedit_save_panel_uses_foreground_for_typing,
+        background_type_300_characters_roundtrips_in_fixture_text_area,
+        background_type_300_characters_roundtrips_in_textedit_document,
+        a_running_localized_textedit_resolves_by_its_english_name_for_observe,
+        cold_textedit_launches_by_english_name,
+        cold_calculator_launches_by_english_name,
+        literal_type_refuses_single_line_controls_and_inserts_tabs_in_text_areas,
+        native_control_chunks_stop_when_the_recipient_moves_or_becomes_secure,
+        native_modality_errors_depth_and_ordinary_role_reads_have_distinct_outcomes,
+        native_slow_ancestry_and_foreground_delivery_share_one_action_deadline,
+        ordinary_fixture_name_and_textedit_body_type_key_and_paste_without_approval,
+        native_type_control_validation_and_foreground_300_character_receipts,
+        textedit_300_characters_roundtrip_through_the_real_hid_splitter,
+        real_foreign_pid_keyboard_recipients_require_foreground,
+        real_app_identities_keep_exact_ids_instances_and_declared_folder_names,
+        native_runtime_preview_and_provider_schema_use_canonical_ids_before_approval,
+        canvas_colour_is_bounded_and_its_middle_receives_the_click,
+    });
+    tests.sort_by(|a, b| a.name().cmp(b.name()));
+    tests
+}
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+static RESTORATION_FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+// GUI tests are serial even when libtest/nextest requests concurrency. Every
+// retry recreates all locals, so Live records and restores a fresh starting state.
+static LIVE_TEST_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static ATTEMPT: std::cell::RefCell<Option<LiveAttempt>> = const { std::cell::RefCell::new(None) };
+}
+
+struct LiveAttempt {
+    started: Instant,
+    idle_at_start: f64,
+    last_own_hid: Option<f64>,
+    inconclusive: bool,
+    failures: Vec<String>,
+}
+
+fn hid_idle_seconds() -> f64 {
+    CGEventSource::seconds_since_last_event_type(
+        CGEventSourceStateID::HIDSystemState,
+        CGEventType(u32::MAX), // kCGAnyInputEventType
+    )
+}
+
+// Task 8's helpers must call this at each marked HID post, rather than at the
+// end of a batch: user input after the last test event must remain detectable.
+#[allow(dead_code)]
+fn record_test_hid_event() {
+    ATTEMPT.with(|active| {
+        if let Some(attempt) = active.borrow_mut().as_mut() {
+            attempt.last_own_hid = Some(attempt.started.elapsed().as_secs_f64());
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GuiFailureKind {
+    StateMismatch,
+    NativeOperation,
+}
+
+fn driver_hid_since(started: Instant) -> Option<f64> {
+    deepanvil_computer_use::driver::macos::last_test_process_hid_post()
+        .and_then(|posted| posted.checked_duration_since(started))
+        .map(|duration| duration.as_secs_f64())
+}
+
+fn record_gui_failure(kind: GuiFailureKind, message: String) {
+    ATTEMPT.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(attempt) = active.as_mut() {
+            let elapsed = attempt.started.elapsed().as_secs_f64();
+            let idle = hid_idle_seconds();
+            if failure_is_inconclusive(kind, elapsed, idle, attempt.last_own_hid, driver_hid_since(attempt.started)) {
+                attempt.inconclusive = true;
+                eprintln!("inconclusive: {message}; HID idle={idle:.3}s, elapsed={elapsed:.3}s, starting idle={:.3}s", attempt.idle_at_start);
+            } else {
+                attempt.failures.push(message);
+            }
+        } else {
+            RESTORATION_FAILURES.lock().unwrap().push(message);
+        }
+    });
+}
+
+fn run_live_test(body: impl Fn()) {
+    let _serial = LIVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for number in 1..=3 {
+        let started = Instant::now();
+        let idle_at_start = hid_idle_seconds();
+        ATTEMPT.with(|active| {
+            *active.borrow_mut() = Some(LiveAttempt {
+                started,
+                idle_at_start,
+                last_own_hid: None,
+                inconclusive: false,
+                failures: vec![],
+            })
+        });
+        let failures_before = RESTORATION_FAILURES.lock().unwrap().len();
+        // Cleanup runs on both normal return and panic. Only observed state
+        // mismatches can be inconclusive; native errors and action assertions
+        // always fail normally, even if the same attempt has user activity.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body));
+        let attempt = ATTEMPT.with(|active| active.borrow_mut().take().unwrap());
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
+        assert!(
+            attempt.failures.is_empty(),
+            "GUI state/restore failed: {:?}",
+            attempt.failures
+        );
+        assert_eq!(
+            RESTORATION_FAILURES.lock().unwrap().len(),
+            failures_before,
+            "test resource cleanup failed"
+        );
+        if !attempt.inconclusive {
+            return;
+        }
+        if number < 3 {
+            eprintln!("rerunning live test after user activity (attempt {number}/3)");
+        }
+    }
+    eprintln!("skipped: user activity during every attempt");
+}
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_core_graphics::{
+    CGEvent, CGEventSource, CGEventSourceStateID, CGEventType, CGWarpMouseCursorPosition,
+};
+use objc2_foundation::NSString;
+use deepanvil_computer_use::client::{CallError, DriverClient, HelloInfo};
+use deepanvil_computer_use::driver::macos::MacDriver;
+use deepanvil_computer_use::inprocess::InProcessLauncher;
+use deepanvil_computer_use::protocol::{
+    ActOutcome, ActParams, Action, AppInfo, Button, Direction, DriverError, ErrorKind, Observation,
+    ObserveParams, Reply, Request, Target,
+};
+
+fn fixture_app() -> PathBuf {
+    let app = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("CUFixture.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(app.join("Contents/Info.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.deepanvil.cu-fixture</string>
+<key>CFBundleName</key><string>CUFixture</string>
+<key>CFBundleExecutable</key><string>CUFixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSPrincipalClass</key><string>CUProbeApplication</string>
+</dict></plist>"#).unwrap();
+    static MODULE_CACHE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let module_cache = MODULE_CACHE.get_or_init(|| tempfile::tempdir_in("/tmp").unwrap());
+    eprintln!(
+        "Swift module cache (temporary, per test process): {}",
+        module_cache.path().display()
+    );
+    let output = Command::new("/usr/bin/swiftc")
+        .arg("-O")
+        .arg("-module-cache-path")
+        .arg(module_cache.path())
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/CUFixture.swift"
+        ))
+        .arg("-o")
+        .arg(macos.join("CUFixture"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "swiftc: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    app
+}
+
+struct Live {
+    client: DriverClient,
+    hello: HelloInfo,
+    directory: tempfile::TempDir,
+    frontmost: Option<i32>,
+    pointer: objc2_core_foundation::CGPoint,
+    running: HashSet<i32>,
+    launched: HashSet<i32>,
+    fixture_logs: Vec<PathBuf>,
+    background_state: Option<(i32, objc2_core_foundation::CGPoint)>,
+    esc_events: Arc<std::sync::atomic::AtomicUsize>,
+    restore_state: bool,
+}
+
+impl Live {
+    fn start() -> Option<Self> {
+        if !std::path::Path::new("/usr/bin/swiftc").exists() {
+            eprintln!("skipped: swiftc not found");
+            return None;
+        }
+        let workspace = NSWorkspace::new();
+        let frontmost = workspace
+            .frontmostApplication()
+            .map(|app| app.processIdentifier());
+        let running: HashSet<i32> = workspace
+            .runningApplications()
+            .iter()
+            .map(|app| app.processIdentifier())
+            .collect();
+        let pointer = CGEvent::location(Some(&CGEvent::new(None).expect("read pointer position")));
+        eprintln!(
+            "live starting state: frontmost={frontmost:?}, pointer={pointer:?}, running={running:?}"
+        );
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let launcher =
+            InProcessLauncher::new(MacDriver::new(directory.path().join("computer-use.lock")));
+        let esc_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received = esc_events.clone();
+        let (client, hello) = DriverClient::start(
+            &launcher,
+            Arc::new(move |_| {
+                received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        let mut live = Self {
+            client,
+            hello,
+            directory,
+            frontmost,
+            pointer,
+            running,
+            launched: HashSet::new(),
+            fixture_logs: vec![],
+            background_state: None,
+            esc_events,
+            restore_state: false,
+        };
+        let permissions = live.hello.permissions;
+        if !permissions.accessibility || !permissions.screen_recording || !permissions.event_tap {
+            eprintln!("skipped: missing permission: {permissions:?}");
+            return None;
+        }
+        LIVE_TEST_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+        live.restore_state = true;
+        Some(live)
+    }
+
+    fn apps(&self) -> Vec<AppInfo> {
+        match self
+            .client
+            .call(Request::ListApps, Duration::from_secs(30))
+            .unwrap()
+        {
+            Reply::Apps { apps } => apps,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    fn observe(&self, app: &str, query: Option<&str>) -> Observation {
+        self.observe_window(app, None, query, 300, true)
+    }
+
+    fn observe_window(
+        &self,
+        app: &str,
+        window: Option<u32>,
+        query: Option<&str>,
+        max_elements: u32,
+        include_screenshot: bool,
+    ) -> Observation {
+        match self
+            .client
+            .call(
+                Request::Observe(ObserveParams {
+                    app: app.into(),
+                    window,
+                    query: query.map(str::to_owned),
+                    max_elements,
+                    include_screenshot,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        {
+            Reply::Observed { observation } => observation,
+            other => panic!("unexpected observe reply: {other:?}"),
+        }
+    }
+
+    fn act(&self, action: Action, secure_approved: bool) -> Result<ActOutcome, DriverError> {
+        self.act_with_fallback(action, secure_approved, false)
+    }
+
+    fn act_with_fallback(
+        &self,
+        action: Action,
+        secure_approved: bool,
+        foreground_fallback: bool,
+    ) -> Result<ActOutcome, DriverError> {
+        self.act_app(
+            "dev.deepanvil.cu-fixture",
+            None,
+            action,
+            secure_approved,
+            foreground_fallback,
+        )
+    }
+
+    fn act_app(
+        &self,
+        app: &str,
+        window: Option<u32>,
+        action: Action,
+        secure_approved: bool,
+        foreground_fallback: bool,
+    ) -> Result<ActOutcome, DriverError> {
+        match self
+            .client
+            .call(
+                Request::Act(ActParams {
+                    app: app.into(),
+                    window,
+                    action,
+                    foreground_fallback,
+                    observe_after: true,
+                    include_screenshot: false,
+                    secure_approved,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .map_err(|e| match e {
+                deepanvil_computer_use::client::CallError::Driver(e) => e,
+                other => panic!("driver transport: {other:?}"),
+            })? {
+            Reply::Acted { outcome } => Ok(outcome),
+            other => panic!("unexpected act reply: {other:?}"),
+        }
+    }
+
+    fn point_inside(&self, observation: &Observation, name: &str) -> Target {
+        if name == "canvas" {
+            let image = observation.screenshot.as_ref().unwrap();
+            return Target::Point {
+                point: [f64::from(image.width) * 0.75, f64::from(image.height) * 0.5],
+            };
+        }
+        let frame = observation
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some(name))
+            .unwrap()
+            .frame;
+        Target::Point {
+            point: [
+                f64::from(frame[0]) + f64::from(frame[2]) / 2.0,
+                f64::from(frame[1]) + f64::from(frame[3]) / 2.0,
+            ],
+        }
+    }
+
+    fn fixture_control_value(&self, label: &str) -> String {
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .find(|pid| self.launched.contains(pid))
+            .expect("test-owned fixture PID");
+        let window = fixture_window(pid);
+        let element = fixture_ax_named(&window, label).expect("test-owned control");
+        native_ax_string(&element, "AXValue").expect("native test value")
+    }
+
+    fn turn(&self, active: bool) {
+        assert_eq!(
+            self.client
+                .call(Request::Turn { active }, Duration::from_secs(5))
+                .unwrap(),
+            Reply::Done
+        );
+    }
+
+    fn esc_count(&self) -> usize {
+        self.esc_events.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fixture_frontmost(&self, pid: i32) {
+        if NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+            != Some(pid)
+        {
+            record_restoration(
+                Some(pid),
+                CGEvent::location(Some(&CGEvent::new(None).unwrap())),
+            );
+        }
+        assert_eq!(
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .unwrap()
+                .processIdentifier(),
+            pid,
+            "fixture must be frontmost before HID keyboard input"
+        );
+    }
+
+    fn post_esc(&self, pid: i32, marker: i64) {
+        use objc2_core_graphics::{CGEventField, CGEventTapLocation};
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for down in [true, false] {
+            let event = CGEvent::new_keyboard_event(Some(&source), 53, down).unwrap();
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::EventSourceUserData,
+                marker,
+            );
+            assert_eq!(
+                NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .unwrap()
+                    .processIdentifier(),
+                pid,
+                "refusing to post HID keyboard input to another app"
+            );
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            record_test_hid_event();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    fn post_cmd_control(&self, pid: i32, keycode: u16) {
+        use objc2_core_graphics::{CGEventField, CGEventFlags, CGEventTapLocation};
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).unwrap();
+        assert!(app.bundleIdentifier().is_some_and(|id| matches!(
+            id.to_string().as_str(),
+            "dev.deepanvil.cu-fixture" | "com.apple.TextEdit"
+        )));
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for (code, down, flags) in [
+            (55, true, CGEventFlags::MaskCommand),
+            (keycode, true, CGEventFlags::MaskCommand),
+            (keycode, false, CGEventFlags::MaskCommand),
+            (55, false, CGEventFlags::empty()),
+        ] {
+            assert_eq!(
+                NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .unwrap()
+                    .processIdentifier(),
+                pid
+            );
+            let event = CGEvent::new_keyboard_event(Some(&source), code, down).unwrap();
+            CGEvent::set_flags(Some(&event), flags);
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::EventSourceUserData,
+                0x4F52_4341,
+            );
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            record_test_hid_event();
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    fn make_finder_frontmost(&mut self) {
+        let before = bundle_pids("com.apple.finder");
+        let output = Command::new("osascript")
+            .args(["-e", "tell application \"Finder\" to activate"])
+            .output()
+            .unwrap();
+        register_launch_pids(
+            &mut self.launched,
+            &before,
+            &bundle_pids("com.apple.finder"),
+        );
+        assert!(output.status.success());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(app) = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .filter(|app| {
+                    app.bundleIdentifier()
+                        .is_some_and(|id| id.to_string() == "com.apple.finder")
+                })
+            {
+                self.background_state = Some((
+                    app.processIdentifier(),
+                    CGEvent::location(Some(&CGEvent::new(None).unwrap())),
+                ));
+                break;
+            }
+            if Instant::now() >= deadline {
+                record_gui_failure(
+                    GuiFailureKind::StateMismatch,
+                    "Finder did not become frontmost".into(),
+                );
+                let pid = bundle_pids("com.apple.finder")
+                    .into_iter()
+                    .next()
+                    .expect("Finder activation succeeded but Finder is not running");
+                self.background_state =
+                    Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_log_contains(&self, log: &std::path::Path, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = std::fs::read_to_string(log).unwrap();
+            if text.contains(needle) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing {needle} in {text}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_frontmost_and_pointer_unchanged(&self) {
+        let (pid, pointer) = self.background_state.expect("record Finder state first");
+        let actual = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier());
+        if actual != Some(pid) {
+            record_gui_failure(
+                GuiFailureKind::StateMismatch,
+                format!("frontmost app changed: expected {pid}, actual {actual:?}"),
+            );
+        }
+        let now = CGEvent::location(Some(&CGEvent::new(None).unwrap()));
+        if !pointer_restored(pointer, now) {
+            record_gui_failure(
+                GuiFailureKind::StateMismatch,
+                format!("pointer changed: expected {pointer:?}, actual {now:?}"),
+            );
+        }
+    }
+
+    fn launch_fixture(&mut self) -> (i32, PathBuf) {
+        self.launch_fixture_with_flags(&[])
+    }
+
+    fn launch_fixture_with_flags(&mut self, flags: &[&str]) -> (i32, PathBuf) {
+        self.refresh_fixture_pids()
+            .expect("read private fixture receipts");
+        let conflicts = fixture_launch_conflicts(
+            &bundle_pids("dev.deepanvil.cu-fixture"),
+            &self.launched,
+            process_is_alive,
+        )
+        .expect("probe existing CUFixture processes");
+        assert!(
+            conflicts.is_empty(),
+            "unowned or leftover CUFixture pids {conflicts:?} are still running; refusing ambiguous bundle-id operations; these processes will not be terminated"
+        );
+        let log = self
+            .directory
+            .path()
+            .join(format!("fixture-{}.jsonl", self.fixture_logs.len()));
+        // Arm receipt discovery before open, including launch/discovery failures.
+        self.fixture_logs.push(log.clone());
+        assert!(
+            Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(fixture_app())
+                .arg("--args")
+                .arg(&log)
+                .args(flags)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let pids = std::fs::read_to_string(&log)
+                .map(|text| fixture_started_pids(&text))
+                .unwrap_or_default();
+            self.launched.extend(pids.iter().copied());
+            if !pids.is_empty() {
+                let apps = self.apps();
+                let frontmost = NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .map(|app| app.processIdentifier());
+                if let Some(pid) = pids.into_iter().find(|pid| {
+                    frontmost == Some(*pid)
+                        && apps.iter().any(|app| {
+                            app.pid == Some(*pid)
+                                && app
+                                    .windows
+                                    .iter()
+                                    .any(|window| window.title == "DeepAnvil CU Fixture")
+                        })
+                }) {
+                    eprintln!("fixture launch selected pid={pid}, log={}", log.display());
+                    return (pid, log);
+                }
+            }
+            assert!(Instant::now() < deadline, "fixture did not open a window");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn refresh_fixture_pids(&mut self) -> Result<(), String> {
+        for log in &self.fixture_logs {
+            let text = match std::fs::read_to_string(log) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!("read fixture receipts {}: {error}", log.display()));
+                }
+            };
+            for pid in fixture_started_pids(&text) {
+                if self.launched.insert(pid) {
+                    eprintln!(
+                        "fixture late started receipt: pid={pid}, log={}",
+                        log.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_launched_processes(&mut self) {
+        let mut attempted = HashSet::new();
+        // Re-read after stopping processes to collect late receipts from open -n.
+        // Bound the rounds so an unexpected stream of starts cannot hang Drop.
+        for _ in 0..5 {
+            if let Err(error) = self.refresh_fixture_pids() {
+                record_cleanup_failure(error);
+            }
+            let pending: Vec<_> = cleanup_pids(&self.running, &self.launched)
+                .into_iter()
+                .filter(|pid| !attempted.contains(pid))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            for pid in pending {
+                attempted.insert(pid);
+                if let Err(error) = cleanup_owned_pid(pid) {
+                    record_cleanup_failure(format!("cleanup pid={pid}: {error}"));
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Err(error) = self.refresh_fixture_pids() {
+            record_cleanup_failure(error);
+        }
+        for pid in cleanup_pids(&self.running, &self.launched) {
+            if !attempted.contains(&pid) {
+                record_cleanup_failure(format!("late fixture pid={pid} exceeded cleanup rounds"));
+            }
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if !self.restore_state {
+            return;
+        }
+        self.cleanup_launched_processes();
+        record_restoration(self.frontmost, self.pointer);
+    }
+}
+
+fn bundle_pids(bundle_id: &str) -> HashSet<i32> {
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id))
+        .iter()
+        .map(|app| app.processIdentifier())
+        .collect()
+}
