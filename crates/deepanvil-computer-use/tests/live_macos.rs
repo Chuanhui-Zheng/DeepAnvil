@@ -822,3 +822,827 @@ fn bundle_pids(bundle_id: &str) -> HashSet<i32> {
         .map(|app| app.processIdentifier())
         .collect()
 }
+
+fn register_launch_pids(
+    registered: &mut HashSet<i32>,
+    before: &HashSet<i32>,
+    after: &HashSet<i32>,
+) {
+    registered.extend(after.difference(before).copied());
+}
+
+fn record_cleanup_failure(message: String) {
+    eprintln!("live cleanup failed: {message}");
+    // Resource failures must fail even if the attempt otherwise saw user input.
+    RESTORATION_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(message);
+}
+
+fn process_is_alive(pid: i32) -> Result<bool, String> {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return Err(format!("refusing unsafe cleanup pid={pid}"));
+    }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(format!("probe pid={pid}: {error}")),
+    }
+}
+
+fn wait_for_process_exit(pid: i32, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !process_is_alive(pid)? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn cleanup_owned_pid(pid: i32) -> Result<(), String> {
+    // Only cleanup_pids' attributed candidates reach this function. Never scan
+    // the global app list for extra processes to terminate.
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    eprintln!(
+        "live cleanup pid={pid}: native_handle={}, isTerminated={:?}",
+        app.is_some(),
+        app.as_ref().map(|app| app.isTerminated())
+    );
+    let outcome = cleanup_with_probes(
+        app.is_some(),
+        || process_is_alive(pid),
+        |action| {
+            match action {
+                CleanupAction::Terminate => {
+                    eprintln!(
+                        "live cleanup pid={pid}: terminate returned {}",
+                        app.as_ref().unwrap().terminate()
+                    );
+                }
+                CleanupAction::ForceTerminate => {
+                    eprintln!(
+                        "live cleanup pid={pid}: forceTerminate returned {}",
+                        app.as_ref().unwrap().forceTerminate()
+                    );
+                }
+                CleanupAction::Sigterm | CleanupAction::Sigkill => {
+                    let signal = if action == CleanupAction::Sigkill {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    let result = unsafe { libc::kill(pid, signal) };
+                    eprintln!(
+                        "live cleanup pid={pid}: {action:?} returned {result}, error={:?}",
+                        (result != 0).then(std::io::Error::last_os_error)
+                    );
+                }
+            }
+            let timeout = match action {
+                CleanupAction::Terminate | CleanupAction::Sigterm => Duration::from_secs(3),
+                CleanupAction::ForceTerminate => Duration::from_secs(1),
+                CleanupAction::Sigkill => Duration::from_secs(2),
+            };
+            eprintln!(
+                "live cleanup pid={pid}: after {action:?}, exited={:?}",
+                wait_for_process_exit(pid, timeout)
+            );
+        },
+    )?;
+    eprintln!("live cleanup pid={pid}: process confirmed gone, final action={outcome:?}");
+    Ok(())
+}
+
+fn restore_app_if_needed(
+    expected: i32,
+    current: Option<i32>,
+    activate: impl FnOnce() -> bool,
+) -> bool {
+    current == Some(expected) || activate()
+}
+
+fn an_already_restored_frontmost_app_needs_no_activation() {
+    assert!(restore_app_if_needed(42, Some(42), || false));
+    let mut called = false;
+    assert!(restore_app_if_needed(42, Some(7), || {
+        called = true;
+        true
+    }));
+    assert!(called);
+    assert!(!restore_app_if_needed(42, None, || false));
+}
+
+fn record_restoration(frontmost: Option<i32>, pointer: objc2_core_foundation::CGPoint) {
+    use objc2_core_graphics::CGError;
+    if let Some(pid) = frontmost {
+        let restored = restore_app_if_needed(
+            pid,
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier()),
+            || {
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(
+                    |app| {
+                        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+                    },
+                )
+            },
+        );
+        if !restored {
+            record_gui_failure(
+                GuiFailureKind::NativeOperation,
+                format!("frontmost activation for PID {pid} failed"),
+            );
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+                != Some(pid)
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+                != Some(pid)
+            {
+                record_gui_failure(
+                    GuiFailureKind::StateMismatch,
+                    format!("frontmost PID {pid} was not restored"),
+                );
+            }
+        }
+    }
+    let warped = CGWarpMouseCursorPosition(pointer);
+    if warped != CGError::Success {
+        record_gui_failure(
+            GuiFailureKind::NativeOperation,
+            format!("pointer warp failed: {warped:?}"),
+        );
+    }
+    match CGEvent::new(None).map(|event| CGEvent::location(Some(&event))) {
+        Some(actual) if !pointer_restored(pointer, actual) => {
+            record_gui_failure(
+                GuiFailureKind::StateMismatch,
+                format!("pointer not restored: expected {pointer:?}, actual {actual:?}"),
+            );
+        }
+        None => record_gui_failure(
+            GuiFailureKind::NativeOperation,
+            "Could not read the restored pointer position".into(),
+        ),
+        Some(_) => {}
+    }
+}
+
+fn hello_reports_permissions_the_os_and_the_host_terminal() {
+    run_live_test(|| {
+        let Some(live) = Live::start() else { return };
+        assert!(live.hello.macos_major >= 14);
+        if let Ok(bundle_id) = std::env::var("__CFBundleIdentifier") {
+            assert_eq!(
+                live.hello.host_bundle_id.as_deref(),
+                Some(bundle_id.as_str())
+            );
+        }
+    });
+}
+
+fn list_and_resolve_find_the_fixture_by_name_and_bundle_id() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture();
+        let app = live
+            .apps()
+            .into_iter()
+            .find(|app| app.pid == Some(pid))
+            .unwrap();
+        assert_eq!(app.bundle_id, "dev.deepanvil.cu-fixture");
+        assert!(
+            app.windows
+                .iter()
+                .any(|window| window.title == "DeepAnvil CU Fixture")
+        );
+        let resolve = |name: &str| {
+            live.client
+                .call(
+                    Request::ResolveApp {
+                        app: name.into(),
+                        allow_not_running: false,
+                    },
+                    Duration::from_secs(30),
+                )
+                .unwrap()
+        };
+        assert_eq!(resolve("CUFixture"), Reply::Resolved { app: app.clone() });
+        assert_eq!(resolve("dev.deepanvil.cu-fixture"), Reply::Resolved { app });
+    });
+}
+
+fn a_second_driver_finds_the_session_lock_held() {
+    run_live_test(|| {
+        use deepanvil_computer_use::serve::{DriverHandler, LineWriter};
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture();
+        assert!(
+            live.apps().iter().any(|app| app.pid == Some(pid)),
+            "owner can list apps"
+        );
+        let before = bundle_pids("dev.deepanvil.cu-fixture");
+        let launched = live.client.call(
+            Request::LaunchApp {
+                app: "dev.deepanvil.cu-fixture".into(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("dev.deepanvil.cu-fixture"),
+        );
+        let launched = launched.unwrap();
+        assert!(
+            matches!(launched, Reply::Launched { app } if app.pid == Some(pid)),
+            "owner can launch its fixture"
+        );
+        let mut second = MacDriver::new(live.directory.path().join("computer-use.lock"));
+        let output = LineWriter::new(std::io::sink());
+        let requests = || {
+            [
+                Request::ListApps,
+                Request::LaunchApp {
+                    app: "dev.deepanvil.cu-fixture".into(),
+                    open: vec![],
+                },
+            ]
+        };
+        for request in requests() {
+            let before = bundle_pids("dev.deepanvil.cu-fixture");
+            let result = second.handle(request, &output);
+            register_launch_pids(
+                &mut live.launched,
+                &before,
+                &bundle_pids("dev.deepanvil.cu-fixture"),
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::LockHeld);
+            assert_eq!(error.message, "another DeepAnvil session is using the computer");
+        }
+        let error = second
+            .handle(Request::Hello { protocol: 1 }, &output)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LockHeld);
+        for request in requests() {
+            let before = bundle_pids("dev.deepanvil.cu-fixture");
+            let result = second.handle(request, &output);
+            register_launch_pids(
+                &mut live.launched,
+                &before,
+                &bundle_pids("dev.deepanvil.cu-fixture"),
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::LockHeld);
+            assert_eq!(error.message, "another DeepAnvil session is using the computer");
+        }
+    });
+}
+
+fn launch_app_opens_a_file_in_textedit() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let file = live.directory.path().join("deepanvil-cu-test.txt");
+        std::fs::write(&file, "DeepAnvil computer use fixture document\n").unwrap();
+        live.make_finder_frontmost();
+        let before = bundle_pids("com.apple.TextEdit");
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec![file.to_string_lossy().into_owned()],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.TextEdit"),
+        );
+        let Reply::Launched { app } = result.unwrap() else {
+            panic!("expected launched app")
+        };
+        live.assert_frontmost_and_pointer_unchanged();
+        assert_eq!(app.bundle_id, "com.apple.TextEdit");
+        assert!(app.pid.is_some());
+        assert!(
+            !app.windows.is_empty(),
+            "TextEdit opened the temporary file"
+        );
+    });
+}
+
+fn list_apps_shows_only_windows_observe_can_use() {
+    run_live_test(|| {
+        let Some(live) = Live::start() else {
+            return;
+        };
+        let Reply::Apps { apps } = live
+            .client
+            .call(Request::ListApps, Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected apps")
+        };
+        // Every listed, non-minimized window of a running app must be observable.
+        for app in apps.iter().filter(|app| app.pid.is_some()) {
+            for window in app.windows.iter().filter(|window| !window.minimized) {
+                let observed = live.client.call(
+                    Request::Observe(ObserveParams {
+                        app: app.bundle_id.clone(),
+                        window: Some(window.id),
+                        query: Some("\u{0}no-match".into()),
+                        max_elements: 1,
+                        include_screenshot: false,
+                        user_windows: vec![],
+                    }),
+                    Duration::from_secs(30),
+                );
+                assert!(
+                    !matches!(&observed, Err(CallError::Driver(error)) if error.message.contains("that DeepAnvil can use")),
+                    "{} window {} was listed but is not usable: {observed:?}",
+                    app.bundle_id,
+                    window.id
+                );
+            }
+        }
+    });
+}
+
+fn a_shortcut_reaches_textedit_before_it_has_a_window() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!(
+                "skipped: TextEdit is already running; the test must not touch the user's documents"
+            );
+            return;
+        }
+        let before = bundle_pids("com.apple.TextEdit");
+        let launched = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.TextEdit"),
+        );
+        let Reply::Launched { app } = launched.unwrap() else {
+            panic!("expected launched")
+        };
+        if !app.windows.is_empty() {
+            eprintln!("skipped: TextEdit opened a window at launch on this Mac");
+            return;
+        }
+        let acted = live.client.call(
+            Request::Act(ActParams {
+                app: "com.apple.TextEdit".into(),
+                window: None,
+                action: Action::Key {
+                    keys: vec!["cmd".into(), "n".into()],
+                    target: None,
+                },
+                foreground_fallback: true,
+                observe_after: true,
+                include_screenshot: false,
+                secure_approved: false,
+                user_windows: vec![],
+            }),
+            Duration::from_secs(30),
+        );
+        let Reply::Acted { outcome } = acted.unwrap() else {
+            panic!("expected acted")
+        };
+        assert!(outcome.foreground_used);
+        assert!(
+            outcome.observation.is_some(),
+            "Cmd+N should open an observable document window"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn cmd_n_reaches_an_app_with_only_the_users_windows() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let fixture = "dev.deepanvil.cu-fixture";
+        live.launch_fixture();
+        live.make_finder_frontmost();
+        // Treat every fixture window open now as the user's.
+        let Reply::Apps { apps } = live
+            .client
+            .call(Request::WindowSnapshot, Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected a snapshot")
+        };
+        let theirs: Vec<u32> = apps
+            .iter()
+            .filter(|app| app.bundle_id == fixture)
+            .flat_map(|app| app.windows.iter().map(|window| window.id))
+            .collect();
+        assert!(
+            !theirs.is_empty(),
+            "the fixture window must be in the snapshot"
+        );
+        // Without a window, observe skips the user's windows and says how to go on.
+        let observed = live.client.call(
+            Request::Observe(ObserveParams {
+                app: fixture.into(),
+                window: None,
+                query: None,
+                max_elements: 50,
+                include_screenshot: false,
+                user_windows: theirs.clone(),
+            }),
+            Duration::from_secs(30),
+        );
+        let Err(CallError::Driver(error)) = observed else {
+            panic!("expected a refusal: {observed:?}")
+        };
+        assert_eq!(error.kind, ErrorKind::UserWindow);
+        assert!(
+            error.message.contains("only has the user's own windows"),
+            "{}",
+            error.message
+        );
+        // Cmd+N still reaches the app, and the observation after it shows the new window.
+        let acted = live.client.call(
+            Request::Act(ActParams {
+                app: fixture.into(),
+                window: None,
+                action: Action::Key {
+                    keys: vec!["cmd".into(), "n".into()],
+                    target: None,
+                },
+                foreground_fallback: true,
+                observe_after: true,
+                include_screenshot: false,
+                secure_approved: false,
+                user_windows: theirs.clone(),
+            }),
+            Duration::from_secs(30),
+        );
+        let Reply::Acted { outcome } = acted.unwrap() else {
+            panic!("expected acted")
+        };
+        assert!(outcome.foreground_used);
+        let observation = outcome
+            .observation
+            .expect("Cmd+N should open an observable window of DeepAnvil's own");
+        assert!(!theirs.contains(&observation.window.id));
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_system_settings_click_survives_an_unsupported_raise() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.systempreferences").is_empty() {
+            eprintln!(
+                "skipped: System Settings is already open; the test must not change the user's pane"
+            );
+            return;
+        }
+        let before = bundle_pids("com.apple.systempreferences");
+        let launched = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.systempreferences".into(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.systempreferences"),
+        );
+        launched.unwrap();
+        let Reply::Observed { observation } = live
+            .client
+            .call(
+                Request::Observe(ObserveParams {
+                    app: "com.apple.systempreferences".into(),
+                    window: None,
+                    query: Some("General".into()),
+                    max_elements: 50,
+                    include_screenshot: false,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        else {
+            panic!("expected observation")
+        };
+        let general = observation
+            .elements
+            .iter()
+            .find(|element| {
+                element
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label == "General" || label == "通用")
+            })
+            .expect("the sidebar lists General");
+        // A double click always takes the foreground path, which raises the window.
+        let acted = live.client.call(
+            Request::Act(ActParams {
+                app: "com.apple.systempreferences".into(),
+                window: Some(observation.window.id),
+                action: Action::Click {
+                    target: Target::Element {
+                        element: general.id,
+                    },
+                    button: Button::Left,
+                    count: 2,
+                    modifiers: vec![],
+                },
+                foreground_fallback: true,
+                observe_after: false,
+                include_screenshot: false,
+                secure_approved: false,
+                user_windows: vec![],
+            }),
+            Duration::from_secs(30),
+        );
+        assert!(
+            acted.is_ok(),
+            "a foreground click in System Settings must not fail on AXRaise: {acted:?}"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn opening_a_nonexistent_file_in_already_running_textedit_returns_an_error() {
+    run_live_test(|| {
+        use deepanvil_computer_use::client::CallError;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+            "com.apple.TextEdit",
+        ))
+        .is_empty()
+        {
+            eprintln!("skipped: TextEdit was already running");
+            return;
+        }
+        let file = live.directory.path().join("native-open-control.txt");
+        std::fs::write(&file, "Native launch completion control\n").unwrap();
+        let before = bundle_pids("com.apple.TextEdit");
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec![file.to_string_lossy().into_owned()],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.TextEdit"),
+        );
+        let Reply::Launched { app } = result.unwrap() else {
+            panic!("expected successful launch control")
+        };
+        assert!(
+            !app.windows.is_empty(),
+            "valid file opens in the same TextEdit process"
+        );
+        let missing = live.directory.path().join("does-not-exist.txt");
+        let before = bundle_pids("com.apple.TextEdit");
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec![missing.to_string_lossy().into_owned()],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.TextEdit"),
+        );
+        let Err(CallError::Driver(error)) = result else {
+            panic!("native open failure was hidden: {result:?}")
+        };
+        assert_eq!(error.kind, ErrorKind::Failed);
+        assert!(!error.message.is_empty());
+    });
+}
+
+fn cleanup_only_selects_explicitly_launched_processes() {
+    run_live_test(|| {
+        let running = HashSet::from([10]);
+        // PID 77 represents an unrelated app that appeared during the test.
+        let launched = HashSet::from([10, 42]);
+        let pids = cleanup_pids(&running, &launched);
+        assert_eq!(pids, vec![42]);
+        assert!(!pids.contains(&77));
+    });
+}
+
+fn cleanup_preserves_an_app_launched_by_another_live_session() {
+    run_live_test(|| {
+        let Some(mut owner) = Live::start() else {
+            return;
+        };
+        let Some(other) = Live::start() else { return };
+        // The fixture appears after `other` captured its starting process list,
+        // but only `owner` launched it and received its private PID receipt.
+        let (pid, _) = owner.launch_fixture();
+        assert!(
+            owner.apps().iter().any(|app| app.pid == Some(pid)),
+            "fixture is running before cleanup"
+        );
+        drop(other);
+        assert!(
+            owner.apps().iter().any(|app| app.pid == Some(pid)),
+            "cleanup must leave another session's app running"
+        );
+    });
+}
+
+fn launch_attribution_registers_only_pids_that_appeared_during_the_request() {
+    run_live_test(|| {
+        let before = HashSet::from([10, 20]);
+        let after = HashSet::from([20, 42, 43]);
+        let mut registered = HashSet::from([7]);
+        register_launch_pids(&mut registered, &before, &after);
+        assert_eq!(registered, HashSet::from([7, 42, 43]));
+        assert!(
+            !registered.contains(&20),
+            "pre-request process is never claimed"
+        );
+        assert!(
+            !registered.contains(&10),
+            "exited pre-request process is never claimed"
+        );
+        register_launch_pids(&mut registered, &after, &after);
+        assert_eq!(
+            registered,
+            HashSet::from([7, 42, 43]),
+            "a request with no new process claims nothing"
+        );
+    });
+}
+
+fn observe_lists_the_fixture_controls_in_screenshot_pixels() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        live.launch_fixture();
+        let observation = live.observe("dev.deepanvil.cu-fixture", None);
+        let shot = observation.screenshot.as_ref().expect("screenshot");
+        assert!(shot.width > 0 && shot.height > 0 && shot.width <= 1280 && shot.height <= 1280);
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&shot.png_base64)
+            .unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (shot.width, shot.height)
+        );
+        let labels: Vec<_> = observation
+            .elements
+            .iter()
+            .filter_map(|e| e.label.as_deref())
+            .collect();
+        for expected in ["Increment", "Name", "Password", "List"] {
+            assert!(
+                labels.contains(&expected),
+                "{expected} missing from {labels:?}"
+            );
+        }
+        let password = observation
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Password"))
+            .unwrap();
+        assert!(password.secure && password.value.is_none());
+        assert!(!observation.no_element_tree);
+        for (index, element) in observation.elements.iter().enumerate() {
+            assert_eq!(element.id as usize, index + 1);
+            let [x, y, w, h] = element.frame;
+            assert!(
+                x >= 0
+                    && y >= 0
+                    && w >= 0
+                    && h >= 0
+                    && x + w <= shot.width as i32 + 2
+                    && y + h <= shot.height as i32 + 2,
+                "{element:?}"
+            );
+        }
+        let capped = live.observe_window(
+            "dev.deepanvil.cu-fixture",
+            Some(observation.window.id),
+            None,
+            1,
+            false,
+        );
+        assert!(capped.screenshot.is_none());
+        assert_eq!(capped.elements, observation.elements[..1]);
+        assert_eq!(capped.omitted as usize, observation.elements.len() - 1);
+    });
+}
+
+fn observe_with_a_query_keeps_matches_and_their_ancestors() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        live.launch_fixture();
+        let all = live.observe("dev.deepanvil.cu-fixture", None);
+        let expected = deepanvil_computer_use::observation::filter_elements(&all.elements, "incr");
+        assert!(!expected.is_empty(), "positive match control");
+        let filtered = live.observe("dev.deepanvil.cu-fixture", Some("incr"));
+        let mut expected = expected;
+        for (i, e) in expected.iter_mut().enumerate() {
+            e.id = i as u32 + 1;
+        }
+        assert_eq!(filtered.elements, expected);
+        assert!(
+            filtered
+                .elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Increment"))
+        );
+        let descendants = live.observe("dev.deepanvil.cu-fixture", Some("line 1"));
+        assert!(descendants.elements.iter().any(
+            |e| e.role == "text area" && e.value.as_ref().is_some_and(|v| v.contains("line 1"))
+        ));
+        assert!(
+            descendants
+                .elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("List")),
+            "the retained scroll area is an ancestor of matching text"
+        );
+        assert!(
+            !descendants
+                .elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Increment")),
+            "an unrelated sibling is excluded"
+        );
+        assert!(
+            live.observe("dev.deepanvil.cu-fixture", Some("no-such-fixture-control-xyz"))
+                .elements
+                .is_empty()
+        );
+    });
+}
+
+struct FinderWindow(i32);
+impl Drop for FinderWindow {
+    fn drop(&mut self) {
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                &format!("tell application \"Finder\" to close window id {}", self.0),
+            ])
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            RESTORATION_FAILURES.lock().unwrap().push(format!(
+                "close test Finder window: {}",
+                String::from_utf8_lossy(&output.stderr)
