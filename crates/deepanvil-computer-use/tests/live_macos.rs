@@ -1646,3 +1646,827 @@ impl Drop for FinderWindow {
             RESTORATION_FAILURES.lock().unwrap().push(format!(
                 "close test Finder window: {}",
                 String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+}
+
+fn observe_captures_a_window_covered_by_another() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        live.launch_fixture();
+        let before = live.observe("dev.deepanvil.cu-fixture", None);
+        let finder_before = bundle_pids("com.apple.finder");
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"Finder\"
+set probe to make new Finder window
+return id of probe
+end tell",
+            ])
+            .output()
+            .unwrap();
+        register_launch_pids(
+            &mut live.launched,
+            &finder_before,
+            &bundle_pids("com.apple.finder"),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let window = FinderWindow(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let output = Command::new("osascript").args(["-e", &format!("tell application \"Finder\"\nset bounds of window id {} to {{100, 100, 1100, 1000}}\nactivate\nend tell", window.0)]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if NSWorkspace::new()
+                .frontmostApplication()
+                .and_then(|app| app.bundleIdentifier())
+                .is_some_and(|id| id.to_string() == "com.apple.finder")
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                record_gui_failure(
+                    GuiFailureKind::StateMismatch,
+                    "Finder must actually cover the fixture".into(),
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let covered = live.observe_window(
+            "dev.deepanvil.cu-fixture",
+            Some(before.window.id),
+            None,
+            300,
+            true,
+        );
+        let before = before.screenshot.unwrap();
+        let covered = covered.screenshot.unwrap();
+        assert_eq!(
+            (covered.width, covered.height),
+            (before.width, before.height)
+        );
+        use base64::Engine;
+        let decode = |s: &str| {
+            image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(s).unwrap())
+                .unwrap()
+                .to_rgba8()
+        };
+        // The fixture's teal canvas is a stable positive control even when covered.
+        let x = before.width * 3 / 4;
+        let y = before.height / 2;
+        let control = *decode(&before.png_base64).get_pixel(x, y);
+        assert!(
+            control[1] > control[0] && control[2] > control[0],
+            "expected teal canvas: {control:?}"
+        );
+        assert_eq!(*decode(&covered.png_base64).get_pixel(x, y), control);
+    });
+}
+
+fn observe_of_an_electron_app_waits_for_its_tree() {
+    run_live_test(|| {
+        let Ok(bundle) = std::env::var("DEEPANVIL_CU_ELECTRON_APP") else {
+            eprintln!("skipped: DEEPANVIL_CU_ELECTRON_APP is unset");
+            return;
+        };
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids(&bundle).is_empty() {
+            eprintln!("skipped: Electron app already running");
+            return;
+        }
+        live.launch_fixture();
+        let control = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(control.elements.iter().any(|e| e.role == "button"));
+        assert!(control.elements.iter().any(|e| e.role == "text field"));
+        let before = bundle_pids(&bundle);
+        if bundle == "com.kangfenmao.CherryStudio" {
+            let isolated = std::env::var("DEEPANVIL_CU_ELECTRON_ISOLATED_APP")
+                .expect("prepare an owned isolated Electron bundle; never open the user profile");
+            assert!(
+                Command::new("/usr/bin/open")
+                    .args(["-n", &isolated])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let pids = bundle_pids(&bundle);
+                register_launch_pids(&mut live.launched, &before, &pids);
+                if pids.difference(&before).next().is_some() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "isolated Electron process did not launch"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: bundle.clone(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(&mut live.launched, &before, &bundle_pids(&bundle));
+        let Reply::Launched { app } = result.unwrap() else {
+            panic!("expected launched Electron app");
+        };
+        let observation = live.observe(&bundle, None);
+        eprintln!(
+            "Electron {bundle}: no_element_tree={}, elements={}, buttons={}, text_fields={}; fixture control has both roles",
+            observation.no_element_tree,
+            observation.elements.len(),
+            observation
+                .elements
+                .iter()
+                .filter(|e| e.role == "button")
+                .count(),
+            observation
+                .elements
+                .iter()
+                .filter(|e| e.role == "text field")
+                .count()
+        );
+        let frame_buttons = title_bar_button_frames(app.pid.unwrap(), &observation);
+        assert!(
+            observation
+                .elements
+                .iter()
+                .any(|element| element.role != "button" || !frame_buttons.contains(&element.frame)),
+            "Electron observation must contain content beyond the window's title-bar buttons"
+        );
+        if bundle == "com.kangfenmao.CherryStudio" {
+            if let Some(skip) = observation
+                .elements
+                .iter()
+                .find(|e| e.label.as_deref() == Some("跳过引导"))
+            {
+                live.act_app(
+                    &bundle,
+                    Some(observation.window.id),
+                    click_target(Target::Element { element: skip.id }),
+                    false,
+                    true,
+                )
+                .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let editor_observation = loop {
+                let obs =
+                    live.observe_window(&bundle, Some(observation.window.id), None, 1000, false);
+                if obs.elements.iter().any(|e| e.role == "text area") {
+                    break obs;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "owned Cherry message editor not ready: {:?}",
+                    obs.elements
+                        .iter()
+                        .map(|e| (&e.role, &e.label))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(100));
+            };
+            let area = editor_observation
+                .elements
+                .iter()
+                .find(|e| e.role == "text area")
+                .unwrap();
+            let native =
+                fixture_ax_role(&native_window_named(app.pid.unwrap(), ""), "AXTextArea").unwrap();
+            let mut ancestor = Some(native.clone());
+            let mut depth = 0;
+            while let Some(node) = ancestor {
+                if native_ax_string(&node, "AXRole").as_deref() == Some("AXWindow") {
+                    break;
+                }
+                depth += 1;
+                assert!(depth < 100);
+                ancestor = native_ax_optional_element(&node, "AXParent");
+            }
+            assert!(
+                depth > 8,
+                "deep web field positive control: {depth} ancestors"
+            );
+            live.act_app(
+                &bundle,
+                Some(editor_observation.window.id),
+                Action::Click {
+                    target: Target::Element { element: area.id },
+                    button: Button::Left,
+                    count: 1,
+                    modifiers: vec!["shift".into()],
+                },
+                false,
+                true,
+            )
+            .unwrap();
+            for phase in ["foreground", "background"] {
+                if phase == "background" {
+                    live.make_finder_frontmost();
+                }
+                let application = NativeAxElement::application(app.pid.unwrap());
+                let focus = native_ax_optional_element(&application, "AXFocusedUIElement");
+                let focused_flag = native_ax_optional_value(&native, "AXFocused").and_then(|v| {
+                    v.downcast_ref::<objc2_core_foundation::CFBoolean>()
+                        .map(|v| v.value())
+                });
+                eprintln!(
+                    "owned Chrome {phase}: app focus={:?}, editor AXFocused={focused_flag:?}, owner={}, depth={depth}",
+                    focus
+                        .as_ref()
+                        .map(|e| (native_ax_string(e, "AXRole"), native_ax_pid(e))),
+                    native_ax_pid(&native)
+                );
+            }
+            let outcome = live
+                .act_app(
+                    &bundle,
+                    Some(editor_observation.window.id),
+                    Action::Type {
+                        text: "deepanvil-background-control".into(),
+                        target: Some(Target::Element { element: area.id }),
+                    },
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert!(!outcome.foreground_used);
+            assert_native_text(&native, "deepanvil-background-control");
+            eprintln!(
+                "owned Cherry deep web editor: {depth} ancestors, exact value receipt, stayed background; profile under /tmp"
+            );
+            live.assert_frontmost_and_pointer_unchanged();
+        }
+        eprintln!(
+            "owned Electron content labels: {:?}",
+            observation
+                .elements
+                .iter()
+                .map(|e| (&e.role, &e.label, &e.value))
+                .collect::<Vec<_>>()
+        );
+        assert!(!observation.no_element_tree);
+        assert!(
+            observation
+                .elements
+                .iter()
+                .any(|e| e.role == "button" || e.role == "text field")
+        );
+    });
+}
+
+fn observe_stocks_after_dismissing_its_welcome_page() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        // Positive control for any missing Catalyst roles, on this same driver.
+        live.launch_fixture();
+        let control = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(control.elements.iter().any(|e| e.role == "button"));
+        assert!(control.elements.iter().any(|e| e.role == "text field"));
+        let before = bundle_pids("com.apple.stocks");
+        if !before.is_empty() {
+            eprintln!("skipped: Stocks already running");
+            return;
+        }
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.stocks".into(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.stocks"),
+        );
+        result.unwrap();
+        // Stocks' first-run welcome view loads asynchronously after its window.
+        thread::sleep(Duration::from_secs(20));
+        let mut observation = live.observe("com.apple.stocks", None);
+        use base64::Engine as _;
+        std::fs::write(
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stocks-before.png"),
+            base64::engine::general_purpose::STANDARD
+                .decode(&observation.screenshot.as_ref().unwrap().png_base64)
+                .unwrap(),
+        )
+        .unwrap();
+        let continued = if let Some(button) = observation.elements.iter().find(|e| {
+            e.role == "button"
+                && e.label
+                    .as_deref()
+                    .is_some_and(|label| label == "Continue" || label == "继续")
+        }) {
+            live.act_app(
+                "com.apple.stocks",
+                Some(observation.window.id),
+                click_target(Target::Element { element: button.id }),
+                false,
+                true,
+            )
+            .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            observation = live.observe("com.apple.stocks", None);
+            true
+        } else {
+            false
+        };
+        let buttons = observation
+            .elements
+            .iter()
+            .filter(|e| e.role == "button")
+            .count();
+        let fields = observation
+            .elements
+            .iter()
+            .filter(|e| e.role == "text field")
+            .count();
+        eprintln!(
+            "Stocks: dismissed Continue={continued}, no_element_tree={}, elements={}, buttons={buttons}, text_fields={fields}; fixture control has both roles",
+            observation.no_element_tree,
+            observation.elements.len()
+        );
+    });
+}
+
+fn click_target(target: Target) -> Action {
+    Action::Click {
+        target,
+        button: Button::Left,
+        count: 1,
+        modifiers: vec![],
+    }
+}
+fn element_named(observation: &Observation, name: &str) -> Target {
+    Target::Element {
+        element: observation
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some(name))
+            .unwrap()
+            .id,
+    }
+}
+fn background_fixture() -> Option<(Live, PathBuf, Observation)> {
+    let mut live = Live::start()?;
+    let (_, log) = live.launch_fixture();
+    live.make_finder_frontmost();
+    let observation = live.observe("dev.deepanvil.cu-fixture", None);
+    Some((live, log, observation))
+}
+fn clicking_an_element_presses_it_in_the_background() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let outcome = live
+            .act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        assert!(!outcome.foreground_used);
+        assert!(outcome.observation.is_some());
+        live.assert_log_contains(&log, r#""type":"click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn typing_goes_into_the_focused_field_in_the_background() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(
+            Action::Type {
+                text: "".into(),
+                target: Some(element_named(&obs, "Name")),
+            },
+            false,
+        )
+        .unwrap();
+        live.act(
+            Action::Type {
+                text: "abc".into(),
+                target: None,
+            },
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""value":"abc""#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+/// The current keyboard input source's ID and the languages it declares.
+fn current_keyboard_input_source() -> Option<(String, Vec<String>)> {
+    use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn TISCopyCurrentKeyboardInputSource() -> *mut CFType;
+        fn TISGetInputSourceProperty(
+            source: *const CFType,
+            key: *const CFString,
+        ) -> *mut std::ffi::c_void;
+        static kTISPropertyInputSourceID: *const CFString;
+        static kTISPropertyInputSourceLanguages: *const CFString;
+    }
+    // Copy owns the source; its properties follow the borrowed Get rule.
+    let source = unsafe { std::ptr::NonNull::new(TISCopyCurrentKeyboardInputSource())? };
+    let source = unsafe { CFRetained::from_raw(source) };
+    let property = |key| {
+        let value = unsafe { TISGetInputSourceProperty(&*source, key) };
+        (!value.is_null()).then(|| unsafe { &*value.cast::<CFType>() })
+    };
+    let id = property(unsafe { kTISPropertyInputSourceID })?
+        .downcast_ref::<CFString>()?
+        .to_string();
+    let languages = property(unsafe { kTISPropertyInputSourceLanguages })
+        .and_then(|value| value.downcast_ref::<CFArray>())
+        .map(|array| {
+            (0..array.len())
+                .filter_map(|i| {
+                    let value = unsafe { &*array.value_at_index(i as isize).cast::<CFType>() };
+                    value.downcast_ref::<CFString>().map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((id, languages))
+}
+
+fn typing_with_a_chinese_input_method_enters_the_text_exactly() {
+    run_live_test(|| {
+        let source = current_keyboard_input_source();
+        eprintln!("current keyboard input source: {source:?}");
+        // An input method is Chinese when its primary language is (Apple's
+        // SCIM/TCIM and third-party ones such as WeType or Sogou alike).
+        let chinese = source.as_ref().is_some_and(|(id, languages)| {
+            languages
+                .first()
+                .is_some_and(|language| language == "zh" || language.starts_with("zh-"))
+                && !id.starts_with("com.apple.keylayout.")
+        });
+        if !chinese {
+            eprintln!(
+                "skipped: requires the user to select a Chinese input method; the test does not switch input sources"
+            );
+            return;
+        }
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(
+            Action::Type {
+                text: "abc 中文".into(),
+                target: Some(element_named(&obs, "Name")),
+            },
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""value":"abc 中文""#);
+        let events = std::fs::read_to_string(&log).unwrap();
+        let last_value = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .rfind(|event| event["type"] == "input")
+            .unwrap();
+        assert_eq!(
+            last_value["value"], "abc 中文",
+            "logged input must equal the requested text exactly"
+        );
+        assert_eq!(live.fixture_control_value("Name"), "abc 中文");
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn typing_into_the_password_field_needs_approval_first() {
+    run_live_test(|| {
+        let Some((live, _, obs)) = background_fixture() else {
+            return;
+        };
+        let action = Action::Type {
+            text: "secret".into(),
+            target: Some(element_named(&obs, "Password")),
+        };
+        assert_eq!(
+            live.act(action.clone(), false).unwrap_err().kind,
+            ErrorKind::NeedsSecureApproval
+        );
+        assert!(!live.act(action, true).unwrap().foreground_used);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn a_point_on_the_button_presses_it() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let frame = obs
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Increment"))
+            .unwrap()
+            .frame;
+        live.act(
+            click_target(Target::Point {
+                point: [
+                    f64::from(frame[0]) + f64::from(frame[2]) / 2.0,
+                    f64::from(frame[1]) + f64::from(frame[3]) / 2.0,
+                ],
+            }),
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""count":1"#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn a_point_on_the_canvas_needs_the_foreground() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""type":"click""#);
+        let image = live
+            .observe("dev.deepanvil.cu-fixture", None)
+            .screenshot
+            .unwrap();
+        assert_eq!(
+            live.act(
+                click_target(Target::Point {
+                    point: [f64::from(image.width) * 0.75, f64::from(image.height) * 0.5]
+                }),
+                false
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NeedsForeground
+        );
+        assert!(
+            !std::fs::read_to_string(log)
+                .unwrap()
+                .contains("canvas_click")
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn scrolling_the_list_moves_it_in_the_background() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let outcome = live
+            .act(
+                Action::Scroll {
+                    target: element_named(&obs, "List"),
+                    direction: Direction::Down,
+                    amount: 3,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(outcome.scroll_position.unwrap() > 0.0);
+        live.assert_log_contains(&log, r#""type":"scroll""#);
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .lines()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .any(|v| v["type"] == "scroll" && v["y"].as_f64().is_some_and(|y| y > 0.0))
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn an_action_after_the_window_moved_is_stale() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""type":"click""#);
+        let output = Command::new("osascript").args(["-e", "tell application \"System Events\" to tell process \"CUFixture\" to set position of window 1 to {250, 250}"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let err = live
+            .act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Stale);
+        assert_eq!(
+            err.message,
+            "the window changed since the last observe; observe again"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+fn cmd_a_reaches_the_focused_field() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(
+            Action::Type {
+                text: "abc".into(),
+                target: Some(element_named(&obs, "Name")),
+            },
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""value":"abc""#);
+        let outcome = live
+            .act_with_fallback(
+                Action::Key {
+                    keys: vec!["cmd".into(), "a".into()],
+                    target: None,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        live.act(
+            Action::Type {
+                text: "x".into(),
+                target: None,
+            },
+            false,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let observation = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(
+            observation
+                .elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Name"))
+        );
+        let value = live.fixture_control_value("Name");
+        live.assert_frontmost_and_pointer_unchanged();
+        // Positive control: foreground HID reaches the same focused field.
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        live.fixture_frontmost(pid);
+        live.post_cmd_control(pid, 0); // A
+        live.act(
+            Action::Type {
+                text: "x".into(),
+                target: None,
+            },
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""value":"x""#);
+        assert_eq!(
+            value, "x",
+            "Cmd+A must select the field when called from the background"
+        );
+        assert!(outcome.foreground_used);
+    });
+}
+
+fn file_changed(file: &std::path::Path, before: std::time::SystemTime) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if std::fs::metadata(file).unwrap().modified().unwrap() != before {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn cmd_s_saves_textedit_in_the_background() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let file = live.directory.path().join("deepanvil-cu-cmd-s.txt");
+        std::fs::write(&file, "DeepAnvil Cmd+S probe\n").unwrap();
+        let before = bundle_pids("com.apple.TextEdit");
+        if !before.is_empty() {
+            eprintln!("skipped: TextEdit already running; do not touch the user's documents");
+            return;
+        }
+        let launched = live.client.call(
+            Request::LaunchApp {
+                app: "com.apple.TextEdit".into(),
+                open: vec![file.to_string_lossy().into_owned()],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("com.apple.TextEdit"),
+        );
+        let Reply::Launched { app } = launched.unwrap() else {
+            panic!("expected launched TextEdit");
+        };
+        let window = app
+            .windows
+            .iter()
+            .find(|w| w.title.contains("deepanvil-cu-cmd-s.txt"))
+            .expect("own document window")
+            .id;
+        live.make_finder_frontmost();
+        let observed = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        let text_area = observed
+            .elements
+            .iter()
+            .find(|e| e.role == "text area")
+            .expect("observed TextEdit editor")
+            .id;
+        live.act_app(
+            "com.apple.TextEdit",
+            Some(window),
+            Action::Type {
+                text: "Edited by DeepAnvil".into(),
+                target: Some(Target::Element { element: text_area }),
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        let native_window = native_window_named(app.pid.unwrap(), "deepanvil-cu-cmd-s.txt");
+        let native_text = fixture_ax_role(&native_window, "AXTextArea").unwrap();
+        let edited_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if native_ax_string(&native_text, "AXValue")
+                .is_some_and(|v| v.contains("Edited by DeepAnvil"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < edited_deadline,
+                "native typing positive control did not dirty our own document"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        live.assert_frontmost_and_pointer_unchanged();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let action = Action::Key {
+            keys: vec!["cmd".into(), "s".into()],
+            target: None,
+        };
+        let outcome = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                action.clone(),
+                false,
+                true,
+            )
+            .unwrap();
+        let saved = file_changed(&file, mtime);
+        live.assert_frontmost_and_pointer_unchanged();
+        // Positive control: marked HID Cmd+S saves the same dirty document.
+        record_restoration(
+            app.pid,
+            CGEvent::location(Some(&CGEvent::new(None).unwrap())),
+        );
+        let control_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        live.act_app(
+            "com.apple.TextEdit",
+            Some(window),
+            Action::Type {
+                text: " control".into(),
+                target: None,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        live.post_cmd_control(app.pid.unwrap(), 1); // S
+        assert!(
+            file_changed(&file, control_mtime),
