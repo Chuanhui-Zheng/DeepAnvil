@@ -2470,3 +2470,827 @@ fn cmd_s_saves_textedit_in_the_background() {
         live.post_cmd_control(app.pid.unwrap(), 1); // S
         assert!(
             file_changed(&file, control_mtime),
+            "positive control: frontmost Cmd+S changes the file mtime"
+        );
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("Edited by DeepAnvil")
+        );
+        assert!(saved, "background Cmd+S did not change the file mtime");
+        assert!(outcome.foreground_used);
+    });
+}
+
+// Seconds are measured from the start of an attempt. Task 8's marked HID
+// posting helpers will record the time of their last event on the same clock.
+fn failure_is_inconclusive(
+    kind: GuiFailureKind,
+    elapsed: f64,
+    idle: f64,
+    last_own_hid: Option<f64>,
+    driver_hid: Option<f64>,
+) -> bool {
+    if kind == GuiFailureKind::NativeOperation {
+        return false;
+    }
+    let last_own_hid = last_own_hid
+        .into_iter()
+        .chain(driver_hid)
+        .max_by(f64::total_cmp);
+    let last_input = elapsed - idle;
+    last_input > 0.0 && last_own_hid.is_none_or(|own| last_input > own)
+}
+
+fn hid_activity_distinguishes_user_interference_from_a_regression() {
+    let state = GuiFailureKind::StateMismatch;
+    assert!(failure_is_inconclusive(state, 10.0, 2.0, None, None));
+    assert!(!failure_is_inconclusive(state, 10.0, 10.0, None, None));
+    assert!(!failure_is_inconclusive(state, 10.0, 12.0, None, None));
+    assert!(!failure_is_inconclusive(state, 10.0, 2.0, Some(8.0), None));
+    assert!(!failure_is_inconclusive(state, 10.0, 3.0, Some(8.0), None));
+    assert!(failure_is_inconclusive(state, 10.0, 1.0, Some(8.0), None));
+    // Even user input after the attempt started cannot excuse a native error.
+    assert!(!failure_is_inconclusive(
+        GuiFailureKind::NativeOperation,
+        10.0,
+        2.0,
+        None,
+        None,
+    ));
+}
+
+fn a_point_on_a_hidden_button_needs_the_foreground() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let frame = obs
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Increment"))
+            .unwrap()
+            .frame;
+        let action = click_target(Target::Point {
+            point: [
+                f64::from(frame[0]) + f64::from(frame[2]) / 2.0,
+                f64::from(frame[1]) + f64::from(frame[3]) / 2.0,
+            ],
+        });
+        live.act(action.clone(), false).unwrap();
+        live.assert_log_contains(&log, r#""count":1"#);
+        let receipt: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let pid = i32::try_from(receipt["pid"].as_i64().unwrap()).unwrap();
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).unwrap();
+        let output = Command::new("osascript")
+            .args(["-e", "tell application \"System Events\" to set visible of process \"CUFixture\" to false"])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app.isHidden() {
+            assert!(Instant::now() < deadline, "fixture did not become hidden");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let error = live.act(action, false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NeedsForeground);
+        assert_eq!(
+            error.message,
+            "The app is hidden; the foreground fallback is turned off"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_canvas_with_no_focused_element_receives_an_untargeted_text_key() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--canvas-only"]);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(!obs.truncated);
+        assert!(obs.elements.iter().all(|element| !element.secure));
+        live.act_with_fallback(click_target(live.point_inside(&obs, "canvas")), false, true)
+            .unwrap();
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        let application = NativeAxElement::application(pid);
+        assert!(fixture_ax_value(&application, "AXFocusedUIElement").is_none());
+        let outcome = live
+            .act_with_fallback(
+                Action::Key {
+                    keys: vec!["a".into()],
+                    target: None,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        assert!(outcome.note.unwrap().contains("reports no focused element"));
+        live.assert_log_contains(&log, r#""type":"canvas_key""#);
+        assert!(std::fs::read_to_string(&log).unwrap().lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["type"] == "canvas_key" && event["characters"] == "a"
+        }));
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_canvas_click_uses_the_foreground_and_restores_it() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        // Positive control: the same HID canvas action works while the fixture
+        // is frontmost. The background case below also has to restore Finder.
+        let fixture_pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        live.fixture_frontmost(fixture_pid);
+        let action = click_target(live.point_inside(&obs, "canvas"));
+        assert!(
+            live.act_with_fallback(action.clone(), false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        std::fs::write(&log, "").unwrap();
+        let mut live = live;
+        live.make_finder_frontmost();
+        let disabled = live.act(action.clone(), false).unwrap_err();
+        assert_eq!(disabled.kind, ErrorKind::NeedsForeground);
+        assert!(
+            disabled
+                .message
+                .ends_with("; the foreground fallback is turned off")
+        );
+        let original_name = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .unwrap()
+            .localizedName()
+            .unwrap()
+            .to_string();
+        let outcome = live.act_with_fallback(action, false, true).unwrap();
+        assert!(outcome.foreground_used);
+        assert_eq!(
+            outcome.note,
+            Some(format!(
+                "used the foreground (switched back to {original_name})"
+            ))
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+        // Task 8's restore failure followed a HID click into Password from Finder.
+        let password = click_target(element_named(&obs, "Password"));
+        assert!(
+            live.act_with_fallback(password, false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn two_foreground_actions_in_a_row_do_not_count_as_user_activity() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let action = click_target(live.point_inside(&obs, "canvas"));
+        // Positive control: the first click succeeds from the same Finder state.
+        assert!(
+            live.act_with_fallback(action.clone(), false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let outcome = live.act_with_fallback(action, false, true).unwrap();
+        assert!(outcome.foreground_used);
+        let clicks = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .filter(|e| e["type"] == "canvas_click")
+            .count();
+        assert_eq!(clicks, 2, "both canvas clicks reached the fixture");
+        eprintln!(
+            "second foreground click finished in {:?}; no UserActive",
+            started.elapsed()
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn esc_fixture() -> Option<(Live, i32, PathBuf)> {
+    let mut live = Live::start()?;
+    let (pid, log) = live.launch_fixture();
+    live.fixture_frontmost(pid);
+    let obs = live.observe("dev.deepanvil.cu-fixture", None);
+    live.act(
+        Action::Type {
+            text: "".into(),
+            target: Some(element_named(&obs, "Name")),
+        },
+        false,
+    )
+    .unwrap();
+    Some((live, pid, log))
+}
+
+fn log_has_esc(log: &std::path::Path) -> bool {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| event["type"] == "keydown" && event["chars"] == "\u{1b}")
+}
+
+fn the_esc_listener_swallows_a_user_esc_and_reports_it() {
+    run_live_test(|| {
+        let Some((live, pid, log)) = esc_fixture() else {
+            return;
+        };
+        live.turn(true);
+        live.turn(true); // Installing twice must not duplicate the callback.
+        live.post_esc(pid, 0x4F52_4341);
+        assert!(
+            log_has_esc(&log),
+            "positive control: marked Esc reaches the focused fixture"
+        );
+        std::fs::write(&log, "").unwrap();
+        live.post_esc(pid, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while live.esc_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(live.esc_count(), 1);
+        assert!(!log_has_esc(&log));
+        live.turn(false);
+    });
+}
+
+fn the_drivers_own_esc_passes_the_listener() {
+    run_live_test(|| {
+        let Some((live, pid, log)) = esc_fixture() else {
+            return;
+        };
+        live.turn(true);
+        live.post_esc(pid, 0x4F52_4341);
+        assert!(log_has_esc(&log));
+        assert_eq!(live.esc_count(), 0);
+        live.post_esc(pid, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while live.esc_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(live.esc_count(), 1, "positive control: listener is active");
+        live.turn(false);
+    });
+}
+
+fn the_listener_is_gone_after_the_turn_ends() {
+    run_live_test(|| {
+        let Some((live, pid, log)) = esc_fixture() else {
+            return;
+        };
+        live.turn(true);
+        live.post_esc(pid, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while live.esc_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(live.esc_count(), 1, "positive control: listener was active");
+        live.turn(false);
+        live.turn(false);
+        live.post_esc(pid, 0);
+        assert!(log_has_esc(&log));
+        assert_eq!(live.esc_count(), 1);
+    });
+}
+
+fn a_busy_user_makes_the_fallback_give_up() {
+    run_live_test(|| {
+        use objc2_core_graphics::{CGEventTapLocation, CGMouseButton};
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let action = click_target(live.point_inside(&obs, "canvas"));
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let point = CGEvent::location(Some(&CGEvent::new(None).unwrap()));
+        let movement = CGEvent::new_mouse_event(
+            Some(&source),
+            CGEventType::MouseMoved,
+            point,
+            CGMouseButton::Left,
+        )
+        .unwrap();
+        let post = || {
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&movement));
+            record_test_hid_event();
+        };
+        post();
+        thread::sleep(Duration::from_millis(20));
+        // Sustain activity through the three-second wait; one movement alone
+        // becomes idle after 0.5s and is required to permit the fallback.
+        let result = thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let live = &live;
+            let action = action.clone();
+            scope.spawn(move || {
+                send.send(live.act_with_fallback(action, false, true))
+                    .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(result) = receive.try_recv() {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "busy fallback did not finish");
+                post();
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::UserActive);
+        assert_eq!(
+            error.message,
+            "the user is typing or moving the mouse; try again in a moment"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("canvas_click")
+        );
+        thread::sleep(Duration::from_millis(550));
+        assert!(
+            live.act_with_fallback(action, false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_double_canvas_click_uses_the_foreground() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let action = Action::Click {
+            target: live.point_inside(&obs, "canvas"),
+            button: Button::Left,
+            count: 2,
+            modifiers: vec!["shift".into()],
+        };
+        assert!(
+            live.act_with_fallback(action, false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_log_contains(&log, r#""clicks":2"#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_failed_foreground_action_restores_the_app_and_pointer() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let target = live.point_inside(&obs, "canvas");
+        let error = live
+            .act_with_fallback(
+                Action::Click {
+                    target,
+                    button: Button::Left,
+                    count: 1,
+                    modifiers: vec!["invalid".into()],
+                },
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Failed);
+        assert!(error.message.contains("unknown key"));
+        live.assert_frontmost_and_pointer_unchanged();
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("canvas_click")
+        );
+        assert!(
+            live.act_with_fallback(click_target(target), false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn esc_stops_a_foreground_action_and_releases_it() {
+    run_live_test(|| {
+        use objc2_core_graphics::CGEventFlags;
+        let Some((mut live, pid, log)) = esc_fixture() else {
+            return;
+        };
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = live.point_inside(&obs, "canvas");
+        // Modified double clicks always require the foreground.
+        let shift_before = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState)
+            .contains(CGEventFlags::MaskShift);
+        live.turn(true);
+        let control = live
+            .act_with_fallback(
+                Action::Click {
+                    target,
+                    button: Button::Left,
+                    count: 2,
+                    modifiers: vec!["shift".into()],
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(control.foreground_used);
+        live.assert_log_contains(&log, r#""clicks":2"#);
+        live.assert_frontmost_and_pointer_unchanged();
+        std::fs::write(&log, "").unwrap();
+        let result = thread::scope(|scope| {
+            let driver = &live;
+            let pending = scope.spawn(move || {
+                driver.act_with_fallback(
+                    Action::Click {
+                        target,
+                        button: Button::Left,
+                        count: 2,
+                        modifiers: vec!["shift".into()],
+                    },
+                    false,
+                    true,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(4);
+            // Wait for actual delivery of the first down, then stop between
+            // events while the driver still owns the button and Shift key.
+            while !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("canvas_click")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "foreground click was not delivered"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            live.post_esc(pid, 0);
+            pending.join().unwrap()
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Failed);
+        assert_eq!(error.message, "the turn was stopped by Esc");
+        assert_eq!(live.esc_count(), 1);
+        assert!(!log_has_esc(&log));
+        assert_eq!(
+            CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState)
+                .contains(CGEventFlags::MaskShift),
+            shift_before,
+            "the interrupted Shift modifier was released"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        live.turn(false);
+        live.turn(true);
+        assert!(
+            live.act_with_fallback(click_target(target), false, true)
+                .unwrap()
+                .foreground_used
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        live.turn(false);
+    });
+}
+
+fn a_window_moved_during_the_foreground_idle_wait_is_stale() {
+    run_live_test(|| {
+        use objc2_core_graphics::{CGEventTapLocation, CGMouseButton};
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let action = click_target(live.point_inside(&obs, "canvas"));
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let pointer = CGEvent::location(Some(&CGEvent::new(None).unwrap()));
+        let movement = CGEvent::new_mouse_event(
+            Some(&source),
+            CGEventType::MouseMoved,
+            pointer,
+            CGMouseButton::Left,
+        )
+        .unwrap();
+        let post = || {
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&movement));
+            record_test_hid_event();
+        };
+        post();
+        thread::sleep(Duration::from_millis(20));
+        let result = thread::scope(|scope| {
+            let driver = &live;
+            let pending = scope.spawn(move || driver.act_with_fallback(action, false, true));
+            // Keep the driver in the idle wait while moving its observed window.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(1) {
+                post();
+                thread::sleep(Duration::from_millis(50));
+            }
+            let output = Command::new("osascript").args(["-e", "tell application \"System Events\" to tell process \"CUFixture\" to set position of window 1 to {250, 250}"]).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            post();
+            pending.join().unwrap()
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Stale);
+        assert_eq!(
+            error.message,
+            "the window changed since the last observe; observe again"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("canvas_click")
+        );
+        let fresh = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(
+            live.act_with_fallback(
+                click_target(live.point_inside(&fresh, "canvas")),
+                false,
+                true
+            )
+            .unwrap()
+            .foreground_used
+        );
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_driver_hid_post_is_not_user_interference() {
+    let state = GuiFailureKind::StateMismatch;
+    assert!(!failure_is_inconclusive(state, 10.0, 2.0, None, Some(8.0)));
+    assert!(!failure_is_inconclusive(
+        state,
+        10.0,
+        2.0,
+        Some(7.0),
+        Some(8.0)
+    ));
+    assert!(!failure_is_inconclusive(
+        state,
+        10.0,
+        2.0,
+        Some(8.0),
+        Some(7.0)
+    ));
+    assert!(failure_is_inconclusive(state, 10.0, 1.0, None, Some(8.0)));
+    assert!(!failure_is_inconclusive(
+        GuiFailureKind::NativeOperation,
+        10.0,
+        1.0,
+        None,
+        Some(8.0)
+    ));
+}
+
+fn title_bar_button_frames(pid: i32, observation: &Observation) -> Vec<[i32; 4]> {
+    use objc2_application_services::{AXValue, AXValueType};
+    use objc2_core_foundation::{CFString, CGPoint, CGSize};
+    fn frame(element: &NativeAxElement) -> [f64; 4] {
+        let mut point = CGPoint::default();
+        let mut size = CGSize::default();
+        for (name, kind, pointer) in [
+            (
+                "AXPosition",
+                AXValueType::CGPoint,
+                std::ptr::NonNull::from(&mut point).cast(),
+            ),
+            (
+                "AXSize",
+                AXValueType::CGSize,
+                std::ptr::NonNull::from(&mut size).cast(),
+            ),
+        ] {
+            let value = fixture_ax_value(element, name)
+                .unwrap()
+                .downcast::<AXValue>()
+                .unwrap();
+            assert!(unsafe { value.value(kind, pointer) });
+        }
+        [point.x, point.y, size.width, size.height]
+    }
+    let app = NativeAxElement::application(pid);
+    let window = fixture_ax_element(&app, "AXMainWindow").unwrap();
+    let [x, y, width, height] = frame(&window);
+    let screenshot = observation.screenshot.as_ref().unwrap();
+    let geometry = deepanvil_computer_use::geometry::CaptureGeometry {
+        window_origin: (x, y),
+        window_size: (width, height),
+        image_size: (screenshot.width, screenshot.height),
+    };
+    let mut frames = vec![];
+    for name in [
+        "AXCloseButton",
+        "AXMinimizeButton",
+        "AXZoomButton",
+        "AXFullScreenButton",
+    ] {
+        let Some(button) = fixture_ax_element(&window, name) else {
+            continue;
+        };
+        let subrole = fixture_ax_value(&button, "AXSubrole")
+            .unwrap()
+            .downcast::<CFString>()
+            .unwrap()
+            .to_string();
+        assert!(matches!(
+            subrole.as_str(),
+            "AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton"
+        ));
+        frames.push(geometry.to_image(frame(&button)));
+    }
+    assert!(
+        !frames.is_empty(),
+        "positive control: native window frame buttons are identifiable by subrole"
+    );
+    frames
+}
+
+fn retry_stale_ax_read<E, T>(
+    mut element: E,
+    mut find: impl FnMut() -> E,
+    mut read: impl FnMut(&E) -> (objc2_application_services::AXError, T),
+) -> (objc2_application_services::AXError, T) {
+    use objc2_application_services::AXError;
+    for attempt in 0..5 {
+        let result = read(&element);
+        // A busy, newly launched fixture can temporarily return CannotComplete
+        // even with the messaging timeout set. Bound both transient failures.
+        if !matches!(
+            result.0,
+            AXError::InvalidUIElement | AXError::CannotComplete
+        ) || attempt == 4
+        {
+            return result;
+        }
+        thread::sleep(Duration::from_millis(100));
+        element = find();
+    }
+    unreachable!()
+}
+
+fn stale_ax_reads_resolve_again_before_retrying() {
+    use objc2_application_services::AXError;
+    for (errors, expected_reads) in [
+        (vec![AXError::InvalidUIElement], vec![0, 1]),
+        (vec![AXError::CannotComplete], vec![0, 1]),
+        (
+            vec![AXError::CannotComplete, AXError::InvalidUIElement],
+            vec![0, 1, 2],
+        ),
+    ] {
+        let mut finds = 0;
+        let mut reads = vec![];
+        let started = Instant::now();
+        let result = retry_stale_ax_read(
+            0,
+            || {
+                finds += 1;
+                finds
+            },
+            |element| {
+                reads.push(*element);
+                if let Some(&error) = errors.get(*element) {
+                    (error, "transient")
+                } else {
+                    (AXError::Success, "fresh")
+                }
+            },
+        );
+        assert_eq!(result, (AXError::Success, "fresh"));
+        assert_eq!(finds, errors.len());
+        assert_eq!(reads, expected_reads);
+        assert!(started.elapsed() >= Duration::from_millis(100 * errors.len() as u64));
+    }
+}
+
+fn stale_ax_reads_stop_after_five_attempts() {
+    use objc2_application_services::AXError;
+    for error in [AXError::InvalidUIElement, AXError::CannotComplete] {
+        let mut finds = 0;
+        let mut reads = 0;
+        let started = Instant::now();
+        let result = retry_stale_ax_read(
+            (),
+            || finds += 1,
+            |_| {
+                reads += 1;
+                (error, "transient")
+            },
+        );
+        assert_eq!(result, (error, "transient"));
+        assert_eq!(finds, 4);
+        assert_eq!(reads, 5);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+    }
+}
+
+fn successful_and_other_failed_ax_reads_are_not_retried() {
+    use objc2_application_services::AXError;
+    for error in [
+        AXError::Success,
+        AXError::Failure,
+        AXError::NoValue,
+        AXError::AttributeUnsupported,
+    ] {
+        let mut reads = 0;
+        let result = retry_stale_ax_read(
+            (),
+            || panic!("a non-transient read must not resolve again"),
+            |_| {
+                reads += 1;
+                (error, "value")
+            },
+        );
+        assert_eq!(result, (error, "value"));
+        assert_eq!(reads, 1);
+    }
+}
+
+// Retain the native discovery path so an independent read can replace a stale
+// handle without consulting the driver's observed tree.
+#[derive(Clone)]
+struct NativeAxElement {
+    element: objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>,
+    find: std::rc::Rc<
+        dyn Fn() -> objc2_core_foundation::CFRetained<objc2_application_services::AXUIElement>,
+    >,
+}
+
+impl std::ops::Deref for NativeAxElement {
+    type Target = objc2_application_services::AXUIElement;
+
+    fn deref(&self) -> &Self::Target {
+        &self.element
+    }
+}
+
+impl NativeAxElement {
+    fn application(pid: i32) -> Self {
+        let find = std::rc::Rc::new(move || unsafe {
+            objc2_application_services::AXUIElement::new_application(pid)
+        });
+        Self {
+            element: find(),
+            find,
+        }
+    }
+
+    fn refound(&self) -> Self {
+        Self {
+            element: (self.find)(),
+            find: self.find.clone(),
+        }
+    }
+
+    fn read<T>(
+        &self,
+        mut read: impl FnMut(
+            &objc2_application_services::AXUIElement,
+        ) -> (objc2_application_services::AXError, T),
+    ) -> (objc2_application_services::AXError, T) {
+        retry_stale_ax_read(
+            self.element.clone(),
+            || (self.find)(),
+            |element| read(element),
