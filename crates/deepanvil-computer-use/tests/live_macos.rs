@@ -6586,3 +6586,826 @@ fn native_control_chunks_stop_when_the_recipient_moves_or_becomes_secure() {
                 "{flag}: result={:?}, native value={:?}, password length={}",
                 result.as_ref().map(|v| v.foreground_used),
                 native_ax_string(&editor, "AXValue"),
+                password_length(pid)
+            );
+            let failure = result.unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::Failed);
+            assert!(failure.message.contains("5 characters"), "{failure:?}");
+            assert_eq!(
+                native_ax_string(&editor, "AXValue").as_deref(),
+                Some("user\t")
+            );
+            assert_eq!(password_length(pid), 0);
+            live.assert_log_contains(
+                &log,
+                if flag == "--move-focus-after-control" {
+                    "control_focus_changed"
+                } else {
+                    "control_recipient_secure"
+                },
+            );
+            live.assert_frontmost_and_pointer_unchanged();
+        }
+    });
+}
+
+fn native_modality_errors_depth_and_ordinary_role_reads_have_distinct_outcomes() {
+    run_live_test(|| {
+        for (flag, expected) in [
+            ("--modal-error=-25200", Ok(true)),
+            ("--window-modal-error=-25200", Ok(true)),
+            ("--modal-error=-25202", Err(ErrorKind::Stale)),
+            ("--modal-error=-25204", Err(ErrorKind::Failed)),
+            ("--cyclic-modal-walk", Ok(true)),
+            ("--deep-modal-walk", Ok(false)),
+            ("--modal-window", Ok(true)),
+        ] {
+            let Some(mut live) = Live::start() else {
+                return;
+            };
+            let (pid, _) = live.launch_fixture_with_flags(&[flag]);
+            let node = fixture_ax_named(&fixture_window(pid), "Name").unwrap();
+            assert_eq!(
+                unsafe {
+                    node.set_attribute_value(
+                        &objc2_core_foundation::CFString::from_str("AXValue"),
+                        objc2_core_foundation::CFString::from_str("same-field control").as_ref(),
+                    )
+                },
+                objc2_application_services::AXError::Success
+            );
+            let outcome = deepanvil_computer_use::driver::macos::test_native_modality(
+                node.element.clone(),
+                Duration::from_secs(30),
+            );
+            let actual = outcome.map_err(|error| error.kind);
+            eprintln!(
+                "native modality {flag}: {actual:?}, same-field value={:?}",
+                native_ax_string(&node, "AXValue")
+            );
+            assert_eq!(actual, expected);
+            if flag == "--deep-modal-walk"
+                || flag == "--modal-window"
+                || flag.starts_with("--window-modal-error=")
+            {
+                live.make_finder_frontmost();
+                live.observe("dev.deepanvil.cu-fixture", None);
+                assert_eq!(
+                    unsafe {
+                        node.set_attribute_value(
+                            &objc2_core_foundation::CFString::from_str("AXValue"),
+                            objc2_core_foundation::CFString::from_str("").as_ref(),
+                        )
+                    },
+                    objc2_application_services::AXError::Success
+                );
+                set_fixture_ax_bool(&node, "AXFocused", true);
+                let outcome = live
+                    .act_with_fallback(
+                        Action::Type {
+                            text: "-typed".into(),
+                            target: None,
+                        },
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(outcome.foreground_used, flag != "--deep-modal-walk");
+                assert_eq!(
+                    native_ax_string(&node, "AXValue").as_deref(),
+                    Some("-typed")
+                );
+                live.assert_frontmost_and_pointer_unchanged();
+            }
+        }
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture_with_flags(&["--name-role-failure"]);
+        let node = fixture_ax_named(&fixture_window(pid), "Name").unwrap();
+        let ordinary = deepanvil_computer_use::driver::macos::test_native_type_role(
+            node.element.clone(),
+            "ordinary",
+        );
+        let controls =
+            deepanvil_computer_use::driver::macos::test_native_type_role(node.element, "user\tpass");
+        eprintln!(
+            "real AXRole Failure: ordinary checker={ordinary:?}, control checker={controls:?}"
+        );
+        assert!(ordinary.is_ok());
+        assert_eq!(controls.unwrap_err().kind, ErrorKind::Failed);
+    });
+}
+
+fn native_slow_ancestry_and_foreground_delivery_share_one_action_deadline() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--slow-modal-walk"]);
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let node = fixture_ax_named(&fixture_window(pid), "Name").unwrap();
+        set_fixture_ax_bool(&node, "AXFocused", true);
+        let before = live.fixture_control_value("Name");
+        let start = Instant::now();
+
+        let result = live.client.call(
+            Request::Act(ActParams {
+                app: "dev.deepanvil.cu-fixture".into(),
+                window: Some(obs.window.id),
+                action: Action::Type {
+                    text: "x".repeat(1000),
+                    target: None,
+                },
+                foreground_fallback: true,
+                observe_after: false,
+                include_screenshot: false,
+                secure_approved: false,
+                user_windows: vec![],
+            }),
+            Duration::from_secs(36),
+        );
+        eprintln!(
+            "slow native action elapsed={:?}, result={result:?}, typed_chars={}",
+            start.elapsed(),
+            live.fixture_control_value("Name").chars().count()
+        );
+        let deepanvil_computer_use::client::CallError::Driver(error) = result.unwrap_err() else {
+            panic!("native deadline error must reach the caller")
+        };
+        assert_eq!(error.kind, ErrorKind::Failed);
+        // 1000 characters need 20s of HID delivery: they fit a fresh 30s
+        // deadline, but not the <=16.4s left after 34 ancestry reads at 0.4s.
+        // Refuse before typing, with ample time left for foreground setup.
+        assert!(
+            error
+                .message
+                .contains("cannot fit in the remaining foreground action time"),
+            "{error:?}"
+        );
+        assert_eq!(live.fixture_control_value("Name"), before);
+        assert!(start.elapsed() < Duration::from_secs(35));
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["type"] == "slow_modal_read" && e["index"] == 33)
+        );
+        let deadline = deepanvil_computer_use::driver::macos::test_last_action_deadline().unwrap();
+        if let Some(posted) = deepanvil_computer_use::driver::macos::last_test_key_down() {
+            eprintln!(
+                "last HID keydown posted {:?} before the action deadline",
+                deadline.checked_duration_since(posted)
+            );
+            assert!(posted <= deadline, "late keydown posting");
+        }
+        assert!(bundle_pids("dev.deepanvil.cu-fixture").contains(&pid));
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn assert_native_text(element: &NativeAxElement, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let actual = native_ax_string(element, "AXValue").unwrap();
+        if actual == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native value: expected {expected:?}, got {actual:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ordinary_native_actions(
+    live: &Live,
+    app: &str,
+    window: u32,
+    node: &NativeAxElement,
+    role: &str,
+) {
+    let observed = live.observe_window(app, Some(window), None, 300, false);
+    let element = observed
+        .elements
+        .iter()
+        .find(|e| e.role == role && (role != "text field" || e.label.as_deref() == Some("Name")))
+        .unwrap();
+    assert!(!element.secure);
+    let outcome = live
+        .act_app(
+            app,
+            Some(window),
+            Action::Type {
+                text: "Ordinary/AbC".into(),
+                target: Some(Target::Element {
+                    element: element.id,
+                }),
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!outcome.foreground_used);
+    assert_native_text(node, "Ordinary/AbC");
+    let filtered = live.observe_window(app, Some(window), Some("Ordinary/AbC"), 300, false);
+    assert!(
+        filtered
+            .elements
+            .iter()
+            .any(|e| !e.secure && e.value.as_deref() == Some("Ordinary/AbC")),
+        "ordinary value must be queryable"
+    );
+    live.observe_window(app, Some(window), None, 300, false);
+    let key = live
+        .act_app(
+            app,
+            Some(window),
+            Action::Key {
+                keys: vec!["space".into()],
+                target: None,
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!key.foreground_used);
+    assert_native_text(node, "Ordinary/AbC ");
+    let _clipboard = TestClipboard::text("Paste/9");
+    let paste = live
+        .act_app(
+            app,
+            Some(window),
+            Action::Key {
+                keys: vec!["cmd".into(), "v".into()],
+                target: None,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+    assert!(paste.foreground_used);
+    assert_native_text(node, "Ordinary/AbC Paste/9");
+    eprintln!(
+        "ordinary native type/key/paste without approval in {app}: value visible and query matched; final={:?}",
+        native_ax_string(node, "AXValue")
+    );
+    live.assert_frontmost_and_pointer_unchanged();
+}
+
+fn ordinary_fixture_name_and_textedit_body_type_key_and_paste_without_approval() {
+    run_live_test(|| {
+        {
+            let Some(mut live) = Live::start() else {
+                return;
+            };
+            let (pid, _) = live.launch_fixture();
+            let node = fixture_ax_named(&fixture_window(pid), "Name").unwrap();
+            live.make_finder_frontmost();
+            let obs = live.observe("dev.deepanvil.cu-fixture", None);
+            ordinary_native_actions(
+                &live,
+                "dev.deepanvil.cu-fixture",
+                obs.window.id,
+                &node,
+                "text field",
+            );
+        }
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!("skipped: TextEdit already running; preserve user documents");
+            return;
+        }
+        let file = live.directory.path().join("ordinary-body.txt");
+        std::fs::write(&file, "").unwrap();
+        let app = launch_test_app(
+            &mut live,
+            "com.apple.TextEdit",
+            vec![file.to_string_lossy().into_owned()],
+        );
+        let window = app
+            .windows
+            .iter()
+            .find(|w| w.title.contains("ordinary-body"))
+            .unwrap()
+            .id;
+        let node = fixture_ax_role(
+            &native_window_named(app.pid.unwrap(), "ordinary-body"),
+            "AXTextArea",
+        )
+        .unwrap();
+        live.make_finder_frontmost();
+        ordinary_native_actions(&live, "com.apple.TextEdit", window, &node, "text area");
+    });
+}
+
+fn native_type_control_validation_and_foreground_300_character_receipts() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture_with_flags(&["--foreground-type-probe"]);
+        let node = fixture_ax_role(&fixture_window(pid), "AXTextArea").unwrap();
+        live.make_finder_frontmost();
+        for payload in [
+            "prefix\u{7}suffix",
+            "prefix\u{7f}suffix",
+            "prefix\u{f700}suffix",
+            "prefix\u{f8ff}suffix",
+        ] {
+            let observed = live.observe("dev.deepanvil.cu-fixture", None);
+            let area = observed
+                .elements
+                .iter()
+                .find(|e| e.role == "text area")
+                .unwrap()
+                .id;
+            let before = native_ax_string(&node, "AXValue").unwrap();
+            let failure = live
+                .act_with_fallback(
+                    Action::Type {
+                        text: payload.into(),
+                        target: Some(Target::Element { element: area }),
+                    },
+                    false,
+                    true,
+                )
+                .unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::Failed);
+            assert!(failure.message.contains("key"));
+            assert_eq!(native_ax_string(&node, "AXValue").unwrap(), before);
+            assert_eq!(password_length(pid), 0);
+        }
+        for (payload, expected) in [("user\tpass", "user\tpass"), ("a\r\nb", "a\nb")] {
+            let reset = live.observe("dev.deepanvil.cu-fixture", None);
+            live.act(
+                click_target(element_named(&reset, "Reset probe focus")),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                unsafe {
+                    node.set_attribute_value(
+                        &objc2_core_foundation::CFString::from_str("AXValue"),
+                        objc2_core_foundation::CFString::from_str("").as_ref(),
+                    )
+                },
+                objc2_application_services::AXError::Success
+            );
+            let observed = live.observe("dev.deepanvil.cu-fixture", None);
+            let area = observed
+                .elements
+                .iter()
+                .find(|e| e.role == "text area")
+                .unwrap()
+                .id;
+            let outcome = live
+                .act_with_fallback(
+                    Action::Type {
+                        text: payload.into(),
+                        target: Some(Target::Element { element: area }),
+                    },
+                    false,
+                    true,
+                )
+                .unwrap();
+            assert!(outcome.foreground_used);
+            assert_native_text(&node, expected);
+        }
+        let text: String = "\nAbC/tmp/OrCa🦀/xyZ\n"
+            .repeat(20)
+            .chars()
+            .take(300)
+            .collect();
+        let reset = live.observe("dev.deepanvil.cu-fixture", None);
+        live.act(
+            click_target(element_named(&reset, "Reset probe focus")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                node.set_attribute_value(
+                    &objc2_core_foundation::CFString::from_str("AXValue"),
+                    objc2_core_foundation::CFString::from_str("").as_ref(),
+                )
+            },
+            objc2_application_services::AXError::Success
+        );
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        let area = observed
+            .elements
+            .iter()
+            .find(|e| e.role == "text area")
+            .unwrap()
+            .id;
+        let outcome = live
+            .act_with_fallback(
+                Action::Type {
+                    text: text.clone(),
+                    target: Some(Target::Element { element: area }),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        assert_native_text(&node, &text);
+        eprintln!(
+            "fixture HID receipt: exactly {} characters, CRLF once, rejected controls posted no prefix",
+            text.chars().count()
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn textedit_300_characters_roundtrip_through_the_real_hid_splitter() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!("skipped: TextEdit already running; preserve user documents");
+            return;
+        }
+        let file = live.directory.path().join("hid-300.txt");
+        std::fs::write(&file, "").unwrap();
+        let app = launch_test_app(
+            &mut live,
+            "com.apple.TextEdit",
+            vec![file.to_string_lossy().into_owned()],
+        );
+        let pid = app.pid.unwrap();
+        let editor = fixture_ax_role(&native_window_named(pid, "hid-300"), "AXTextArea").unwrap();
+        live.fixture_frontmost(pid);
+        set_fixture_ax_bool(&editor, "AXFocused", true);
+        let text: String = "\nAbC/tmp/OrCa🦀/xyZ\n"
+            .repeat(20)
+            .chars()
+            .take(300)
+            .collect();
+        deepanvil_computer_use::driver::macos::test_foreground_text(pid, &text).unwrap();
+        assert_native_text(&editor, &text);
+        eprintln!(
+            "TextEdit real-HID receipt: exactly 300 characters, no secure approval, native AXValue equals payload"
+        );
+    });
+}
+
+fn real_foreign_pid_keyboard_recipients_require_foreground() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (first, _) = live.launch_fixture();
+        let a = fixture_ax_named(&fixture_window(first), "Name").unwrap();
+        set_fixture_ax_bool(&a, "AXFocused", true);
+        let (second, _) = live.launch_fixture();
+        let b = fixture_ax_named(&fixture_window(second), "Name").unwrap();
+        assert_ne!(native_ax_pid(&a), native_ax_pid(&b));
+        let same = deepanvil_computer_use::driver::macos::test_native_keyboard_recipient(
+            first,
+            a.element.clone(),
+        );
+        assert!(
+            same.is_ok(),
+            "same-process background positive control {same:?}"
+        );
+        let other = deepanvil_computer_use::driver::macos::test_native_keyboard_recipient(
+            first,
+            b.element.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(other.kind, ErrorKind::NeedsForeground);
+        assert_eq!(native_ax_string(&b, "AXValue").as_deref(), Some(""));
+        assert_eq!(
+            unsafe {
+                b.set_attribute_value(
+                    &objc2_core_foundation::CFString::from_str("AXValue"),
+                    objc2_core_foundation::CFString::from_str("foreign-control").as_ref(),
+                )
+            },
+            objc2_application_services::AXError::Success
+        );
+        assert_native_text(&b, "foreign-control");
+        eprintln!(
+            "real AX recipients: app={first}, same owner={}, foreign owner={second}; NeedsForeground before background input; same foreign field native write control succeeded",
+            native_ax_pid(&a)
+        );
+    });
+}
+
+fn owned_fixture_copy(
+    live: &mut Live,
+    folder: &str,
+    id: &str,
+    name: &str,
+    display: &str,
+) -> (i32, PathBuf) {
+    let bundle = live.directory.path().join(format!("{folder}.app"));
+    std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    let original = fixture_app();
+    std::fs::copy(
+        original.join("Contents/MacOS/CUFixture"),
+        bundle.join("Contents/MacOS/CUFixture"),
+    )
+    .unwrap();
+    let mut plist=std::fs::read_to_string(original.join("Contents/Info.plist")).unwrap().replace("<string>dev.deepanvil.cu-fixture</string>",&format!("<string>{id}</string>")).replace("<string>CUFixture</string>\n<key>CFBundleExecutable",&format!("<string>{name}</string>\n<key>CFBundleDisplayName</key><string>{display}</string>\n<key>CFBundleExecutable"));
+    if !plist.contains("CFBundleDisplayName") {
+        plist=plist.replace("<key>NSPrincipalClass</key>",&format!("<key>CFBundleDisplayName</key><string>{display}</string>\n<key>NSPrincipalClass</key>"));
+    }
+    std::fs::write(bundle.join("Contents/Info.plist"), plist).unwrap();
+    let log = live.directory.path().join(format!("owned-{folder}.jsonl"));
+    assert!(
+        Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle)
+            .arg("--args")
+            .arg(&log)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Ok(contents) = std::fs::read_to_string(&log)
+            && let Some(line) = contents.lines().next()
+        {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(pid) = value["pid"].as_i64() {
+                break pid as i32;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owned identity fixture not running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    live.launched.insert(pid);
+    thread::sleep(Duration::from_millis(200));
+    (pid, bundle)
+}
+
+fn native_resolve(
+    live: &Live,
+    input: &str,
+) -> Result<AppInfo, deepanvil_computer_use::client::CallError> {
+    let reply = live.client.call(
+        Request::ResolveApp {
+            app: input.into(),
+            allow_not_running: false,
+        },
+        Duration::from_secs(30),
+    )?;
+    let Reply::Resolved { app } = reply else {
+        panic!("resolved app")
+    };
+    Ok(app)
+}
+
+fn real_app_identities_keep_exact_ids_instances_and_declared_folder_names() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (first, _) = live.launch_fixture();
+        let actual = NSRunningApplication::runningApplicationWithProcessIdentifier(first)
+            .unwrap()
+            .bundleURL()
+            .unwrap();
+        let ls = NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str("dev.deepanvil.cu-fixture"))
+            .unwrap();
+        eprintln!(
+            "running fixture pid={first}, ownURL={:?}, LaunchServicesURL={:?}",
+            actual.path(),
+            ls.path()
+        );
+        let launched = launch_test_app(&mut live, "dev.deepanvil.cu-fixture", vec![]);
+        assert_eq!(
+            launched.pid,
+            Some(first),
+            "an already-running app must not gain a second copy"
+        );
+        let (second, _) = live.launch_fixture();
+        assert_ne!(first, second);
+        live.fixture_frontmost(second);
+        assert_eq!(
+            native_resolve(&live, "dev.deepanvil.cu-fixture").unwrap().pid,
+            Some(second)
+        );
+        live.make_finder_frontmost();
+        let earliest = live
+            .apps()
+            .iter()
+            .find(|a| a.bundle_id == "dev.deepanvil.cu-fixture")
+            .unwrap()
+            .pid;
+        assert_eq!(
+            native_resolve(&live, "dev.deepanvil.cu-fixture").unwrap().pid,
+            earliest
+        );
+        let (lower, _) = owned_fixture_copy(
+            &mut live,
+            "CaseLower",
+            "dev.deepanvil.cu-case",
+            "CUFixture",
+            "CUFixture",
+        );
+        let (upper, _) = owned_fixture_copy(
+            &mut live,
+            "CaseUpper",
+            "DEV.DEEPANVIL.CU-CASE",
+            "CUFixture",
+            "CUFixture",
+        );
+        assert_eq!(
+            native_resolve(&live, "dev.deepanvil.cu-case").unwrap().pid,
+            Some(lower)
+        );
+        assert_eq!(
+            native_resolve(&live, "DEV.DEEPANVIL.CU-CASE").unwrap().pid,
+            Some(upper)
+        );
+        let deepanvil_computer_use::client::CallError::Driver(error) =
+            native_resolve(&live, "Dev.DeepAnvil.Cu-Case").unwrap_err()
+        else {
+            panic!("identity ambiguity")
+        };
+        assert_eq!(error.kind, ErrorKind::AppAmbiguous);
+        let (_, alias) = owned_fixture_copy(
+            &mut live,
+            "dev.deepanvil.renamed",
+            "dev.deepanvil.folder-owner",
+            "Different declared name",
+            "Different display name",
+        );
+        let deepanvil_computer_use::client::CallError::Driver(error) =
+            native_resolve(&live, "dev.deepanvil.renamed").unwrap_err()
+        else {
+            panic!("folder alias refusal")
+        };
+        assert_eq!(error.kind, ErrorKind::AppNotFound);
+        let installed = deepanvil_computer_use::driver::macos::test_resolve_app_from_roots(
+            "dev.deepanvil.renamed",
+            true,
+            &[alias.parent().unwrap().to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(installed.kind, ErrorKind::AppNotFound);
+        let (stopped, installed_bundle) = owned_fixture_copy(
+            &mut live,
+            "StoppedIdentity",
+            "dev.deepanvil.installed-stopped",
+            "CUFixture",
+            "CUFixture",
+        );
+        let process =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(stopped).unwrap();
+        process.terminate();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process.isTerminated() {
+            assert!(
+                Instant::now() < deadline,
+                "owned stopped fixture did not quit"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        owned_fixture_copy(
+            &mut live,
+            "NameImpostor",
+            "dev.deepanvil.name-impostor",
+            "dev.deepanvil.installed-stopped",
+            "dev.deepanvil.installed-stopped",
+        );
+        let error = deepanvil_computer_use::driver::macos::test_resolve_with_running_from_roots(
+            "dev.deepanvil.installed-stopped",
+            false,
+            &[installed_bundle.parent().unwrap().to_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::AppNotFound);
+        eprintln!(
+            "native installed-but-quit canonical ID rejects a running declared-name impostor"
+        );
+        eprintln!(
+            "native canonical identity receipts: same-ID instances choose frontmost/first; exact lower/upper resolve to own PIDs; folded variants ambiguous; renamed folder rejected running/installed"
+        );
+    });
+}
+
+fn native_runtime_preview_and_provider_schema_use_canonical_ids_before_approval() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        live.launch_fixture_with_flags(&["--sticky-password-focus"]);
+        owned_fixture_copy(
+            &mut live,
+            "WarningTier",
+            "COM.APPLE.FINDER",
+            "CUFixture",
+            "CUFixture",
+        );
+        owned_fixture_copy(
+            &mut live,
+            "ForbiddenTier",
+            "COM.APPLE.PASSWORDS",
+            "CUFixture",
+            "CUFixture",
+        );
+        let fixture = live
+            .apps()
+            .into_iter()
+            .find(|a| a.bundle_id == "dev.deepanvil.cu-fixture")
+            .unwrap()
+            .pid
+            .unwrap();
+        live.fixture_frontmost(fixture);
+        let result = Command::new("cargo")
+            .args([
+                "test",
+                "-p",
+                "deepanvil-runtime",
+                "--lib",
+                "native_secure_preview_tiers_and_provider_type_schema",
+                "--locked",
+                "--",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env_remove("NODE_OPTIONS")
+            .env("DEEPANVIL_HOME", live.directory.path().join("native-deepanvil-home"))
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .env(
+                "DEEPANVIL_CU_DRIVER_EXE",
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/deepanvil"),
+            )
+            .output()
+            .unwrap();
+        eprintln!(
+            "native runtime preview/schema receipt:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            result.status.success(),
+            "native approval preview/provider-schema test failed"
+        );
+    });
+}
+
+fn canvas_colour_is_bounded_and_its_middle_receives_the_click() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let image = obs.screenshot.as_ref().unwrap();
+        let bitmap = image::load_from_memory(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &image.png_base64,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_rgba8();
+        let inside = *bitmap.get_pixel(image.width * 3 / 4, image.height / 2);
+        let outside = *bitmap.get_pixel(image.width / 2 + 16, image.height / 2);
+        eprintln!("canvas pixels: inside={inside:?}, outside real frame={outside:?}");
+        assert!(
+            inside[1] > inside[0] + 20 && inside[2] > inside[0] + 20,
+            "inside canvas is teal"
+        );
+        assert_ne!(inside, outside, "canvas fill must not spill across content");
+        let outcome = live
+            .act_with_fallback(click_target(live.point_inside(&obs, "canvas")), false, true)
+            .unwrap();
+        assert!(outcome.foreground_used);
+        live.assert_log_contains(&log, "canvas_click");
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let click = entries
+            .iter()
+            .find(|e| e["type"] == "canvas_click")
+            .unwrap();
+        let (x, y) = (click["x"].as_f64().unwrap(), click["y"].as_f64().unwrap());
+        assert!((0.0..=280.0).contains(&x) && (0.0..=220.0).contains(&y));
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
