@@ -4940,3 +4940,826 @@ fn unreported_password_focus_refuses_unapproved_text_keys() {
         assert_eq!(failure.kind, ErrorKind::Failed);
         assert!(failure.message.contains("no focused element"));
         let outcome = live.act_with_fallback(action, true, true).unwrap();
+        assert!(outcome.foreground_used);
+        assert_eq!(
+            password_length(pid),
+            1,
+            "approved same-hidden-focus positive control"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn foreground_type_at_a_point_keeps_the_clicked_caret() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) =
+            live.launch_fixture_with_flags(&["--prefilled-name", "--foreground-type-probe"]);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let frame = obs
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Name"))
+            .unwrap()
+            .frame;
+        let target = Target::Point {
+            point: [
+                f64::from(frame[0]) + 24.0,
+                f64::from(frame[1]) + f64::from(frame[3]) / 2.0,
+            ],
+        };
+        let outcome = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(target),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let click = events
+            .iter()
+            .find(|e| e["type"] == "name_click")
+            .expect("native caret receipt");
+        eprintln!("native click receipt: {click}");
+        assert_eq!(click["length"], 0);
+        let expected = match click["location"].as_u64().unwrap() {
+            1 => "ax🦀c",
+            3 => "a🦀xc",
+            other => panic!("click must put the caret in the middle of a🦀c, got {other}"),
+        };
+        assert_eq!(
+            events.iter().rev().find(|e| e["type"] == "input").unwrap()["value"],
+            expected,
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn foreground_type_with_an_element_target_inserts_after_existing_text() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&[
+            "--prefilled-name",
+            "--foreground-type-probe",
+            "--select-name-on-click",
+        ]);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let outcome = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(element_named(&obs, "Name")),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        live.assert_log_contains(&log, "\"value\":\"a🦀cx\"");
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn type_with_optional_selection(flags: &[&str], expected: &str) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let mut options = vec!["--prefilled-name"];
+        options.extend_from_slice(flags);
+        let (_, log) = live.launch_fixture_with_flags(&options);
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        // Same-field positive control: text delivery itself works without the optional collapse.
+        let control = live
+            .act(
+                Action::Type {
+                    text: "u".into(),
+                    target: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!control.foreground_used);
+        live.assert_log_contains(&log, "\"value\":\"a🦀cu\"");
+        if flags.contains(&"--expire-selection-focus") || flags.contains(&"--no-name-length") {
+            let app = NativeAxElement::application(
+                live.apps()
+                    .into_iter()
+                    .find(|a| a.bundle_id == "dev.deepanvil.cu-fixture")
+                    .unwrap()
+                    .pid
+                    .unwrap(),
+            );
+            let focused = fixture_ax_element(&app, "AXFocusedUIElement").unwrap();
+            assert_eq!(
+                fixture_ax_value(&focused, "AXIdentifier")
+                    .unwrap()
+                    .downcast::<objc2_core_foundation::CFString>()
+                    .unwrap()
+                    .to_string(),
+                "expiring-name-focus"
+            );
+            if flags.contains(&"--no-name-length") {
+                assert!(
+                    fixture_ax_value(&focused, "AXNumberOfCharacters").is_none(),
+                    "the native length read must be unavailable"
+                );
+            }
+        }
+        let result = live
+            .act(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(element_named(&obs, "Name")),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!result.foreground_used);
+        live.assert_log_contains(&log, &format!("\"value\":\"{expected}\""));
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn targeted_type_without_ax_value_uses_the_character_count() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&[
+            "--prefilled-name",
+            "--no-name-value",
+            "--select-name-on-focus",
+        ]);
+        let window = fixture_window(pid);
+        let field = fixture_ax_named(&window, "Name").unwrap();
+        let editor = fixture_ax_role(&window, "AXTextArea").unwrap();
+        set_fixture_ax_bool(&editor, "AXFocused", true);
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let application = NativeAxElement::application(pid);
+        assert_ne!(
+            fixture_ax_element(&application, "AXFocusedUIElement")
+                .unwrap()
+                .element,
+            field.element,
+            "targeted type must change focus to exercise selection collapse"
+        );
+        assert!(fixture_ax_value(&field, "AXValue").is_none());
+        let outcome = live
+            .act(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(element_named(&obs, "Name")),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!outcome.foreground_used);
+        live.assert_log_contains(&log, "\"type\":\"input\"");
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let selection = events
+            .iter()
+            .find(|event| event["type"] == "name_selection")
+            .expect("focusing Name must select the crab's two UTF-16 code units");
+        assert_eq!(selection["location"], 1);
+        assert_eq!(selection["length"], 2);
+        let length = events
+            .iter()
+            .find(|event| event["type"] == "name_length")
+            .expect("selection collapse must read AXNumberOfCharacters without AXValue");
+        assert_eq!(length["length"], 4);
+        // Without collapse, the newly focused field replaces the selected crab with x.
+        assert_eq!(
+            events
+                .iter()
+                .rev()
+                .find(|event| event["type"] == "input")
+                .expect("text delivery receipt")["value"],
+            "a🦀cx",
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn targeted_type_without_a_readable_length_still_delivers_text() {
+    type_with_optional_selection(&["--no-name-value", "--no-name-length"], "a🦀cux");
+}
+
+fn targeted_type_with_an_unwritable_selection_still_delivers_text() {
+    type_with_optional_selection(&["--expire-selection-focus"], "a🦀cux");
+}
+
+fn foreground_point_click_without_early_hit(variant: &str) {
+    run_live_test(|| {
+        use objc2_application_services::AXError;
+        use objc2_core_foundation::CFString;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--reject-hit-before-raise"]);
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = live.point_inside(
+            &obs,
+            if variant == "hidden" {
+                "Increment"
+            } else {
+                "canvas"
+            },
+        );
+        let action = Action::Click {
+            target,
+            button: if variant == "right" {
+                Button::Right
+            } else {
+                Button::Left
+            },
+            count: if variant == "double" { 2 } else { 1 },
+            modifiers: if variant == "modified" {
+                vec!["shift".into()]
+            } else {
+                vec![]
+            },
+        };
+        let app = NativeAxElement::application(pid);
+        let window = fixture_ax_element(&app, "AXMainWindow").unwrap();
+        assert_eq!(
+            unsafe { window.perform_action(&CFString::from_str("AXRaise")) },
+            AXError::Success
+        );
+        live.make_finder_frontmost();
+        // Same native target/action control with a readable hit test, before resetting the probe.
+        live.act_with_fallback(action.clone(), false, true).unwrap();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        live.act(
+            click_target(element_named(&obs, "Reset probe focus")),
+            false,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, "\"type\":\"focus_reset\"");
+        if variant == "hidden" {
+            let application =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid).unwrap();
+            let output = Command::new("osascript")
+                .args(["-e", "tell application \"System Events\" to set visible of process \"CUFixture\" to false"])
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !application.isHidden() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let outcome = live.act_with_fallback(action, false, true).unwrap();
+        assert!(outcome.foreground_used, "{variant}");
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("\"type\":\"early_hit\""),
+            "{variant}: must not hit test before raising the fixture"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn foreground_point_click_double_skips_the_pre_activation_hit_test() {
+    foreground_point_click_without_early_hit("double");
+}
+
+fn foreground_point_click_right_skips_the_pre_activation_hit_test() {
+    foreground_point_click_without_early_hit("right");
+}
+
+fn foreground_point_click_modified_skips_the_pre_activation_hit_test() {
+    foreground_point_click_without_early_hit("modified");
+}
+
+fn foreground_point_click_hidden_skips_the_pre_activation_hit_test() {
+    foreground_point_click_without_early_hit("hidden");
+}
+
+fn native_ax_optional_value(
+    element: &NativeAxElement,
+    name: &str,
+) -> Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFType>> {
+    use objc2_application_services::AXError;
+    use objc2_core_foundation::CFString;
+    let (result, value) = element.read(|element| {
+        let mut value = std::ptr::null();
+        let result = unsafe {
+            element.copy_attribute_value(
+                &CFString::from_str(name),
+                std::ptr::NonNull::from(&mut value),
+            )
+        };
+        (result, value)
+    });
+    if matches!(
+        result,
+        AXError::Failure | AXError::NoValue | AXError::AttributeUnsupported
+    ) {
+        return None;
+    }
+    assert_eq!(result, AXError::Success, "independent native read {name}");
+    std::ptr::NonNull::new(value.cast_mut())
+        .map(|p| unsafe { objc2_core_foundation::CFRetained::from_raw(p) })
+}
+
+// Native controls read only the test's own app/window, independently of DeepAnvil's tree.
+fn native_ax_array_elements(
+    parent: &NativeAxElement,
+    name: &str,
+    read: fn(
+        &NativeAxElement,
+        &str,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFType>>,
+) -> Vec<NativeAxElement> {
+    use objc2_application_services::AXUIElement;
+    use objc2_core_foundation::{CFArray, CFRetained, CFType};
+    let Some(children) = read(parent, name) else {
+        return vec![];
+    };
+    let Some(array) = children.downcast_ref::<CFArray>() else {
+        return vec![];
+    };
+    (0..array.len())
+        .filter_map(|i| {
+            let child = unsafe { &*array.value_at_index(i as isize).cast::<CFType>() };
+            let child = child.downcast_ref::<AXUIElement>()?;
+            let parent = parent.clone();
+            let name = name.to_owned();
+            Some(NativeAxElement {
+                element: unsafe { CFRetained::retain(std::ptr::NonNull::from(child)) },
+                find: std::rc::Rc::new(move || {
+                    let children = read(&parent.refound(), &name).expect("native element array");
+                    let array = children.downcast_ref::<CFArray>().unwrap();
+                    assert!(i < array.len(), "native element still in {name}");
+                    let child = unsafe { &*array.value_at_index(i as isize).cast::<CFType>() };
+                    let child = child.downcast_ref::<AXUIElement>().unwrap();
+                    unsafe { CFRetained::retain(std::ptr::NonNull::from(child)) }
+                }),
+            })
+        })
+        .collect()
+}
+
+fn native_ax_nodes(root: &NativeAxElement) -> Vec<NativeAxElement> {
+    let mut nodes = vec![root.clone()];
+    let mut index = 0;
+    while index < nodes.len() && index < 5000 {
+        for child in native_ax_array_elements(&nodes[index], "AXChildren", native_ax_optional_value)
+        {
+            if !nodes.iter().any(|seen| seen.element == child.element) {
+                nodes.push(child);
+            }
+        }
+        index += 1;
+    }
+    nodes
+}
+
+fn native_ax_find(
+    root: &NativeAxElement,
+    predicate: impl Fn(&NativeAxElement) -> bool + 'static,
+) -> Option<NativeAxElement> {
+    native_ax_find_in(root, &native_ax_nodes(root), predicate)
+}
+
+fn native_ax_find_in(
+    root: &NativeAxElement,
+    nodes: &[NativeAxElement],
+    predicate: impl Fn(&NativeAxElement) -> bool + 'static,
+) -> Option<NativeAxElement> {
+    let element = nodes.iter().find(|node| predicate(node))?.element.clone();
+    let root = root.clone();
+    Some(NativeAxElement {
+        element,
+        find: std::rc::Rc::new(move || {
+            native_ax_nodes(&root.refound())
+                .into_iter()
+                .find(&predicate)
+                .expect("native control still matches its lookup")
+                .element
+        }),
+    })
+}
+
+fn native_ax_string(element: &NativeAxElement, name: &str) -> Option<String> {
+    use objc2_core_foundation::{CFNumber, CFString};
+    native_ax_optional_value(element, name).and_then(|value| {
+        value
+            .downcast_ref::<CFString>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                value
+                    .downcast_ref::<CFNumber>()
+                    .and_then(|n| n.as_f64())
+                    .map(|n| n.to_string())
+            })
+    })
+}
+
+fn launch_test_app(live: &mut Live, bundle: &str, open: Vec<String>) -> AppInfo {
+    let before = bundle_pids(bundle);
+    let result = live.client.call(
+        Request::LaunchApp {
+            app: bundle.into(),
+            open,
+        },
+        Duration::from_secs(60),
+    );
+    register_launch_pids(&mut live.launched, &before, &bundle_pids(bundle));
+    let Reply::Launched { app } = result.unwrap() else {
+        panic!("expected launched {bundle}")
+    };
+    app
+}
+
+fn calculator_observe_survives_failed_subroles_and_digit_press_changes_display() {
+    run_live_test(|| {
+        use objc2_application_services::AXError;
+        use objc2_core_foundation::CFString;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.calculator").is_empty() {
+            eprintln!("skipped: Calculator already running");
+            return;
+        }
+        let app = launch_test_app(&mut live, "com.apple.calculator", vec![]);
+        let application = NativeAxElement::application(app.pid.unwrap());
+        live.fixture_frontmost(app.pid.unwrap());
+        let native_window = fixture_ax_element(&application, "AXMainWindow").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let nodes = loop {
+            let nodes = native_ax_nodes(&native_window);
+            if nodes
+                .iter()
+                .any(|node| native_ax_string(node, "AXRole").as_deref() == Some("AXButton"))
+            {
+                break nodes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native Calculator controls not ready"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            nodes
+                .iter()
+                .any(|node| native_ax_string(node, "AXRole").as_deref() == Some("AXButton")),
+            "native button positive control"
+        );
+        let has_failed_subrole = nodes.iter().any(|node| {
+            let (result, ()) = node.read(|node| {
+                let mut value = std::ptr::null();
+                let result = unsafe {
+                    node.copy_attribute_value(
+                        &CFString::from_str("AXSubrole"),
+                        std::ptr::NonNull::from(&mut value),
+                    )
+                };
+                if let Some(pointer) = std::ptr::NonNull::new(value.cast_mut()) {
+                    drop(unsafe { objc2_core_foundation::CFRetained::from_raw(pointer) });
+                }
+                (result, ())
+            });
+            result == AXError::Failure
+        });
+        assert!(
+            has_failed_subrole,
+            "same-app native AXSubrole Failure control"
+        );
+        let clear = native_ax_find_in(&native_window, &nodes, |node| {
+            native_ax_string(node, "AXRole").as_deref() == Some("AXButton")
+                && ["AXTitle", "AXDescription"].iter().any(|name| {
+                    native_ax_string(node, name).as_deref().is_some_and(|s| {
+                        s.to_lowercase().contains("clear")
+                            || s.contains("清除")
+                            || s == "C"
+                            || s == "AC"
+                    })
+                })
+        })
+        .expect("native clear control");
+        assert_eq!(
+            unsafe { clear.perform_action(&CFString::from_str("AXPress")) },
+            AXError::Success
+        );
+        thread::sleep(Duration::from_millis(150));
+        let native_digit = native_ax_find_in(&native_window, &nodes, |node| {
+            native_ax_string(node, "AXRole").as_deref() == Some("AXButton")
+                && ["AXTitle", "AXDescription"].iter().any(|name| {
+                    native_ax_string(node, name)
+                        .as_deref()
+                        .is_some_and(|s| s == "7" || s.eq_ignore_ascii_case("seven"))
+                })
+        })
+        .expect("native digit 7");
+        assert_eq!(
+            unsafe { native_digit.perform_action(&CFString::from_str("AXPress")) },
+            AXError::Success
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let values: Vec<_> = native_ax_nodes(&native_window)
+                .iter()
+                .filter_map(|node| native_ax_string(node, "AXValue"))
+                .collect();
+            if values
+                .iter()
+                .any(|value| value.trim_matches(['\u{200e}', '\u{200f}']) == "7")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native same-digit display positive control: {values:?}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            unsafe { clear.perform_action(&CFString::from_str("AXPress")) },
+            AXError::Success
+        );
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let values: Vec<_> = native_ax_nodes(&native_window)
+                .iter()
+                .filter_map(|node| native_ax_string(node, "AXValue"))
+                .map(|value| value.trim_matches(['\u{200e}', '\u{200f}']).to_owned())
+                .collect();
+            if values.iter().any(|value| value == "0") && !values.iter().any(|value| value == "7") {
+                break;
+            }
+            assert!(
+                Instant::now() < clear_deadline,
+                "clear must leave 7 and show zero before testing the driver press: {values:?}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        let observed = live.observe("com.apple.calculator", None);
+        let digit = observed
+            .elements
+            .iter()
+            .find(|e| {
+                e.role == "button"
+                    && e.label
+                        .as_deref()
+                        .is_some_and(|s| s == "7" || s.eq_ignore_ascii_case("seven"))
+            })
+            .expect("digit 7");
+        live.act_app(
+            "com.apple.calculator",
+            Some(observed.window.id),
+            click_target(Target::Element { element: digit.id }),
+            false,
+            true,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let values: Vec<_> = native_ax_nodes(&native_window)
+                .iter()
+                .filter_map(|node| native_ax_string(node, "AXValue"))
+                .collect();
+            if values
+                .iter()
+                .any(|value| value.trim_matches(['\u{200e}', '\u{200f}']) == "7")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pressing observed digit must change native display to 7: {values:?}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+}
+
+fn finder_observe_survives_failed_subroles_and_scrolls_own_300_file_list_to_bottom() {
+    run_live_test(|| {
+        let Some(live) = Live::start() else {
+            return;
+        };
+        let folder = live.directory.path().join("deepanvil-cu-300-files");
+        std::fs::create_dir(&folder).unwrap();
+        for i in 1..=300 {
+            std::fs::write(folder.join(format!("file-{i:03}.txt")), "").unwrap();
+        }
+        let script = format!(
+            "tell application \"Finder\"\nset probe to make new Finder window to POSIX file \"{}\"\nset current view of probe to list view\nactivate\nreturn id of probe\nend tell",
+            folder.display()
+        );
+        let output = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _owned_window = FinderWindow(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let app = live
+            .apps()
+            .into_iter()
+            .find(|a| a.bundle_id == "com.apple.finder")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let window = loop {
+            if let Some(w) = live
+                .apps()
+                .into_iter()
+                .find(|a| a.bundle_id == "com.apple.finder")
+                .unwrap()
+                .windows
+                .into_iter()
+                .find(|w| w.title == "deepanvil-cu-300-files")
+            {
+                break w;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        };
+        let native_window = native_ax_window_matching(app.pid.unwrap(), |window| {
+            native_ax_string(window, "AXTitle").as_deref() == Some("deepanvil-cu-300-files")
+        });
+        let scroll = fixture_ax_role(&native_window, "AXScrollArea").expect("native list control");
+        let bar = fixture_ax_element(&scroll, "AXVerticalScrollBar").unwrap();
+        assert_eq!(
+            native_ax_string(&bar, "AXValue").as_deref(),
+            Some("0"),
+            "native list starts at top"
+        );
+        for position in [1.0, 0.0] {
+            assert_eq!(
+                unsafe {
+                    bar.set_attribute_value(
+                        &objc2_core_foundation::CFString::from_str("AXValue"),
+                        objc2_core_foundation::CFNumber::new_f64(position).as_ref(),
+                    )
+                },
+                objc2_application_services::AXError::Success
+            );
+            assert_eq!(
+                native_ax_string(&bar, "AXValue").as_deref(),
+                Some(if position == 1.0 { "1" } else { "0" }),
+                "native same-list scroll positive control"
+            );
+        }
+        let observed = live.observe_window("com.apple.finder", Some(window.id), None, 1000, false);
+        assert!(
+            observed.elements.iter().any(|e| e.role == "scroll area"),
+            "observed file list"
+        );
+        for _ in 0..10 {
+            if native_ax_string(&bar, "AXValue").as_deref() == Some("1") {
+                break;
+            }
+            let observed =
+                live.observe_window("com.apple.finder", Some(window.id), None, 1000, false);
+            let list = observed
+                .elements
+                .iter()
+                .find(|e| e.role == "scroll area")
+                .unwrap();
+            live.act_app(
+                "com.apple.finder",
+                Some(window.id),
+                Action::Scroll {
+                    target: Target::Element { element: list.id },
+                    direction: Direction::Down,
+                    amount: 50,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            native_ax_string(&bar, "AXValue").as_deref(),
+            Some("1"),
+            "native list reaches bottom"
+        );
+    });
+}
+
+fn unreadable_subrole_requires_approval(code: i32) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let option = format!("--subrole-error={code}");
+        let (pid, _) = live.launch_fixture_with_flags(&["--prefilled-name", &option]);
+        let window = fixture_window(pid);
+        let name = fixture_ax_named(&window, "Name").unwrap();
+        // Even Failure has a same-field native read/write control before observe.
+        let initial = native_ax_string(&name, "AXValue").unwrap();
+        assert_eq!(
+            unsafe {
+                name.set_attribute_value(
+                    &objc2_core_foundation::CFString::from_str("AXValue"),
+                    objc2_core_foundation::CFString::from_str(&initial).as_ref(),
+                )
+            },
+            objc2_application_services::AXError::Success
+        );
+        assert_eq!(
+            native_ax_string(&name, "AXValue").as_deref(),
+            Some(initial.as_str())
+        );
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = element_named(&observed, "Name");
+        live.act(
+            Action::Type {
+                text: "u".into(),
+                target: Some(target),
+            },
+            true,
+        )
+        .unwrap();
+        let control = native_ax_string(&name, "AXValue").unwrap();
+        assert!(
+            control.ends_with('u'),
+            "approved same-field positive control: {control}"
+        );
+        let result = live.act(
+            Action::Type {
+                text: "x".into(),
+                target: Some(target),
+            },
+            false,
+        );
+        assert_eq!(
+            native_ax_string(&name, "AXValue").as_deref(),
+            Some(control.as_str()),
+            "unapproved unreadable-subrole text must not be delivered"
+        );
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NeedsSecureApproval);
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        let field = observed
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Name"))
+            .unwrap();
+        assert!(field.secure, "unknown text subrole must be marked secure");
+        assert!(
+            field.value.is_none(),
+            "unknown secure value must be redacted"
+        );
+    });
+}
+
+fn a_failed_text_subrole_is_secure_and_needs_approval() {
+    unreadable_subrole_requires_approval(-25200);
+}
+fn a_missing_text_subrole_is_ordinary() {
+    absent_subrole_is_ordinary(-25212);
+}
+fn an_unsupported_text_subrole_is_ordinary() {
+    absent_subrole_is_ordinary(-25205);
+}
+
+fn one_bad_button_preserves_the_tree(flag: &str) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture_with_flags(&[flag, "--prefilled-name"]);
+        let window = fixture_window(pid);
+        let name = if flag == "--bad-button-children" {
+            let application = NativeAxElement::application(pid);
