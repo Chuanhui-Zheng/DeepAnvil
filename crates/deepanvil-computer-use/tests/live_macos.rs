@@ -5763,3 +5763,826 @@ fn one_bad_button_preserves_the_tree(flag: &str) {
         let window = fixture_window(pid);
         let name = if flag == "--bad-button-children" {
             let application = NativeAxElement::application(pid);
+            fixture_ax_element(&application, "AXFocusedUIElement").unwrap()
+        } else {
+            fixture_ax_named(&window, "Name").unwrap()
+        };
+        assert_eq!(
+            unsafe {
+                name.set_attribute_value(
+                    &objc2_core_foundation::CFString::from_str("AXValue"),
+                    objc2_core_foundation::CFString::from_str("native control").as_ref(),
+                )
+            },
+            objc2_application_services::AXError::Success
+        );
+        assert_eq!(
+            native_ax_string(&name, "AXValue").as_deref(),
+            Some("native control"),
+            "same-app healthy sibling positive control"
+        );
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(
+            observed.screenshot.is_some(),
+            "a failed local child read must not cost the window observation"
+        );
+        if flag != "--bad-button-children" {
+            assert!(
+                observed
+                    .elements
+                    .iter()
+                    .any(|e| e.label.as_deref() == Some("Name"))
+            );
+            assert!(
+                observed
+                    .elements
+                    .iter()
+                    .any(|e| e.label.as_deref() == Some("Password"))
+            );
+        }
+    });
+}
+fn one_failed_role_does_not_abort_observation() {
+    one_bad_button_preserves_the_tree("--bad-button-role");
+}
+fn one_failed_frame_does_not_abort_observation() {
+    one_bad_button_preserves_the_tree("--bad-button-frame");
+}
+fn one_failed_children_read_does_not_abort_observation() {
+    one_bad_button_preserves_the_tree("--bad-button-children");
+}
+
+fn native_ax_window_matching(
+    pid: i32,
+    predicate: impl Fn(&NativeAxElement) -> bool + 'static,
+) -> NativeAxElement {
+    let app = NativeAxElement::application(pid);
+    let find = std::rc::Rc::new(move || {
+        native_ax_array_elements(&app.refound(), "AXWindows", fixture_ax_value)
+            .into_iter()
+            .find(&predicate)
+            .expect("only the named test-owned window")
+            .element
+    });
+    NativeAxElement {
+        element: find(),
+        find,
+    }
+}
+
+fn native_window_named(pid: i32, title: &str) -> NativeAxElement {
+    let title = title.to_owned();
+    native_ax_window_matching(pid, move |window| {
+        native_ax_string(window, "AXTitle").is_some_and(|t| t.contains(&title))
+    })
+}
+
+fn native_ax_pid(element: &NativeAxElement) -> i32 {
+    let (result, pid) = element.read(|element| {
+        let mut pid = 0;
+        (
+            unsafe { element.pid(std::ptr::NonNull::from(&mut pid)) },
+            pid,
+        )
+    });
+    assert_eq!(result, objc2_application_services::AXError::Success);
+    pid
+}
+
+fn textedit_save_panel_uses_foreground_for_typing() {
+    run_live_test(|| {
+        use objc2_application_services::{AXError, AXValue, AXValueType};
+        use objc2_core_foundation::{CFRange, CFString};
+
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!("skipped: TextEdit already running; preserve user documents");
+            return;
+        }
+        let file = live.directory.path().join("deepanvil-cu-save-panel.txt");
+        std::fs::write(&file, "Seed.").unwrap();
+        let app = launch_test_app(
+            &mut live,
+            "com.apple.TextEdit",
+            vec![file.to_string_lossy().into_owned()],
+        );
+        let pid = app.pid.unwrap();
+        let window = app
+            .windows
+            .iter()
+            .find(|w| w.title.contains("deepanvil-cu-save-panel.txt"))
+            .unwrap()
+            .id;
+        let native_window = native_window_named(pid, "deepanvil-cu-save-panel.txt");
+        let editor = fixture_ax_role(&native_window, "AXTextArea").unwrap();
+        // Element type preserves an already-focused editor's selection. Set a
+        // known caret instead of depending on TextEdit's initial selection.
+        set_fixture_ax_bool(&editor, "AXFocused", true);
+        let caret = CFRange::new(0, 0);
+        let selection =
+            unsafe { AXValue::new(AXValueType::CFRange, std::ptr::NonNull::from(&caret).cast()) }
+                .unwrap();
+        assert_eq!(
+            unsafe {
+                editor.set_attribute_value(
+                    &CFString::from_str("AXSelectedTextRange"),
+                    selection.as_ref(),
+                )
+            },
+            AXError::Success
+        );
+        live.make_finder_frontmost();
+        let observed = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        let area = observed
+            .elements
+            .iter()
+            .find(|e| e.role == "text area")
+            .unwrap();
+        let control = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                Action::Type {
+                    text: "Background control".into(),
+                    target: Some(Target::Element { element: area.id }),
+                },
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(!control.foreground_used);
+        assert_eq!(
+            native_ax_string(&editor, "AXValue").as_deref(),
+            Some("Background controlSeed."),
+            "main-editor background positive control"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        live.act_app(
+            "com.apple.TextEdit",
+            Some(window),
+            Action::Key {
+                keys: vec!["cmd".into(), "shift".into(), "option".into(), "s".into()],
+                target: None,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        let application = NativeAxElement::application(pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let name = loop {
+            if let Some(focus) = native_ax_optional_element(&application, "AXFocusedUIElement")
+                && native_ax_string(&focus, "AXValue")
+                    .is_some_and(|v| v.contains("deepanvil-cu-save-panel"))
+            {
+                break focus;
+            }
+            assert!(Instant::now() < deadline, "Save As name field not focused");
+            thread::sleep(Duration::from_millis(30));
+        };
+        let native_fields: Vec<_> = native_ax_nodes(&native_window)
+            .into_iter()
+            .filter(|e| {
+                native_ax_string(e, "AXRole")
+                    .as_deref()
+                    .is_some_and(|r| r == "AXTextField" || r == "AXComboBox")
+            })
+            .map(|e| {
+                (
+                    native_ax_string(&e, "AXDescription"),
+                    native_ax_string(&e, "AXValue"),
+                    native_ax_pid(&e),
+                )
+            })
+            .collect();
+        eprintln!(
+            "test-owned Save panel native fields: {native_fields:?}; focus owner={} app={pid}",
+            native_ax_pid(&name)
+        );
+        for attribute in ["AXTopLevelUIElement", "AXWindow"] {
+            let shortcut = native_ax_optional_element(&name, attribute);
+            let metadata = shortcut.as_ref().map(|element| {
+                (
+                    native_ax_string(element, "AXRole"),
+                    native_ax_string(element, "AXSubrole"),
+                    native_ax_optional_value(element, "AXModal").and_then(|value| {
+                        value
+                            .downcast_ref::<objc2_core_foundation::CFBoolean>()
+                            .map(|value| value.value())
+                    }),
+                    native_ax_pid(element),
+                )
+            });
+            eprintln!("test-owned Save field {attribute}: {metadata:?}");
+        }
+        let mut ancestor = Some(name.clone());
+        for depth in 0..12 {
+            let Some(node) = ancestor else { break };
+            let modal = native_ax_optional_value(&node, "AXModal").and_then(|v| {
+                v.downcast_ref::<objc2_core_foundation::CFBoolean>()
+                    .map(|b| b.value())
+            });
+            eprintln!(
+                "own panel ancestor {depth}: role={:?}, subrole={:?}, modal={modal:?}, owner={}",
+                native_ax_string(&node, "AXRole"),
+                native_ax_string(&node, "AXSubrole"),
+                native_ax_pid(&node)
+            );
+            ancestor = native_ax_optional_element(&node, "AXParent");
+        }
+        eprintln!("Save input source: {:?}", current_keyboard_input_source());
+        let before = native_ax_string(&name, "AXValue").unwrap();
+        let observed = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        eprintln!(
+            "Save panel name label: {:?}, native role={:?}, owner={}, app={pid}, observed fields={:?}",
+            native_ax_string(&name, "AXDescription"),
+            native_ax_string(&name, "AXRole"),
+            native_ax_pid(&name),
+            observed
+                .elements
+                .iter()
+                .filter(|e| e.role == "text field" || e.role == "combo box")
+                .map(|e| (&e.label, e.frame))
+                .collect::<Vec<_>>()
+        );
+        let outcome = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                Action::Type {
+                    text: "deepanvil-panel-name".into(),
+                    target: None,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        eprintln!(
+            "Save type foreground={}, note={:?}",
+            outcome.foreground_used, outcome.note
+        );
+        let after = native_ax_string(&name, "AXValue").unwrap();
+        assert_ne!(after, before, "reported done but Save name did not change");
+        assert!(
+            after.contains("deepanvil-panel-name"),
+            "native filename receipt: {after:?}"
+        );
+        assert!(
+            outcome.foreground_used,
+            "Save panel recipient must use HID fallback"
+        );
+        eprintln!("panel input source: {:?}", current_keyboard_input_source());
+        let current = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        let field = current
+            .elements
+            .iter()
+            .find(|e| e.role == "text field" && e.label.is_none())
+            .expect("observed test-owned filename field");
+        let outcome = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                Action::Type {
+                    text: "-target".into(),
+                    target: Some(Target::Element { element: field.id }),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        let targeted_value = native_ax_string(&name, "AXValue").unwrap();
+        eprintln!("element-targeted panel receipt: {targeted_value:?}");
+        // The focused caret stays after the stem, before any visible extension.
+        assert_eq!(
+            targeted_value,
+            after.replacen("deepanvil-panel-name", "deepanvil-panel-name-target", 1),
+            "element-targeted panel receipt must preserve the caret and filename suffix"
+        );
+        let before_key = native_ax_string(&name, "AXValue").unwrap();
+        let outcome = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                Action::Key {
+                    keys: vec!["space".into()],
+                    target: None,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        assert_ne!(
+            native_ax_string(&name, "AXValue").unwrap(),
+            before_key,
+            "text-key panel receipt"
+        );
+        let fresh = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        let field = fresh
+            .elements
+            .iter()
+            .find(|e| e.role == "text field" && e.label.is_none())
+            .unwrap();
+        let mouse_before = deepanvil_computer_use::driver::macos::test_mouse_down_count();
+        let key = live
+            .act_app(
+                "com.apple.TextEdit",
+                Some(window),
+                Action::Key {
+                    keys: vec!["left".into()],
+                    target: Some(Target::Element { element: field.id }),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(key.foreground_used);
+        assert_eq!(
+            deepanvil_computer_use::driver::macos::test_mouse_down_count(),
+            mouse_before,
+            "already-focused Save field navigation must not click first"
+        );
+        let source = live.background_state.unwrap();
+        live.fixture_frontmost(pid);
+        let filename_before_click = native_ax_string(&name, "AXValue").unwrap();
+        assert!(filename_before_click.contains("deepanvil-panel-name-target"));
+        assert_eq!(
+            fixture_ax_element(&application, "AXFocusedUIElement")
+                .expect("test-owned Save filename field remains focused")
+                .element,
+            name.element,
+            "only click the test-owned Save filename field"
+        );
+        let point = deepanvil_computer_use::driver::macos::test_element_click_point(
+            name.element.clone(),
+            native_window.element.clone(),
+        )
+        .unwrap();
+        // AX can attribute this same field to TextEdit or to its view service.
+        // Both guard outcomes are safe, but each must have the right HID receipt.
+        match deepanvil_computer_use::driver::macos::test_click_at_point(pid, point) {
+            Err(blocked) => {
+                eprintln!("test-owned Save field direct click refused: {blocked:?}");
+                assert!(blocked.message.contains("covers the target point"));
+                assert_eq!(
+                    deepanvil_computer_use::driver::macos::test_mouse_down_count(),
+                    mouse_before,
+                    "refused click must not post mouse-down"
+                );
+            }
+            Ok(()) => {
+                eprintln!("test-owned Save field direct click delivered at {point:?}");
+                assert_eq!(
+                    deepanvil_computer_use::driver::macos::test_mouse_down_count(),
+                    mouse_before + 1,
+                    "allowed click must post exactly one mouse-down"
+                );
+            }
+        }
+        // The unchanged, still-focused filename field is the independent receipt
+        // that the click stayed in our Save panel and did not dismiss it.
+        assert_eq!(
+            fixture_ax_element(&application, "AXFocusedUIElement")
+                .expect("test-owned Save panel must remain open")
+                .element,
+            name.element,
+            "Save panel filename field must keep focus"
+        );
+        assert_eq!(
+            native_ax_string(&name, "AXValue").as_deref(),
+            Some(filename_before_click.as_str()),
+            "direct click must not change the test-owned filename"
+        );
+        record_restoration(Some(source.0), source.1);
+        eprintln!(
+            "already-focused Save-field non-text key succeeds without mouse-down; direct-click ownership outcome checked"
+        );
+        // Cancel only our Save As panel; never save or browse outside the temporary document.
+        live.act_app(
+            "com.apple.TextEdit",
+            Some(window),
+            Action::Key {
+                keys: vec!["escape".into()],
+                target: None,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn background_300_roundtrip(
+    live: &Live,
+    app: &str,
+    window: u32,
+    editor: &NativeAxElement,
+    log: Option<&std::path::Path>,
+) {
+    let observed = live.observe_window(app, Some(window), None, 300, false);
+    let element = observed
+        .elements
+        .iter()
+        .find(|e| e.role == "text area")
+        .unwrap()
+        .id;
+    let initial = native_ax_string(editor, "AXValue").unwrap();
+    let control = live
+        .act_app(
+            app,
+            Some(window),
+            Action::Type {
+                text: "AbC/9".into(),
+                target: Some(Target::Element { element }),
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!control.foreground_used);
+    assert_eq!(
+        native_ax_string(editor, "AXValue").unwrap(),
+        format!("{initial}AbC/9"),
+        "same-editor short background positive control"
+    );
+    assert_eq!(
+        unsafe {
+            editor.set_attribute_value(
+                &objc2_core_foundation::CFString::from_str("AXValue"),
+                objc2_core_foundation::CFString::from_str("").as_ref(),
+            )
+        },
+        objc2_application_services::AXError::Success
+    );
+    assert_eq!(native_ax_string(editor, "AXValue").as_deref(), Some(""));
+    let text: String = "\nAbC/tmp/OrCa🦀/xyZ\n"
+        .repeat(20)
+        .chars()
+        .take(300)
+        .collect();
+    assert_eq!(text.chars().count(), 300);
+    let observed = live.observe_window(app, Some(window), None, 300, false);
+    let element = observed
+        .elements
+        .iter()
+        .find(|e| e.role == "text area")
+        .unwrap()
+        .id;
+    let result = live
+        .act_app(
+            app,
+            Some(window),
+            Action::Type {
+                text: text.clone(),
+                target: Some(Target::Element { element }),
+            },
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(!result.foreground_used, "long input must remain background");
+    thread::sleep(Duration::from_millis(200));
+    let actual = native_ax_string(editor, "AXValue").unwrap();
+    if let Some(log) = log {
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|e: &serde_json::Value| e["type"] == "keydown")
+            .collect();
+        eprintln!("test-owned keydown receipts: {events:?}");
+    }
+    eprintln!(
+        "300-character native receipt: expected_chars={}, actual_chars={}, actual={actual:?}",
+        text.chars().count(),
+        actual.chars().count()
+    );
+    assert_eq!(
+        actual, text,
+        "background type must preserve every character, newline, slash, case and emoji"
+    );
+    live.assert_frontmost_and_pointer_unchanged();
+}
+
+fn background_type_300_characters_roundtrips_in_fixture_text_area() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture();
+        let window = fixture_window(pid);
+        let editor = fixture_ax_role(&window, "AXTextArea").unwrap();
+        live.make_finder_frontmost();
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        background_300_roundtrip(
+            &live,
+            "dev.deepanvil.cu-fixture",
+            observed.window.id,
+            &editor,
+            Some(&log),
+        );
+    });
+}
+
+fn background_type_300_characters_roundtrips_in_textedit_document() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!("skipped: TextEdit already running");
+            return;
+        }
+        let file = live.directory.path().join("deepanvil-cu-300.txt");
+        std::fs::write(&file, "").unwrap();
+        let app = launch_test_app(
+            &mut live,
+            "com.apple.TextEdit",
+            vec![file.to_string_lossy().into_owned()],
+        );
+        let window = app
+            .windows
+            .iter()
+            .find(|w| w.title.contains("deepanvil-cu-300.txt"))
+            .unwrap()
+            .id;
+        let native = native_window_named(app.pid.unwrap(), "deepanvil-cu-300.txt");
+        let editor = fixture_ax_role(&native, "AXTextArea").unwrap();
+        live.make_finder_frontmost();
+        background_300_roundtrip(&live, "com.apple.TextEdit", window, &editor, None);
+    });
+}
+
+fn a_running_localized_textedit_resolves_by_its_english_name_for_observe() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("com.apple.TextEdit").is_empty() {
+            eprintln!("skipped: TextEdit already running");
+            return;
+        }
+        let file = live.directory.path().join("deepanvil-cu-english-name.txt");
+        std::fs::write(&file, "Own temporary English-name observe control").unwrap();
+        let app = launch_test_app(
+            &mut live,
+            "com.apple.TextEdit",
+            vec![file.to_string_lossy().into_owned()],
+        );
+        let window = app
+            .windows
+            .iter()
+            .find(|w| w.title.contains("deepanvil-cu-english-name.txt"))
+            .unwrap()
+            .id;
+        // The bundle-ID observe of that same owned window is the positive control.
+        let control = live.observe_window("com.apple.TextEdit", Some(window), None, 300, false);
+        assert!(control.elements.iter().any(|e| e.role == "text area"));
+        eprintln!(
+            "running TextEdit localized name: {:?}, pid={:?}",
+            app.name, app.pid
+        );
+        let reply = live
+            .client
+            .call(
+                Request::ResolveApp {
+                    app: "TextEdit".into(),
+                    allow_not_running: false,
+                },
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        let Reply::Resolved { app: resolved } = reply else {
+            panic!("resolved app")
+        };
+        assert_eq!(resolved.bundle_id, "com.apple.TextEdit");
+        assert_eq!(resolved.pid, app.pid);
+        let observed = live.observe_window(&resolved.bundle_id, Some(window), None, 300, false);
+        assert!(observed.elements.iter().any(|e| e.role == "text area"));
+    });
+}
+
+fn cold_launch_by_name(name: &str, bundle: &str) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let before = bundle_pids(bundle);
+        if !before.is_empty() {
+            eprintln!("skipped: {name} already running");
+            return;
+        }
+        let open = if bundle == "com.apple.TextEdit" {
+            let file = live.directory.path().join("deepanvil-cu-cold-name.txt");
+            std::fs::write(&file, "Own cold-launch document").unwrap();
+            vec![file.to_string_lossy().into_owned()]
+        } else {
+            vec![]
+        };
+        let Reply::Resolved { app: approved } = live
+            .client
+            .call(
+                Request::ResolveApp {
+                    app: name.into(),
+                    allow_not_running: true,
+                },
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        else {
+            panic!("resolved cold app name");
+        };
+        assert_eq!(approved.bundle_id, bundle);
+        eprintln!(
+            "cold name {name:?} resolved to approved ID {:?}",
+            approved.bundle_id
+        );
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: approved.bundle_id,
+                open,
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(&mut live.launched, &before, &bundle_pids(bundle));
+        let Reply::Launched { app } = result.unwrap() else {
+            panic!("launched app")
+        };
+        assert_eq!(app.bundle_id, bundle);
+        assert!(app.pid.is_some() && !app.windows.is_empty());
+        if bundle == "com.apple.TextEdit" {
+            let window = app
+                .windows
+                .iter()
+                .find(|w| w.title.contains("deepanvil-cu-cold-name.txt"))
+                .unwrap()
+                .id;
+            let observed = live.observe_window(bundle, Some(window), None, 300, false);
+            assert!(observed.elements.iter().any(|e| e.role == "text area"));
+        }
+    });
+}
+fn cold_textedit_launches_by_english_name() {
+    cold_launch_by_name("TextEdit", "com.apple.TextEdit");
+}
+fn cold_calculator_launches_by_english_name() {
+    cold_launch_by_name("Calculator", "com.apple.calculator");
+}
+
+fn absent_subrole_is_ordinary(code: i32) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let option = format!("--subrole-error={code}");
+        live.launch_fixture_with_flags(&["--prefilled-name", &option]);
+        let observation = live.observe("dev.deepanvil.cu-fixture", None);
+        let field = observation
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Name"))
+            .unwrap();
+        assert!(!field.secure);
+        assert_eq!(field.value.as_deref(), Some("a🦀c"));
+        live.act(
+            Action::Type {
+                text: "x".into(),
+                target: Some(element_named(&observation, "Name")),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(live.fixture_control_value("Name"), "a🦀cx");
+    });
+}
+
+fn literal_type_refuses_single_line_controls_and_inserts_tabs_in_text_areas() {
+    run_live_test(|| {
+        use objc2_core_foundation::CFString;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture();
+        live.make_finder_frontmost();
+        let observation = live.observe("dev.deepanvil.cu-fixture", None);
+        let name = element_named(&observation, "Name");
+        for text in ["user\tpass", "user\npass", "user\rpass"] {
+            let failure = live
+                .act(
+                    Action::Type {
+                        text: text.into(),
+                        target: Some(name),
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::Failed);
+            assert!(failure.message.contains("[\"tab\"]"));
+            assert!(failure.message.contains("[\"return\"]"));
+            assert_eq!(live.fixture_control_value("Name"), "");
+            assert_eq!(
+                password_length(pid),
+                0,
+                "no unapproved text may reach Password"
+            );
+        }
+        // The same single-line recipient accepts ordinary text without approval.
+        live.act(
+            Action::Type {
+                text: "user".into(),
+                target: Some(name),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(live.fixture_control_value("Name"), "user");
+        assert_eq!(password_length(pid), 0);
+        let window = fixture_window(pid);
+        let editor = fixture_ax_role(&window, "AXTextArea").unwrap();
+        assert_eq!(
+            unsafe {
+                editor.set_attribute_value(
+                    &CFString::from_str("AXValue"),
+                    CFString::from_str("").as_ref(),
+                )
+            },
+            objc2_application_services::AXError::Success
+        );
+        let observation = live.observe("dev.deepanvil.cu-fixture", None);
+        let area = observation
+            .elements
+            .iter()
+            .find(|e| e.role == "text area")
+            .unwrap()
+            .id;
+        let outcome = live
+            .act(
+                Action::Type {
+                    text: "user\tpass".into(),
+                    target: Some(Target::Element { element: area }),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!outcome.foreground_used);
+        assert_eq!(
+            native_ax_string(&editor, "AXValue").as_deref(),
+            Some("user\tpass")
+        );
+        assert_eq!(password_length(pid), 0);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn native_control_chunks_stop_when_the_recipient_moves_or_becomes_secure() {
+    run_live_test(|| {
+        for (flag, foreground) in [
+            ("--move-focus-after-control", false),
+            ("--secure-after-control", false),
+            ("--move-focus-after-control", true),
+            ("--secure-after-control", true),
+        ] {
+            let Some(mut live) = Live::start() else {
+                return;
+            };
+            let options = if foreground {
+                vec![flag, "--foreground-type-probe"]
+            } else {
+                vec![flag]
+            };
+            let (pid, log) = live.launch_fixture_with_flags(&options);
+            let window = fixture_window(pid);
+            let editor = fixture_ax_role(&window, "AXTextArea").unwrap();
+            assert_eq!(
+                unsafe {
+                    editor.set_attribute_value(
+                        &objc2_core_foundation::CFString::from_str("AXValue"),
+                        objc2_core_foundation::CFString::from_str("").as_ref(),
+                    )
+                },
+                objc2_application_services::AXError::Success
+            );
+            live.make_finder_frontmost();
+            let observed = live.observe("dev.deepanvil.cu-fixture", None);
+            let area = observed
+                .elements
+                .iter()
+                .find(|e| e.role == "text area")
+                .unwrap()
+                .id;
+            let result = live.act_with_fallback(
+                Action::Type {
+                    text: "user\tpass".into(),
+                    target: Some(Target::Element { element: area }),
+                },
+                false,
+                foreground,
+            );
+            eprintln!(
+                "{flag}: result={:?}, native value={:?}, password length={}",
+                result.as_ref().map(|v| v.foreground_used),
+                native_ax_string(&editor, "AXValue"),
