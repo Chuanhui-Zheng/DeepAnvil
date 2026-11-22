@@ -3294,3 +3294,826 @@ impl NativeAxElement {
             self.element.clone(),
             || (self.find)(),
             |element| read(element),
+        )
+    }
+}
+
+fn fixture_ax_element(element: &NativeAxElement, name: &str) -> Option<NativeAxElement> {
+    let value = fixture_ax_value(element, name)?;
+    let native = value
+        .downcast::<objc2_application_services::AXUIElement>()
+        .unwrap();
+    let parent = element.clone();
+    let name = name.to_owned();
+    Some(NativeAxElement {
+        element: native,
+        find: std::rc::Rc::new(move || {
+            fixture_ax_element(&parent.refound(), &name)
+                .unwrap()
+                .element
+        }),
+    })
+}
+
+fn native_ax_optional_element(element: &NativeAxElement, name: &str) -> Option<NativeAxElement> {
+    let value = native_ax_optional_value(element, name)?;
+    let native = value
+        .downcast::<objc2_application_services::AXUIElement>()
+        .ok()?;
+    let parent = element.clone();
+    let name = name.to_owned();
+    Some(NativeAxElement {
+        element: native,
+        find: std::rc::Rc::new(move || {
+            native_ax_optional_element(&parent.refound(), &name)
+                .unwrap()
+                .element
+        }),
+    })
+}
+
+fn fixture_ax_value(
+    element: &NativeAxElement,
+    name: &str,
+) -> Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFType>> {
+    use objc2_application_services::AXError;
+    use objc2_core_foundation::CFString;
+    use std::ptr::NonNull;
+    let (result, (timeout, value)) = element.read(|element| {
+        let timeout = unsafe { element.set_messaging_timeout(2.0) };
+        if timeout != AXError::Success {
+            return (timeout, (timeout, std::ptr::null()));
+        }
+        let mut value = std::ptr::null();
+        let result = unsafe {
+            element.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value))
+        };
+        (result, (timeout, value))
+    });
+    assert_eq!(timeout, AXError::Success);
+    if result == AXError::NoValue || result == AXError::AttributeUnsupported {
+        return None;
+    }
+    assert_eq!(result, AXError::Success, "read fixture {name}");
+    NonNull::new(value.cast_mut())
+        .map(|pointer| unsafe { objc2_core_foundation::CFRetained::from_raw(pointer) })
+}
+
+fn fixture_screen_point(
+    pid: i32,
+    observation: &Observation,
+    name: &str,
+) -> objc2_core_foundation::CGPoint {
+    use objc2_application_services::{AXValue, AXValueType};
+    use objc2_core_foundation::{CGPoint, CGSize};
+    let app = NativeAxElement::application(pid);
+    let window = fixture_ax_element(&app, "AXMainWindow").unwrap();
+    let mut origin = CGPoint::default();
+    let mut size = CGSize::default();
+    let position = fixture_ax_value(&window, "AXPosition")
+        .unwrap()
+        .downcast::<AXValue>()
+        .unwrap();
+    let extent = fixture_ax_value(&window, "AXSize")
+        .unwrap()
+        .downcast::<AXValue>()
+        .unwrap();
+    assert!(unsafe {
+        position.value(
+            AXValueType::CGPoint,
+            std::ptr::NonNull::from(&mut origin).cast(),
+        )
+    });
+    assert!(unsafe {
+        extent.value(
+            AXValueType::CGSize,
+            std::ptr::NonNull::from(&mut size).cast(),
+        )
+    });
+    let image = observation.screenshot.as_ref().unwrap();
+    let image_point = if name == "canvas" {
+        [f64::from(image.width) * 0.75, f64::from(image.height) * 0.5]
+    } else {
+        let frame = observation
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some(name))
+            .unwrap()
+            .frame;
+        [
+            f64::from(frame[0]) + f64::from(frame[2]) / 2.0,
+            f64::from(frame[1]) + f64::from(frame[3]) / 2.0,
+        ]
+    };
+    let geometry = deepanvil_computer_use::geometry::CaptureGeometry {
+        window_origin: (origin.x, origin.y),
+        window_size: (size.width, size.height),
+        image_size: (image.width, image.height),
+    };
+    let (x, y) = geometry.to_screen(image_point).unwrap();
+    CGPoint::new(x, y)
+}
+
+fn held_input_is_released_through_hid_after_finder_becomes_frontmost() {
+    run_live_test(|| {
+        use objc2_core_graphics::{CGEventFlags, CGMouseButton};
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture();
+        live.make_finder_frontmost();
+        let original = live.background_state.unwrap();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let point = fixture_screen_point(pid, &obs, "Increment");
+        live.fixture_frontmost(pid);
+        let modifiers = CGEventFlags::MaskShift
+            | CGEventFlags::MaskCommand
+            | CGEventFlags::MaskAlternate
+            | CGEventFlags::MaskControl;
+        assert!(
+            (CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState) & modifiers)
+                .is_empty()
+        );
+        let before = deepanvil_computer_use::driver::macos::last_test_process_hid_post();
+        let mut last_down = None;
+        let _recovery = HeldInputRecovery;
+        deepanvil_computer_use::driver::macos::with_held_test_input(pid, point, || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !(CGEventSource::button_state(
+                CGEventSourceStateID::HIDSystemState,
+                CGMouseButton::Left,
+            ) && CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
+                .contains(CGEventFlags::MaskShift))
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                CGEventSource::button_state(
+                    CGEventSourceStateID::HIDSystemState,
+                    CGMouseButton::Left
+                ),
+                "positive control: the HID mouse button is held"
+            );
+            assert!(
+                CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
+                    .contains(CGEventFlags::MaskShift),
+                "positive control: HID Shift is held"
+            );
+            last_down = deepanvil_computer_use::driver::macos::last_test_process_hid_post();
+            assert!(
+                last_down > before,
+                "driver action posts are recorded immediately"
+            );
+            live.make_finder_frontmost();
+        })
+        .unwrap();
+        assert!(
+            (CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState) & modifiers)
+                .is_empty(),
+            "HID modifiers were released after frontmost changed"
+        );
+        for button in [
+            CGMouseButton::Left,
+            CGMouseButton::Right,
+            CGMouseButton::Center,
+        ] {
+            assert!(
+                !CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, button),
+                "HID mouse button remained down: {button:?}"
+            );
+        }
+        assert!(
+            deepanvil_computer_use::driver::macos::last_test_process_hid_post() > last_down,
+            "cleanup HID posts are recorded separately"
+        );
+        record_restoration(Some(original.0), original.1);
+        live.background_state = Some(original);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn release_test_held_input() {
+    use objc2_core_graphics::{CGEventField, CGEventFlags, CGEventTapLocation, CGMouseButton};
+    let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+    let pointer = CGEvent::location(Some(&CGEvent::new(None).unwrap()));
+    let mouse = CGEvent::new_mouse_event(
+        Some(&source),
+        CGEventType::LeftMouseUp,
+        pointer,
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    let shift = CGEvent::new_keyboard_event(Some(&source), 56, false).unwrap();
+    for event in [&mouse, &shift] {
+        CGEvent::set_flags(Some(event), CGEventFlags::empty());
+        CGEvent::set_integer_value_field(
+            Some(event),
+            CGEventField::EventSourceUserData,
+            0x4F52_4341,
+        );
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+        record_test_hid_event();
+    }
+    thread::sleep(Duration::from_millis(30));
+}
+
+struct HeldInputRecovery;
+impl Drop for HeldInputRecovery {
+    fn drop(&mut self) {
+        release_test_held_input();
+    }
+}
+
+fn foreground_password_focus_requires_approval_after_the_click() {
+    password_focus_after_click(false);
+}
+fn foreground_text_key_checks_password_focus_after_the_click() {
+    password_focus_after_click(true);
+}
+fn password_focus_after_click(key: bool) {
+    run_live_test(|| {
+        use objc2_core_foundation::CFString;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--foreground-password-probe"]);
+        live.assert_log_contains(&log, r#""type":"focus_reset""#);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let app = NativeAxElement::application(pid);
+        assert!(
+            fixture_ax_value(&app, "AXFocusedUIElement").is_none(),
+            "the probe starts with no focused element"
+        );
+        let target = live.point_inside(&obs, "Password");
+        // Read the real secure field from the tree, bypassing only the probe's
+        // non-focusable hit-test behavior; foreground HID still clicks the real view.
+        let window = fixture_ax_element(&app, "AXMainWindow").unwrap();
+
+        // Read the password field through the AX tree, not an intercepted hit.
+        fn find_secure(element: &NativeAxElement) -> Option<NativeAxElement> {
+            native_ax_find(element, |node| {
+                native_ax_string(node, "AXSubrole").as_deref() == Some("AXSecureTextField")
+            })
+        }
+        let secure = find_secure(&window).expect("real password field exists in the fixture");
+        let length = || {
+            fixture_ax_value(&secure, "AXValue")
+                .unwrap()
+                .downcast::<CFString>()
+                .unwrap()
+                .to_string()
+                .chars()
+                .count()
+        };
+        assert_eq!(length(), 0);
+        let action = if key {
+            Action::Key {
+                keys: vec!["x".into()],
+                target: Some(target),
+            }
+        } else {
+            Action::Type {
+                text: "ok".into(),
+                target: Some(target),
+            }
+        };
+        let error = live
+            .act_with_fallback(action.clone(), false, true)
+            .unwrap_err();
+        assert_eq!(
+            length(),
+            0,
+            "unapproved foreground text did not enter the password field"
+        );
+        assert_eq!(error.kind, ErrorKind::NeedsSecureApproval, "{error:?}");
+        live.assert_frontmost_and_pointer_unchanged();
+        // Reset through the fixture's real AXPress action, so the approved
+        // control also starts without focus and must use the same fallback.
+        let fresh = live.observe("dev.deepanvil.cu-fixture", None);
+        live.act(
+            click_target(element_named(&fresh, "Reset probe focus")),
+            false,
+        )
+        .unwrap();
+        assert!(fixture_ax_value(&app, "AXFocusedUIElement").is_none());
+        // The approved control uses the same fallback click on the real field.
+        let outcome = live.act_with_fallback(action, true, true).unwrap();
+        assert!(outcome.foreground_used);
+        assert_eq!(
+            length(),
+            if key { 1 } else { 2 },
+            "approved foreground text reached the password field"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn an_observed_text_area_with_a_failed_description_can_be_targeted_by_id() {
+    run_live_test(|| {
+        use objc2_application_services::AXError;
+        use objc2_core_foundation::CFString;
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        let app = NativeAxElement::application(pid);
+        let window = fixture_ax_element(&app, "AXMainWindow").unwrap();
+        let text = fixture_ax_role(&window, "AXTextArea").expect("fixture text view");
+        let (description, value) = text.read(|text| {
+            let mut value = std::ptr::null();
+            let description = unsafe {
+                text.copy_attribute_value(
+                    &CFString::from_str("AXDescription"),
+                    std::ptr::NonNull::from(&mut value),
+                )
+            };
+            (description, value)
+        });
+        assert_eq!(
+            description,
+            AXError::Failure,
+            "the regression must exercise a real failing optional description read"
+        );
+        assert!(value.is_null());
+        // Same scroll view, with an available label, is the positive control.
+        let control = live
+            .act(
+                Action::Scroll {
+                    target: element_named(&obs, "List"),
+                    direction: Direction::Down,
+                    amount: 1,
+                },
+                false,
+            )
+            .unwrap();
+        let control_position = control.scroll_position.unwrap();
+        assert!(control_position > 0.0);
+        live.assert_log_contains(&log, r#""type":"scroll""#);
+        let fresh = live.observe("dev.deepanvil.cu-fixture", None);
+        let element = fresh
+            .elements
+            .iter()
+            .find(|e| e.role == "text area")
+            .expect("the failing-description element is observable");
+        assert!(element.label.is_none());
+        let outcome = live
+            .act(
+                Action::Scroll {
+                    target: Target::Element {
+                        element: element.id,
+                    },
+                    direction: Direction::Down,
+                    amount: 1,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!outcome.foreground_used);
+        assert!(outcome.scroll_position.unwrap() > control_position);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn an_action_after_the_element_label_changed_is_stale() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (_, log) = live.launch_fixture_with_flags(&["--rename-button-after-press"]);
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let action = click_target(element_named(&obs, "Increment"));
+        // Keep the observed table while the real app renames the pressed button.
+        let request = Request::Act(ActParams {
+            app: "dev.deepanvil.cu-fixture".into(),
+            window: Some(obs.window.id),
+            action: action.clone(),
+            foreground_fallback: false,
+            observe_after: false,
+            include_screenshot: false,
+            secure_approved: false,
+            user_windows: vec![],
+        });
+        assert!(matches!(
+            live.client
+                .call(request.clone(), Duration::from_secs(30))
+                .unwrap(),
+            Reply::Acted { .. }
+        ));
+        live.assert_log_contains(&log, r#""count":1"#);
+        let error = live
+            .client
+            .call(request, Duration::from_secs(30))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                deepanvil_computer_use::client::CallError::Driver(DriverError {
+                    kind: ErrorKind::Stale,
+                    ..
+                })
+            ),
+            "changed labels require a fresh observation: {error:?}"
+        );
+        let fresh = live.observe("dev.deepanvil.cu-fixture", None);
+        live.act(click_target(element_named(&fresh, "Renamed")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""count":2"#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn fixture_ax_role(element: &NativeAxElement, role: &str) -> Option<NativeAxElement> {
+    let role = role.to_owned();
+    native_ax_find(element, move |node| {
+        native_ax_string(node, "AXRole").as_deref() == Some(&role)
+    })
+}
+
+fn pointer_restored(
+    expected: objc2_core_foundation::CGPoint,
+    actual: objc2_core_foundation::CGPoint,
+) -> bool {
+    // CGWarpMouseCursorPosition rounds subpixel trackpad positions to points.
+    // Use the same precision as record_restoration and the production restore.
+    (expected.x - actual.x).abs() <= 1.0 && (expected.y - actual.y).abs() <= 1.0
+}
+
+fn warp_precision_accepts_rounding_but_rejects_a_moved_pointer() {
+    use objc2_core_foundation::CGPoint;
+    let expected = CGPoint::new(1439.8359375, 992.703125);
+    assert!(pointer_restored(expected, CGPoint::new(1439.0, 992.0)));
+    assert!(!pointer_restored(expected, CGPoint::new(1438.0, 992.0)));
+    assert!(!pointer_restored(expected, CGPoint::new(1439.0, 990.0)));
+}
+
+fn fixture_ax_named(element: &NativeAxElement, name: &str) -> Option<NativeAxElement> {
+    let name = name.to_owned();
+    native_ax_find(element, move |node| {
+        native_ax_string(node, "AXDescription").as_deref() == Some(&name)
+    })
+}
+
+fn password_length(pid: i32) -> usize {
+    use objc2_core_foundation::CFString;
+    let app = NativeAxElement::application(pid);
+    let field = fixture_ax_named(&app, "Password").expect("password field");
+    fixture_ax_value(&field, "AXValue")
+        .unwrap()
+        .downcast::<CFString>()
+        .unwrap()
+        .to_string()
+        .chars()
+        .count()
+}
+
+// Copy all data types into independent items before replacing the clipboard.
+struct TestClipboard(Vec<objc2::rc::Retained<objc2_app_kit::NSPasteboardItem>>);
+impl TestClipboard {
+    fn text(text: &str) -> Self {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+        let board = NSPasteboard::generalPasteboard();
+        let mut saved = vec![];
+        if let Some(items) = board.pasteboardItems() {
+            for item in items.iter() {
+                let copy = NSPasteboardItem::new();
+                for kind in item.types().iter() {
+                    let data = item.dataForType(&kind).expect("snapshot clipboard data");
+                    assert!(copy.setData_forType(&data, &kind));
+                }
+                saved.push(copy);
+            }
+        }
+        let guard = Self(saved);
+        board.clearContents();
+        assert!(
+            board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+        );
+        guard
+    }
+}
+impl Drop for TestClipboard {
+    fn drop(&mut self) {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        let objects: Vec<_> = self
+            .0
+            .iter()
+            .map(|item| ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&**item))
+            .collect();
+        if !objects.is_empty() {
+            assert!(board.writeObjects(&objc2_foundation::NSArray::from_slice(&objects)));
+        }
+    }
+}
+
+fn text_keys_into_password_require_approval() {
+    run_live_test(|| {
+        let Some((live, _, obs)) = background_fixture() else {
+            return;
+        };
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        let password = element_named(&obs, "Password");
+        let action = Action::Key {
+            keys: vec!["x".into()],
+            target: Some(password),
+        };
+        let result = live.act(action.clone(), false);
+        assert_eq!(password_length(pid), 0, "unapproved x entered password");
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NeedsSecureApproval);
+        assert!(!live.act(action, true).unwrap().foreground_used);
+        assert_eq!(password_length(pid), 1, "approved x positive control");
+        live.act(
+            Action::Key {
+                keys: vec!["tab".into()],
+                target: Some(password),
+            },
+            false,
+        )
+        .unwrap();
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn paste_into_focused_password_requires_approval() {
+    run_live_test(|| {
+        let Some((live, _, obs)) = background_fixture() else {
+            return;
+        };
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        let _clipboard = TestClipboard::text("paste");
+        live.act(
+            Action::Type {
+                text: "".into(),
+                target: Some(element_named(&obs, "Password")),
+            },
+            true,
+        )
+        .unwrap();
+        let action = Action::Key {
+            keys: vec!["cmd".into(), "v".into()],
+            target: None,
+        };
+        let result = live.act_with_fallback(action.clone(), false, true);
+        assert_eq!(password_length(pid), 0, "unapproved paste entered password");
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NeedsSecureApproval);
+        assert!(
+            live.act_with_fallback(action, true, true)
+                .unwrap()
+                .foreground_used
+        );
+        assert_eq!(password_length(pid), 5, "approved paste positive control");
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn background_type_checks_password_focus_after_a_noop_focus_setter() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live.launch_fixture_with_flags(&["--sticky-password-focus"]);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(obs.focused_secure);
+        let action = Action::Type {
+            text: "ok".into(),
+            target: Some(element_named(&obs, "Name")),
+        };
+        let result = live.act(action.clone(), false);
+        assert_eq!(
+            password_length(pid),
+            0,
+            "actual password recipient must remain empty"
+        );
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NeedsSecureApproval);
+        live.act(action, true).unwrap();
+        assert_eq!(
+            password_length(pid),
+            2,
+            "approved same-target positive control"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn restore_suite_if_live(live_ran: bool, restore: impl FnOnce()) -> bool {
+    !live_ran || std::panic::catch_unwind(std::panic::AssertUnwindSafe(restore)).is_ok()
+}
+fn a_suite_without_live_tests_does_not_restore_the_gui() {
+    let restored = std::cell::Cell::new(0);
+    assert!(restore_suite_if_live(false, || restored.set(restored.get() + 1)));
+    assert_eq!(restored.get(), 0, "ordinary tests must leave the GUI alone");
+    assert!(restore_suite_if_live(true, || restored.set(restored.get() + 1)));
+    assert_eq!(restored.get(), 1, "live-suite restoration positive control");
+}
+
+fn act_and_observe_choose_the_first_window_when_main_is_absent() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--no-main-window"]);
+        let application = NativeAxElement::application(pid);
+        assert!(fixture_ax_value(&application, "AXMainWindow").is_none());
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let outcome = live
+            .act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        assert_eq!(outcome.observation.unwrap().window.id, obs.window.id);
+        live.assert_log_contains(&log, r#""count":1"#);
+        let explicit = live
+            .act_app(
+                "dev.deepanvil.cu-fixture",
+                Some(obs.window.id),
+                click_target(element_named(&obs, "Increment")),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(explicit.observation.unwrap().window.id, obs.window.id);
+        live.assert_log_contains(&log, r#""count":2"#);
+    });
+}
+
+fn approved_actions_and_observations_require_the_exact_bundle_id() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let result = live.client.call(
+            Request::Observe(ObserveParams {
+                app: "CUFixture".into(),
+                window: None,
+                query: None,
+                max_elements: 300,
+                include_screenshot: false,
+                user_windows: vec![],
+            }),
+            Duration::from_secs(30),
+        );
+        assert!(matches!(
+            result,
+            Err(deepanvil_computer_use::client::CallError::Driver(DriverError {
+                kind: ErrorKind::AppNotFound,
+                ..
+            }))
+        ));
+        assert_eq!(
+            live.act_app(
+                "CUFixture",
+                None,
+                click_target(element_named(&obs, "Increment")),
+                false,
+                false
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AppNotFound
+        );
+        live.act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""count":1"#);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn closing_a_window_preserves_the_successful_action_outcome() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        live.act(click_target(element_named(&obs, "Increment")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""count":1"#);
+        let outcome = live
+            .act(click_target(element_named(&obs, "Close window")), false)
+            .unwrap();
+        live.assert_log_contains(&log, r#""type":"closed""#);
+        assert!(outcome.observation.is_none());
+        assert!(
+            outcome
+                .note
+                .unwrap()
+                .contains("The window closed after the action; observe again.")
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn launching_a_cold_app_does_not_activate_it() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        if !bundle_pids("dev.deepanvil.cu-fixture").is_empty() {
+            eprintln!("skipped: fixture already running");
+            return;
+        }
+        // Register the test bundle once, then stop only our process for a cold launch.
+        let (pid, _) = live.launch_fixture();
+        let old = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).unwrap();
+        assert!(old.terminate());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !old.isTerminated() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        live.make_finder_frontmost();
+        let before = bundle_pids("dev.deepanvil.cu-fixture");
+        let result = live.client.call(
+            Request::LaunchApp {
+                app: "dev.deepanvil.cu-fixture".into(),
+                open: vec![],
+            },
+            Duration::from_secs(60),
+        );
+        register_launch_pids(
+            &mut live.launched,
+            &before,
+            &bundle_pids("dev.deepanvil.cu-fixture"),
+        );
+        let Reply::Launched { app } = result.unwrap() else {
+            panic!("launch reply");
+        };
+        live.assert_frontmost_and_pointer_unchanged();
+        assert!(
+            app.pid.is_some() && !app.windows.is_empty(),
+            "cold launch readiness"
+        );
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        assert!(
+            obs.elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Increment")),
+            "ready window positive control"
+        );
+    });
+}
+
+fn set_fixture_ax_bool(element: &objc2_application_services::AXUIElement, name: &str, value: bool) {
+    use objc2_application_services::AXError;
+    use objc2_core_foundation::{CFBoolean, CFString};
+    assert_eq!(
+        unsafe {
+            element.set_attribute_value(&CFString::from_str(name), CFBoolean::new(value).as_ref())
+        },
+        AXError::Success
+    );
+}
+fn fixture_window(pid: i32) -> NativeAxElement {
+    let application = NativeAxElement::application(pid);
+    fixture_ax_element(&application, "AXMainWindow").unwrap()
+}
+fn an_offscreen_row_is_scrolled_in_or_refused_before_hid_clicking() {
+    run_live_test(|| {
+        use deepanvil_computer_use::driver::macos::test_element_click_point;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--rows-probe"]);
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let row = obs
+            .elements
+            .iter()
+            .find(|e| e.label.as_deref().is_some_and(|s| s.starts_with("Row ")) && e.frame[3] == 0)
+            .expect("offscreen row");
+        let window = fixture_window(pid);
+        let native_row = fixture_ax_named(&window, row.label.as_ref().unwrap()).unwrap();
+        let point = test_element_click_point(native_row.element, window.element.clone());
+        if let Ok(point) = point {
+            // Read-only RED: the old native frame center was outside the window.
+            let system = unsafe { objc2_application_services::AXUIElement::new_system_wide() };
+            let mut hit = std::ptr::null();
+            assert_eq!(
+                unsafe {
+                    system.copy_element_at_position(
+                        point.x as f32,
+                        point.y as f32,
+                        std::ptr::NonNull::from(&mut hit),
+                    )
+                },
+                objc2_application_services::AXError::Success,
+                "native point must be hittable inside the fixture"
+            );
+            let hit = unsafe {
+                objc2_core_foundation::CFRetained::from_raw(
+                    std::ptr::NonNull::new(hit.cast_mut()).unwrap(),
+                )
+            };
+            let mut owner = 0;
