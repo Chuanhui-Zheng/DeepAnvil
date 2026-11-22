@@ -4117,3 +4117,826 @@ fn an_offscreen_row_is_scrolled_in_or_refused_before_hid_clicking() {
                 )
             };
             let mut owner = 0;
+            assert_eq!(
+                unsafe { hit.pid(std::ptr::NonNull::from(&mut owner)) },
+                objc2_application_services::AXError::Success
+            );
+            assert_eq!(
+                owner, pid,
+                "offscreen native center would click through to another app"
+            );
+        } else {
+            assert_eq!(
+                point.unwrap_err().message,
+                "The element is outside the visible window; observe again"
+            );
+        }
+        let before = deepanvil_computer_use::driver::macos::last_test_process_hid_post();
+        let outcome = live.act_with_fallback(
+            Action::Click {
+                target: Target::Element { element: row.id },
+                button: Button::Left,
+                count: 1,
+                modifiers: vec!["shift".into()],
+            },
+            false,
+            true,
+        );
+        match outcome {
+            Ok(outcome) => {
+                assert!(outcome.foreground_used);
+                live.assert_log_contains(&log, r#""count":1"#);
+            }
+            Err(failure) => {
+                assert_eq!(
+                    failure.message,
+                    "The element is outside the visible window; observe again"
+                );
+                assert_eq!(
+                    deepanvil_computer_use::driver::macos::last_test_process_hid_post(),
+                    before
+                );
+            }
+        }
+        let fresh = live.observe("dev.deepanvil.cu-fixture", None);
+        live.act_with_fallback(
+            click_target(live.point_inside(&fresh, "canvas")),
+            false,
+            true,
+        )
+        .unwrap();
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+    });
+}
+fn a_finder_window_covering_the_canvas_is_refused_without_posting() {
+    run_live_test(|| {
+        use deepanvil_computer_use::driver::macos::test_check_click_point;
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let point = fixture_screen_point(pid, &obs, "canvas");
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"Finder\"
+set probe to make new Finder window
+set bounds of probe to {100, 100, 1100, 1000}
+activate
+return id of probe
+end tell",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let finder = FinderWindow(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        live.make_finder_frontmost();
+        // Probe is read-only; RED never sends a click into Finder or the host.
+        assert_eq!(
+            test_check_click_point(pid, point).unwrap_err().message,
+            "Another window covers the target point"
+        );
+        let before = deepanvil_computer_use::driver::macos::last_test_process_hid_post();
+        let failure =
+            deepanvil_computer_use::driver::macos::test_click_at_point(pid, point).unwrap_err();
+        assert_eq!(failure.message, "Another window covers the target point");
+        assert_eq!(
+            deepanvil_computer_use::driver::macos::last_test_process_hid_post(),
+            before,
+            "Finder received no marked event"
+        );
+        assert!(
+            !std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("canvas_click")
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        drop(finder);
+        live.fixture_frontmost(pid);
+        live.act_with_fallback(click_target(live.point_inside(&obs, "canvas")), false, true)
+            .unwrap();
+        live.assert_log_contains(&log, r#""type":"canvas_click""#);
+    });
+}
+
+struct SafariPage {
+    application: NativeAxElement,
+    file: PathBuf,
+    title: String,
+    tab: std::cell::RefCell<Option<NativeAxElement>>,
+}
+
+impl SafariPage {
+    fn retain_tab(&self) {
+        if self.tab.borrow().is_some() {
+            return;
+        }
+        let mut tabs = vec![];
+        for window in native_ax_array_elements(&self.application, "AXWindows", fixture_ax_value) {
+            let title = self.title.clone();
+            if let Some(tab) = native_ax_find(&window, move |node| {
+                native_ax_string(node, "AXRole").as_deref() == Some("AXRadioButton")
+                    && ["AXTitle", "AXDescription"].into_iter().any(|name| {
+                        native_ax_string(node, name).is_some_and(|text| text.contains(&title))
+                    })
+            }) {
+                tabs.push(tab);
+            }
+        }
+        assert!(
+            tabs.len() <= 1,
+            "ambiguous test Safari tab; refusing cleanup"
+        );
+        *self.tab.borrow_mut() = tabs.pop();
+    }
+
+    fn document_path(window: &NativeAxElement) -> Option<PathBuf> {
+        use objc2_core_foundation::{CFString, CFURL};
+        // Safari 26 advertises AXDocument on its window but returns NoValue.
+        // The page's AXURL remains readable even after document.title changes.
+        let document = native_ax_find(window, |node| {
+            native_ax_string(node, "AXRole").as_deref() == Some("AXWebArea")
+        })
+        .and_then(|page| native_ax_optional_value(&page, "AXURL"))
+        .or_else(|| native_ax_optional_value(window, "AXDocument"));
+        let path = document.and_then(|value| {
+            let url = value.downcast_ref::<CFURL>().map(|url| url.to_file_path());
+            url.unwrap_or_else(|| {
+                let text = value.downcast_ref::<CFString>()?;
+                CFURL::from_string(None, text, None)?.to_file_path()
+            })
+        });
+        path.and_then(|path| path.canonicalize().ok())
+    }
+
+    fn is_page(&self, window: &NativeAxElement) -> bool {
+        Self::document_path(window).as_ref() == Some(&self.file)
+    }
+
+    fn window(&self) -> Option<NativeAxElement> {
+        let mut windows: Vec<_> =
+            native_ax_array_elements(&self.application, "AXWindows", fixture_ax_value)
+                .into_iter()
+                .filter(|window| self.is_page(window))
+                .collect();
+        assert!(
+            windows.len() <= 1,
+            "ambiguous test Safari page; refusing cleanup"
+        );
+        windows.pop()
+    }
+
+    fn close(&self) {
+        use objc2_application_services::AXError;
+        use objc2_core_foundation::CFString;
+        self.retain_tab();
+        if let Some(tab) = self.tab.borrow().as_ref() {
+            // Use the retained control: its title changes after the page receives a click.
+            assert_eq!(
+                unsafe { tab.perform_action(&CFString::from_str("AXPress")) },
+                AXError::Success
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let window = loop {
+            if let Some(window) = self.window() {
+                break window;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "test Safari page not found for cleanup"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        let pid = native_ax_pid(&self.application);
+        record_restoration(
+            Some(pid),
+            CGEvent::location(Some(&CGEvent::new(None).unwrap())),
+        );
+        assert_eq!(
+            unsafe { window.perform_action(&CFString::from_str("AXRaise")) },
+            AXError::Success
+        );
+        let menu = fixture_ax_element(&self.application, "AXMenuBar").unwrap();
+        let close_tab = native_ax_find(&menu, |node| {
+            native_ax_string(node, "AXMenuItemCmdChar")
+                .is_some_and(|key| key.eq_ignore_ascii_case("w"))
+                && native_ax_string(node, "AXMenuItemCmdModifiers").as_deref() == Some("0")
+        })
+        .expect("native Safari Cmd+W menu item");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(focused) = fixture_ax_element(&self.application, "AXFocusedWindow")
+                && focused.element == window.element
+                && self.is_page(&focused)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "refusing to close another Safari tab"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            unsafe { close_tab.perform_action(&CFString::from_str("AXPress")) },
+            AXError::Success
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.window().is_some() {
+            assert!(Instant::now() < deadline, "test Safari tab did not close");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for SafariPage {
+    fn drop(&mut self) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close())).is_err() {
+            record_gui_failure(
+                GuiFailureKind::NativeOperation,
+                "could not close only the test-owned Safari tab".into(),
+            );
+        }
+    }
+}
+
+fn a_covered_safari_page_point_is_refused_and_an_uncovered_point_clicks() {
+    run_live_test(|| {
+        use objc2_application_services::{AXError, AXValue, AXValueType};
+        use objc2_core_foundation::{CFString, CGPoint, CGSize};
+        use deepanvil_computer_use::driver::macos::{test_check_click_point, test_click_at_point};
+
+        fn frame(element: &NativeAxElement) -> (CGPoint, CGSize) {
+            let mut point = CGPoint::default();
+            let mut size = CGSize::default();
+            for (name, kind, pointer) in [
+                (
+                    "AXPosition",
+                    AXValueType::CGPoint,
+                    std::ptr::NonNull::from(&mut point).cast(),
+                ),
+                (
+                    "AXSize",
+                    AXValueType::CGSize,
+                    std::ptr::NonNull::from(&mut size).cast(),
+                ),
+            ] {
+                let value = fixture_ax_value(element, name)
+                    .unwrap()
+                    .downcast::<AXValue>()
+                    .unwrap();
+                assert!(unsafe { value.value(kind, pointer) });
+            }
+            (point, size)
+        }
+
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let title = format!(
+            "DeepAnvil Safari click probe {}",
+            live.directory.path().file_name().unwrap().to_string_lossy()
+        );
+        let file = live.directory.path().join("safari-click.html");
+        std::fs::write(
+            &file,
+            format!(
+                r#"<!doctype html><meta charset="utf-8"><title>{title}</title>
+<style>html,body {{ margin:0; width:100%; height:100%; }}</style>
+<body>DeepAnvil Safari click probe
+<script>document.addEventListener('click', event => {{
+document.title = `clicked ${{event.clientX}},${{event.clientY}}`;
+}});</script></body>"#
+            ),
+        )
+        .unwrap();
+
+        // Safari must never enter Live's app-termination cleanup, even on a cold launch.
+        let Reply::Launched { app } = live
+            .client
+            .call(
+                Request::LaunchApp {
+                    app: "com.apple.Safari".into(),
+                    open: vec![],
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap()
+        else {
+            panic!("expected launched Safari");
+        };
+        let pid = app.pid.unwrap();
+        // Arm cleanup before opening: Safari may choose a new window or a tab in an existing one.
+        let safari = SafariPage {
+            application: NativeAxElement::application(pid),
+            file: file.canonicalize().unwrap(),
+            title: title.clone(),
+            tab: std::cell::RefCell::new(None),
+        };
+        assert!(matches!(
+            live.client
+                .call(
+                    Request::LaunchApp {
+                        app: "com.apple.Safari".into(),
+                        open: vec![file.to_string_lossy().into_owned()],
+                    },
+                    Duration::from_secs(60),
+                )
+                .unwrap(),
+            Reply::Launched { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (window, id) = loop {
+            if let Some(window) = safari.window()
+                && native_ax_string(&window, "AXTitle").as_deref() == Some(&title)
+                && let Some(id) = live
+                    .apps()
+                    .into_iter()
+                    .filter(|app| app.pid == Some(pid))
+                    .flat_map(|app| app.windows)
+                    .find(|window| window.title == title)
+                    .map(|window| window.id)
+            {
+                break (window, id);
+            }
+            assert!(Instant::now() < deadline, "local Safari page did not load");
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(
+            SafariPage::document_path(&window).as_ref(),
+            Some(&safari.file),
+            "native file URL must identify our test-owned tab"
+        );
+        safari.retain_tab();
+        assert!(
+            safari.tab.borrow().is_some(),
+            "show Safari's tab bar so cleanup can retain the test-owned tab"
+        );
+        live.fixture_frontmost(pid);
+        assert_eq!(
+            unsafe { window.perform_action(&CFString::from_str("AXRaise")) },
+            AXError::Success
+        );
+        let page = native_ax_find(&window, |node| {
+            native_ax_string(node, "AXRole").as_deref() == Some("AXWebArea")
+        })
+        .expect("native Safari web area");
+        let (page_origin, page_size) = frame(&page);
+        assert!(page_size.width >= 600.0 && page_size.height >= 240.0);
+        let covered = CGPoint::new(
+            page_origin.x + page_size.width * 0.25,
+            page_origin.y + page_size.height * 0.5,
+        );
+        let uncovered = CGPoint::new(page_origin.x + page_size.width * 0.75, covered.y);
+        let observed = live.observe_window("com.apple.Safari", Some(id), None, 300, true);
+        let (origin, window_size) = frame(&window);
+        let image = observed.screenshot.as_ref().unwrap();
+        let (cover_pid, _) = live.launch_fixture();
+        let cover = fixture_window(cover_pid);
+        let position = CGPoint::new(covered.x - 100.0, covered.y - 60.0);
+        let size = CGSize::new(220.0, 160.0);
+        for (name, value) in [
+            ("AXPosition", unsafe {
+                AXValue::new(
+                    AXValueType::CGPoint,
+                    std::ptr::NonNull::from(&position).cast(),
+                )
+            }),
+            ("AXSize", unsafe {
+                AXValue::new(AXValueType::CGSize, std::ptr::NonNull::from(&size).cast())
+            }),
+        ] {
+            assert_eq!(
+                unsafe {
+                    cover.set_attribute_value(&CFString::from_str(name), value.unwrap().as_ref())
+                },
+                AXError::Success
+            );
+        }
+        live.fixture_frontmost(cover_pid);
+        live.background_state = Some((
+            cover_pid,
+            CGEvent::location(Some(&CGEvent::new(None).unwrap())),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while test_check_click_point(cover_pid, covered).is_err()
+            || test_check_click_point(pid, uncovered).is_err()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "fixture must cover only the left page point"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Like the Finder occlusion test, bypass activation so the cover stays in front.
+        let before = deepanvil_computer_use::driver::macos::last_test_process_hid_post();
+        let failure = test_click_at_point(pid, covered).unwrap_err();
+        assert_eq!(failure.message, "Another window covers the target point");
+        assert_eq!(
+            deepanvil_computer_use::driver::macos::last_test_process_hid_post(),
+            before
+        );
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            assert_eq!(
+                native_ax_string(&window, "AXTitle").as_deref(),
+                Some(title.as_str())
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        live.assert_frontmost_and_pointer_unchanged();
+        let outcome = live
+            .act_app(
+                "com.apple.Safari",
+                Some(id),
+                Action::Click {
+                    target: Target::Point {
+                        point: [
+                            (uncovered.x - origin.x) * f64::from(image.width) / window_size.width,
+                            (uncovered.y - origin.y) * f64::from(image.height) / window_size.height,
+                        ],
+                    },
+                    button: Button::Left,
+                    count: 1,
+                    modifiers: vec!["shift".into()],
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(outcome.foreground_used);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let title = native_ax_string(&window, "AXTitle").unwrap();
+            if let Some((x, y)) = title
+                .strip_prefix("clicked ")
+                .and_then(|s| s.split_once(','))
+                && x.parse::<u32>().is_ok()
+                && y.parse::<u32>().is_ok()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "page did not receive the click: {title:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            SafariPage::document_path(&window).as_ref(),
+            Some(&safari.file),
+            "native file URL must identify our tab after its title changes"
+        );
+        live.assert_frontmost_and_pointer_unchanged();
+        drop(safari);
+    });
+}
+
+fn a_minimized_window_is_clicked_then_minimized_again() {
+    run_live_test(|| {
+        let Some((live, log, obs)) = background_fixture() else {
+            return;
+        };
+        let pid = bundle_pids("dev.deepanvil.cu-fixture")
+            .into_iter()
+            .next()
+            .unwrap();
+        let window = fixture_window(pid);
+        live.act_with_fallback(click_target(live.point_inside(&obs, "canvas")), false, true)
+            .unwrap();
+        set_fixture_ax_bool(&window, "AXMinimized", true);
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            fixture_ax_value(&window, "AXMinimized")
+                .unwrap()
+                .downcast::<objc2_core_foundation::CFBoolean>()
+                .unwrap()
+                .value()
+        );
+        let outcome = live
+            .act_with_fallback(click_target(live.point_inside(&obs, "canvas")), false, true)
+            .unwrap();
+        assert!(outcome.foreground_used);
+        assert!(
+            fixture_ax_value(&window, "AXMinimized")
+                .unwrap()
+                .downcast::<objc2_core_foundation::CFBoolean>()
+                .unwrap()
+                .value()
+        );
+        let clicks = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|s| s.contains("canvas_click"))
+            .count();
+        assert_eq!(clicks, 2);
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn a_foreground_scroll_moves_the_target_list_and_restores_the_pointer() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, log) = live.launch_fixture_with_flags(&["--foreground-scroll-probe"]);
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let away = fixture_screen_point(pid, &obs, "Name");
+        assert_eq!(
+            CGWarpMouseCursorPosition(away),
+            objc2_core_graphics::CGError::Success
+        );
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let outcome = live
+            .act_with_fallback(
+                Action::Scroll {
+                    target: element_named(&obs, "List"),
+                    direction: Direction::Down,
+                    amount: 50,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(
+            outcome.foreground_used,
+            "fixture has no background scroll bar"
+        );
+        live.assert_log_contains(&log, r#""type":"scroll""#);
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "scroll" && e["y"].as_f64().is_some_and(|y| y > 0.0)),
+            "foreground wheel must move the list while the pointer started away"
+        );
+        eprintln!("native foreground wheel amount=50, list moved, pointer/frontmost restored");
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn background_type_with_a_target_inserts_after_existing_text() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (_, log) = live.launch_fixture_with_flags(&["--prefilled-name"]);
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = element_named(&obs, "Name");
+        assert_eq!(live.fixture_control_value("Name"), "a🦀c");
+        for (text, expected) in [("x", "a🦀cx"), ("y", "a🦀cxy")] {
+            let outcome = live
+                .act(
+                    Action::Type {
+                        text: text.into(),
+                        target: Some(target),
+                    },
+                    false,
+                )
+                .unwrap();
+            assert!(!outcome.foreground_used);
+            let obs = outcome.observation.unwrap();
+            let field = obs
+                .elements
+                .iter()
+                .find(|e| e.label.as_deref() == Some("Name"))
+                .unwrap();
+            assert!(!field.secure);
+            assert_eq!(field.value.as_deref(), Some(expected));
+            assert_eq!(live.fixture_control_value("Name"), expected);
+            live.assert_log_contains(&log, &format!("\"value\":\"{expected}\""));
+        }
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn background_element_type_preserves_selection_and_appends_when_unfocused() {
+    element_type_preserves_selection(false);
+}
+
+fn foreground_element_type_preserves_selection_and_appends_when_unfocused() {
+    element_type_preserves_selection(true);
+}
+
+fn background_element_type_preserves_selection_without_app_focus() {
+    element_type_without_app_focus(false);
+}
+
+fn foreground_element_type_preserves_selection_without_app_focus_or_click() {
+    element_type_without_app_focus(true);
+}
+
+fn element_type_without_app_focus(foreground: bool) {
+    run_live_test(|| {
+        use objc2_application_services::{AXError, AXValue, AXValueType};
+        use objc2_core_foundation::{CFBoolean, CFRange, CFString};
+
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let mut flags = vec!["--prefilled-name", "--hide-focused-element"];
+        if foreground {
+            flags.extend(["--modal-window", "--reveal-focus-after-raise-check"]);
+        }
+        let (pid, log) = live.launch_fixture_with_flags(&flags);
+        let field = fixture_ax_named(&fixture_window(pid), "Name").unwrap();
+        let application = NativeAxElement::application(pid);
+        assert!(native_ax_optional_element(&application, "AXFocusedUIElement").is_none());
+        assert_eq!(
+            native_ax_optional_value(&field, "AXFocused")
+                .and_then(|value| value.downcast_ref::<CFBoolean>().map(|flag| flag.value())),
+            Some(true),
+            "the target itself must report focus when application focus is absent"
+        );
+        let range = CFRange::new(1, 2); // Select the crab's two UTF-16 units.
+        let selection =
+            unsafe { AXValue::new(AXValueType::CFRange, std::ptr::NonNull::from(&range).cast()) }
+                .unwrap();
+        assert_eq!(
+            unsafe {
+                field.set_attribute_value(
+                    &CFString::from_str("AXSelectedTextRange"),
+                    selection.as_ref(),
+                )
+            },
+            AXError::Success
+        );
+        live.make_finder_frontmost();
+        let observed = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = element_named(&observed, "Name");
+        let mouse_before = deepanvil_computer_use::driver::macos::test_mouse_down_count();
+        let outcome = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(target),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(outcome.foreground_used, foreground);
+        assert_eq!(live.fixture_control_value("Name"), "axc");
+        assert_eq!(
+            deepanvil_computer_use::driver::macos::test_mouse_down_count(),
+            mouse_before,
+            "an already-focused target must not be clicked"
+        );
+        if foreground {
+            live.assert_log_contains(&log, r#""type":"omitted_raised_app_focus""#);
+            // Also cover the adjacent Key shortcut with app-level focus absent
+            // for its first check after AXRaise. Navigation must not click.
+            let outcome = live
+                .act_with_fallback(
+                    Action::Key {
+                        keys: vec!["left".into()],
+                        target: Some(target),
+                    },
+                    false,
+                    true,
+                )
+                .unwrap();
+            assert!(outcome.foreground_used);
+            assert_eq!(
+                deepanvil_computer_use::driver::macos::test_mouse_down_count(),
+                mouse_before,
+                "already-focused foreground navigation must not click"
+            );
+        }
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn element_type_preserves_selection(foreground: bool) {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let mut flags = vec!["--prefilled-name"];
+        if foreground {
+            flags.push("--modal-window");
+        }
+        let (pid, log) = live.launch_fixture_with_flags(&flags);
+        let window = fixture_window(pid);
+        let field = fixture_ax_named(&window, "Name").unwrap();
+        let editor = fixture_ax_role(&window, "AXTextArea").unwrap();
+        set_fixture_ax_bool(&editor, "AXFocused", true);
+        let application = NativeAxElement::application(pid);
+        assert_ne!(
+            fixture_ax_element(&application, "AXFocusedUIElement")
+                .unwrap()
+                .element,
+            field.element,
+            "the initial element type must change focus"
+        );
+        live.make_finder_frontmost();
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let target = element_named(&obs, "Name");
+        let appended = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "x".into(),
+                    target: Some(target),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(appended.foreground_used, foreground);
+        assert_eq!(live.fixture_control_value("Name"), "a🦀cx");
+        assert_eq!(
+            fixture_ax_element(&application, "AXFocusedUIElement")
+                .unwrap()
+                .element,
+            field.element,
+            "element type must focus the field"
+        );
+        let selected = live
+            .act_with_fallback(
+                Action::Key {
+                    keys: vec!["cmd".into(), "a".into()],
+                    target: None,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(selected.foreground_used);
+        let replaced = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "replacement".into(),
+                    target: Some(target),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(replaced.foreground_used, foreground);
+        assert_eq!(live.fixture_control_value("Name"), "replacement");
+        live.assert_log_contains(&log, r#""value":"replacement""#);
+        live.act_with_fallback(
+            Action::Key {
+                keys: vec!["left".into()],
+                target: None,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        let inserted = live
+            .act_with_fallback(
+                Action::Type {
+                    text: "!".into(),
+                    target: Some(target),
+                },
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(inserted.foreground_used, foreground);
+        assert_eq!(live.fixture_control_value("Name"), "replacemen!t");
+        live.assert_frontmost_and_pointer_unchanged();
+    });
+}
+
+fn unreported_password_focus_refuses_unapproved_text_keys() {
+    run_live_test(|| {
+        let Some(mut live) = Live::start() else {
+            return;
+        };
+        let (pid, _) = live
+            .launch_fixture_with_flags(&["--foreground-password-probe", "--hide-focused-element"]);
+        live.fixture_frontmost(pid);
+        live.background_state = Some((pid, CGEvent::location(Some(&CGEvent::new(None).unwrap()))));
+        let obs = live.observe("dev.deepanvil.cu-fixture", None);
+        let action = Action::Key {
+            keys: vec!["x".into()],
+            target: Some(live.point_inside(&obs, "Password")),
+        };
+        let result = live.act_with_fallback(action.clone(), false, true);
+        assert_eq!(
+            password_length(pid),
+            0,
+            "missing AX focus must fail closed before text delivery"
+        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Failed);
+        assert!(failure.message.contains("no focused element"));
+        let outcome = live.act_with_fallback(action, true, true).unwrap();
