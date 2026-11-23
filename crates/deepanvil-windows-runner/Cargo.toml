@@ -1,0 +1,18 @@
+[package]
+name = "deepanvil-windows-runner"
+version = "0.1.0"
+edition = "2024"
+description = "Native Windows process-tree runner for DeepAnvil"
+license = "MIT"
+
+[[bin]]
+name = "deepanvil-windows-runner"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+base64 = { workspace = true }
+deepanvil-platform = { path = "../deepanvil-platform" }
