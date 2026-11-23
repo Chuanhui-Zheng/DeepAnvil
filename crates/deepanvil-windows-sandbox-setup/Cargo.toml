@@ -1,0 +1,18 @@
+[package]
+name = "deepanvil-windows-sandbox-setup"
+version = "0.1.0"
+edition = "2024"
+description = "Native Windows sandbox capability setup helper for DeepAnvil"
+license = "MIT"
+
+[[bin]]
+name = "deepanvil-windows-sandbox-setup"
+path = "src/main.rs"
+
+[dependencies]
+deepanvil-windows-sandbox = { path = "../deepanvil-windows-sandbox" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = { workspace = true }
