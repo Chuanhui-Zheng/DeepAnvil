@@ -898,3 +898,903 @@ unsafe impl Send for OwnedHandle {}
 impl OwnedHandle {
     fn new(raw: HANDLE) -> Self {
         Self { raw }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.raw
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { CloseHandle(self.raw) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SandboxFilesystemMode, WindowsSandboxPolicyInput};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn environment_block_drops_deepanvil_credentials_but_keeps_overrides() {
+        let inherited = [
+            ("Path", r"C:\Windows"),
+            ("DEEPSEEK_API_KEY", "sk-test-credential-178"),
+            ("deepanvil_api_key", "sk-test-credential-178"),
+            ("BRAVE_SEARCH_API_KEY", "sk-test-credential-178"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let overrides = BTreeMap::from([("EXPLICIT".to_string(), Some("1".to_string()))]);
+
+        let block = String::from_utf16(&environment_block_from(inherited, &overrides).unwrap())
+            .expect("environment block is UTF-16");
+
+        assert!(!block.contains("sk-test-credential-178"), "{block:?}");
+        assert!(block.contains(r"Path=C:\Windows"), "{block:?}");
+        assert!(block.contains("EXPLICIT=1"), "{block:?}");
+    }
+
+    #[test]
+    fn environment_block_keeps_only_explicit_launch_markers() {
+        let inherited = [
+            ("DEEPANVIL_INVOKED_AS", "inherited"),
+            ("deepanvil_npm_bridge", "inherited"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let block = String::from_utf16(
+            &environment_block_from(inherited.clone(), &BTreeMap::new()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(block, "\0");
+        let overrides = BTreeMap::from([("DEEPANVIL_INVOKED_AS".into(), Some("deepanvil".into()))]);
+        let block =
+            String::from_utf16(&environment_block_from(inherited, &overrides).unwrap()).unwrap();
+        assert_eq!(block, "DEEPANVIL_INVOKED_AS=deepanvil\0\0");
+    }
+
+    #[test]
+    fn environment_block_rejects_nul_overrides() {
+        for (key, value) in [
+            ("DEEPANVIL_TEST\0TAIL", Some("value")),
+            ("DEEPANVIL_TEST\0TAIL", None),
+            ("DEEPANVIL_TEST", Some("value\0tail")),
+        ] {
+            let overrides = BTreeMap::from([(key.to_owned(), value.map(str::to_owned))]);
+            let error = environment_block_from([], &overrides)
+                .expect_err("sandbox environment must reject NUL");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "Windows process environment contains NUL"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_argument_quoting_matches_create_process_contract() {
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("two words"), "\"two words\"");
+        assert_eq!(quote_windows_arg("single'quote"), "single'quote");
+        assert_eq!(quote_windows_arg("&|<>^%!"), "&|<>^%!");
+        assert_eq!(
+            quote_windows_arg("line one\nline two"),
+            "\"line one\nline two\""
+        );
+        assert_eq!(quote_windows_arg(r"路径\文件.txt"), r"路径\文件.txt");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\deepanvil"),
+            r#""C:\Program Files\deepanvil""#
+        );
+        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(
+            quote_windows_arg("C:\\Program Files\\DeepAnvil\\"),
+            "\"C:\\Program Files\\DeepAnvil\\\\\""
+        );
+    }
+
+    #[test]
+    fn native_command_line_leaves_a_cmd_script_as_written() {
+        let encoded = command_line(
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &["/D", "/S", "/C", r#"echo x > "a b.txt""#].map(OsString::from),
+        );
+        assert_eq!(
+            String::from_utf16(&encoded[..encoded.len() - 1]).expect("UTF-16"),
+            r#"C:\Windows\System32\cmd.exe /D /S /C "echo x > "a b.txt"""#
+        );
+    }
+
+    #[test]
+    fn native_command_line_keeps_each_argument_independent() {
+        let encoded = command_line(
+            Path::new(r"C:\Program Files\Node\node.exe"),
+            &[
+                OsString::from("-e"),
+                OsString::from("process.stdout.write(JSON.stringify(process.argv.slice(1)))"),
+                OsString::from(""),
+                OsString::from("two words"),
+                OsString::from("single'quote"),
+                OsString::from("double\"quote"),
+                OsString::from("&|<>^%!"),
+                OsString::from("line one\nline two"),
+                OsString::from(r"路径\文件.txt"),
+            ],
+        );
+        let decoded = String::from_utf16(
+            encoded
+                .strip_suffix(&[0])
+                .expect("nul-terminated command line"),
+        )
+        .expect("UTF-16 command line");
+
+        assert_eq!(
+            decoded,
+            "\"C:\\Program Files\\Node\\node.exe\" -e process.stdout.write(JSON.stringify(process.argv.slice(1))) \"\" \"two words\" single'quote \"double\\\"quote\" &|<>^%! \"line one\nline two\" 路径\\文件.txt"
+        );
+    }
+
+    #[test]
+    fn batch_launch_routes_through_cmd_with_hardened_arguments() {
+        let (application, command_line) = launch_command(
+            Path::new(r"C:\Tools\npx.cmd"),
+            &[
+                OsString::from("plain"),
+                OsString::from("two words"),
+                OsString::from("100%"),
+            ],
+        )
+        .expect("batch launch");
+        let command_line = String::from_utf16_lossy(
+            command_line
+                .strip_suffix(&[0])
+                .expect("nul-terminated command line"),
+        );
+
+        assert!(application.ends_with("cmd.exe"), "{application:?}");
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%"""#
+        );
+    }
+
+    #[test]
+    fn batch_launch_normalizes_trailing_dots_and_spaces_before_detection() {
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        for script in [r"C:\Tools\x.cmd.", r"C:\Tools\x.cmd "] {
+            let (application, command_line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            let command_line = String::from_utf16_lossy(
+                command_line
+                    .strip_suffix(&[0])
+                    .expect("nul-terminated command line"),
+            );
+            assert_eq!(
+                command_line,
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+                "{script:?} must use the hardened encoder with the normalized script path"
+            );
+            assert!(
+                application.ends_with("cmd.exe"),
+                "{script:?}: {application:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_launch_uses_suffixes_without_requiring_a_stem() {
+        for (script, expected) in [
+            (
+                r"C:\Tools\.cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\.BAT",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.BAT" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\x.Cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.Cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+        ] {
+            let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+            let (application, line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            assert!(application.ends_with("cmd.exe"), "{application:?}");
+            assert_eq!(
+                String::from_utf16(&line[..line.len() - 1]).unwrap(),
+                expected,
+                "{script:?} must select the hardened encoder"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_command_line_matches_std_quoting_and_rejects_newlines() {
+        let command_line = batch_command_line(
+            Path::new(r"C:\Tools\npx.cmd"),
+            &[
+                OsString::from("plain"),
+                OsString::from("two words"),
+                OsString::from("100%"),
+                OsString::from(r#"a\"b"#),
+                OsString::from(r"C:\"),
+                OsString::new(),
+            ],
+        )
+        .expect("batch command line");
+        let command_line =
+            String::from_utf16(command_line.strip_suffix(&[0]).unwrap()).expect("valid UTF-16");
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%" "a\\""b" "C:\\" """"#
+        );
+        for newline in ["line\rreturn", "line\nfeed"] {
+            assert_eq!(
+                batch_command_line(Path::new(r"C:\Tools\npx.cmd"), &[OsString::from(newline)],)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "newline argument {newline:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_pipe_child_executes_batch_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("echo-args.cmd");
+        std::fs::write(&script, "@echo batch:%~1").expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = vec![OsString::from("two words")];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &script,
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("restricted batch child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "sandbox batch child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+
+        assert!(status.success(), "{error}");
+        assert!(output.contains("batch:two words"), "{output:?}");
+    }
+
+    #[test]
+    fn restricted_batch_launch_round_trips_with_trailing_dot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("x.cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join("x.cmd."),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the normalized script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "normalized batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "normalized batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the normalized batch script must receive the arguments literally"
+        );
+    }
+
+    #[test]
+    fn restricted_stemless_batch_arguments_round_trip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join(".cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join(".cmd"),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the stemless script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "stemless batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "stemless batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the stemless batch script must receive the arguments literally"
+        );
+    }
+
+    #[test]
+    fn restricted_batch_arguments_round_trip_without_expansion() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("write-argument.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        // The last argument would close its own quotes if `%CMDCMDLINE:~-1%` expanded
+        // to `"`, which would let `&echo injected` run as a second command.
+        let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
+        let env = BTreeMap::from([("PATH".into(), Some(temp.path().display().to_string()))]);
+
+        for argument in arguments {
+            let args = [OsString::from(argument)];
+            let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+                program: &script,
+                args: &args,
+                cwd: temp.path(),
+                env: &env,
+                plan: &plan,
+                capabilities: &capabilities,
+            })
+            .expect("restricted batch child");
+            let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+            drop(stdin);
+            let output_reader = text_reader(stdout, "stdout");
+            let error_reader = text_reader(stderr, "stderr");
+            let status = wait_for_pipe_child(&mut child, "sandbox batch child");
+            let output = output_reader.join().expect("join stdout reader");
+            let error = error_reader.join().expect("join stderr reader");
+
+            assert!(status.success(), "{error}");
+            assert!(
+                output.is_empty(),
+                "batch argument {argument:?} must not run a second command: {output:?}"
+            );
+        }
+
+        let expected = arguments
+            .iter()
+            .map(|argument| format!("\"{argument}\"\r\n"))
+            .collect::<String>();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("arguments.txt")).unwrap(),
+            expected,
+            "the batch script must receive each percent-containing argument exactly"
+        );
+    }
+
+    #[test]
+    fn restricted_pipe_child_runs_with_native_token() {
+        run_pipe_child(true, true);
+    }
+
+    #[test]
+    fn restricted_pty_child_runs_with_native_token_and_resizes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let program = PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC"));
+        let args = vec![
+            OsString::from("/D"),
+            OsString::from("/S"),
+            OsString::from("/C"),
+            OsString::from("echo restricted-conpty-ok"),
+        ];
+        let mut child = SandboxedPty::spawn(
+            SandboxSpawnRequest {
+                program: &program,
+                args: &args,
+                cwd: temp.path(),
+                env: &BTreeMap::new(),
+                plan: &plan,
+                capabilities: &capabilities,
+            },
+            Some(100),
+            Some(30),
+        )
+        .expect("restricted ConPTY child");
+        let (mut input, output) = child.take_pty().expect("pty transport");
+        let (expected_output_seen, reader) = output_reader(output, "restricted-conpty-ok");
+        input.resize(120, 40).expect("resize live ConPTY");
+        let status = wait_for_pty_child(&mut child, "restricted ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "restricted ConPTY child");
+        input.close_terminal();
+        let text = reader.join().expect("join ConPTY output reader");
+        assert!(status.success(), "{text}");
+        assert!(text.contains("restricted-conpty-ok"), "{text:?}");
+    }
+
+    #[test]
+    fn restricted_powershell_child_initializes_and_runs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let program = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .map(|root| root.join("PowerShell").join("7").join("pwsh.exe"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(powershell_program);
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from("Write-Output restricted-powershell-ok"),
+        ];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &program,
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("restricted PowerShell child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "restricted PowerShell child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(output.contains("restricted-powershell-ok"), "{output:?}");
+    }
+
+    #[test]
+    fn appcontainer_powershell_7_initializes_with_full_language() {
+        let Some(program) = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .map(|root| root.join("PowerShell").join("7").join("pwsh.exe"))
+            .filter(|path| path.is_file())
+        else {
+            eprintln!("skipping AppContainer PowerShell 7 contract: pwsh.exe is not installed");
+            return;
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: false,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let output_path = temp.path().join("appcontainer-pwsh.txt");
+        let output_path_literal = output_path.to_string_lossy().replace('\'', "''");
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(format!(
+                "Write-Output $ExecutionContext.SessionState.LanguageMode; Set-Content -NoNewline -LiteralPath '{output_path_literal}' -Value appcontainer-powershell-ok; Get-Content -Raw -LiteralPath '{output_path_literal}'"
+            )),
+        ];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &program,
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("AppContainer PowerShell 7 child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "AppContainer PowerShell 7 child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(output.contains("FullLanguage"), "stdout={output:?}");
+        assert!(
+            output.contains("appcontainer-powershell-ok"),
+            "stdout={output:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(output_path).expect("read AppContainer PowerShell output"),
+            "appcontainer-powershell-ok"
+        );
+    }
+
+    #[test]
+    fn appcontainer_pipe_child_runs_without_network_capability() {
+        run_pipe_child(false, false);
+    }
+
+    #[test]
+    fn appcontainer_workspace_write_can_write_granted_workspace() {
+        run_pipe_child(false, true);
+    }
+
+    #[test]
+    fn appcontainer_pty_child_runs_and_resizes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::ReadOnly {
+                allow_global_read: false,
+            },
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: false,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let program = PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC"));
+        let args = vec![
+            OsString::from("/D"),
+            OsString::from("/S"),
+            OsString::from("/C"),
+            OsString::from("echo appcontainer-conpty-ok"),
+        ];
+        let mut child = SandboxedPty::spawn(
+            SandboxSpawnRequest {
+                program: &program,
+                args: &args,
+                cwd: temp.path(),
+                env: &BTreeMap::new(),
+                plan: &plan,
+                capabilities: &capabilities,
+            },
+            Some(100),
+            Some(30),
+        )
+        .expect("AppContainer ConPTY child");
+        let (mut input, output) = child.take_pty().expect("pty transport");
+        let (expected_output_seen, reader) = output_reader(output, "appcontainer-conpty-ok");
+        input.resize(120, 40).expect("resize live ConPTY");
+        let status = wait_for_pty_child(&mut child, "AppContainer ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "AppContainer ConPTY child");
+        input.close_terminal();
+        let text = reader.join().expect("join ConPTY output reader");
+        assert!(status.success(), "{text}");
+        assert!(text.contains("appcontainer-conpty-ok"), "{text:?}");
+    }
+
+    #[test]
+    fn appcontainer_without_network_capability_cannot_connect_to_loopback() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::ReadOnly {
+                allow_global_read: false,
+            },
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: false,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let program = powershell_program();
+        let script = format!(
+            "$client = New-Object Net.Sockets.TcpClient; $client.ConnectAsync('127.0.0.1', {port}).Wait(1000); if ($client.Connected) {{ exit 0 }} else {{ exit 1 }}"
+        );
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(script),
+        ];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &program,
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("AppContainer child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "network-disabled AppContainer child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+        assert!(
+            !status.success(),
+            "network-disabled AppContainer reached loopback: stdout={output:?}, stderr={error:?}"
+        );
+    }
+
+    #[test]
+    fn appcontainer_strict_read_cannot_read_ungranted_sibling_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let secret = temp.path().join("host-secret.txt");
+        std::fs::write(&secret, "must remain private").expect("secret");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::ReadOnly {
+                allow_global_read: false,
+            },
+            cwd: workspace.clone(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let mut env = BTreeMap::new();
+        env.insert(
+            "DEEPANVIL_TEST_UNGRANTED_FILE".to_string(),
+            Some(secret.display().to_string()),
+        );
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(
+                "Get-Content -LiteralPath $env:DEEPANVIL_TEST_UNGRANTED_FILE -ErrorAction Stop | Out-Null",
+            ),
+        ];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &powershell_program(),
+            args: &args,
+            cwd: &workspace,
+            env: &env,
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("AppContainer child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "strict-read AppContainer child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+        assert!(
+            !status.success(),
+            "strict-read AppContainer accessed an ungranted file: stdout={output:?}, stderr={error:?}"
+        );
+    }
+
+    fn run_pipe_child(network_access: bool, allow_global_read: bool) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: if allow_global_read {
+                SandboxFilesystemMode::WorkspaceWrite
+            } else {
+                SandboxFilesystemMode::ReadOnly {
+                    allow_global_read: false,
+                }
+            },
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let program = PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC"));
+        let script = if allow_global_read {
+            "echo sandbox-ok > sandbox-output.txt && type sandbox-output.txt"
+        } else {
+            "echo sandbox-ok"
+        };
+        let args = vec![
+            OsString::from("/D"),
+            OsString::from("/S"),
+            OsString::from("/C"),
+            OsString::from(script),
+        ];
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &program,
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("restricted child");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "sandbox pipe child");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+        assert!(status.success(), "{error}");
+        assert!(output.contains("sandbox-ok"), "{output:?}");
+        if allow_global_read {
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("sandbox-output.txt"))
+                    .expect("granted workspace output")
+                    .trim(),
+                "sandbox-ok"
+            );
+        }
+    }
+
+    fn powershell_program() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+
+    fn output_reader(
+        mut output: Box<dyn Read + Send>,
+        expected: &str,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<String>) {
+        let expected_output_seen = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&expected_output_seen);
+        let expected = expected.as_bytes().to_vec();
+        let handle = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                match output.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        bytes.extend_from_slice(&buffer[..count]);
+                        if bytes
+                            .windows(expected.len())
+                            .any(|window| window == expected)
+                        {
+                            observed.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => panic!("read sandbox ConPTY output: {error}"),
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        (expected_output_seen, handle)
+    }
+
+    fn text_reader(
+        mut output: Box<dyn Read + Send>,
+        label: &'static str,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            output
+                .read_to_string(&mut text)
+                .unwrap_or_else(|error| panic!("read sandbox {label}: {error}"));
+            text
+        })
+    }
+
+    fn wait_for_pipe_child(child: &mut SandboxedChild, label: &str) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll sandbox pipe child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} did not exit before the 10-second deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_pty_child(child: &mut SandboxedPty, label: &str) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll sandbox ConPTY child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} did not exit before the 10-second deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_output_marker(expected_output_seen: &AtomicBool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !expected_output_seen.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "{label} did not produce its expected output marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
