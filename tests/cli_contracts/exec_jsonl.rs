@@ -725,3 +725,730 @@ fn history_replay_command(
 }
 
 fn isolated_history_command(home: &TempDir, cwd: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .env("DEEPANVIL_HOME", home.path())
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path());
+    command
+}
+
+#[test]
+fn exec_history_replay_repairs_unanswered_call_and_continues() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let (mut command, id) = history_replay_command(&home, &cwd, None);
+    let resumed = command
+        .args([
+            "exec",
+            "--output-format",
+            "jsonl",
+            "--provider",
+            "mock",
+            "--mode",
+            "full-auto",
+            "--resume",
+            "latest",
+            "mock_history_echo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "legacy history fixture must resume: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let events = parse_jsonl(&resumed.stdout);
+    let response = events
+        .iter()
+        .filter(|event| event["type"] == "assistant.message.delta")
+        .filter_map(|event| event["payload"]["text"].as_str())
+        .collect::<String>();
+    assert_eq!(
+        response,
+        "Mock history users: Legacy valid user context. | mock_history_echo"
+    );
+    let completed = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(completed["session_id"], id);
+    assert_eq!(completed["status"], "success");
+
+    let request = serde_json::json!({
+        "id": "history-replay-items", "method": "thread/items/list",
+        "params": {"threadId": id, "limit": 20},
+    });
+    let mut server = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env("DEEPANVIL_HOME", home.path())
+        .current_dir(cwd.path())
+        .args(["--mode", "server"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+    let projection = server.wait_with_output().unwrap();
+    assert!(projection.status.success(), "{projection:?}");
+    let items = parse_jsonl(&projection.stdout);
+    let repaired = items
+        .iter()
+        .find(|event| event["event"] == "thread_items_list")
+        .and_then(|event| event["data"].as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["item"]["id"] == "legacy-missing-tool-call")
+        })
+        .map(|item| &item["item"])
+        .expect("the missing tool result must have a projected terminal");
+    assert_eq!(repaired["kind"], "indeterminate");
+    assert_eq!(repaired["status"], "indeterminate");
+    assert_eq!(repaired["terminalSource"], "compatibility_repair");
+    assert!(
+        !cwd.path()
+            .join("legacy-missing-tool-call-reexecuted")
+            .exists(),
+        "resume must never run the missing legacy invocation again"
+    );
+}
+
+#[test]
+fn exec_resume_with_non_uuid_names_the_session_and_recovery() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let (mut command, id) = history_replay_command(&home, &cwd, Some("history-replay-e2e"));
+    let output = command
+        .args([
+            "exec",
+            "--provider",
+            "mock",
+            "--resume",
+            "latest",
+            "continue",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let fork = isolated_history_command(&home, &cwd)
+        .args([
+            "exec",
+            "--json",
+            "--provider",
+            "mock",
+            "--fork",
+            &id,
+            "mock_history_echo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fork.status.success(),
+        "fork must preserve the legacy conversation: {fork:?}"
+    );
+    let events = parse_jsonl(&fork.stdout);
+    let completed = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(completed["status"], "success");
+    let fork_id = completed["session_id"].as_str().unwrap();
+    assert!(
+        uuid::Uuid::parse_str(fork_id).is_ok(),
+        "the fork must have a resumable UUID"
+    );
+    assert!(
+        String::from_utf8_lossy(&fork.stdout)
+            .contains("Mock history users: Legacy valid user context. | mock_history_echo")
+    );
+    let histories = session_documents(home.path());
+    assert!(
+        histories
+            .iter()
+            .any(|(_, records)| records[0]["session_id"] == id && records.len() == 3),
+        "fork must leave the source conversation intact"
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains(&id) && diagnostic.contains("UUID") && diagnostic.contains("--fork"),
+        "resume must identify the invalid session and give a recovery step: {diagnostic}"
+    );
+}
+
+#[cfg(unix)]
+fn shell_escape(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[test]
+fn exec_blocked_jsonl_resume_uses_advertised_durable_session() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--json",
+            "--save-history",
+            "--provider",
+            "mock",
+            "report_blocker user_decision need a port ? Use port 8080?",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let events = parse_jsonl(&output.stdout);
+    let payload = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(payload["resumable"], true);
+    let session_id = payload["resume"]["session_id"].as_str().unwrap();
+    let resumed = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "resume",
+            session_id,
+            "--json",
+            "--provider",
+            "mock",
+            "Yes, use port 8080",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let events = parse_jsonl(&resumed.stdout);
+    let payload = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(payload["status"], "success");
+    assert_eq!(payload["resume"]["session_id"], session_id);
+    assert!(payload["blockers"].as_array().unwrap().is_empty());
+    let documents = session_documents(home.path());
+    assert!(
+        documents
+            .iter()
+            .flat_map(|(_, records)| records)
+            .any(|record| record.to_string().contains("Yes, use port 8080"))
+    );
+}
+
+#[test]
+fn exec_blocked_text_mode_prints_answer_resume_hint_with_saved_session_id() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--output-format",
+            "text",
+            "--save-history",
+            "--provider",
+            "mock",
+            "report_blocker user_decision need a port ? Use port 8080?",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let documents = session_documents(home.path());
+    assert_eq!(documents.len(), 1);
+    let session_id = documents[0]
+        .1
+        .iter()
+        .find(|record| record["type"] == "session.meta")
+        .and_then(|record| record["session_id"].as_str())
+        .expect("saved session id");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("blocked: user_decision — need a port\nQuestion: Use port 8080?"),
+        "{stdout}"
+    );
+    let hint = stdout
+        .lines()
+        .find(|line| line.starts_with("To continue this session, run:"))
+        .expect("resume hint");
+    assert_eq!(
+        hint,
+        format!("To continue this session, run: deepanvil exec resume {session_id} \"<your answer>\"")
+    );
+}
+
+#[test]
+fn exec_blocked_text_mode_without_question_keeps_the_plain_resume_hint() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--output-format",
+            "text",
+            "--save-history",
+            "--provider",
+            "mock",
+            "report_blocker user_decision need a port",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let documents = session_documents(home.path());
+    assert_eq!(documents.len(), 1);
+    let session_id = documents[0]
+        .1
+        .iter()
+        .find(|record| record["type"] == "session.meta")
+        .and_then(|record| record["session_id"].as_str())
+        .expect("saved session id");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("blocked: user_decision — need a port"),
+        "{stdout}"
+    );
+    let hint = stdout
+        .lines()
+        .find(|line| line.starts_with("To continue this session, run:"))
+        .expect("resume hint");
+    assert_eq!(
+        hint,
+        format!("To continue this session, run: deepanvil exec resume {session_id}")
+    );
+    assert!(!stdout.contains("<your answer>"), "{stdout}");
+}
+
+#[test]
+fn exec_subagent_report_blocker_reports_blocked_to_parent() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--output-format",
+            "jsonl",
+            "--provider",
+            "mock",
+            "--no-history",
+            "subagent sync report_blocker",
+        ])
+        .output()
+        .expect("run deepanvil");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_jsonl(&output.stdout);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "session.completed");
+    assert_eq!(terminal["payload"]["status"], "success");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "session.completed")
+            .count(),
+        1
+    );
+    let tasks = events
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "workflow.tasks.updated")
+        .expect("task snapshot")["payload"]["tasks"]
+        .as_array()
+        .unwrap();
+    let child = tasks
+        .iter()
+        .find(|task| task["type"] == "subagent")
+        .expect("child task");
+    assert_eq!(child["status"], "blocked", "{tasks:?}");
+    let blockers = terminal["payload"]["blockers"]
+        .as_array()
+        .expect("aggregated blockers");
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0]["task_id"], child["id"]);
+    assert_eq!(blockers[0]["kind"], "environment_contradiction");
+    assert_eq!(blockers[0]["summary"], "child cannot write");
+    assert_eq!(blockers[0]["resolution"], "unresolved");
+    let parent = tasks
+        .iter()
+        .find(|task| task["type"] == "main_session")
+        .expect("root task");
+    assert_eq!(parent["status"], "completed");
+    let listed = events
+        .iter()
+        .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "task_list")
+        .expect("parent lists tasks after child blocks");
+    let listed: Value =
+        serde_json::from_str(listed["payload"]["output"].as_str().unwrap()).unwrap();
+    assert!(
+        listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == child["id"] && task["status"] == "blocked"),
+        "{listed}"
+    );
+    assert!(
+        listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == parent["id"] && task["status"] == "running"),
+        "{listed}"
+    );
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "subagent")
+        .expect("subagent tool result");
+    assert_eq!(completed["payload"]["status"], "failed");
+    let output = completed["payload"]["output"]
+        .as_str()
+        .expect("blocked output");
+    for line in [
+        "Subagent status: Blocked",
+        "kind: environment_contradiction",
+        "summary: child cannot write",
+    ] {
+        assert!(output.contains(line), "{output}");
+    }
+}
+
+#[test]
+fn exec_subagent_report_blocker_carries_its_question_to_parent() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--output-format",
+            "jsonl",
+            "--provider",
+            "mock",
+            "--no-history",
+            "subagent sync report_blocker ? Can you allow writes?",
+        ])
+        .output()
+        .expect("run deepanvil");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_jsonl(&output.stdout);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "session.completed");
+    assert_eq!(terminal["payload"]["status"], "success");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "session.completed")
+            .count(),
+        1
+    );
+    let tasks = events
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "workflow.tasks.updated")
+        .expect("task snapshot")["payload"]["tasks"]
+        .as_array()
+        .unwrap();
+    let child = tasks
+        .iter()
+        .find(|task| task["type"] == "subagent")
+        .expect("child task");
+    assert_eq!(child["status"], "blocked", "{tasks:?}");
+    let parent = tasks
+        .iter()
+        .find(|task| task["type"] == "main_session")
+        .expect("root task");
+    assert_eq!(parent["status"], "completed");
+    let listed = events
+        .iter()
+        .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "task_list")
+        .expect("parent lists tasks after child blocks");
+    let listed: Value =
+        serde_json::from_str(listed["payload"]["output"].as_str().unwrap()).unwrap();
+    assert!(
+        listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == child["id"] && task["status"] == "blocked"),
+        "{listed}"
+    );
+    assert!(
+        listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == parent["id"] && task["status"] == "running"),
+        "{listed}"
+    );
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "subagent")
+        .expect("subagent tool result");
+    assert_eq!(completed["payload"]["status"], "failed");
+    let output = completed["payload"]["output"]
+        .as_str()
+        .expect("blocked output");
+    for line in [
+        "Subagent status: Blocked",
+        "kind: environment_contradiction",
+        "summary: child cannot write",
+        "question: Can you allow writes?",
+    ] {
+        assert!(output.contains(line), "{output}");
+    }
+}
+
+fn blocker_task_view(home: &std::path::Path, cwd: &std::path::Path, task_id: &str) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home)
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd)
+        .args([
+            "exec",
+            "--output-format",
+            "jsonl",
+            "--provider",
+            "mock",
+            "--save-history",
+            &format!("task_read_output {task_id}"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_jsonl(&output.stdout);
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "task_read_output")
+        .unwrap();
+    serde_json::from_str(completed["payload"]["output"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn exec_async_subagent_report_blocker_persists_blocked() {
+    for question in [None, Some("Can the workspace be made writable?")] {
+        let prompt = question.map_or_else(
+            || "subagent async report_blocker".to_string(),
+            |question| format!("subagent async report_blocker ? {question}"),
+        );
+        let home = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+            .env("DEEPANVIL_HOME", home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .current_dir(cwd.path())
+            .args([
+                "exec",
+                "--output-format",
+                "jsonl",
+                "--provider",
+                "mock",
+                "--approval-mode",
+                "full-auto",
+                "--save-history",
+                &prompt,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = parse_jsonl(&output.stdout);
+        let launch = events
+            .iter()
+            .find(|e| e["type"] == "tool.call.completed" && e["payload"]["name"] == "subagent")
+            .unwrap();
+        let launch: Value =
+            serde_json::from_str(launch["payload"]["output"].as_str().unwrap()).unwrap();
+        let task_id = launch["agent_id"].as_str().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let child = blocker_task_view(home.path(), cwd.path(), task_id);
+            if child["status"] == "blocked" {
+                let result = child["error"]
+                    .as_str()
+                    .or_else(|| child["result"].as_str())
+                    .expect("blocked child result");
+                for expected in [
+                    "Subagent status: Blocked",
+                    "kind: environment_contradiction",
+                    "summary: child cannot write",
+                ] {
+                    assert!(result.contains(expected), "{child}");
+                }
+                assert!(!result.contains("BlockerSummary {"), "{child}");
+                if let Some(question) = question {
+                    assert!(result.contains(&format!("question: {question}")), "{child}");
+                }
+                break;
+            }
+            assert_ne!(child["status"], "failed", "{child}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not block: {child}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn root_exec_mode_json_and_common_options_reach_the_runtime() {
+    for mode in ["plan", "full-auto"] {
+        let home = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        std::fs::write(cwd.path().join("note.txt"), "before").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+            .env("DEEPANVIL_HOME", home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .env("DEEPANVIL_MODE", "suggest")
+            .args([
+                "--mode",
+                mode,
+                "-m",
+                "deepseek-v4-pro",
+                "-C",
+                cwd.path().to_str().unwrap(),
+                "--provider",
+                "mock",
+                "exec",
+                "--json",
+                "--no-history",
+                "edit note.txt :: before => after",
+            ])
+            .output()
+            .unwrap();
+        let expected_status = if mode == "plan" { 3 } else { 0 };
+        assert_eq!(output.status.code(), Some(expected_status), "{output:?}");
+        let events = parse_jsonl(&output.stdout);
+        assert_eq!(events[0]["payload"]["approval_mode"], mode);
+        assert_eq!(
+            find_event(&events, "model.routed")["payload"]["requested_model"],
+            "deepseek-v4-pro"
+        );
+        let expected = if mode == "full-auto" {
+            "after"
+        } else {
+            "before"
+        };
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("note.txt")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn exec_last_multiword_prompt_resumes_the_saved_session_with_an_explicit_mode() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let initial = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "exec",
+            "--json",
+            "--save-history",
+            "--provider",
+            "mock",
+            "--mode",
+            "suggest",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(initial.status.code(), Some(0), "{initial:?}");
+    let initial_events = parse_jsonl(&initial.stdout);
+    let session = find_event(&initial_events, "session.completed")["payload"]["session_id"]
+        .as_str()
+        .unwrap();
+    let resumed = Command::new(env!("CARGO_BIN_EXE_deepanvil"))
+        .env("DEEPANVIL_HOME", home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .current_dir(cwd.path())
+        .args([
+            "--plan",
+            "exec",
+            "resume",
+            "--last",
+            "--json",
+            "--provider",
+            "mock",
+            "fix",
+            "failing",
+            "test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let events = parse_jsonl(&resumed.stdout);
+    assert_eq!(events[0]["payload"]["approval_mode"], "plan");
+    assert_eq!(
+        find_event(&events, "session.completed")["payload"]["session_id"],
+        session
+    );
+    let documents = session_documents(home.path());
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .1
+            .iter()
+            .any(|record| record["type"] == "conversation.message"
+                && record["message"]["content"] == "fix failing test"),
+        "saved prompt: {:?}",
+        documents[0].1
+    );
+}
