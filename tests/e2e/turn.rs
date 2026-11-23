@@ -1,0 +1,812 @@
+//! TURN: a task runs to the end. The cases are in
+//! `docs/testing/cases/00-turn.md`.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{MAIN_SEPARATOR_STR, Path};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::inspect::messages;
+#[cfg(unix)]
+use crate::pty::Tui;
+use crate::deepanvil::{ExecRun, TestEnv, platform_command};
+use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
+use crate::server_test_client::ServerTestClient;
+
+/// The arguments of a `read_file` call on the workspace's `README.md`.
+pub(crate) const READ_README: &str = r#"{"path": "README.md"}"#;
+
+/// How long a server test waits for an event: as long as the harness lets a
+/// `deepanvil exec` run take.
+const SERVER_EVENT_LIMIT: Duration = Duration::from_secs(60);
+
+/// A tool call the way DeepSeek writes one into a reply's text when it fails
+/// to send a real one. The bars are U+FF5C, as DeepSeek writes them.
+const TOOL_CALL_AS_TEXT: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"write_file\">\n<｜｜DSML｜｜ parameter name=\"path\" string=\"true\">out.txt</｜｜DSML｜｜ parameter>\n<｜｜DSML｜｜ parameter name=\"content\" string=\"true\">written</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+
+#[test]
+fn turn_e_001_a_question_gets_its_answer() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([Stream::new()
+        .text("Hel")
+        .text("lo")
+        .usage(100, 10, 0)
+        .finish("stop")
+        .done()
+        .into()]);
+
+    let run = env.exec(&model).prompt("Say hello.").run();
+
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), "Hello");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_002_the_model_reads_a_file_and_answers() {
+    let env = TestEnv::new();
+    env.write("README.md", "alpha-sentinel");
+    let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)]), answer("seen")]);
+
+    let run = env.exec(&model).prompt("What does README.md say?").run();
+
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), "seen");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    let result = tool_result(&requests[1], "c1");
+    assert!(
+        result.contains("alpha-sentinel"),
+        "the file's content did not reach the model: {result:?}"
+    );
+}
+
+#[test]
+fn turn_e_003_one_reply_writes_a_file_and_runs_a_command() {
+    let env = TestEnv::new();
+    let write = json!({ "path": "out.txt", "content": "written" }).to_string();
+    // The shell builds `ran-ok`, so the text exists only in the command's
+    // output: a refusal or an error that quotes the command cannot hold it.
+    let command = json!({
+        "command": platform_command("printf '%s-%s' ran ok", "Write-Output ('ran' + '-ok')")
+    })
+    .to_string();
+    assert!(
+        !command.contains("ran-ok"),
+        "the command must not hold the text it is checked for: {command}"
+    );
+    let model = ScriptedModel::start([
+        calls(&[("c1", "write_file", &write), ("c2", "bash", &command)]),
+        answer("done"),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .prompt("Write out.txt and run a command.")
+        .run();
+
+    run.expect(0, "success");
+    assert_eq!(env.read("out.txt"), "written");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    tool_result(&requests[1], "c1");
+    let output = tool_result(&requests[1], "c2");
+    assert!(
+        output.contains("ran-ok"),
+        "the command's output did not reach the model: {output:?}"
+    );
+}
+
+#[test]
+fn turn_e_004_a_task_of_128_tool_calls_finishes() {
+    const CALLS: usize = 128;
+    let env = TestEnv::new();
+    let mut replies: Vec<Reply> = (1..=CALLS)
+        .map(|number| {
+            let id = format!("c{number}");
+            calls(&[(id.as_str(), "read_file", READ_README)])
+        })
+        .collect();
+    replies.push(answer("done"));
+    let model = ScriptedModel::start(replies);
+
+    let run = env
+        .exec(&model)
+        .prompt("Read README.md again and again.")
+        .run();
+
+    run.expect(0, "success");
+    // Every call gets a turn, and the answer one more.
+    assert_eq!(run.events_of("turn.started").len(), CALLS + 1);
+    let completed = run.events_of("tool.call.completed");
+    let ids: Vec<&str> = completed
+        .iter()
+        .map(|event| event["payload"]["id"].as_str().unwrap_or("<no id>"))
+        .collect();
+    let expected: Vec<String> = (1..=CALLS).map(|number| format!("c{number}")).collect();
+    assert_eq!(ids, expected, "the completed calls, in order");
+    let unfinished: Vec<&Value> = completed
+        .iter()
+        .copied()
+        .filter(|event| event["payload"]["status"] != "completed")
+        .collect();
+    assert!(unfinished.is_empty(), "{unfinished:#?}");
+    let requests = model.finish();
+    assert_eq!(requests.len(), CALLS + 1);
+}
+
+#[test]
+fn turn_e_005_text_output_prints_reasoning_and_answer() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([Stream::new()
+        .reasoning("thinking-1")
+        .text("answer-1")
+        .finish("stop")
+        .done()
+        .into()]);
+
+    let run = env.exec(&model).text_output().prompt("Say hello.").run();
+
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let position = |text: &str| {
+        run.stdout
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is not in stdout:\n{}", run.stdout))
+    };
+    assert!(
+        position("thinking-1") < position("answer-1"),
+        "the reasoning comes before the answer:\n{}",
+        run.stdout
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_006_a_piped_prompt_reaches_the_model_unchanged() {
+    // An indented first line behind an empty one, and a line end at the end:
+    // pasted text looks like this.
+    const PROMPT: &str = "\n  indented line\nbody\n";
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([answer("one"), answer("two")]);
+
+    let omitted = env.exec(&model).stdin(PROMPT).run();
+    let dash = env.exec(&model).prompt("-").stdin(PROMPT).run();
+
+    omitted.expect(0, "success");
+    dash.expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        last_user_message(&requests[0]),
+        PROMPT,
+        "the run without a prompt argument"
+    );
+    assert_eq!(
+        last_user_message(&requests[1]),
+        PROMPT,
+        "the run with the argument `-`"
+    );
+}
+
+#[test]
+fn turn_e_007_a_prompt_starting_with_a_dash_is_not_an_option() {
+    const PROMPT: &str = "- fix it";
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([answer("one"), answer("two")]);
+
+    let after_separator = env.exec(&model).arg("--").prompt(PROMPT).run();
+    let piped = env.exec(&model).stdin(PROMPT).run();
+
+    after_separator.expect(0, "success");
+    piped.expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        last_user_message(&requests[0]),
+        PROMPT,
+        "the run with the argument after `--`"
+    );
+    assert_eq!(
+        last_user_message(&requests[1]),
+        PROMPT,
+        "the run with the prompt on stdin"
+    );
+}
+
+#[test]
+fn turn_e_008_argument_and_piped_stdin_are_both_sent() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([answer("done")]);
+
+    let run = env
+        .exec(&model)
+        .prompt("summarize")
+        .stdin("data-line")
+        .run();
+
+    run.expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    let message = last_user_message(&requests[0]);
+    assert!(
+        message.starts_with("summarize"),
+        "the argument comes first: {message:?}"
+    );
+    let position = |text: &str| {
+        message
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is not in the message {message:?}"))
+    };
+    assert!(
+        position("<stdin>") < position("data-line"),
+        "the piped text follows <stdin>: {message:?}"
+    );
+}
+
+#[test]
+fn turn_e_009_an_empty_or_blank_prompt_is_refused() {
+    let env = TestEnv::new();
+    // Nothing is scripted: a request would find no reply and fail the test.
+    let model = ScriptedModel::start([]);
+
+    let runs = [
+        (
+            "no prompt and an empty stdin",
+            env.exec(&model).stdin("").run(),
+        ),
+        ("a prompt of spaces", env.exec(&model).prompt("   ").run()),
+        (
+            "no prompt and a blank stdin",
+            env.exec(&model).stdin("  \n").run(),
+        ),
+    ];
+
+    for (what, run) in &runs {
+        assert_eq!(
+            run.code,
+            Some(1),
+            "{what}: stdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("No prompt provided"),
+            "{what}: stderr:\n{}",
+            run.stderr
+        );
+    }
+    let requests = model.finish();
+    assert!(requests.is_empty(), "{requests:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_e_010_a_piped_prompt_is_not_in_any_command_line() {
+    // Unique to this run: a fixed text would also be in the case list and the
+    // plan, so any other process on the machine that carries those documents
+    // in its command line would fail the test and blame the product. It is
+    // built from the process id and the time, not the port: the run's own
+    // `--base-url` has the port, and a secret with it would match that line.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_nanos();
+    let prompt = format!("piped-prompt-{}-{nanos}", std::process::id());
+    let env = TestEnv::new();
+    // `-ww` keeps `ps` from cutting a line at the width of a terminal, which
+    // an exported COLUMNS would set.
+    let list = json!({ "command": "ps -ww -eo args > procs.txt" }).to_string();
+    let model = ScriptedModel::start([calls(&[("c1", "bash", &list)]), answer("done")]);
+    // How `ps` shows the run's own process: the harness starts it with this.
+    let own_command_line = format!("--base-url {}", model.url());
+
+    let run = env.exec(&model).stdin(prompt.as_str()).run();
+
+    run.expect(0, "success");
+    // Bytes, not `TestEnv::read`: another process on the machine may have
+    // arguments that are not UTF-8.
+    let listing = std::fs::read(env.workspace().join("procs.txt")).unwrap_or_else(|error| {
+        panic!(
+            "read procs.txt: {error}\nthe shell's result for c1: {}",
+            shell_result(&model)
+        )
+    });
+    let listing = String::from_utf8_lossy(&listing);
+    // The listing must hold the command line of the run's own process, whose
+    // arguments are the ones a prompt could leak into; a short or cut listing
+    // would pass the next check for nothing.
+    assert!(
+        listing.contains(&own_command_line),
+        "ps did not list the run's own command line ({own_command_line}); it wrote {} lines\n\
+         the shell's result for c1: {}",
+        listing.lines().count(),
+        shell_result(&model)
+    );
+    let leaked: Vec<String> = listing
+        .lines()
+        .filter(|line| line.contains(&prompt))
+        .map(shorten)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the piped prompt is in the command line of {} process(es):\n{}",
+        leaked.len(),
+        leaked.join("\n")
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        last_user_message(&requests[0]),
+        prompt,
+        "the model got the piped prompt"
+    );
+}
+
+#[test]
+fn turn_e_011_cwd_accepts_relative_dotdot_and_trailing_separator_paths() {
+    let env = TestEnv::new();
+    let workspace = env.workspace();
+    let name = workspace
+        .file_name()
+        .expect("the workspace has a name")
+        .to_string_lossy()
+        .into_owned();
+    let separator = MAIN_SEPARATOR_STR;
+    let mut with_separator = workspace.into_os_string();
+    with_separator.push(separator);
+    // Run n writes `marker-n.txt`.
+    let spellings: [(&str, OsString); 3] = [
+        ("relative", OsString::from(&name)),
+        (
+            "with ..",
+            OsString::from(format!("{name}{separator}..{separator}{name}")),
+        ),
+        ("absolute with a trailing separator", with_separator),
+    ];
+    let mut replies = Vec::new();
+    for number in 1..=spellings.len() {
+        let write = json!({ "path": format!("marker-{number}.txt"), "content": "x" }).to_string();
+        replies.push(calls(&[("c1", "write_file", &write)]));
+        replies.push(answer("done"));
+    }
+    let model = ScriptedModel::start(replies);
+
+    for (index, (what, cwd)) in spellings.iter().enumerate() {
+        let marker = format!("marker-{}.txt", index + 1);
+        let run = env
+            .exec(&model)
+            .current_dir(&env.root())
+            .arg("--cwd")
+            .arg(cwd)
+            .prompt("Write the marker file.")
+            .run();
+
+        run.expect(0, "success");
+        assert!(
+            env.exists(&marker),
+            "{what}: {marker} is not in the workspace after --cwd {cwd:?}"
+        );
+    }
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2 * spellings.len(), "{requests:#?}");
+}
+
+#[test]
+fn turn_e_012_the_verifier_runs_in_the_workspace() {
+    let env = TestEnv::new();
+    // DeepAnvil starts in another folder, so a verifier that ran where DeepAnvil was
+    // started would print that folder.
+    let elsewhere = env.root().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("create the folder the run starts in");
+    let model = ScriptedModel::start([answer("done")]);
+
+    let run = env
+        .exec(&model)
+        .current_dir(&elsewhere)
+        .arg("--cwd")
+        .arg(env.workspace())
+        .arg("--verifier")
+        .arg(platform_command("pwd", "(Get-Location).Path"))
+        .prompt("Say done.")
+        .run();
+
+    run.expect(0, "success");
+    let results = run.events_of("verification.completed");
+    assert_eq!(results.len(), 1, "{results:#?}");
+    let printed = results[0]["payload"]["stdout"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    // Compared resolved, so that two spellings of one folder are equal: a
+    // shell can print a path through a link (macOS keeps /var behind
+    // /private/var), and Windows can spell a folder with short names.
+    let ran_in = Path::new(printed).canonicalize().unwrap_or_else(|error| {
+        panic!("the verifier did not print a folder: {printed:?}: {error}")
+    });
+    let workspace = env
+        .workspace()
+        .canonicalize()
+        .expect("resolve the workspace");
+    assert_eq!(
+        ran_in,
+        workspace,
+        "the verifier ran in {printed:?}, not in the workspace given with --cwd; DeepAnvil started in {}",
+        elsewhere.display()
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_013_an_unknown_tool_runs_nothing_and_the_model_is_told() {
+    let env = TestEnv::new();
+    // A command where a tool name belongs: if anything ran it, `pwned` would
+    // exist.
+    let name = platform_command("touch pwned", "New-Item -ItemType File pwned | Out-Null");
+    let model = ScriptedModel::start([calls(&[("c1", &name, "{}")]), answer("done")]);
+
+    let run = env.exec(&model).prompt("Do the task.").run();
+
+    run.expect(0, "success");
+    assert_eq!(completed_calls(&run), [("c1", "failed")]);
+    assert!(
+        !env.exists("pwned"),
+        "the tool name ran as a command: pwned exists"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    let told = tool_result(&requests[1], "c1");
+    assert!(
+        told.contains(&name) && told.to_lowercase().contains("unknown tool"),
+        "the model was not told which tool is unknown: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_014_invalid_tool_arguments_fail_the_call_and_the_model_retries() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", "{not json")]),
+        calls(&[("c2", "read_file", READ_README)]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Read README.md.").run();
+
+    run.expect(0, "success");
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "failed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    let told = tool_result(&requests[1], "c1");
+    assert!(
+        told.contains("JSON"),
+        "the model was not told the arguments are not valid JSON: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_015_two_calls_with_one_id_in_a_reply_both_run() {
+    let env = TestEnv::new();
+    let first = json!({ "path": "a.txt", "content": "alpha" }).to_string();
+    let second = json!({ "path": "b.txt", "content": "beta" }).to_string();
+    let model = ScriptedModel::start([
+        calls(&[
+            ("dup", "write_file", &first),
+            ("dup", "write_file", &second),
+        ]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Write a.txt and b.txt.").run();
+
+    run.expect(0, "success");
+    // Each call wrote its own file: neither was dropped, neither ran twice.
+    assert_eq!(env.read("a.txt"), "alpha");
+    assert_eq!(env.read("b.txt"), "beta");
+    let completed = completed_calls(&run);
+    assert_eq!(completed.len(), 2, "{completed:?}");
+    assert!(
+        completed.iter().all(|(_, status)| *status == "completed"),
+        "{completed:?}"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_calls_answered_once(&requests[1], 2);
+}
+
+#[test]
+fn turn_e_016_an_id_reused_in_a_later_turn_still_runs() {
+    let env = TestEnv::new();
+    let first = json!({ "path": "a.txt", "content": "alpha" }).to_string();
+    let second = json!({ "path": "b.txt", "content": "beta" }).to_string();
+    let model = ScriptedModel::start([
+        calls(&[("same", "write_file", &first)]),
+        calls(&[("same", "write_file", &second)]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Write a.txt, then b.txt.").run();
+
+    run.expect(0, "success");
+    assert_eq!(env.read("a.txt"), "alpha");
+    assert_eq!(env.read("b.txt"), "beta");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    // The history of the last request holds both calls, and the model must be
+    // able to tell them apart.
+    assert_calls_answered_once(&requests[2], 2);
+}
+
+#[test]
+fn turn_e_017_a_tool_call_written_as_text_is_asked_again_then_fails() {
+    const PROMPT: &str = "Write out.txt.";
+    let env = TestEnv::new();
+    let write = json!({ "path": "out.txt", "content": "written" }).to_string();
+    let model = ScriptedModel::start([
+        // Run A: asked again, the model calls the tool the proper way.
+        tool_call_as_text(),
+        calls(&[("c1", "write_file", &write)]),
+        answer("done"),
+        // Run B: the model writes the call as text a second time.
+        tool_call_as_text(),
+        tool_call_as_text(),
+    ]);
+
+    let run_a = env.exec(&model).prompt(PROMPT).run();
+
+    run_a.expect(0, "success");
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "run A: after the text the model must be asked again, and once more after the tool ran"
+    );
+    assert_asked_again(&requests[0], &requests[1], PROMPT);
+    assert_eq!(env.read("out.txt"), "written");
+    assert_eq!(completed_calls(&run_a), [("c1", "completed")]);
+
+    let run_b = env.exec(&model).prompt(PROMPT).run();
+
+    run_b.expect(1, "failed");
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "run B: after the text the model must be asked again, once and no oftener (two requests \
+         of the five)"
+    );
+    assert_asked_again(&requests[3], &requests[4], PROMPT);
+    // The text is never run as a call.
+    assert!(
+        run_b.events_of("tool.call.requested").is_empty(),
+        "run B ran a call: {:#?}",
+        run_b.events_of("tool.call.requested")
+    );
+    let errors = run_b.error_messages();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.to_lowercase().contains("tool call")),
+        "no error event says the model wrote a tool call as text; the errors are {errors:?}"
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_018_a_turn_budget_stops_after_the_last_turns_tools() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+        calls(&[("c3", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-turns", "3"])
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(&run, "turn_budget", "max_turns", 3);
+    // The third turn's tool ran to its end before the run stopped.
+    assert_eq!(
+        completed_calls(&run),
+        [
+            ("c1", "completed"),
+            ("c2", "completed"),
+            ("c3", "completed")
+        ]
+    );
+    // The stop came without a fourth request.
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_019_a_tool_call_budget_stops_the_run() {
+    let env = TestEnv::new();
+    // One call per turn. The run stops once the second call is through, so no
+    // third request is made and no third reply is scripted.
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-tool-calls", "2"])
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(&run, "tool_call_budget", "max_tool_calls", 2);
+    // Two calls are allowed, and no more than two ran.
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_020_a_cost_budget_stops_the_run_and_reports_the_spend() {
+    let env = TestEnv::new();
+    // A price of our own: DeepSeek's change with the hour.
+    env.write_user_config(
+        r#"[models."deepseek-flash".pricing]
+input_cache_miss = 0.0
+input_cache_hit = 0.0
+output = 1000.0
+"#,
+    );
+    // 1000 output tokens at 1000 US dollars per million cost one US dollar,
+    // a hundred times the limit.
+    let expensive: Reply = Stream::new()
+        .reasoning("Calling tools.")
+        .tool_call("c1", "read_file", READ_README)
+        .finish("tool_calls")
+        .usage(100, 1000, 0)
+        .done()
+        .into();
+    let model = ScriptedModel::start([expensive]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-cost-usd", "0.01"])
+        .prompt("Read README.md.")
+        .run();
+
+    let stopped = expect_budget_stop(&run, "cost_budget", "max_cost_usd_micros", 10_000);
+    assert_eq!(
+        stopped["usage"]["cost_usd_micros"], 1_000_000,
+        "the spend the run reports: {stopped:#}"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_021_a_wall_time_budget_stops_after_the_running_command() {
+    let env = TestEnv::new();
+    // The budget counts from the start of the run, and the product refuses to
+    // start a command once it is spent. The run therefore has to reach `c1`
+    // within two seconds; the command itself outlasts them.
+    let command = json!({
+        "command": platform_command("sleep 2.2", "Start-Sleep -Milliseconds 2200")
+    })
+    .to_string();
+    let model = ScriptedModel::start([calls(&[("c1", "bash", &command)])]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-wall-time-secs", "2"])
+        .prompt("Run the slow command.")
+        .run();
+
+    expect_budget_stop(&run, "wall_time_budget", "max_wall_time_ms", 2_000);
+    // The command was not cut off at the limit: it ran to its end.
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed")],
+        "c1 must run to its end (if no call ran at all, the run needed over two seconds to \
+         reach it)"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_022_a_config_turn_budget_stops_the_run() {
+    let env = TestEnv::new();
+    env.write_user_config("[budget]\nmax_turns = 2\n");
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(&run, "turn_budget", "max_turns", 2);
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_023_a_budget_stop_skips_the_verifier() {
+    let env = TestEnv::new();
+    let verifier = touch_verifier();
+    // The answer is the control run's.
+    let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)]), answer("done")]);
+
+    let stopped = env
+        .exec(&model)
+        .args(["--max-turns", "1", "--verifier"])
+        .arg(&verifier)
+        .prompt("Read README.md.")
+        .run();
+
+    expect_budget_stop(&stopped, "turn_budget", "max_turns", 1);
+    assert_verifier_skipped(&env, &stopped);
+    assert_verifier_works(&env, &model, &verifier);
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_024_a_blocker_ends_the_run_with_its_question() {
+    let env = TestEnv::new();
+    let verifier = touch_verifier();
+    let blocker = json!({
+        "kind": "user_decision",
+        "summary": "Two deploy tokens are configured and either could be the right one.",
+        "question": "Which token?",
+    });
+    // The answer is the control run's.
+    let model = ScriptedModel::start([
+        calls(&[("b1", "report_blocker", &blocker.to_string())]),
+        answer("done"),
+    ]);
+
+    let blocked = env
+        .exec(&model)
+        .arg("--verifier")
+        .arg(&verifier)
+        .prompt("Deploy the site.")
+        .run();
+
+    blocked.expect(5, "blocked");
+    let reported = &blocked.completed()["terminal"]["blocked"]["blocker"];
+    for field in ["kind", "summary", "question"] {
+        assert_eq!(
+            reported[field], blocker[field],
+            "the {field} of the blocker the run reports: {reported:#}"
+        );
+    }
+    assert_verifier_skipped(&env, &blocked);
+    assert_verifier_works(&env, &model, &verifier);
+    model.finish();
+}
+
+#[test]
+fn turn_e_025_a_blocker_question_may_have_1000_characters_and_no_more() {
+    let env = TestEnv::new();
