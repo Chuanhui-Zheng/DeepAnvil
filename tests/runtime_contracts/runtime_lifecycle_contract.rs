@@ -823,3 +823,827 @@ fn tool_actor_context_cancelled_user_input_returns_cancelled_result() {
 #[test]
 fn tool_actor_context_maps_invalid_ask_user_question_to_invalid_input_result() {
     struct UnexpectedHandler;
+
+    impl RuntimeUserInputHandler for UnexpectedHandler {
+        fn request_user_input(
+            &self,
+            _request: &RuntimeUserInputRequest,
+        ) -> std::io::Result<Option<RuntimeUserInputResponse>> {
+            panic!("invalid questionnaire must not reach the interaction handler")
+        }
+    }
+
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let request = ToolRequest {
+        id: "ask-invalid".to_string(),
+        name: ToolName::AskUserQuestion,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(r#"{"questions":[]}"#.to_string()),
+    };
+
+    let result = context
+        .execute_user_input_tool(&request, &UnexpectedHandler)
+        .expect("invalid questionnaire is a tool result");
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.kind,
+        deepanvil_core::tool_types::ToolResultKind::InvalidInput
+    );
+    assert_eq!(
+        result.terminal().started,
+        deepanvil_core::tool_types::ToolInvocationStarted::No
+    );
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("between 1 and 4 questions")
+    );
+}
+
+#[test]
+fn tool_actor_context_routes_ask_user_question_through_typed_handler() {
+    struct AnswerHandler;
+
+    impl RuntimeUserInputHandler for AnswerHandler {
+        fn request_user_input(
+            &self,
+            request: &RuntimeUserInputRequest,
+        ) -> std::io::Result<Option<RuntimeUserInputResponse>> {
+            assert_eq!(request.id, "ask-structured");
+            assert_eq!(request.questions[0].header, "Runtime");
+            assert_eq!(request.questions[0].question, "Which path?");
+            assert_eq!(request.questions[0].options[0].label, "Reuse");
+            Ok(Some(RuntimeUserInputResponse::Submitted {
+                answers: vec![RuntimeUserInputAnswer {
+                    question_id: request.questions[0].id.clone(),
+                    answers: vec!["Reuse".to_string()],
+                }],
+            }))
+        }
+    }
+
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let request = ToolRequest {
+        id: "ask-structured".to_string(),
+        name: ToolName::AskUserQuestion,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(
+            serde_json::json!({
+                "questions": [{
+                    "header": "Runtime",
+                    "question": "Which path?",
+                    "options": [
+                        {"label": "Reuse", "description": "Use the runtime broker"},
+                        {"label": "New", "description": "Create another path"}
+                    ]
+                }]
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context
+        .execute_user_input_tool(&request, &AnswerHandler)
+        .expect("structured user input result");
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result.output.as_deref().unwrap()).unwrap(),
+        serde_json::json!({"answers": {"Which path?": "Reuse"}})
+    );
+}
+
+#[test]
+fn tool_actor_context_grants_request_permissions_write_roots_for_current_turn() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let extra = tempfile::tempdir().expect("extra");
+    let request = ToolRequest {
+        id: "grant".to_string(),
+        name: ToolName::RequestPermissions,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(
+            serde_json::json!({
+                "reason": "write generated files",
+                "permissions": {
+                    "fileSystem": {
+                        "read": null,
+                        "write": [extra.path()]
+                    },
+                    "network": null
+                }
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context.execute_request_permissions_tool(&request);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    assert_eq!(
+        context.granted_additional_working_directories(),
+        vec![extra.path().to_path_buf()]
+    );
+    let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        output["granted"]["fileSystem"]["write"][0],
+        extra.path().display().to_string()
+    );
+}
+
+#[test]
+fn tool_actor_context_grants_request_permissions_entry_write_roots() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let extra = tempfile::tempdir().expect("extra");
+    let request = ToolRequest {
+        id: "grant".to_string(),
+        name: ToolName::RequestPermissions,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(
+            serde_json::json!({
+                "reason": "write generated files",
+                "permissions": {
+                    "fileSystem": {
+                        "read": null,
+                        "write": null,
+                        "entries": [
+                            {
+                                "path": extra.path(),
+                                "access": "write"
+                            }
+                        ]
+                    },
+                    "network": null
+                }
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context.execute_request_permissions_tool(&request);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    assert_eq!(
+        context.granted_additional_working_directories(),
+        vec![extra.path().to_path_buf()]
+    );
+    let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        output["granted"]["fileSystem"]["write"][0],
+        extra.path().display().to_string()
+    );
+}
+
+#[test]
+fn tool_actor_context_reports_request_permissions_network_domain_grants() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let request = ToolRequest {
+        id: "grant-network".to_string(),
+        name: ToolName::RequestPermissions,
+        action: ActionKind::Network,
+        target: Some("api.example.com".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "reason": "fetch release metadata",
+                "permissions": {
+                    "fileSystem": null,
+                    "network": {
+                        "enabled": true,
+                        "domains": {
+                            "api.example.com": "allow"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context.execute_request_permissions_tool(&request);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(output["granted"]["network"]["enabled"], true);
+    assert_eq!(
+        output["granted"]["network"]["domains"]["api.example.com"],
+        "allow"
+    );
+}
+
+#[test]
+fn turn_permission_overlay_requests_and_merges_network_grants() {
+    struct AllowNetwork;
+
+    impl RuntimePermissionRequestHandler for AllowNetwork {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            assert_eq!(request.id, "net-tool");
+            assert_eq!(
+                request.reason.as_deref(),
+                Some("tool attempted network access")
+            );
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: request.permissions.clone(),
+                strict_auto_review: true,
+            })
+        }
+    }
+
+    let mut overlay = TurnPermissionOverlay::default();
+    let response = overlay
+        .request_and_merge(
+            &AllowNetwork,
+            RuntimePermissionRequest {
+                id: "net-tool".to_string(),
+                reason: Some("tool attempted network access".to_string()),
+                permissions: RequestPermissionProfile {
+                    file_system: None,
+                    network: Some(RequestNetworkPermissions {
+                        enabled: None,
+                        domains: std::collections::HashMap::from([(
+                            "api.example.com".to_string(),
+                            PermissionProfileNetworkAccess::Allow,
+                        )]),
+                    }),
+                },
+                context: RuntimePermissionContext::foreground(
+                    deepanvil_runtime::surface::SurfacePermissionOrigin::Unknown,
+                ),
+            },
+        )
+        .expect("permission request");
+
+    assert_eq!(response.decision, PermissionResponseDecision::Allow);
+    assert_eq!(
+        overlay.network_domain_permissions().get("api.example.com"),
+        Some(&PermissionProfileNetworkAccess::Allow)
+    );
+    assert!(overlay.strict_auto_review());
+}
+
+#[test]
+fn turn_permission_overlay_requests_and_merges_file_system_write_grants() {
+    struct AllowFileSystem {
+        root: std::path::PathBuf,
+    }
+
+    impl RuntimePermissionRequestHandler for AllowFileSystem {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![self.root.clone()]),
+                        entries: request
+                            .permissions
+                            .file_system
+                            .as_ref()
+                            .and_then(|file_system| file_system.entries.clone()),
+                    }),
+                    network: None,
+                },
+                strict_auto_review: false,
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().expect("write root");
+    let mut overlay = TurnPermissionOverlay::default();
+    overlay
+        .request_and_merge(
+            &AllowFileSystem {
+                root: root.path().to_path_buf(),
+            },
+            RuntimePermissionRequest {
+                id: "fs-tool".to_string(),
+                reason: Some("tool needs write access".to_string()),
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![root.path().to_path_buf()]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                context: RuntimePermissionContext::foreground(
+                    deepanvil_runtime::surface::SurfacePermissionOrigin::Unknown,
+                ),
+            },
+        )
+        .expect("permission request");
+
+    assert_eq!(
+        overlay.additional_working_directories(),
+        &[root.path().to_path_buf()]
+    );
+}
+
+#[test]
+fn turn_permission_overlay_does_not_merge_denied_responses() {
+    struct DenyNetwork;
+
+    impl RuntimePermissionRequestHandler for DenyNetwork {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Deny,
+                scope: PermissionGrantScope::Turn,
+                permissions: request.permissions.clone(),
+                strict_auto_review: true,
+            })
+        }
+    }
+
+    let mut overlay = TurnPermissionOverlay::default();
+    let response = overlay
+        .request_and_merge(
+            &DenyNetwork,
+            RuntimePermissionRequest {
+                id: "denied-network".to_string(),
+                reason: Some("blocked network".to_string()),
+                permissions: RequestPermissionProfile {
+                    file_system: None,
+                    network: Some(RequestNetworkPermissions {
+                        enabled: None,
+                        domains: std::collections::HashMap::from([(
+                            "api.example.com".to_string(),
+                            PermissionProfileNetworkAccess::Allow,
+                        )]),
+                    }),
+                },
+                context: RuntimePermissionContext::foreground(
+                    deepanvil_runtime::surface::SurfacePermissionOrigin::Unknown,
+                ),
+            },
+        )
+        .expect("permission request");
+
+    assert_eq!(response.decision, PermissionResponseDecision::Deny);
+    assert!(overlay.network_domain_permissions().is_empty());
+    assert!(!overlay.strict_auto_review());
+}
+
+#[test]
+fn tool_actor_context_includes_strict_auto_review_in_permission_output() {
+    struct StrictHandler {
+        root: std::path::PathBuf,
+    }
+
+    impl RuntimePermissionRequestHandler for StrictHandler {
+        fn request_permissions(
+            &self,
+            _request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![self.root.clone()]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                strict_auto_review: true,
+            })
+        }
+    }
+
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let extra = tempfile::tempdir().expect("extra");
+    let request = ToolRequest {
+        id: "grant".to_string(),
+        name: ToolName::RequestPermissions,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(
+            serde_json::json!({
+                "reason": "write generated files",
+                "permissions": {
+                    "fileSystem": {
+                        "read": null,
+                        "write": [extra.path()]
+                    },
+                    "network": null
+                }
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context.execute_request_permissions_tool_with_handler(
+        &request,
+        &StrictHandler {
+            root: extra.path().to_path_buf(),
+        },
+    );
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(output["strictAutoReview"], true);
+}
+
+#[test]
+fn task_actor_executes_normal_tool_with_runtime_policy() {
+    let config = danger_full_access_config();
+    let mut lifecycle = RuntimeSessionLifecycle::new("run-actor");
+    lifecycle.start_task(RuntimeTaskKind::Agent);
+    let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+    let task_registry = TaskRegistry::new("run-actor".to_string());
+    let request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("printf actor-tool".to_string()),
+        raw_arguments: Some(serde_json::json!({ "command": "printf actor-tool" }).to_string()),
+    };
+
+    let result = actor.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        std::env::current_dir().expect("cwd").as_path(),
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        ToolConfig::default().shell_timeout_secs,
+        Some(&task_registry),
+        None,
+        None,
+    );
+
+    // The actor path has no terminal service, so bash fails closed instead of
+    // silently starting a second, unmanaged execution path.
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("runtime-owned terminal service")),
+        "unexpected error: {:?}",
+        result.error
+    );
+    let _ = task_registry;
+}
+
+/// A bash call as a provider sends it: the command in its JSON arguments,
+/// which is all the shell tool reads.
+fn sandboxed_bash_request(command: String) -> ToolRequest {
+    ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        target: Some(command),
+    }
+}
+
+#[test]
+fn tool_actor_context_allows_bash_writes_to_additional_working_directories() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    let parent = sandbox_test_parent("runtime-additional-roots-");
+    let workspace = parent.path().join("workspace");
+    let extra = parent.path().join("extra");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    std::fs::create_dir(&extra).expect("extra dir");
+    std::fs::create_dir(&outside).expect("outside dir");
+    let extra_file = extra.join("allowed.txt");
+    let outside_file = outside.join("blocked.txt");
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let request = sandboxed_bash_request(format!(
+        "printf allowed > {} && printf blocked > {}",
+        extra_file.display(),
+        outside_file.display()
+    ));
+
+    // Auto-edit runs commands in the workspace sandbox; full-auto, the
+    // fixture's default, runs them with full access.
+    let mut config = test_run_config();
+    config.approval_mode = ApprovalMode::AutoEdit;
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        &workspace,
+        std::slice::from_ref(&extra),
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        5,
+        Some(&task_registry),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Failed,
+        "output={:?} error={:?} outside_exists={}",
+        result.output,
+        result.error,
+        outside_file.exists()
+    );
+    assert_eq!(std::fs::read_to_string(extra_file).unwrap(), "allowed");
+    assert!(!outside_file.exists());
+}
+
+#[test]
+fn tool_actor_context_retries_bash_after_filesystem_permission_grant() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    struct AllowRequestedFileSystem;
+
+    impl RuntimePermissionRequestHandler for AllowRequestedFileSystem {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            let file_system = request
+                .permissions
+                .file_system
+                .as_ref()
+                .expect("filesystem permission request");
+            let write_roots = file_system.write.as_ref().expect("write roots");
+            assert_eq!(write_roots.len(), 1);
+
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: request.permissions.clone(),
+                strict_auto_review: false,
+            })
+        }
+    }
+
+    let parent = sandbox_test_parent("runtime-permission-grant-");
+    let workspace = parent.path().join("workspace");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    std::fs::create_dir(&outside).expect("outside dir");
+    let outside_file = outside.join("granted.txt");
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let mut config = test_run_config();
+    config.cwd = Some(workspace.clone());
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let request = sandboxed_bash_request(format!("printf granted > {}", outside_file.display()));
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        &workspace,
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        5,
+        Some(&task_registry),
+        None,
+        Some(&AllowRequestedFileSystem),
+    );
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "granted");
+}
+
+#[test]
+fn tool_actor_context_retries_workspace_git_write_after_permission_grant() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    struct AllowGitDirectory {
+        git_dir: std::path::PathBuf,
+    }
+
+    impl RuntimePermissionRequestHandler for AllowGitDirectory {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            let write_roots = request
+                .permissions
+                .file_system
+                .as_ref()
+                .and_then(|file_system| file_system.write.as_ref())
+                .expect("filesystem write roots");
+            assert_eq!(write_roots, &[self.git_dir.clone()]);
+
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: request.permissions.clone(),
+                strict_auto_review: false,
+            })
+        }
+    }
+
+    let repo = tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("repo");
+    let git_dir = repo.path().join(".git");
+    std::fs::create_dir(&git_dir).expect("git dir");
+    let index_lock = git_dir.join("index.lock");
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let mut config = test_run_config();
+    config.cwd = Some(repo.path().to_path_buf());
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let request = sandboxed_bash_request(format!("printf locked > {}", index_lock.display()));
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        repo.path(),
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        5,
+        Some(&task_registry),
+        None,
+        Some(&AllowGitDirectory {
+            git_dir: git_dir.clone(),
+        }),
+    );
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    assert_eq!(std::fs::read_to_string(index_lock).unwrap(), "locked");
+}
+
+#[test]
+fn tool_actor_context_reports_git_index_lock_sandbox_denial() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    let parent =
+        tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("sandbox parent");
+    let repo = parent.path().join("repo");
+    let workspace = repo.join("web");
+    let git_dir = repo.join(".git");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::create_dir(&git_dir).expect("git dir");
+    let index_lock = git_dir.join("index.lock");
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let mut config = test_run_config();
+    config.cwd = Some(workspace.clone());
+    config.approval_mode = ApprovalMode::AutoEdit;
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let request = sandboxed_bash_request(format!(
+        "printf 'fatal: Unable to create '\\''{}'\\'': Operation not permitted\\n' >&2; exit 128",
+        index_lock.display()
+    ));
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        &workspace,
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        5,
+        Some(&task_registry),
+        None,
+        None,
+    );
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    let output = result.error.as_deref().expect("tool error");
+    assert!(output.contains("not a stale git lock"), "{output}");
+    assert!(output.contains("sandbox"), "{output}");
+    assert!(output.contains(&repo.display().to_string()), "{output}");
+    assert!(
+        output.contains(&workspace.display().to_string()),
+        "{output}"
+    );
+}
+
+#[test]
+fn tool_actor_context_reuses_one_runtime_task_for_approval_hooks_and_execution() {
+    let config = danger_full_access_config();
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let task_registry = deepanvil_runtime::tasks::TaskRegistry::new("run-tools".to_string());
+    let request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("printf actor-context".to_string()),
+        raw_arguments: Some(serde_json::json!({ "command": "printf actor-context" }).to_string()),
+    };
+    let approval = deepanvil_core::approval_types::ApprovalRequest {
+        id: "approval-tool-1".to_string(),
+        action: ActionKind::Shell,
+        description: "bash requested shell".to_string(),
+        tool: Some("bash".to_string()),
+        target: Some("printf actor-context".to_string()),
+        preview: None,
+    };
+    let hooks = HookRunner::new(vec![HookConfig {
+        event: HookEvent::PreToolUse,
+        command: "printf '%s' '{\"action\":\"allow\"}'".to_string(),
+        tool: None,
+    }]);
+
+    let approval_decision = context.resolve_tool_approval(
+        &ApprovalPolicy::new(ApprovalMode::FullAuto),
+        Some(approval),
+        &request,
+    );
+    assert!(matches!(
+        approval_decision,
+        RuntimeApprovalDecision::Allowed(_)
+    ));
+
+    let pre_tool_outcome = context
+        .run_pre_tool_hook(&hooks, &hook_test_cwd(), &request)
+        .expect("pre tool hook");
+    assert!(pre_tool_outcome.modified_target.is_none());
+    assert!(pre_tool_outcome.injected_context.is_empty());
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        std::env::current_dir().expect("cwd").as_path(),
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        ToolConfig::default().shell_timeout_secs,
+        Some(&task_registry),
+        None,
+        None,
+    );
+    // The command runs through the runtime-owned terminal service and reports
+    // the unified contract rather than a bare output string.
+    assert!(
+        matches!(
+            result.status,
+            deepanvil_core::tool_types::ToolStatus::Completed
+                | deepanvil_core::tool_types::ToolStatus::Running
+        ),
+        "unexpected status: {:?} ({:?})",
+        result.status,
+        result.error
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().expect("terminal contract payload"))
+            .expect("terminal contract is JSON");
+    assert!(
+        payload["return_reason"].is_string(),
+        "every command result names why the call returned: {payload}"
+    );
+    assert!(
+        payload["task_id"].is_string(),
+        "every command result carries its task identity: {payload}"
+    );
+    // A configured shell timeout of zero applies the built-in ten-minute
+    // administrator hard cap: commands are never unbounded by default.
+    assert_eq!(
+        payload["effective_deadline_ms"], 600_000,
+        "a zero configured shell timeout applies the administrator hard cap: {payload}"
+    );
+    assert_eq!(
+        payload["deadline_source"], "administrator command cap",
+        "the result must name the administrator cap as the deadline source: {payload}"
+    );
+    let shell_tasks = task_registry.list();
+    assert_eq!(shell_tasks.len(), 1, "one command must create one task");
+    assert_eq!(shell_tasks[0].task_type, TaskType::Shell);
+
+    assert!(
+        context
+            .run_post_tool_hook(
+                &HookRunner::new(Vec::new()),
+                &hook_test_cwd(),
+                &request,
+                &result
+            )
+            .is_none()
+    );
+
+    let task = context.active_task().expect("active task");
+    assert_eq!(task.id(), "run-tools:task-1");
+    assert_eq!(task.kind(), RuntimeTaskKind::Agent);
+    assert_eq!(task.status(), RuntimeTaskStatus::Running);
