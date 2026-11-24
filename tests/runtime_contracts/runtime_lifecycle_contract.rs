@@ -1647,3 +1647,827 @@ fn tool_actor_context_reuses_one_runtime_task_for_approval_hooks_and_execution()
     assert_eq!(task.id(), "run-tools:task-1");
     assert_eq!(task.kind(), RuntimeTaskKind::Agent);
     assert_eq!(task.status(), RuntimeTaskStatus::Running);
+}
+
+#[test]
+fn tool_actor_context_cancels_normal_tool_before_admission_without_shell_task() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let task_registry = deepanvil_runtime::tasks::TaskRegistry::new("run-tools".to_string());
+    let cancel = deepanvil_core::cancel::CancelToken::new();
+    cancel.cancel();
+    let request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("printf before; sleep 5; printf after".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({ "command": "printf before; sleep 5; printf after" }).to_string(),
+        ),
+    };
+    let start = std::time::Instant::now();
+
+    let result = context.execute_normal_tool_with_cancel(
+        &test_run_config(),
+        &request,
+        std::env::current_dir().expect("cwd").as_path(),
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        30,
+        Some(&task_registry),
+        Some(&cancel),
+    );
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "cancelled shell-session tool should not wait for the shell timeout"
+    );
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Cancelled);
+    assert_eq!(
+        result.kind,
+        deepanvil_core::tool_types::ToolResultKind::Cancelled
+    );
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("normal invocation was cancelled before dispatch"),
+        "unexpected error: {:?}",
+        result.error
+    );
+    assert!(
+        task_registry
+            .list()
+            .iter()
+            .all(|task| task.task_type != TaskType::Shell),
+        "cancel-before-admission must not create a shell task record"
+    );
+    assert_eq!(
+        result.terminal().started,
+        deepanvil_core::tool_types::ToolInvocationStarted::No
+    );
+}
+
+#[test]
+fn omitted_yield_waits_for_an_ordinary_pipe_command_to_finish_inline() {
+    let result = execute_bash_for_yield_test(
+        "tool-default-yield",
+        host_delayed_output_command(),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Completed,
+        "an ordinary command should finish in the initial bash call: {result:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(
+        result
+            .output
+            .as_deref()
+            .expect("completed bash result should contain its task envelope"),
+    )
+    .expect("terminal contract is JSON");
+    assert_eq!(payload["return_reason"], "terminal_observed");
+    assert!(
+        payload["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("default-yield-completed")),
+        "unexpected command output: {payload}"
+    );
+}
+
+#[test]
+fn omitted_yield_keeps_pty_commands_responsive() {
+    let result = execute_bash_for_yield_test(
+        "tool-default-pty-yield",
+        host_long_running_command(),
+        Some("pty"),
+        None,
+    );
+
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Running,
+        "an interactive command should yield before the long-running process finishes: {result:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(
+        result
+            .output
+            .as_deref()
+            .expect("running bash result should contain its task envelope"),
+    )
+    .expect("terminal contract is JSON");
+    assert_eq!(payload["return_reason"], "yield_elapsed");
+    assert_eq!(payload["terminal"], "pty");
+}
+
+#[test]
+fn explicit_nonzero_yield_overrides_the_pipe_default() {
+    let result = execute_bash_for_yield_test(
+        "tool-explicit-yield",
+        host_long_running_command(),
+        None,
+        Some(250),
+    );
+
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Running,
+        "an explicit short yield should override the longer pipe default: {result:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(
+        result
+            .output
+            .as_deref()
+            .expect("running bash result should contain its task envelope"),
+    )
+    .expect("terminal contract is JSON");
+    assert_eq!(payload["return_reason"], "yield_elapsed");
+    assert_eq!(payload["terminal"], "pipe");
+}
+
+#[test]
+fn caller_timeout_is_the_effective_execution_deadline() {
+    let config = danger_full_access_config();
+    // Windows process-broker startup can exceed 300 ms on cold ARM64 runners.
+    // Keep the command longer than the caller deadline without timing startup.
+    let timeout_ms = if cfg!(windows) { 10_000 } else { 300 };
+    let command = match deepanvil_platform::shell::ShellResolver::for_current_host()
+        .resolve_from_environment()
+        .expect("resolve host shell")
+        .kind()
+    {
+        deepanvil_platform::shell::ShellKind::Posix | deepanvil_platform::shell::ShellKind::GitBash => {
+            "sleep 30"
+        }
+        deepanvil_platform::shell::ShellKind::PowerShell(_) => "Start-Sleep -Seconds 30",
+        deepanvil_platform::shell::ShellKind::Cmd => "ping 127.0.0.1 -n 31 > nul",
+    };
+    // One context owns the terminal service for both the launch and every
+    // later observation of that command.
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    // The command sleeps far longer than its deadline, and the call returns as
+    // soon as the process is registered, so only the deadline can end it.
+    let request = ToolRequest {
+        id: "tool-timeout".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some(command.to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "command": command,
+                "timeout_ms": timeout_ms,
+                "yield_time_ms": 0,
+            })
+            .to_string(),
+        ),
+    };
+    let start = std::time::Instant::now();
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        std::env::current_dir().expect("cwd").as_path(),
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        ToolConfig::default().shell_timeout_secs,
+        Some(&task_registry),
+        None,
+        None,
+    );
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(8),
+        "the launch must return as soon as the process is registered"
+    );
+    assert_eq!(
+        result.status,
+        deepanvil_core::tool_types::ToolStatus::Running,
+        "a zero yield returns while the command is still running"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().expect("terminal contract payload"))
+            .expect("terminal contract is JSON");
+    assert_eq!(
+        payload["effective_deadline_ms"], timeout_ms,
+        "the caller deadline is the effective execution deadline: {payload}"
+    );
+    assert_eq!(
+        payload["deadline_source"], "caller timeout_ms",
+        "the result names the origin of the deadline: {payload}"
+    );
+    assert!(
+        payload["termination_reason"].is_null(),
+        "a yielded command has not terminated: {payload}"
+    );
+    assert_eq!(payload["return_reason"], "yield_elapsed");
+
+    // The supervisor enforces the deadline on its own maintenance tick. Wait
+    // for it, then read the settled terminal state.
+    let task_id = payload["task_id"]
+        .as_str()
+        .expect("task identity")
+        .to_string();
+    let settled = loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(25),
+            "the deadline never stopped the command"
+        );
+        let record = task_registry.get(&task_id).expect("task record");
+        if matches!(
+            record.status,
+            TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::Completed
+        ) {
+            break record;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(
+        matches!(settled.status, TaskStatus::Stopped | TaskStatus::Failed),
+        "a command stopped by its deadline must not be reported as completed: {:?}",
+        settled.status
+    );
+}
+
+#[test]
+fn the_tighter_of_the_caller_deadline_and_the_configured_cap_wins() {
+    let config = danger_full_access_config();
+    // One context owns the terminal service for both the launch and every
+    // later observation of that command.
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let command = host_long_running_command();
+    // The caller asks for five minutes; the administrator cap is one second.
+    let request = ToolRequest {
+        id: "tool-cap".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some(command.to_string()),
+        raw_arguments: Some(
+            serde_json::json!({ "command": command, "timeout_ms": 300_000 }).to_string(),
+        ),
+    };
+
+    let result = context.execute_normal_tool_with_roots_and_cancel(
+        &config,
+        &request,
+        std::env::current_dir().expect("cwd").as_path(),
+        &[],
+        &McpRegistry::default(),
+        &[],
+        ToolConfig::default().output_truncation,
+        1,
+        Some(&task_registry),
+        None,
+        None,
+    );
+
+    let payload_text = result
+        .output
+        .as_deref()
+        .or(result.error.as_deref())
+        .unwrap_or_else(|| panic!("terminal contract payload: {result:?}"));
+    let payload: serde_json::Value =
+        serde_json::from_str(payload_text).expect("terminal contract is JSON");
+    assert_eq!(
+        payload["effective_deadline_ms"], 1_000,
+        "the tighter limit must win: {payload}"
+    );
+    assert_eq!(
+        payload["deadline_source"], "administrator command cap",
+        "the result must name the tighter source instead of silently truncating the caller: {payload}"
+    );
+    assert!(
+        payload["termination_reason"].is_null() || payload["termination_reason"] == "timed_out",
+        "unexpected termination: {payload}"
+    );
+}
+
+#[test]
+fn task_stop_cancels_a_running_shell_task() {
+    // The actor path no longer launches commands, so this covers the retained
+    // task_stop contract: a running shell task becomes stopping and its cancel
+    // token fires.
+    let task_registry = TaskRegistry::new("run-tools".to_string());
+    let shell_task = task_registry.create_shell(
+        "printf before; sleep 30; printf after".to_string(),
+        "printf before; sleep 30; printf after".to_string(),
+    );
+    task_registry
+        .mark_running(&shell_task.id)
+        .expect("mark running");
+    let cancel = task_registry
+        .get(&shell_task.id)
+        .map(|task| task.control.cancel.clone())
+        .expect("task record");
+    assert!(!cancel.is_cancelled());
+
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let stop_request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, shell_task.id)),
+    };
+    let stop_started = std::time::Instant::now();
+    let stop_result = context.execute_task_stop_tool(&stop_request, &task_registry);
+
+    assert_eq!(
+        stop_result.status,
+        deepanvil_core::tool_types::ToolStatus::Completed
+    );
+    assert!(
+        stop_started.elapsed() < std::time::Duration::from_secs(2),
+        "task_stop should return promptly"
+    );
+    assert!(
+        cancel.is_cancelled(),
+        "stopping the task must cancel the running command's token"
+    );
+    let record = task_registry.get(&shell_task.id).expect("task record");
+    assert!(
+        matches!(record.status, TaskStatus::Stopping | TaskStatus::Stopped),
+        "unexpected status: {:?}",
+        record.status
+    );
+}
+
+#[test]
+fn tool_actor_context_classifies_runtime_special_tool_dispatch() {
+    let context = RuntimeToolActorContext::new("run-tools");
+
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::WorkflowDraft), false),
+        RuntimeSpecialToolDispatch::WorkflowDraft
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::WorkflowDraftAction), false),
+        RuntimeSpecialToolDispatch::WorkflowDraftAction
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::Workflow), false),
+        RuntimeSpecialToolDispatch::Workflow
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::Subagent), false),
+        RuntimeSpecialToolDispatch::Subagent
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::TaskList), false),
+        RuntimeSpecialToolDispatch::TaskList
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::TaskStop), false),
+        RuntimeSpecialToolDispatch::TaskStop
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::RequestPermissions), false),
+        RuntimeSpecialToolDispatch::Interaction(RuntimeInteractionToolDispatch::Permission)
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::RequestUserInput), false),
+        RuntimeSpecialToolDispatch::Normal
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::AskUserQuestion), false),
+        RuntimeSpecialToolDispatch::Interaction(RuntimeInteractionToolDispatch::UserInput)
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::WorkflowReadMessages), false),
+        RuntimeSpecialToolDispatch::WorkflowIpc
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::Bash), false),
+        RuntimeSpecialToolDispatch::Normal
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::GetGoal), true),
+        RuntimeSpecialToolDispatch::GetGoal
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::CreateGoal), true),
+        RuntimeSpecialToolDispatch::CreateGoal
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::UpdateGoal), true),
+        RuntimeSpecialToolDispatch::UpdateGoal
+    );
+    assert_eq!(
+        context.classify_dispatch(&tool_request(ToolName::UpdateGoal), false),
+        RuntimeSpecialToolDispatch::Normal
+    );
+}
+
+#[test]
+fn tool_actor_context_executes_workflow_ipc_guardrail_without_child_context() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let request = ToolRequest {
+        id: "mailbox".to_string(),
+        name: ToolName::WorkflowReadMessages,
+        action: ActionKind::Agent,
+        target: Some("findings".to_string()),
+        raw_arguments: Some(serde_json::json!({ "channel": "findings" }).to_string()),
+    };
+
+    let result = context.execute_workflow_ipc_tool(&request, None);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("only available inside workflow child agents")
+    );
+}
+
+#[test]
+fn tool_actor_context_executes_workflow_ipc_against_runtime_trait() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let ipc = FakeWorkflowIpc;
+    let request = ToolRequest {
+        id: "mailbox".to_string(),
+        name: ToolName::WorkflowSendMessage,
+        action: ActionKind::Agent,
+        target: Some("findings".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "channel": "findings",
+                "from": "worker-a",
+                "message": { "status": "ready" }
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context.execute_workflow_ipc_tool(&request, Some(&ipc));
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().expect("output")).unwrap();
+    assert_eq!(output["channel"], "findings");
+    assert_eq!(output["from"], "worker-a");
+    assert_eq!(output["message"]["status"], "ready");
+}
+
+#[test]
+fn tool_actor_context_lists_tasks_with_package3_shape() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_shell("Run server".to_string(), "npm run dev".to_string());
+    registry.mark_running(&task.id).unwrap();
+    let request = ToolRequest {
+        id: "tasks".to_string(),
+        name: ToolName::TaskList,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+
+    let result = context.execute_task_list_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().expect("output")).unwrap();
+    assert_eq!(output["tasks"][0]["id"], task.id);
+    assert_eq!(output["tasks"][0]["subject"], "Run server");
+    assert_eq!(output["tasks"][0]["status"], "running");
+    assert_eq!(output["tasks"][0]["task_type"], "shell");
+    assert_eq!(output["tasks"][0]["command"], "npm run dev");
+    assert_eq!(output["tasks"][0]["blockedBy"], serde_json::json!([]));
+}
+
+#[test]
+fn tool_actor_context_stops_running_task_by_task_id() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_shell("Run server".to_string(), "npm run dev".to_string());
+    registry.mark_running(&task.id).unwrap();
+    let request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, task.id)),
+    };
+
+    let result = context.execute_task_stop_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().expect("output")).unwrap();
+    assert_eq!(output["task_id"], task.id);
+    assert_eq!(output["task_type"], "shell");
+    assert_eq!(output["command"], "npm run dev");
+    assert_eq!(output["message"], "Task stop requested");
+    assert_eq!(
+        registry.get(&task.id).expect("task record").status,
+        TaskStatus::Stopping
+    );
+}
+
+#[test]
+fn tool_actor_context_stops_running_task_by_deprecated_shell_id_alias() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_shell("Run server".to_string(), "npm run dev".to_string());
+    registry.mark_running(&task.id).unwrap();
+    let request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(format!(r#"{{"shell_id":"{}"}}"#, task.id)),
+    };
+
+    let result = context.execute_task_stop_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().expect("output")).unwrap();
+    assert_eq!(output["task_id"], task.id);
+    assert_eq!(
+        registry.get(&task.id).expect("task record").status,
+        TaskStatus::Stopping
+    );
+}
+
+#[test]
+fn tool_actor_context_rejects_task_stop_without_id() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some("{}".to_string()),
+    };
+
+    let result = context.execute_task_stop_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("missing required field: task_id")
+    );
+}
+
+#[test]
+fn tool_actor_context_rejects_unknown_task_stop() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(r#"{"task_id":"missing-task"}"#.to_string()),
+    };
+
+    let result = context.execute_task_stop_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("task 'missing-task' not found")
+    );
+}
+
+#[test]
+fn tool_actor_context_rejects_terminal_task_stop() {
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let registry = TaskRegistry::new("session-1".to_string());
+    let task = registry.create_shell("Run server".to_string(), "npm run dev".to_string());
+    registry.complete(&task.id, "done".to_string()).unwrap();
+    let request = ToolRequest {
+        id: "stop".to_string(),
+        name: ToolName::TaskStop,
+        action: ActionKind::Write,
+        target: None,
+        raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, task.id)),
+    };
+
+    let result = context.execute_task_stop_tool(&request, &registry);
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("task is already completed and cannot be stopped")
+    );
+}
+
+#[test]
+fn tool_actor_context_executes_workflow_draft_preview() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut context = RuntimeToolActorContext::new("run-tools");
+    let request = ToolRequest {
+        id: "draft".to_string(),
+        name: ToolName::WorkflowDraft,
+        action: ActionKind::Write,
+        target: Some("preview workflow".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "script": workflow_script()
+            })
+            .to_string(),
+        ),
+    };
+
+    let result = context
+        .execute_workflow_draft_tool(
+            &request,
+            RuntimeWorkflowDraftRequest {
+                workflows_enabled: true,
+                cwd: temp.path(),
+                session_id: "session-1",
+                max_concurrent_agents: 3,
+            },
+        )
+        .expect("workflow draft result");
+
+    assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+    let output: Value = serde_json::from_str(result.output.as_deref().expect("output")).unwrap();
+    assert_eq!(output["sessionId"], "session-1");
+    assert_eq!(output["cwd"], temp.path().display().to_string());
+    assert_eq!(output["name"], "runtime-draft");
+    assert_eq!(output["description"], "Runtime draft");
+    assert_eq!(output["phases"], serde_json::json!(["main"]));
+    assert_eq!(output["estimatedAgentCount"], 1);
+    assert_eq!(output["maxConfiguredConcurrentAgents"], 3);
+    assert_eq!(output["sourceMutationRisk"], "read_only_likely");
+    let script_path = std::path::Path::new(output["scriptPath"].as_str().expect("script path"));
+    assert!(script_path.ends_with("script.js"));
+    assert!(
+        script_path.starts_with(
+            temp.path()
+                .join(".deepanvil/workflow-sessions/session-1/workflow-drafts")
+        )
+    );
+}
+
+#[test]
+fn controller_turn_started_events_include_agent_task_lifecycle() {
+    let mut output = Vec::new();
+    let mut config = test_run_config();
+    config.provider = ProviderKind::Mock;
+    config.output_format = OutputFormat::Jsonl;
+    config.history_mode = HistoryMode::Disabled;
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.prompt = "reply once".to_string();
+
+    let exit = deepanvil_runtime::controller::run_to_writer(config, &mut output);
+
+    assert_eq!(exit, 0);
+    let events = String::from_utf8(output)
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("json event"))
+        .collect::<Vec<_>>();
+    let session_started = events
+        .iter()
+        .find(|event| event["type"] == "session.started")
+        .expect("session.started event");
+    let turn_started = events
+        .iter()
+        .find(|event| event["type"] == "turn.started")
+        .expect("turn.started event");
+    let session_completed = events
+        .iter()
+        .find(|event| event["type"] == "session.completed")
+        .expect("session.completed event");
+
+    assert_eq!(turn_started["payload"]["task"]["kind"], "agent");
+    assert_eq!(turn_started["payload"]["task"]["status"], "running");
+    assert_eq!(turn_started["payload"]["task"]["turn"], 1);
+    assert_eq!(turn_started["runId"], session_started["runId"]);
+    assert_eq!(session_completed["runId"], session_started["runId"]);
+}
+
+fn workflow_script() -> &'static str {
+    "export const meta = { name: 'runtime-draft', description: 'Runtime draft', phases: ['main'] };\nconst result = await phase('main', async () => agent('inspect repo'));\nexport default result;"
+}
+
+struct FakeWorkflowIpc;
+
+impl RuntimeWorkflowIpc for FakeWorkflowIpc {
+    fn send_message(
+        &self,
+        channel: &str,
+        from: Option<&str>,
+        message: Value,
+    ) -> Result<Value, String> {
+        Ok(serde_json::json!({
+            "channel": channel,
+            "from": from.unwrap_or("default"),
+            "message": message,
+        }))
+    }
+
+    fn read_messages(&self, channel: &str) -> Result<Value, String> {
+        Ok(serde_json::json!([{ "channel": channel }]))
+    }
+
+    fn clear_messages(&self, channel: &str) -> Result<Value, String> {
+        Ok(serde_json::json!({ "cleared": channel }))
+    }
+
+    fn create_task_list(&self, name: &str, items: Vec<Value>) -> Result<Value, String> {
+        Ok(serde_json::json!({ "name": name, "items": items }))
+    }
+
+    fn claim_task(&self, name: &str, by: Option<&str>) -> Result<Value, String> {
+        Ok(serde_json::json!({ "name": name, "by": by }))
+    }
+
+    fn complete_task(
+        &self,
+        name: &str,
+        task_id: &str,
+        result: Value,
+        by: Option<&str>,
+    ) -> Result<Value, String> {
+        Ok(serde_json::json!({
+            "name": name,
+            "task_id": task_id,
+            "result": result,
+            "by": by,
+        }))
+    }
+
+    fn list_tasks(&self, name: &str) -> Result<Value, String> {
+        Ok(serde_json::json!({ "name": name, "tasks": [] }))
+    }
+}
+
+fn tool_request(name: ToolName) -> ToolRequest {
+    ToolRequest {
+        id: "tool-1".to_string(),
+        name,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: None,
+    }
+}
+
+fn sandbox_seatbelt_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            deepanvil_tools::sandbox::enforcement_state(),
+            deepanvil_core::capability::EnforcementState::Enforced
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn test_run_config() -> RunConfig {
+    RunConfig {
+        app_version: "0.0.0-test".to_string(),
+        prompt: String::new(),
+        cwd: Some(std::env::current_dir().expect("cwd")),
+        output_format: OutputFormat::Jsonl,
+        approval_mode: ApprovalMode::FullAuto,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::from_unchecked(Some("auto".to_string())),
+        model_runtime: Default::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode: HistoryMode::Disabled,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: Default::default(),
+        runtime_workspace_roots: None,
+        permission_rules: PermissionRules::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig::default(),
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::Dark,
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
