@@ -2488,3 +2488,833 @@ fn server_mode_mcp_tool_uses_configured_transport_timeout() {
         .iter()
         .find(|item| {
             item["item"]["type"] == "mcpToolCall"
+                && item["item"]["server"] == "slow"
+                && item["item"]["tool"] == "wait"
+                && item["item"]["status"] == "failed"
+                && item["item"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|error| {
+                        error.contains("MCP request 'tools/call' timed out after 100ms")
+                    })
+        })
+        .unwrap_or_else(|| panic!("persisted mcp timeout item missing: {persisted_items_data:?}"));
+    assert_eq!(persisted_mcp_item["item"]["server"], "slow");
+    assert_eq!(persisted_mcp_item["item"]["tool"], "wait");
+    assert_eq!(persisted_mcp_item["item"]["status"], "failed");
+    assert!(
+        persisted_mcp_item["item"]["error"]["message"]
+            .as_str()
+            .is_some_and(|error| error.contains("MCP request 'tools/call' timed out after 100ms")),
+        "persisted mcp item error did not include transport timeout: {persisted_mcp_item}"
+    );
+    assert_eq!(
+        persisted_mcp_item["item"]["arguments"],
+        serde_json::json!({})
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_resumes_active_thread_turn_before_cancellation_checkpoint() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    write_sleep_hook_config(&home, 0.8);
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-slow","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"resume active turn"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write slow turn");
+        stdin.flush().expect("flush slow turn");
+    }
+    let turn_started = child.expect_event("turn-slow", "turn_started");
+    let turn_id = turn_started["turnId"]
+        .as_str()
+        .expect("logical turn id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"interrupt-active","method":"turn/interrupt","params":{{"threadId":"{}","turnId":"{}"}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write turn/interrupt");
+        writeln!(
+            stdin,
+            r#"{{"id":"interrupt-active-duplicate","method":"turn/interrupt","params":{{"threadId":"{}","turnId":"{}"}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write duplicate turn/interrupt");
+        writeln!(
+            stdin,
+            r#"{{"id":"resume-active","method":"turn/resume","params":{{"threadId":"{}","turnId":"{}"}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write turn/resume");
+        writeln!(
+            stdin,
+            r#"{{"id":"resume-active-duplicate","method":"turn/resume","params":{{"threadId":"{}","turnId":"{}"}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write duplicate turn/resume");
+        stdin.flush().expect("flush turn controls");
+    }
+
+    let interrupt = child.expect_event("interrupt-active", "turn_controlled");
+    assert_eq!(interrupt["status"], "interrupted");
+    let duplicate_interrupt = child.expect_event("interrupt-active-duplicate", "turn_controlled");
+    assert_eq!(duplicate_interrupt["status"], "interrupted");
+    let resume = child.expect_event("resume-active", "turn_controlled");
+    assert_eq!(resume["status"], "resumed");
+    let duplicate_resume = child.expect_event("resume-active-duplicate", "turn_controlled");
+    assert_eq!(duplicate_resume["status"], "resumed");
+
+    let completed = child.expect_event("turn-slow", "turn_completed");
+    assert_eq!(
+        completed["status"], "success",
+        "resumed turn failed: {completed}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let terminal_events = parse_jsonl(&output.stdout)
+        .into_iter()
+        .filter(|event| event["id"] == "turn-slow" && event["event"] == "turn_completed")
+        .collect::<Vec<_>>();
+    assert_eq!(terminal_events.len(), 1);
+}
+
+#[test]
+fn server_mode_steers_active_thread_turn_as_user_item() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    write_sleep_hook_config(&home, 0.8);
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-slow","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"slow steerable turn"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write slow turn");
+        stdin.flush().expect("flush slow turn");
+    }
+    let turn_started = child.expect_event("turn-slow", "turn_started");
+    let turn_id = turn_started["turnId"]
+        .as_str()
+        .expect("logical turn id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"steer-active","method":"turn/steer","params":{{"threadId":"{}","turnId":"{}","input":[{{"type":"text","text":"mock_history_echo"}}]}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write turn/steer");
+        stdin.flush().expect("flush turn/steer");
+    }
+
+    let controlled = child.expect_event("steer-active", "turn_controlled");
+    assert_eq!(controlled["action"], "steer");
+    assert_eq!(controlled["turnId"], turn_id);
+    assert_eq!(controlled["status"], "steered");
+    assert_eq!(controlled["input"], "mock_history_echo");
+
+    let remaining = child.drain_events_until_event("turn-slow", "turn_completed");
+    let item_started = remaining
+        .iter()
+        .find(|event| event["id"] == "steer-active" && event["event"] == "item_started")
+        .expect("active steer should emit a user item event");
+    assert_eq!(item_started["threadId"], thread_id);
+    assert_eq!(item_started["turnId"], turn_id);
+    assert_eq!(item_started["item"]["type"], "user_message");
+    assert_eq!(item_started["item"]["role"], "user");
+    assert_eq!(item_started["item"]["content"], "mock_history_echo");
+
+    let completed = remaining
+        .iter()
+        .find(|event| event["id"] == "turn-slow" && event["event"] == "turn_completed")
+        .expect("turn completion event");
+    assert_eq!(completed["status"], "success");
+    let message_text = remaining
+        .iter()
+        .filter(|event| event["id"] == "turn-slow" && event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+    assert!(
+        message_text.contains("slow steerable turn | mock_history_echo"),
+        "active steer should be visible to the running model context, got: {message_text}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_steers_active_thread_turn_with_multi_text_input() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    write_sleep_hook_config(&home, 0.8);
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-slow","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"slow steerable turn"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write slow turn");
+        stdin.flush().expect("flush slow turn");
+    }
+    let turn_started = child.expect_event("turn-slow", "turn_started");
+    let turn_id = turn_started["turnId"]
+        .as_str()
+        .expect("logical turn id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"steer-active","method":"turn/steer","params":{{"threadId":"{}","turnId":"{}","input":[{{"type":"text","text":"mock_history_echo"}},{{"type":"text","text":"second steer"}}]}}}}"#,
+            thread_id, turn_id
+        )
+        .expect("write turn/steer");
+        stdin.flush().expect("flush turn/steer");
+    }
+
+    let controlled = child.expect_event("steer-active", "turn_controlled");
+    assert_eq!(controlled["status"], "steered");
+    assert_eq!(controlled["input"], "mock_history_echo\nsecond steer");
+
+    let remaining = child.drain_events_until_event("turn-slow", "turn_completed");
+    let item_started = remaining
+        .iter()
+        .find(|event| event["id"] == "steer-active" && event["event"] == "item_started")
+        .expect("active steer should emit a user item event");
+    assert_eq!(
+        item_started["item"]["content"],
+        "mock_history_echo\nsecond steer"
+    );
+
+    let message_text = remaining
+        .iter()
+        .filter(|event| event["id"] == "turn-slow" && event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+    assert!(
+        message_text.contains("slow steerable turn | mock_history_echo\nsecond steer"),
+        "multi-text steer input should be visible to the running model context, got: {message_text}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_rejects_completed_turn_controls() {
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-done","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"finish quickly"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write completed turn");
+        stdin.flush().expect("flush completed turn");
+    }
+    let completed = child.expect_event("turn-done", "turn_completed");
+    assert_eq!(completed["status"], "success");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turns-after-done","method":"thread/turns/list","params":{{"threadId":"{}","limit":1}}}}"#,
+            thread_id
+        )
+        .expect("write turns list");
+        stdin.flush().expect("flush turns list");
+    }
+    let turns = child.expect_event("turns-after-done", "thread_turns_list");
+    let completed_turn_id = turns["data"][0]["turnId"]
+        .as_str()
+        .expect("completed turn id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"interrupt-completed","method":"turn/interrupt","params":{{"turnId":"{}"}}}}"#,
+            completed_turn_id
+        )
+        .expect("write completed turn interrupt");
+        writeln!(
+            stdin,
+            r#"{{"id":"steer-completed","method":"turn/steer","params":{{"turnId":"{}","input":[{{"type":"text","text":"too late"}}]}}}}"#,
+            completed_turn_id
+        )
+        .expect("write completed turn steer");
+        stdin.flush().expect("flush completed turn controls");
+    }
+
+    child.close_stdin();
+    let interrupt = child.expect_event("interrupt-completed", "error");
+    assert_eq!(
+        interrupt["message"],
+        format!("turn is not active: {completed_turn_id}")
+    );
+    let steer = child.expect_event("steer-completed", "error");
+    assert_eq!(
+        steer["message"],
+        format!("turn is not active: {completed_turn_id}")
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_active_turn_id_matches_persisted_turn_id() {
+    let home = tempdir().expect("temp deepanvil home");
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .env("DEEPANVIL_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-one","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"persisted turn id contract"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write turn/start");
+        stdin.flush().expect("flush turn/start");
+    }
+    let turn_started = child.expect_event("turn-one", "turn_started");
+    let active_turn_id = turn_started["turnId"]
+        .as_str()
+        .expect("active turn id")
+        .to_string();
+    let runtime_task_id = turn_started["task"]["task_id"]
+        .as_str()
+        .expect("runtime task id");
+    assert_ne!(active_turn_id, runtime_task_id);
+    child.expect_event("turn-one", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turns","method":"thread/turns/list","params":{{"threadId":"{}","limit":1}}}}"#,
+            thread_id
+        )
+        .expect("write turns list");
+    }
+    child.close_stdin();
+
+    let turns = child.expect_event("turns", "thread_turns_list");
+    let persisted_turn_id = turns["data"][0]["turnId"]
+        .as_str()
+        .expect("persisted turn id");
+    assert_eq!(active_turn_id, persisted_turn_id);
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_rejects_turn_control_thread_mismatch() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    write_sleep_hook_config(&home, 0.8);
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-a","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread a start");
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-b","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread b start");
+        stdin.flush().expect("flush thread starts");
+    }
+    let thread_a = child.expect_event("thread-a", "thread_started");
+    let thread_b = child.expect_event("thread-b", "thread_started");
+    let thread_a_id = thread_a["threadId"].as_str().expect("thread a id");
+    let thread_b_id = thread_b["threadId"].as_str().expect("thread b id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-a","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"slow on a"}}]}}}}"#,
+            thread_a_id
+        )
+        .expect("write thread a turn");
+        stdin.flush().expect("flush thread a turn");
+    }
+    let turn_started = child.expect_event("turn-a", "turn_started");
+    let turn_id = turn_started["turnId"].as_str().expect("logical turn id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"interrupt-mismatch","method":"turn/interrupt","params":{{"threadId":"{}","turnId":"{}"}}}}"#,
+            thread_b_id, turn_id
+        )
+        .expect("write mismatched interrupt");
+        stdin.flush().expect("flush mismatched interrupt");
+    }
+
+    let error = child.expect_event("interrupt-mismatch", "error");
+    assert_eq!(
+        error["message"],
+        format!("turn {turn_id} does not belong to thread {thread_b_id}")
+    );
+
+    let completed = child.expect_event("turn-a", "turn_completed");
+    assert_eq!(completed["status"], "success");
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_controls_runtime_shell_session() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script(
+            r#"read line; printf 'server:%s\n' "$line""#,
+            "& $env:COMSPEC /D /V:ON /S /C 'set /p line=& echo server:!line!'",
+        );
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "interactive server shell"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+    assert_eq!(started["status"], "running");
+    assert_eq!(started["requestedTerminalMode"], "pipe");
+    assert_eq!(started["effectiveTerminalMode"], "pipe");
+    assert_eq!(
+        started["command"],
+        platform_shell_script(
+            r#"read line; printf 'server:%s\n' "$line""#,
+            "& $env:COMSPEC /D /V:ON /S /C 'set /p line=& echo server:!line!'"
+        )
+    );
+    assert!(started["taskId"].as_str().is_some_and(|id| !id.is_empty()));
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-write","method":"shell/write","params":{{"shellId":"{}","input":"from-server\n"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/write");
+        stdin.flush().expect("flush shell/write");
+    }
+    let written = child.expect_event("shell-write", "shell_updated");
+    assert_eq!(written["shellId"], shell_id);
+    assert_eq!(written["status"], "running");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-close","method":"shell/close","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/close");
+        stdin.flush().expect("flush shell/close");
+    }
+    let closed = child.expect_event("shell-close", "shell_updated");
+    assert_eq!(closed["status"], "stdin_closed");
+
+    let mut read_events = Vec::new();
+    let read_deadline = Instant::now() + Duration::from_secs(5);
+    for attempt in 0.. {
+        let request_id = format!("shell-read-{attempt}");
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"{}","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+                request_id, shell_id
+            )
+            .expect("write shell/read");
+            stdin.flush().expect("flush shell/read");
+        }
+        let events = read_events_until_shell_read_response(&mut child, &request_id);
+        let completed = events
+            .iter()
+            .any(|event| event["event"] == "shell_completed");
+        read_events.extend(events);
+        if completed {
+            break;
+        }
+        assert!(
+            Instant::now() < read_deadline,
+            "shell/read did not observe shell completion before deadline; events={read_events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.close_stdin();
+    assert!(
+        read_events
+            .iter()
+            .any(|event| event["event"] == "shell_output_delta"),
+        "shell/read should stream output delta before completion"
+    );
+    assert!(
+        read_events
+            .iter()
+            .any(|event| event["event"] == "shell_exited"),
+        "shell/read should stream shell_exited before legacy completion"
+    );
+    let completed = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_completed")
+        .expect("shell_completed event");
+    assert_eq!(completed["shellId"], shell_id);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["exitCode"], 0, "{completed:?}");
+    assert_eq!(
+        completed["stdout"],
+        platform_shell_script("server:from-server\n", "server:from-server\r\n")
+    );
+    assert_eq!(completed["stderr"], "");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_returns_buffered_output() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command(
+                    "printf 'legacy-out'; printf 'legacy-err' >&2",
+                    "process.stdout.write('legacy-out'); process.stderr.write('legacy-err')"
+                ),
+                "tty": false,
+                "streamStdin": false,
+                "streamStdoutStderr": false
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let completed = events
+        .iter()
+        .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
+        .unwrap_or_else(|| {
+            panic!(
+                "command_exec_completed event; events={events:?}; stdout={:?}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(completed["exitCode"], 0, "{completed:?}");
+    assert_eq!(completed["stdout"], "legacy-out");
+    assert_eq!(completed["stderr"], "legacy-err");
+}
+
+#[cfg(windows)]
+#[test]
+fn server_mode_command_exec_preserves_native_windows_argv() {
+    let workspace = tempdir().expect("workspace");
+    let expected_args = vec![
+        "".to_string(),
+        "two words".to_string(),
+        "single'quote".to_string(),
+        "double\"quote".to_string(),
+        "&|<>^%!".to_string(),
+        "line one\nline two".to_string(),
+        r"路径\文件.txt".to_string(),
+    ];
+    let mut command = vec![
+        "node".to_string(),
+        "-e".to_string(),
+        "process.stdout.write(JSON.stringify(process.argv.slice(1)))".to_string(),
+    ];
+    command.extend(expected_args.iter().cloned());
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {"command": command}
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let completed = events
+        .iter()
+        .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_eq!(completed["exitCode"], 0, "{completed:?}");
+    assert_eq!(
+        completed["stdout"],
+        serde_json::to_string(&expected_args).expect("expected argv json")
+    );
+    assert_eq!(completed["stderr"], "");
+}
+
+#[test]
+fn server_mode_command_exec_preserves_legacy_script_command() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
