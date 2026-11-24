@@ -774,3 +774,778 @@ fn server_thread_runtime_resumes_and_forks_persisted_threads() {
             .iter()
             .map(|turn| turn.turn_id.clone())
             .collect::<Vec<_>>();
+        assert!(!inherited_turn_ids.is_empty());
+        assert!(
+            inherited_turn_ids
+                .iter()
+                .all(|turn_id| turn_id.starts_with("turn_"))
+        );
+        assert_eq!(
+            inherited_turn_ids.iter().collect::<HashSet<_>>().len(),
+            inherited_turn_ids.len(),
+            "each inherited turn has an id of its own"
+        );
+
+        let mut fork_output = Vec::new();
+        runtime
+            .run_turn(
+                &config,
+                &forked_id,
+                "new fork turn",
+                request_writer(&mut fork_output),
+            )
+            .expect("run fork turn");
+        let emitted_fork_turn_id = parse_jsonl(&fork_output)
+            .into_iter()
+            .find(|event| event["event"] == "turn_started")
+            .and_then(|event| event["turnId"].as_str().map(ToString::to_string))
+            .expect("emitted fork turn id");
+        let fork_turns = SessionStore::new()
+            .list_thread_turns(
+                &forked_id,
+                None,
+                usize::MAX,
+                SortDirection::Asc,
+                deepanvil_runtime::history::TurnItemsView::Full,
+            )
+            .expect("read fork turns after execution");
+        assert_eq!(
+            fork_turns
+                .data
+                .iter()
+                .take(inherited_turn_ids.len())
+                .map(|turn| turn.turn_id.clone())
+                .collect::<Vec<_>>(),
+            inherited_turn_ids
+        );
+        assert_eq!(
+            fork_turns.data.last().map(|turn| turn.turn_id.as_str()),
+            Some(emitted_fork_turn_id.as_str())
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_resume_and_fork_inherit_stored_permission_profile() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut original = test_run_config(home);
+        original.history_mode = HistoryMode::Record;
+        original.active_permission_profile = Some(ActivePermissionProfile::new(
+            "locked-down",
+            Some(":workspace"),
+        ));
+        original.approval_mode = ApprovalMode::Plan;
+        original.permission_rules = PermissionRules {
+            rules: vec![PermissionRule::new("bash", "cargo *", Decision::Allow)],
+        };
+
+        let parent_id = runtime.start_thread(&original).expect("start thread");
+
+        let mut current = test_run_config(home);
+        current.history_mode = HistoryMode::Record;
+        current.approval_mode = ApprovalMode::FullAuto;
+        current.permission_rules = PermissionRules::default();
+
+        let resumed_id = runtime
+            .resume_thread(&current, &parent_id)
+            .expect("resume thread");
+        let forked_id = runtime
+            .fork_thread(&current, &parent_id)
+            .expect("fork thread");
+
+        let store = SessionStore::new();
+        let summaries = store
+            .list_threads(
+                None,
+                10,
+                ThreadListFilters::default(),
+                ThreadSortKey::UpdatedAt,
+                SortDirection::Desc,
+                None,
+            )
+            .expect("list threads")
+            .data;
+        let resumed = summaries
+            .iter()
+            .find(|thread| thread.thread_id == resumed_id)
+            .expect("resumed summary");
+        assert_eq!(resumed.approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(
+            resumed.active_permission_profile,
+            Some(ActivePermissionProfile::new(
+                "locked-down",
+                Some(":workspace")
+            ))
+        );
+        assert_eq!(resumed.permission_rule_count, 1);
+
+        let forked = summaries
+            .iter()
+            .find(|thread| thread.thread_id == forked_id)
+            .expect("forked summary");
+        assert_eq!(forked.approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(
+            forked.active_permission_profile,
+            Some(ActivePermissionProfile::new(
+                "locked-down",
+                Some(":workspace")
+            ))
+        );
+        assert_eq!(forked.permission_rule_count, 1);
+    });
+}
+
+#[test]
+fn server_thread_runtime_resume_and_fork_apply_explicit_permission_override() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut original = test_run_config(home);
+        original.history_mode = HistoryMode::Record;
+        original.active_permission_profile = Some(ActivePermissionProfile::new(
+            "locked-down",
+            Some(":workspace"),
+        ));
+        original.approval_mode = ApprovalMode::Plan;
+        original.permission_rules = PermissionRules {
+            rules: vec![PermissionRule::new("bash", "cargo *", Decision::Allow)],
+        };
+
+        let parent_id = runtime.start_thread(&original).expect("start thread");
+
+        let mut current = test_run_config(home);
+        current.history_mode = HistoryMode::Record;
+        current.approval_mode = ApprovalMode::FullAuto;
+        current.permission_rules = PermissionRules {
+            rules: vec![PermissionRule::new("bash", "npm *", Decision::Deny)],
+        };
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: Some(ActivePermissionProfile::new(
+                "workspace-plus",
+                Some(":workspace"),
+            )),
+            approval_mode: Some(ApprovalMode::AutoEdit),
+            runtime_workspace_roots: None,
+            permission_rules: Some(PermissionRules {
+                rules: vec![PermissionRule::new(
+                    "bash",
+                    "cargo test *",
+                    Decision::Prompt,
+                )],
+            }),
+            permission_updates: Vec::new(),
+        };
+
+        let resumed_id = runtime
+            .resume_thread_with_permissions(&current, &parent_id, override_profile.clone())
+            .expect("resume thread");
+        let forked_id = runtime
+            .fork_thread_with_permissions(&current, &parent_id, override_profile)
+            .expect("fork thread");
+
+        let store = SessionStore::new();
+        let summaries = store
+            .list_threads(
+                None,
+                10,
+                ThreadListFilters::default(),
+                ThreadSortKey::UpdatedAt,
+                SortDirection::Desc,
+                None,
+            )
+            .expect("list threads")
+            .data;
+        for thread_id in [&resumed_id, &forked_id] {
+            let thread = summaries
+                .iter()
+                .find(|thread| thread.thread_id == *thread_id)
+                .expect("listed thread");
+            assert_eq!(thread.approval_mode, Some(ApprovalMode::AutoEdit));
+            assert_eq!(
+                thread.active_permission_profile,
+                Some(ActivePermissionProfile::new(
+                    "workspace-plus",
+                    Some(":workspace")
+                ))
+            );
+            assert_eq!(thread.permission_rule_count, 1);
+        }
+
+        let resumed = store.load_session(&resumed_id).expect("load resumed");
+        assert_eq!(
+            resumed.meta.active_permission_profile,
+            Some(ActivePermissionProfile::new(
+                "workspace-plus",
+                Some(":workspace")
+            ))
+        );
+        assert_eq!(resumed.meta.approval_mode, Some(ApprovalMode::AutoEdit));
+        assert_eq!(
+            resumed.meta.permission_rules.rules[0].pattern.as_deref(),
+            Some("cargo test *")
+        );
+        assert_eq!(
+            resumed.meta.permission_rules.rules[0].decision,
+            Decision::Prompt
+        );
+
+        let forked = store.load_session(&forked_id).expect("load forked");
+        assert_eq!(
+            forked.meta.active_permission_profile,
+            Some(ActivePermissionProfile::new(
+                "workspace-plus",
+                Some(":workspace")
+            ))
+        );
+        assert_eq!(forked.meta.approval_mode, Some(ApprovalMode::AutoEdit));
+        assert_eq!(
+            forked.meta.permission_rules.rules[0].pattern.as_deref(),
+            Some("cargo test *")
+        );
+        assert_eq!(
+            forked.meta.permission_rules.rules[0].decision,
+            Decision::Prompt
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_turn_start_applies_persistent_permission_override() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        config.approval_mode = ApprovalMode::Plan;
+        config.permission_rules = PermissionRules {
+            rules: vec![PermissionRule::new("bash", "cargo *", Decision::Allow)],
+        };
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: None,
+            approval_mode: Some(ApprovalMode::FullAuto),
+            runtime_workspace_roots: None,
+            permission_rules: Some(PermissionRules {
+                rules: vec![PermissionRule::new(
+                    "bash",
+                    "cargo test *",
+                    Decision::Prompt,
+                )],
+            }),
+            permission_updates: Vec::new(),
+        };
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                override_profile,
+                Vec::new(),
+            )
+            .expect("run turn with permissions");
+
+        let store = SessionStore::new();
+        let persisted = store.load_session(&thread_id).expect("load session");
+        assert_eq!(persisted.meta.approval_mode, Some(ApprovalMode::FullAuto));
+        assert_eq!(persisted.meta.permission_rules.rules.len(), 1);
+        assert_eq!(
+            persisted.meta.permission_rules.rules[0].pattern.as_deref(),
+            Some("cargo test *")
+        );
+
+        let summaries = store
+            .list_threads(
+                None,
+                10,
+                ThreadListFilters::default(),
+                ThreadSortKey::UpdatedAt,
+                SortDirection::Desc,
+                None,
+            )
+            .expect("list threads")
+            .data;
+        let thread = summaries
+            .iter()
+            .find(|thread| thread.thread_id == thread_id)
+            .expect("listed thread");
+        assert_eq!(thread.approval_mode, Some(ApprovalMode::FullAuto));
+        assert_eq!(thread.permission_rule_count, 1);
+    });
+}
+
+#[test]
+fn server_thread_runtime_turn_start_applies_incremental_permission_updates() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        config.approval_mode = ApprovalMode::Plan;
+        config.permission_rules = PermissionRules {
+            rules: vec![
+                PermissionRule::new("bash", "cargo *", Decision::Allow),
+                PermissionRule::new("bash", "rm -rf *", Decision::Deny),
+                PermissionRule::new("write_file", "/tmp/**", Decision::Prompt),
+            ],
+        };
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: None,
+            approval_mode: None,
+            runtime_workspace_roots: None,
+            permission_rules: None,
+            permission_updates: vec![
+                PermissionUpdate::SetMode {
+                    destination: "session".to_string(),
+                    mode: ApprovalMode::FullAuto,
+                },
+                PermissionUpdate::RemoveRules {
+                    destination: "session".to_string(),
+                    behavior: Decision::Allow,
+                    rules: vec![PermissionRuleValue::new("bash", Some("cargo *"))],
+                },
+                PermissionUpdate::AddRules {
+                    destination: "session".to_string(),
+                    behavior: Decision::Allow,
+                    rules: vec![PermissionRuleValue::new("bash", Some("cargo test *"))],
+                },
+                PermissionUpdate::ReplaceRules {
+                    destination: "session".to_string(),
+                    behavior: Decision::Prompt,
+                    rules: vec![PermissionRuleValue::new(
+                        "write_file",
+                        Some("/workspace/**"),
+                    )],
+                },
+            ],
+        };
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                override_profile,
+                Vec::new(),
+            )
+            .expect("run turn with permission updates");
+
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert_eq!(persisted.meta.approval_mode, Some(ApprovalMode::FullAuto));
+        assert_eq!(
+            persisted.meta.permission_rules.rules,
+            vec![
+                PermissionRule::new("bash", "rm -rf *", Decision::Deny),
+                PermissionRule::new("bash", "cargo test *", Decision::Allow),
+                PermissionRule::new("write_file", "/workspace/**", Decision::Prompt),
+            ]
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_keeps_rules_without_a_pattern_for_the_whole_tool() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        config.permission_rules = PermissionRules {
+            rules: vec![PermissionRule::whole_tool("write_file", Decision::Deny)],
+        };
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: None,
+            approval_mode: None,
+            runtime_workspace_roots: None,
+            permission_rules: None,
+            permission_updates: vec![PermissionUpdate::AddRules {
+                destination: "session".to_string(),
+                behavior: Decision::Prompt,
+                rules: vec![PermissionRuleValue::new("edit", None::<String>)],
+            }],
+        };
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                override_profile,
+                Vec::new(),
+            )
+            .expect("run turn with a rule for a whole tool");
+
+        // Neither rule comes back as the glob `*`, which in a path covers
+        // only one directory.
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert_eq!(
+            persisted.meta.permission_rules.rules,
+            vec![
+                PermissionRule::whole_tool("write_file", Decision::Deny),
+                PermissionRule::whole_tool("edit", Decision::Prompt),
+            ]
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_turn_start_persists_directory_permission_updates() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        let extra = home.join("extra");
+        let removed = home.join("removed");
+        std::fs::create_dir_all(&extra).expect("extra dir");
+        std::fs::create_dir_all(&removed).expect("removed dir");
+        config.additional_working_directories =
+            vec![AdditionalWorkingDirectory::new(removed.clone(), "session")];
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: None,
+            approval_mode: None,
+            runtime_workspace_roots: None,
+            permission_rules: None,
+            permission_updates: vec![
+                PermissionUpdate::AddDirectories {
+                    directories: vec![AdditionalWorkingDirectory::new(extra.clone(), "session")],
+                },
+                PermissionUpdate::RemoveDirectories {
+                    destination: "session".to_string(),
+                    directories: vec![removed.clone()],
+                },
+            ],
+        };
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                override_profile,
+                Vec::new(),
+            )
+            .expect("run turn with directory updates");
+
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert_eq!(
+            persisted.meta.additional_working_directories,
+            vec![AdditionalWorkingDirectory::new(extra, "session")]
+        );
+    });
+}
+
+#[test]
+fn server_thread_directory_update_cannot_forge_metadata_escalation() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        let git_dir = home.join(".git");
+        std::fs::create_dir_all(&git_dir).expect("git dir");
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let override_profile = PermissionProfileOverride {
+            active_permission_profile: None,
+            approval_mode: None,
+            runtime_workspace_roots: None,
+            permission_rules: None,
+            permission_updates: vec![PermissionUpdate::AddDirectories {
+                directories: vec![AdditionalWorkingDirectory::new(
+                    git_dir.clone(),
+                    "session-metadata",
+                )],
+            }],
+        };
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                override_profile,
+                Vec::new(),
+            )
+            .expect("run turn with forged directory source");
+
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert!(
+            !persisted
+                .meta
+                .additional_working_directories
+                .iter()
+                .any(|directory| {
+                    directory.path == git_dir && directory.source == "session-metadata"
+                }),
+            "reserved metadata sources must be ignored by ordinary directory updates"
+        );
+        assert!(
+            persisted.meta.metadata_writable_directories.is_empty(),
+            "ordinary permission updates must not mint metadata escalation authority"
+        );
+    });
+}
+
+#[test]
+fn server_thread_start_cannot_forge_metadata_escalation() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        let git_dir = home.join(".git");
+        std::fs::create_dir_all(&git_dir).expect("git dir");
+        config.additional_working_directories = vec![AdditionalWorkingDirectory::new(
+            git_dir.clone(),
+            "session-metadata",
+        )];
+
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+
+        assert!(
+            persisted.meta.additional_working_directories.is_empty(),
+            "reserved metadata sources must be ignored at the runtime boundary"
+        );
+        assert!(
+            persisted.meta.metadata_writable_directories.is_empty(),
+            "runtime configuration must not mint metadata escalation authority"
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_turn_start_persists_runtime_workspace_roots() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        let old_root = home.join("old-root");
+        let new_root = home.join("new-root");
+        std::fs::create_dir_all(&old_root).expect("old root");
+        std::fs::create_dir_all(&new_root).expect("new root");
+        config.runtime_workspace_roots = Some(vec![old_root.clone()]);
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                PermissionProfileOverride {
+                    active_permission_profile: None,
+                    approval_mode: None,
+                    runtime_workspace_roots: Some(vec![new_root.clone()]),
+                    permission_rules: None,
+                    permission_updates: Vec::new(),
+                },
+                Vec::new(),
+            )
+            .expect("run turn with runtime workspace roots");
+
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert_eq!(
+            persisted.meta.runtime_workspace_roots,
+            vec![new_root.clone()]
+        );
+        let projection = runtime
+            .read_thread(&thread_id, false, false)
+            .expect("read live projection");
+        assert_eq!(projection.runtime_workspace_roots, vec![new_root]);
+    });
+}
+
+#[test]
+fn server_thread_runtime_turn_start_persists_active_permission_profile() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let mut config = test_run_config(home);
+        config.history_mode = HistoryMode::Record;
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+
+        runtime
+            .run_turn_with_permissions(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                PermissionProfileOverride {
+                    active_permission_profile: Some(ActivePermissionProfile::new(
+                        "locked-down",
+                        Some(":workspace"),
+                    )),
+                    approval_mode: None,
+                    runtime_workspace_roots: None,
+                    permission_rules: None,
+                    permission_updates: Vec::new(),
+                },
+                Vec::new(),
+            )
+            .expect("run turn with active profile");
+
+        let persisted = SessionStore::new()
+            .load_session(&thread_id)
+            .expect("load session");
+        assert_eq!(
+            persisted.meta.active_permission_profile,
+            Some(ActivePermissionProfile::new(
+                "locked-down",
+                Some(":workspace")
+            ))
+        );
+    });
+}
+
+#[test]
+fn server_thread_runtime_runs_turn_and_preserves_conversation() {
+    with_deepanvil_home(|home| {
+        let mut runtime = start_server_runtime();
+        let config = test_run_config(home);
+        let thread_id = runtime.start_thread(&config).expect("start thread");
+
+        let mut first_output = Vec::new();
+        runtime
+            .run_turn(
+                &config,
+                &thread_id,
+                "first prompt",
+                request_writer(&mut first_output),
+            )
+            .expect("run first turn");
+        let first_events = parse_jsonl(&first_output);
+        assert!(
+            first_events
+                .iter()
+                .any(|event| event["event"] == "turn_started")
+        );
+        assert!(
+            first_events
+                .iter()
+                .any(|event| event["event"] == "turn_completed")
+        );
+
+        let mut second_output = Vec::new();
+        runtime
+            .run_turn(
+                &config,
+                &thread_id,
+                "mock_history_echo",
+                request_writer(&mut second_output),
+            )
+            .expect("run second turn");
+        let second_events = parse_jsonl(&second_output);
+        let echoed = second_events
+            .iter()
+            .filter(|event| event["event"] == "message_delta")
+            .filter_map(|event| event["text"].as_str())
+            .collect::<String>();
+        assert!(
+            echoed.contains("first prompt | mock_history_echo"),
+            "expected second turn to see prior thread history, got: {echoed}"
+        );
+
+        let projection = runtime
+            .read_thread(&thread_id, true, true)
+            .expect("read live projection");
+        assert_eq!(projection.message_count, 5);
+        assert!(
+            projection
+                .messages
+                .iter()
+                .any(|item| { item["role"] == "user" && item["content"] == "first prompt" })
+        );
+        assert!(projection.turns.iter().any(|turn| {
+            turn.thread_id == thread_id
+                && turn
+                    .items
+                    .iter()
+                    .any(|item| item["role"] == "user" && item["content"] == "mock_history_echo")
+        }));
+    });
+}
+
+fn start_server_runtime() -> JsonlSurfaceAdapter {
+    JsonlSurfaceAdapter::start().expect("start server runtime")
+}
+
+fn request_writer<'a>(output: &'a mut Vec<u8>) -> impl Write + 'a {
+    deepanvil_runtime::server::ServerRequestWriter::new(Value::from("turn"), output)
+}
+
+fn test_run_config(cwd: &std::path::Path) -> RunConfig {
+    RunConfig {
+        app_version: "0.0.0-test".to_string(),
+        prompt: String::new(),
+        cwd: Some(cwd.to_path_buf()),
+        output_format: OutputFormat::Jsonl,
+        approval_mode: ApprovalMode::FullAuto,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::parse(None).expect("model"),
+        model_runtime: Default::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode: HistoryMode::Disabled,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: Default::default(),
+        runtime_workspace_roots: None,
+        permission_rules: PermissionRules::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig::default(),
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::Dark,
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
+
+fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+        .collect()
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = ProcessDeepAnvilHomeGuard::new();
+    let home = tempdir().expect("temp home");
+    let previous = std::env::var_os("DEEPANVIL_HOME");
+    unsafe {
+        std::env::set_var("DEEPANVIL_HOME", home.path());
+    }
+    let result = f(home.path());
+    unsafe {
+        if let Some(previous) = previous {
+            std::env::set_var("DEEPANVIL_HOME", previous);
+        } else {
+            std::env::remove_var("DEEPANVIL_HOME");
+        }
+    }
+    result
+}
