@@ -9951,3 +9951,832 @@ fn server_mode_turn_start_rebinds_runtime_workspace_roots_for_permission_grants(
         writeln!(stdin, "{request}").expect("write thread/start request");
         stdin.flush().expect("flush thread/start request");
     }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&first_output, "first");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            docs.display(),
+        );
+        let request = json!({
+            "id": "turn-1",
+            "method": "turn/start",
+            "params": {
+                "threadId": thread_id,
+                "runtimeWorkspaceRoots": [new_root],
+                "input": [{"type": "text", "text": prompt}]
+            }
+        });
+        writeln!(stdin, "{request}").expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+    let permission_request = child.expect_event("turn-1", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"permission-response","method":"permission/respond","params":{{"requestId":"{}","decision":"allow","scope":"session","permissions":{{"fileSystem":{{"read":null,"write":null,"entries":[{{"path":{{"type":"special","value":{{"kind":"project_roots","subpath":"docs"}}}},"access":"write"}}]}},"network":null}}}}}}"#,
+            request_id,
+        )
+        .expect("write session permission/respond with special entry");
+        stdin
+            .flush()
+            .expect("flush session permission/respond with special entry");
+    }
+    let _resolved = child.expect_event("permission-response", "permission_resolved");
+    let _first_completed = child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        let unix_command = format!("printf ok > {}", unix_shell_path(&second_output));
+        let windows_command = platform_write_file_command(&second_output, "ok");
+        let request = json!({
+            "id": "cmd-2",
+            "method": "command/exec",
+            "params": {
+                "threadId": thread_id,
+                "command": platform_shell_script(&unix_command, &windows_command)
+            }
+        });
+        writeln!(stdin, "{request}").expect("write second command/exec");
+        stdin.flush().expect("flush second command/exec");
+    }
+    let _second_completed = child.expect_event("cmd-2", "command_exec_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{}"}}}}"#,
+            thread_id,
+        )
+        .expect("write thread/read");
+    }
+    child.close_stdin();
+    let read = child.expect_event("read", "thread_read");
+    assert_eq!(
+        read["runtimeWorkspaceRoots"][0],
+        new_root.display().to_string()
+    );
+    assert_eq!(read["additionalWorkingDirectoryCount"], 1);
+    assert_eq!(
+        read["additionalWorkingDirectories"][0]["path"],
+        docs.display().to_string()
+    );
+    assert_eq!(std::fs::read_to_string(&first_output).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(&second_output).unwrap(), "ok");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_resumes_and_forks_persisted_threads() {
+    let home = tempdir().expect("temp deepanvil home");
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .env("DEEPANVIL_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let parent_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-1","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"first prompt"}}]}}}}"#,
+            parent_id
+        )
+        .expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+    child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"resume","method":"thread/resume","params":{{"threadId":"{}"}}}}"#,
+            parent_id
+        )
+        .expect("write thread/resume");
+        stdin.flush().expect("flush thread/resume");
+    }
+    let resumed = child.expect_next_for_id("resume");
+    assert_eq!(resumed["event"], "thread_started");
+    let resumed_id = resumed["threadId"]
+        .as_str()
+        .expect("resumed thread id")
+        .to_string();
+    assert_eq!(resumed_id, parent_id);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-2","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"mock_history_echo"}}]}}}}"#,
+            resumed_id
+        )
+        .expect("write resumed turn");
+        stdin.flush().expect("flush resumed turn");
+    }
+    let resumed_events = child.drain_events_until_event("turn-2", "turn_completed");
+    let echoed = resumed_events
+        .iter()
+        .filter(|event| event["id"] == "turn-2" && event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+    assert!(
+        echoed.contains("first prompt | mock_history_echo"),
+        "expected resumed thread to see persisted history, got: {echoed}"
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read-resumed","method":"thread/read","params":{{"threadId":"{}","includeMessages":true}}}}"#,
+            parent_id
+        )
+        .expect("write resumed thread/read");
+        stdin.flush().expect("flush resumed thread/read");
+    }
+    let read_resumed = child.expect_event("read-resumed", "thread_read");
+    assert!(
+        read_resumed["messages"]
+            .as_array()
+            .expect("resumed messages")
+            .iter()
+            .any(|message| {
+                message["role"] == "user" && message["content"] == "mock_history_echo"
+            })
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"fork","method":"thread/fork","params":{{"threadId":"{}"}}}}"#,
+            parent_id
+        )
+        .expect("write thread/fork");
+        stdin.flush().expect("flush thread/fork");
+    }
+    let forked = child.expect_next_for_id("fork");
+    assert_eq!(forked["event"], "thread_started");
+    let child_id = forked["threadId"]
+        .as_str()
+        .expect("forked thread id")
+        .to_string();
+    assert_ne!(child_id, parent_id);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"list-children","method":"thread/list","params":{{"parentThreadId":"{}","limit":10}}}}"#,
+            parent_id
+        )
+        .expect("write child list");
+    }
+    child.close_stdin();
+    let children = child.expect_event("list-children", "thread_list");
+    let child_threads = children["data"].as_array().expect("child threads");
+    assert!(child_threads.iter().any(|thread| {
+        thread["threadId"] == child_id
+            && thread["parentId"] == parent_id
+            && thread["forked"] == true
+    }));
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_filters_thread_list_by_codex_metadata_fields() {
+    with_deepanvil_home(|home| {
+        let alpha_cwd = home.join("alpha");
+        let beta_cwd = home.join("beta");
+        std::fs::create_dir_all(&alpha_cwd).expect("alpha cwd");
+        std::fs::create_dir_all(&beta_cwd).expect("beta cwd");
+
+        let store = SessionStore::new();
+        let mut parent = store
+            .start_writer_from_meta(store.create_meta(
+                &alpha_cwd,
+                "deepseek",
+                Some("deepseek-flash".to_string()),
+                "server filter parent",
+            ))
+            .expect("parent writer");
+        parent.complete("success").expect("complete parent");
+        let parent_id = store
+            .list_sessions_with_archived(1, false)
+            .expect("list parent")[0]
+            .session_id
+            .clone();
+
+        let child_meta = store.create_fork_meta(
+            &beta_cwd,
+            "openai",
+            Some("gpt-5".to_string()),
+            "server filter child",
+            parent_id.clone(),
+        );
+        let child_id = child_meta.session_id.clone();
+        let mut child_writer = store
+            .start_writer_from_meta(child_meta)
+            .expect("child writer");
+        child_writer.complete("success").expect("complete child");
+
+        let archived_meta = store.create_meta(
+            &beta_cwd,
+            "deepseek",
+            Some("deepseek-flash".to_string()),
+            "server filter archived",
+        );
+        let archived_id = archived_meta.session_id.clone();
+        let mut archived_writer = store
+            .start_writer_from_meta(archived_meta)
+            .expect("archived writer");
+        archived_writer
+            .complete("success")
+            .expect("complete archived");
+        store
+            .archive_session(&archived_id)
+            .expect("archive prepared thread");
+
+        let mut child = deepanvil_command()
+            .args(["--mode", "server", "--provider", "mock"])
+            .env("DEEPANVIL_HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn deepanvil server");
+
+        {
+            let stdin = child.stdin_mut();
+            let request = json!({
+                "id": "filter-cwd",
+                "method": "thread/list",
+                "params": {
+                    "cwd": alpha_cwd,
+                    "limit": 10,
+                    "sortKey": "createdAt",
+                    "sortDirection": "asc"
+                }
+            });
+            writeln!(stdin, "{request}").expect("write cwd filter");
+            stdin.flush().expect("flush cwd filter");
+        }
+        let filtered_cwd = child.expect_event("filter-cwd", "thread_list");
+        let cwd_threads = filtered_cwd["data"].as_array().expect("cwd data");
+        assert_eq!(cwd_threads.len(), 1);
+        assert_eq!(cwd_threads[0]["threadId"], parent_id);
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+            stdin,
+            r#"{{"id":"filter-provider-model","method":"thread/list","params":{{"modelProviders":["openai"],"model":["gpt-5"],"limit":10}}}}"#
+        )
+        .expect("write provider model filter");
+            stdin.flush().expect("flush provider model filter");
+        }
+        let filtered_provider = child.expect_event("filter-provider-model", "thread_list");
+        let provider_threads = filtered_provider["data"].as_array().expect("provider data");
+        assert_eq!(provider_threads.len(), 1);
+        assert_eq!(provider_threads[0]["threadId"], child_id);
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+            stdin,
+            r#"{{"id":"filter-child","method":"thread/list","params":{{"parentThreadId":"{}","limit":10}}}}"#,
+            parent_id
+        )
+        .expect("write relation filter");
+            stdin.flush().expect("flush relation filter");
+        }
+        let filtered_child = child.expect_event("filter-child", "thread_list");
+        let child_threads = filtered_child["data"].as_array().expect("child data");
+        assert_eq!(child_threads.len(), 1);
+        assert_eq!(child_threads[0]["threadId"], child_id);
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+            stdin,
+            r#"{{"id":"filter-archived","method":"thread/list","params":{{"archived":true,"limit":10}}}}"#
+        )
+        .expect("write archived filter");
+        }
+        child.close_stdin();
+
+        let filtered_archived = child.expect_event("filter-archived", "thread_list");
+        let archived_threads = filtered_archived["data"].as_array().expect("archived data");
+        assert_eq!(archived_threads.len(), 1);
+        assert_eq!(archived_threads[0]["threadId"], archived_id);
+        assert_eq!(archived_threads[0]["archived"], true);
+
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+    });
+}
+
+#[test]
+fn server_mode_rejects_turn_start_for_unknown_thread() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-req","method":"turn/start","params":{{"threadId":"missing-thread","input":[{{"type":"text","text":"hello missing thread"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "turn-req");
+    assert_eq!(events[0]["event"], "error");
+    assert_eq!(events[0]["message"], "unknown thread: missing-thread");
+}
+
+fn sandbox_seatbelt_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            deepanvil_tools::sandbox::enforcement_state(),
+            deepanvil_core::capability::EnforcementState::Enforced
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn wait_for_child_output_with_timeout(
+    child: ServerTestClient,
+    timeout: Duration,
+) -> Result<Output, String> {
+    child
+        .wait_with_output_timeout(timeout)
+        .map_err(|error| error.to_string())
+}
+
+fn wait_for_path(path: &Path) {
+    assert!(
+        wait_for_path_result(path),
+        "timed out waiting for path: {}",
+        path.display()
+    );
+}
+
+fn wait_for_path_result(path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+fn assert_command_exec_error(params: Value, expected_message: &str) {
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({"id": "cmd", "method": "command/exec", "params": params});
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+    child.close_stdin();
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected server stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_jsonl(&output.stdout);
+    assert_eq!(events.len(), 1, "expected one error event, got {events:?}");
+    assert_eq!(events[0]["id"], "cmd");
+    assert_eq!(
+        events[0]["event"], "error",
+        "expected command/exec error for params {params}, got {events:?}"
+    );
+    assert_eq!(
+        events[0]["message"], expected_message,
+        "unexpected command/exec error for params {params}"
+    );
+}
+
+#[cfg(unix)]
+fn read_shell_read_result(client: &mut ServerTestClient, id: &str) -> Value {
+    loop {
+        let event = client.expect_next_for_id(id);
+        match event["event"].as_str() {
+            Some("shell_output_delta") => {
+                assert!(event["shellId"].as_str().is_some());
+                assert!(
+                    matches!(event["stream"].as_str(), Some("stdout") | Some("stderr")),
+                    "unexpected shell output stream: {event}"
+                );
+                assert!(event["delta"].as_str().is_some());
+                assert!(event["final"].is_boolean());
+            }
+            Some("shell_exited") => {
+                assert!(event["shellId"].as_str().is_some());
+                assert!(event["taskId"].as_str().is_some());
+                assert!(event["status"].as_str().is_some());
+                assert!(event["exitCode"].is_number() || event["exitCode"].is_null());
+            }
+            Some("shell_updated") | Some("shell_completed") => return event,
+            other => panic!("unexpected shell/read event {other:?}: {event}"),
+        }
+    }
+}
+
+fn read_events_until_shell_read_response(client: &mut ServerTestClient, id: &str) -> Vec<Value> {
+    client.drain_events_until_matching(&format!("shell/read response for {id}"), |event| {
+        event["id"] == id
+            && matches!(
+                event["event"].as_str(),
+                Some("shell_updated" | "shell_completed" | "error")
+            )
+    })
+}
+
+fn read_command_exec_output_until(
+    client: &mut ServerTestClient,
+    process_id: &str,
+    predicate: impl Fn(&str, &str) -> bool,
+) -> Vec<Value> {
+    let mut stdout_text = String::new();
+    let mut stderr_text = String::new();
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // Each read returns on its first output. Keep polling for later chunks; the
+    // server's input loop does not push output while it waits for a new request.
+    static NEXT_POLL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let poll_id = NEXT_POLL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request_id = format!("command-read-poll-{process_id}-{poll_id}");
+        let request = json!({
+            "id": request_id,
+            "method": "command/exec/read",
+            "params": {"processId": process_id, "timeoutMs": 100}
+        });
+        let stdin = client.stdin_mut();
+        writeln!(stdin, "{request}").expect("write command/exec/read poll");
+        stdin.flush().expect("flush command/exec/read poll");
+        let events = client.drain_events_until_event_or_error(&request_id, "command_exec_read");
+        for event in &events {
+            assert!(
+                event["id"] != request_id || event["event"] != "error",
+                "command/exec/read poll failed: {event}"
+            );
+            if event["event"] == "command_exec_output_delta" && event["processId"] == process_id {
+                let delta = event["delta"].as_str().unwrap_or_default();
+                match event["stream"].as_str().unwrap_or_default() {
+                    "stdout" => stdout_text.push_str(delta),
+                    "stderr" => stderr_text.push_str(delta),
+                    other => panic!("unexpected command/exec stream {other}: {event}"),
+                }
+            }
+        }
+        collected.extend(events);
+        if predicate(&stdout_text, &stderr_text) {
+            return collected;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "command/exec/read did not observe expected output before deadline; events={collected:?}"
+        );
+    }
+}
+
+fn assert_command_exec_delta_seen(events: &[Value], stream: &str, expected_delta: &str) {
+    assert!(
+        command_exec_events_contain(events, stream, expected_delta),
+        "missing command/exec {stream} delta containing {expected_delta:?}: {events:?}"
+    );
+}
+
+fn command_exec_events_contain(events: &[Value], stream: &str, expected_delta: &str) -> bool {
+    events.iter().any(|event| {
+        event["event"] == "command_exec_output_delta"
+            && event["stream"] == stream
+            && event["delta"]
+                .as_str()
+                .is_some_and(|delta| delta.contains(expected_delta))
+    })
+}
+
+fn assert_command_exec_output_delta_notification_seen(
+    events: &[Value],
+    stream: &str,
+    process_id: &str,
+) {
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["method"] == "command/exec/outputDelta"
+                && event["params"]["processId"] == process_id
+                && event["params"]["stream"] == stream
+                && event["params"]["deltaBase64"].as_str().is_some()
+                && event["params"]["capReached"].is_boolean()
+        }),
+        "missing command/exec outputDelta notification shape for {process_id}/{stream}: {events:?}"
+    );
+}
+
+fn read_events_until_workflow_item_completed(
+    client: &mut ServerTestClient,
+    id: &str,
+) -> Vec<Value> {
+    client.drain_events_until_matching(&format!("workflow item completion for {id}"), |event| {
+        event["id"] == id
+            && event["event"] == "item_completed"
+            && event["item"]["type"] == "workflow"
+    })
+}
+
+fn has_event(events: &[Value], event: &str) -> bool {
+    events.iter().any(|value| value["event"] == event)
+}
+
+fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+        .collect()
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = ProcessDeepAnvilHomeGuard::new();
+    let home = tempdir().expect("temp home");
+    let previous = std::env::var_os("DEEPANVIL_HOME");
+    unsafe {
+        std::env::set_var("DEEPANVIL_HOME", home.path());
+    }
+    let result = f(home.path());
+    unsafe {
+        if let Some(previous) = previous {
+            std::env::set_var("DEEPANVIL_HOME", previous);
+        } else {
+            std::env::remove_var("DEEPANVIL_HOME");
+        }
+    }
+    result
+}
+
+struct ProcessDeepAnvilHomeGuard {
+    _deepanvil_home: deepanvil_core::home::TestDeepAnvilHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessDeepAnvilHomeGuard {
+    fn new() -> Self {
+        let lock = lock_env();
+        let deepanvil_home = deepanvil_core::home::TestDeepAnvilHomeGuard::clear();
+        Self {
+            _deepanvil_home: deepanvil_home,
+            _lock: lock,
+        }
+    }
+}
+
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_sleep_hook_config(home: &std::path::Path, seconds: f32) {
+    std::fs::create_dir_all(home).expect("create DEEPANVIL_HOME");
+    let command = platform_shell_script(
+        &format!("sleep {seconds}"),
+        &format!(
+            "Start-Sleep -Milliseconds {}",
+            (seconds * 1000.0).round() as u64
+        ),
+    )
+    .to_string();
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[[hooks]]\nevent = \"pre_model_call\"\ncommand = \"{command}\"\n"),
+    )
+    .expect("write hook config");
+}
+
+fn shell_escape(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn write_slow_mcp_server(dir: &std::path::Path) -> std::path::PathBuf {
+    let server = dir.join("slow_mcp_server.sh");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+log_file="${1:-}"
+while IFS= read -r line; do
+  if [ -n "$log_file" ]; then
+    printf '%s\n' "$line" >> "$log_file"
+  fi
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"slow","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      sleep 5
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"too late"}],"isError":false}}\n'
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+    server
+}
+
+#[cfg(unix)]
+fn write_resource_mcp_server(dir: &std::path::Path) -> std::path::PathBuf {
+    let server = dir.join("resource_mcp_server.sh");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{}},"serverInfo":{"name":"resources","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'
+      ;;
+    *'"method":"resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"resources":[{"uri":"memo://deepanvil/one","name":"memo one","description":"A test memo","mimeType":"text/plain"}]}}\n'
+      ;;
+    *'"method":"resources/templates/list"'*)
+      printf '{"jsonrpc":"2.0","id":4,"result":{"resourceTemplates":[]}}\n'
+      ;;
+    *'"method":"resources/read"'*)
+      printf '{"jsonrpc":"2.0","id":5,"result":{"contents":[{"uri":"memo://deepanvil/one","mimeType":"text/plain","text":"resource body from shared registry"}]}}\n'
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write resource MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+    server
+}
+
+#[cfg(unix)]
+fn write_eliciting_mcp_server(dir: &std::path::Path) -> std::path::PathBuf {
+    let server = dir.join("eliciting_mcp_server.sh");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"elicits","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits for elicitation","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":"prompt-1","method":"elicitation/create","params":{"message":"Authorize wait","url":"https://example.test/device","requestedSchema":{"type":"object","properties":{"code":{"type":"string"}}}}}\n'
+      IFS= read -r response
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"after elicitation"}],"isError":false}}\n'
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write eliciting MCP fixture");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&server).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+    }
+    server
+}
+
+#[test]
+fn named_app_server_streams_a_real_turn_using_subcommand_options() {
+    let cwd = tempdir().unwrap();
+    let mut child = deepanvil_command()
+        .args([
+            "app-server",
+            "--provider",
+            "mock",
+            "--cwd",
+            cwd.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin_mut(),
+        "{}",
+        json!({"id":"named", "op":"submit", "prompt":"hello from named server"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let events = parse_jsonl(&output.stdout);
+    assert!(has_event(&events, "message_delta"));
+    let completed = events
+        .iter()
+        .find(|event| event["id"] == "named" && event["event"] == "turn_completed")
+        .unwrap();
+    assert_eq!(completed["status"], "success");
+}
