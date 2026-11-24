@@ -9122,3 +9122,832 @@ fn server_mode_request_permissions_propagates_strict_auto_review() {
 
     let mut child = deepanvil_command()
         .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&output_file, "granted");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            extra.display(),
+        );
+        let request = json!({
+            "id": "turn",
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        });
+        writeln!(stdin, "{request}").expect("write turn/start");
+        stdin.flush().expect("flush turn/start");
+    }
+    let permission_request = child.expect_event("turn", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "permission-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": request_id,
+                "decision": "allow",
+                "scope": "turn",
+                "strictAutoReview": true,
+                "permissions": {"fileSystem": {"write": [extra], "read": null}, "network": null}
+            }
+        });
+        writeln!(stdin, "{request}").expect("write permission/respond");
+        stdin.flush().expect("flush permission/respond");
+    }
+
+    let resolved = child.expect_event("permission-response", "permission_resolved");
+    assert_eq!(resolved["strictAutoReview"], true);
+    let completed_request_permissions = child.expect_event("turn", "tool_completed");
+    assert_eq!(completed_request_permissions["tool"], "request_permissions");
+    let output: Value = serde_json::from_str(
+        completed_request_permissions["output"]
+            .as_str()
+            .expect("permission output"),
+    )
+    .expect("permission output json");
+    assert_eq!(output["strictAutoReview"], true);
+    let tool_approval = child.expect_event("turn", "permission_request");
+    assert_eq!(tool_approval["reason"], "bash requested shell");
+    assert_eq!(tool_approval["permissions"], json!({}));
+    let tool_approval_id = tool_approval["requestId"]
+        .as_str()
+        .expect("tool approval request id");
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "tool-approval-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": tool_approval_id,
+                "decision": "deny"
+            }
+        });
+        writeln!(stdin, "{request}").expect("write tool approval denial");
+        stdin.flush().expect("flush tool approval denial");
+    }
+    let tool_approval_resolved =
+        child.expect_event("tool-approval-response", "permission_resolved");
+    assert_eq!(tool_approval_resolved["requestId"], tool_approval_id);
+    assert_eq!(tool_approval_resolved["decision"], "deny");
+    let events = child.drain_events_until_event("turn", "turn_completed");
+    assert_eq!(
+        events
+            .last()
+            .and_then(|event| event["status"].as_str())
+            .expect("turn status"),
+        "approval_required"
+    );
+    assert!(!output_file.exists());
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_request_permissions_strict_auto_review_prompts_subsequent_command() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    let extra = workspace.path().join("extra");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&extra).expect("create extra");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let output_file = extra.join("blocked.txt");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&output_file, "blocked");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            extra.display(),
+        );
+        let request = json!({
+            "id": "turn",
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        });
+        writeln!(stdin, "{request}").expect("write turn/start");
+        stdin.flush().expect("flush turn/start");
+    }
+    let permission_request = child.expect_event("turn", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "permission-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": request_id,
+                "decision": "allow",
+                "scope": "turn",
+                "strictAutoReview": true,
+                "permissions": {"fileSystem": {"write": [extra], "read": null}, "network": null}
+            }
+        });
+        writeln!(stdin, "{request}").expect("write permission/respond");
+        stdin.flush().expect("flush permission/respond");
+    }
+
+    let _resolved = child.expect_event("permission-response", "permission_resolved");
+    let tool_approval = child.expect_event("turn", "permission_request");
+    assert_eq!(tool_approval["reason"], "bash requested shell");
+    assert_eq!(tool_approval["permissions"], json!({}));
+    let tool_approval_id = tool_approval["requestId"]
+        .as_str()
+        .expect("tool approval request id");
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "tool-approval-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": tool_approval_id,
+                "decision": "deny"
+            }
+        });
+        writeln!(stdin, "{request}").expect("write tool approval denial");
+        stdin.flush().expect("flush tool approval denial");
+    }
+    let tool_approval_resolved =
+        child.expect_event("tool-approval-response", "permission_resolved");
+    assert_eq!(tool_approval_resolved["requestId"], tool_approval_id);
+    assert_eq!(tool_approval_resolved["decision"], "deny");
+    let completed = child.expect_event("turn", "turn_completed");
+    assert_eq!(completed["status"], "approval_required");
+    assert!(
+        !output_file.exists(),
+        "strictAutoReview should stop the subsequent bash before execution"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_lists_and_searches_threads() {
+    let home = tempdir().expect("temp deepanvil home");
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .env("DEEPANVIL_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"cli thread search needle"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write thread turn");
+        stdin.flush().expect("flush thread turn");
+    }
+    child.expect_event("turn", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"list","method":"thread/list","params":{{"limit":10}}}}"#
+        )
+        .expect("write thread/list");
+        stdin.flush().expect("flush thread/list");
+    }
+    let listed = child.expect_event("list", "thread_list");
+    let listed_threads = listed["data"].as_array().expect("thread list data");
+    assert!(
+        listed_threads.iter().any(|thread| {
+            thread["threadId"] == thread_id
+                && thread["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty())
+        }),
+        "thread/list did not include {thread_id}: {listed}"
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"search","method":"thread/search","params":{{"searchTerm":"needle","limit":10}}}}"#
+        )
+        .expect("write thread/search");
+    }
+
+    let searched = child.expect_event("search", "thread_search");
+    let hits = searched["data"].as_array().expect("thread search data");
+    assert!(hits.iter().any(|hit| {
+        hit["thread"]["threadId"] == thread_id
+            && hit["snippet"]
+                .as_str()
+                .is_some_and(|snippet| snippet.contains("needle"))
+    }));
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turns","method":"thread/turns/list","params":{{"threadId":"{}","limit":10}}}}"#,
+            thread_id
+        )
+        .expect("write thread/turns/list");
+        stdin.flush().expect("flush thread/turns/list");
+    }
+    let turns = child.expect_event("turns", "thread_turns_list");
+    let turn_data = turns["data"].as_array().expect("thread turns data");
+    assert!(turn_data.iter().any(|turn| {
+        turn["threadId"] == thread_id
+            && turn["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["role"] == "user"
+                        && item["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains("needle"))
+                }) && items.iter().any(|item| item["type"] == "agent_message")
+            })
+    }));
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read-turns","method":"thread/read","params":{{"threadId":"{}","includeTurns":true}}}}"#,
+            thread_id
+        )
+        .expect("write thread/read includeTurns");
+        stdin.flush().expect("flush thread/read includeTurns");
+    }
+    let read_turns = child.expect_event("read-turns", "thread_read");
+    let read_turn_data = read_turns["turns"].as_array().expect("read turns data");
+    assert!(read_turn_data.iter().any(|turn| {
+        turn["threadId"] == thread_id
+            && turn["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["role"] == "user"
+                        && item["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains("needle"))
+                }) && items.iter().any(|item| item["type"] == "agent_message")
+            })
+    }));
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"items","method":"thread/items/list","params":{{"threadId":"{}","limit":10}}}}"#,
+            thread_id
+        )
+        .expect("write thread/items/list");
+    }
+    child.close_stdin();
+    let items = child.expect_event("items", "thread_items_list");
+    let item_data = items["data"].as_array().expect("thread items data");
+    assert!(item_data.iter().any(|item| {
+        item["threadId"] == thread_id
+            && item["item"]["role"] == "user"
+            && item["item"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("needle"))
+    }));
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_request_permissions_session_scope_persists_directory_grant() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let parent = sandbox_test_parent("deepanvil-request-permissions-session-");
+    let workspace = parent.path().join("workspace");
+    let home = parent.path().join("home");
+    let extra = parent.path().join("extra");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&extra).expect("create extra");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let first_output = extra.join("first.txt");
+    let second_output = extra.join("second.txt");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&first_output, "first");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            extra.display(),
+        );
+        let request = json!({
+            "id": "turn-1",
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        });
+        writeln!(stdin, "{request}").expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+    let permission_request = child.expect_event("turn-1", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "permission-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": request_id,
+                "decision": "allow",
+                "scope": "session",
+                "permissions": {"fileSystem": {"write": [extra], "read": null}, "network": null}
+            }
+        });
+        writeln!(stdin, "{request}").expect("write session permission/respond");
+        stdin.flush().expect("flush session permission/respond");
+    }
+    let _resolved = child.expect_event("permission-response", "permission_resolved");
+    let _first_completed = child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        let unix_command = format!("printf ok > {}", unix_shell_path(&second_output));
+        let windows_command = platform_write_file_command(&second_output, "ok");
+        let request = json!({
+            "id": "cmd-2",
+            "method": "command/exec",
+            "params": {
+                "threadId": thread_id,
+                "command": platform_shell_script(&unix_command, &windows_command)
+            }
+        });
+        writeln!(stdin, "{request}").expect("write second command/exec");
+        stdin.flush().expect("flush second command/exec");
+    }
+    let _second_completed = child.expect_event("cmd-2", "command_exec_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{}"}}}}"#,
+            thread_id,
+        )
+        .expect("write thread/read");
+    }
+    child.close_stdin();
+    let read = child.expect_event("read", "thread_read");
+    assert_eq!(read["additionalWorkingDirectoryCount"], 1);
+    assert_eq!(
+        read["additionalWorkingDirectories"][0]["path"],
+        extra.display().to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first_output).expect("first output"),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second_output).expect("second output"),
+        "ok"
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_request_permissions_session_scope_accepts_file_system_entries() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let parent = sandbox_test_parent("deepanvil-request-permissions-entries-");
+    let workspace = parent.path().join("workspace");
+    let home = parent.path().join("home");
+    let extra = parent.path().join("extra");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&extra).expect("create extra");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let first_output = extra.join("first.txt");
+    let second_output = extra.join("second.txt");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&first_output, "first");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            extra.display(),
+        );
+        let request = json!({
+            "id": "turn-1",
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        });
+        writeln!(stdin, "{request}").expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+    let permission_request = child.expect_event("turn-1", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "permission-response",
+            "method": "permission/respond",
+            "params": {
+                "requestId": request_id,
+                "decision": "allow",
+                "scope": "session",
+                "permissions": {
+                    "fileSystem": {
+                        "read": null,
+                        "write": null,
+                        "entries": [{"path": extra, "access": "write"}]
+                    },
+                    "network": null
+                }
+            }
+        });
+        writeln!(stdin, "{request}").expect("write session permission/respond with entries");
+        stdin
+            .flush()
+            .expect("flush session permission/respond with entries");
+    }
+    let resolved = child.expect_event("permission-response", "permission_resolved");
+    assert_eq!(resolved["scope"], "session");
+    let _first_completed = child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        let unix_command = format!("printf ok > {}", unix_shell_path(&second_output));
+        let windows_command = platform_write_file_command(&second_output, "ok");
+        let request = json!({
+            "id": "cmd-2",
+            "method": "command/exec",
+            "params": {
+                "threadId": thread_id,
+                "command": platform_shell_script(&unix_command, &windows_command)
+            }
+        });
+        writeln!(stdin, "{request}").expect("write second command/exec");
+        stdin.flush().expect("flush second command/exec");
+    }
+    let _second_completed = child.expect_event("cmd-2", "command_exec_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{}"}}}}"#,
+            thread_id,
+        )
+        .expect("write thread/read");
+    }
+    child.close_stdin();
+    let read = child.expect_event("read", "thread_read");
+    assert_eq!(read["additionalWorkingDirectoryCount"], 1);
+    assert_eq!(
+        read["additionalWorkingDirectories"][0]["path"],
+        extra.display().to_string()
+    );
+    assert_eq!(std::fs::read_to_string(&first_output).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(&second_output).unwrap(), "ok");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_request_permissions_session_scope_accepts_workspace_roots_entries() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    let docs = workspace.path().join("docs");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&docs).expect("create docs");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let first_output = docs.join("first.txt");
+    let second_output = docs.join("second.txt");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_write_file_command(&first_output, "first");
+        let prompt = format!(
+            "request_permissions_then_bash {} :: {command}",
+            docs.display(),
+        );
+        let request = json!({
+            "id": "turn-1",
+            "method": "turn/start",
+            "params": {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        });
+        writeln!(stdin, "{request}").expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+    let permission_request = child.expect_event("turn-1", "permission_request");
+    let request_id = permission_request["requestId"]
+        .as_str()
+        .expect("permission request id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"permission-response","method":"permission/respond","params":{{"requestId":"{}","decision":"allow","scope":"session","permissions":{{"fileSystem":{{"read":null,"write":null,"entries":[{{"path":{{"type":"special","value":{{"kind":"project_roots","subpath":"docs"}}}},"access":"write"}}]}},"network":null}}}}}}"#,
+            request_id,
+        )
+        .expect("write session permission/respond with special entry");
+        stdin
+            .flush()
+            .expect("flush session permission/respond with special entry");
+    }
+    let resolved = child.expect_event("permission-response", "permission_resolved");
+    assert_eq!(resolved["scope"], "session");
+    let _first_completed = child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        let unix_command = format!("printf ok > {}", unix_shell_path(&second_output));
+        let windows_command = platform_write_file_command(&second_output, "ok");
+        let request = json!({
+            "id": "cmd-2",
+            "method": "command/exec",
+            "params": {
+                "threadId": thread_id,
+                "command": platform_shell_script(&unix_command, &windows_command)
+            }
+        });
+        writeln!(stdin, "{request}").expect("write second command/exec");
+        stdin.flush().expect("flush second command/exec");
+    }
+    let _second_completed = child.expect_event("cmd-2", "command_exec_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{}"}}}}"#,
+            thread_id,
+        )
+        .expect("write thread/read");
+    }
+    child.close_stdin();
+    let read = child.expect_event("read", "thread_read");
+    assert_eq!(read["additionalWorkingDirectoryCount"], 1);
+    assert_eq!(
+        read["additionalWorkingDirectories"][0]["path"],
+        docs.display().to_string()
+    );
+    assert_eq!(std::fs::read_to_string(&first_output).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(&second_output).unwrap(), "ok");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_turn_start_rebinds_runtime_workspace_roots_for_permission_grants() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    let old_root = workspace.path().join("old-root");
+    let new_root = workspace.path().join("new-root");
+    let docs = new_root.join("docs");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(old_root.join("docs")).expect("create old docs");
+    std::fs::create_dir_all(&docs).expect("create docs");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let first_output = docs.join("first.txt");
+    let second_output = docs.join("second.txt");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "thread-req",
+            "method": "thread/start",
+            "params": {"runtimeWorkspaceRoots": [old_root]}
+        });
+        writeln!(stdin, "{request}").expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
