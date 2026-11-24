@@ -6635,3 +6635,832 @@ fn server_mode_command_exec_streaming_respects_output_cap() {
         });
         writeln!(stdin, "{request}").expect("write command/exec");
         stdin.flush().expect("flush command/exec");
+    }
+    let started = child.expect_event("cmd", "command_exec_started");
+    assert_eq!(started["processId"], "stream-cap-1");
+    wait_for_path(&started_marker);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd-kill","method":"command/exec/terminate","params":{{"processId":"stream-cap-1"}}}}"#
+        )
+        .expect("write command/exec/terminate");
+        stdin.flush().expect("flush command/exec/terminate");
+    }
+    let mut events = child.drain_events_until_event("cmd-kill", "command_exec_terminated");
+    child.close_stdin();
+    events.extend(child.drain_events_until_event("cmd", "command_exec_completed"));
+    assert_command_exec_delta_seen(&events, "stdout", "abcde");
+    assert_command_exec_output_delta_notification_seen(&events, "stdout", "stream-cap-1");
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["stream"] == "stdout"
+                && event["capReached"] == true
+        }),
+        "missing capReached stdout delta: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains("f"))
+        }),
+        "streaming output exceeded cap: {events:?}"
+    );
+    let completed = events
+        .iter()
+        .find(|event| event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_ne!(completed["exitCode"], 0);
+    assert_eq!(completed["stdout"], "");
+    assert_eq!(completed["stderr"], "");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_caps_streaming_output_by_bytes() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let started_marker = workspace.path().join("stream-byte-cap-started");
+    let started_marker_arg = started_marker.to_str().expect("started marker path");
+    let windows_command = format!(
+        "const fs = require('fs'); process.stdout.write('ééé'); fs.writeFileSync({}, ''); setTimeout(() => {{}}, 30_000);",
+        javascript_path(&started_marker)
+    );
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command_with_args(
+                    "printf 'ééé'; : > \"$1\"; sleep 30",
+                    &windows_command,
+                    &[started_marker_arg]
+                ),
+                "processId": "stream-byte-cap-1",
+                "streamStdoutStderr": true,
+                "outputBytesCap": 5
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+    let started = child.expect_event("cmd", "command_exec_started");
+    assert_eq!(started["processId"], "stream-byte-cap-1");
+    wait_for_path(&started_marker);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd-kill","method":"command/exec/terminate","params":{{"processId":"stream-byte-cap-1"}}}}"#
+        )
+        .expect("write command/exec/terminate");
+        stdin.flush().expect("flush command/exec/terminate");
+    }
+    let mut events = child.drain_events_until_event("cmd-kill", "command_exec_terminated");
+    child.close_stdin();
+    events.extend(child.drain_events_until_event("cmd", "command_exec_completed"));
+    assert_command_exec_delta_seen(&events, "stdout", "éé");
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["stream"] == "stdout"
+                && event["capReached"] == true
+        }),
+        "missing capReached stdout delta: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "command_exec_output_delta"
+                && event["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains("ééé"))
+        }),
+        "streaming output exceeded byte cap: {events:?}"
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_mode_command_exec_tty_supports_initial_size_and_resize() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let started_marker = workspace.path().join("tty-size-started");
+    let started_marker_arg = started_marker.to_str().expect("started marker path");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd","method":"command/exec","params":{{"command":["python3","-c","import fcntl,termios,struct,sys,pathlib; data=fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, struct.pack('HHHH',0,0,0,0)); rows,cols,_,_=struct.unpack('HHHH', data); print(f'start:{{rows}} {{cols}}', flush=True); pathlib.Path(sys.argv[1]).write_text('started'); sys.stdin.readline(); data=fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, struct.pack('HHHH',0,0,0,0)); rows,cols,_,_=struct.unpack('HHHH', data); print(f'after:{{rows}} {{cols}}', flush=True)","{started_marker_arg}"],"processId":"tty-size-1","tty":true,"size":{{"rows":31,"cols":101}}}}}}"#
+        )
+        .expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+    let started = child.expect_event("cmd", "command_exec_started");
+    assert_eq!(started["processId"], "tty-size-1");
+    wait_for_path(&started_marker);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd-resize","method":"command/exec/resize","params":{{"processId":"tty-size-1","size":{{"rows":45,"cols":132}}}}}}"#
+        )
+        .expect("write command/exec/resize");
+        stdin.flush().expect("flush command/exec/resize");
+    }
+    let mut completion_events =
+        child.drain_events_until_event("cmd-resize", "command_exec_resized");
+    let resize_ack = completion_events
+        .last()
+        .expect("command_exec_resized event");
+    assert_eq!(resize_ack["processId"], "tty-size-1");
+    assert_eq!(resize_ack["rows"], 45);
+    assert_eq!(resize_ack["cols"], 132);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd-write","method":"command/exec/write","params":{{"processId":"tty-size-1","deltaBase64":"{}","closeStdin":true}}}}"#,
+            STANDARD.encode("go\n")
+        )
+        .expect("write command/exec/write");
+        stdin.flush().expect("flush command/exec/write");
+    }
+
+    completion_events.extend(child.drain_events_until_event("cmd-write", "command_exec_written"));
+    let write_ack = completion_events
+        .iter()
+        .rev()
+        .find(|event| event["id"] == "cmd-write" && event["event"] == "command_exec_written")
+        .expect("command_exec_written event");
+    assert_eq!(write_ack["processId"], "tty-size-1");
+    completion_events.extend(child.drain_events_until_event("cmd", "command_exec_completed"));
+    assert_command_exec_delta_seen(&completion_events, "stdout", "start:31 101");
+    assert_command_exec_delta_seen(&completion_events, "stdout", "after:45 132");
+    let completed = completion_events
+        .iter()
+        .find(|event| event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(completed["stdout"], "");
+    assert_eq!(completed["stderr"], "");
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_reports_shell_capabilities() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-caps","method":"shell/capabilities","params":{{}}}}"#
+        )
+        .expect("write shell/capabilities");
+        stdin.flush().expect("flush shell/capabilities");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let caps = events
+        .iter()
+        .find(|event| event["id"] == "shell-caps" && event["event"] == "shell_capabilities")
+        .expect("shell_capabilities event");
+
+    assert!(
+        caps["platform"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert_eq!(
+        caps["supportedTerminalModes"],
+        serde_json::json!(["pipe", "pty"])
+    );
+    assert_eq!(caps["fallbackTerminalMode"], "pipe");
+    assert_eq!(caps["commandExecStreamingRequiresProcessId"], true);
+
+    #[cfg(any(unix, windows))]
+    {
+        assert_eq!(caps["supportsPty"], true);
+        assert_eq!(caps["supportsPtyResize"], true);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        assert_eq!(caps["supportsPty"], false);
+        assert_eq!(caps["supportsPtyResize"], false);
+    }
+}
+
+#[test]
+fn server_mode_kills_runtime_shell_session() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script(
+            "printf started; sleep 30; printf done",
+            "Write-Host -NoNewline 'started'; Start-Sleep -Seconds 30; Write-Host -NoNewline 'done'",
+        );
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "killable server shell"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+    assert_eq!(started["requestedTerminalMode"], "pipe");
+    assert_eq!(started["effectiveTerminalMode"], "pipe");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+            shell_id
+        )
+        .expect("write shell/read");
+        stdin.flush().expect("flush shell/read");
+    }
+    let read_events = child.drain_events_until_event("shell-read", "shell_updated");
+    assert!(
+        read_events.iter().any(|event| {
+            event["event"] == "shell_output_delta"
+                && event["stream"] == "stdout"
+                && event["delta"]
+                    .as_str()
+                    .is_some_and(|delta| delta.contains("started"))
+        }),
+        "shell must publish startup output before the kill contract is exercised: {read_events:?}"
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+    }
+
+    child.close_stdin();
+    let killed = child.expect_event("shell-kill", "shell_completed");
+    assert_eq!(killed["shellId"], shell_id);
+    assert_eq!(killed["status"], "stopped");
+    assert!(
+        killed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("started")
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_task_stop_reaps_runtime_shell_session() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "mode = \"full-auto\"\n").expect("write config");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-start","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread = child.expect_event("thread-start", "thread_started");
+    let thread_id = thread["threadId"].as_str().expect("thread id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script(
+            "printf started; sleep 30; printf done",
+            "Write-Output 'started'; Start-Sleep -Seconds 30; Write-Output 'done'",
+        );
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {
+                "threadId": thread_id,
+                "command": command,
+                "description": "task-stoppable server shell"
+            }
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+    let task_id = started["taskId"].as_str().expect("task id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"task-stop-turn","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"task_stop {}"}}]}}}}"#,
+            thread_id,
+            task_id
+        )
+        .expect("write task_stop turn/start");
+        stdin.flush().expect("flush task_stop turn/start");
+    }
+    let turn_events = child.drain_events_until_event("task-stop-turn", "turn_completed");
+    let task_stop_completed = turn_events
+        .iter()
+        .find(|event| event["event"] == "tool_completed" && event["tool"] == "task_stop")
+        .expect("task_stop tool_completed");
+    assert_eq!(task_stop_completed["status"], "completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+            shell_id
+        )
+        .expect("write shell/read");
+        stdin.flush().expect("flush shell/read");
+    }
+
+    child.close_stdin();
+    let read_events = child.drain_events_until_event("shell-read", "shell_completed");
+    assert!(
+        read_events
+            .iter()
+            .any(|event| event["event"] == "shell_exited"),
+        "shell/read should emit shell_exited after task_stop"
+    );
+    let completed = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_completed")
+        .expect("shell_completed event");
+    assert_eq!(completed["shellId"], shell_id);
+    assert_eq!(completed["taskId"], task_id);
+    assert_eq!(completed["status"], "stopped");
+    assert!(
+        completed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("started")
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_reads_runtime_shell_session_incrementally() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script(
+            "printf ready; sleep 30; printf done",
+            "Write-Host -NoNewline 'ready'; Start-Sleep -Seconds 30; Write-Host -NoNewline 'done'",
+        );
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "incremental server shell"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+            shell_id
+        )
+        .expect("write shell/read");
+        stdin.flush().expect("flush shell/read");
+    }
+
+    let read_events = child.drain_events_until_event("shell-read", "shell_updated");
+    let output_delta = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_output_delta")
+        .expect("shell output delta");
+    assert_eq!(output_delta["shellId"], shell_id);
+    assert_eq!(output_delta["stream"], "stdout");
+    assert_eq!(output_delta["delta"], "ready");
+    assert_eq!(output_delta["final"], false);
+
+    let update = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_updated")
+        .expect("shell_updated event");
+    assert_eq!(update["shellId"], shell_id);
+    assert_eq!(update["status"], "running");
+    assert_eq!(update["stdout"], "ready");
+    assert_eq!(update["stderr"], "");
+    assert_eq!(update["exitCode"], Value::Null);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+        stdin.flush().expect("flush shell/kill");
+    }
+
+    child.close_stdin();
+    let kill_events = child.drain_events_until_event("shell-kill", "shell_completed");
+    let exited = kill_events
+        .iter()
+        .find(|event| event["event"] == "shell_exited")
+        .expect("shell exited event");
+    assert_eq!(exited["shellId"], shell_id);
+    assert!(exited["exitCode"].is_number());
+
+    let killed = kill_events
+        .iter()
+        .find(|event| event["event"] == "shell_completed")
+        .expect("shell completed event");
+    assert_eq!(killed["shellId"], shell_id);
+    assert_eq!(killed["status"], "stopped");
+    assert!(
+        killed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ready")
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_shell_read_honors_output_byte_cap() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script(
+            "printf ready-long-output; sleep 30",
+            "Write-Output 'ready-long-output'; Start-Sleep -Seconds 30",
+        );
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "capped server shell"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000,"outputBytesCap":5}}}}"#,
+            shell_id
+        )
+        .expect("write capped shell/read");
+        stdin.flush().expect("flush capped shell/read");
+    }
+
+    let read_events = child.drain_events_until_event("shell-read", "shell_updated");
+    let output_delta = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_output_delta")
+        .expect("shell output delta");
+    assert_eq!(output_delta["shellId"], shell_id);
+    assert_eq!(output_delta["stream"], "stdout");
+    assert_eq!(output_delta["delta"], "ready");
+    assert_eq!(output_delta["capReached"], true);
+    assert_eq!(output_delta["final"], false);
+
+    let update = read_events
+        .iter()
+        .find(|event| event["event"] == "shell_updated")
+        .expect("shell_updated event");
+    assert_eq!(update["shellId"], shell_id);
+    assert_eq!(update["status"], "running");
+    assert_eq!(update["stdout"], "ready");
+    assert_eq!(update["stderr"], "");
+    assert_eq!(update["capReached"], true);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+        stdin.flush().expect("flush shell/kill");
+    }
+
+    child.close_stdin();
+    let _ = child.drain_events_until_event("shell-kill", "shell_completed");
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_lists_runtime_shell_sessions() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let command = platform_shell_script(
+        "printf ready; sleep 30",
+        "Write-Output 'ready'; Start-Sleep -Seconds 30",
+    );
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "listed server shell"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+    let task_id = started["taskId"].as_str().expect("task id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-list","method":"shell/list","params":{{}}}}"#
+        )
+        .expect("write shell/list");
+        stdin.flush().expect("flush shell/list");
+    }
+    let listed = child.expect_event("shell-list", "shell_listed");
+    assert_eq!(listed["shells"].as_array().expect("shell list").len(), 1);
+    let shell = &listed["shells"][0];
+    assert_eq!(shell["shellId"], shell_id);
+    assert_eq!(shell["taskId"], task_id);
+    assert_eq!(shell["command"], command);
+    assert_eq!(shell["status"], "running");
+    assert_eq!(shell["requestedTerminalMode"], "pipe");
+    assert_eq!(shell["effectiveTerminalMode"], "pipe");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+        stdin.flush().expect("flush shell/kill");
+    }
+    child.expect_event("shell-kill", "shell_completed");
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_updates_runtime_shell_session_description() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script("sleep 30", "Start-Sleep -Seconds 30");
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "old shell label"}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-update","method":"shell/update","params":{{"shellId":"{}","description":"new shell label"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/update");
+        stdin.flush().expect("flush shell/update");
+    }
+    let updated = child.expect_event("shell-update", "shell_updated");
+    assert_eq!(updated["shellId"], shell_id);
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["description"], "new shell label");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-list","method":"shell/list","params":{{}}}}"#
+        )
+        .expect("write shell/list");
+        stdin.flush().expect("flush shell/list");
+    }
+    let listed = child.expect_event("shell-list", "shell_listed");
+    assert_eq!(listed["shells"][0]["shellId"], shell_id);
+    assert_eq!(listed["shells"][0]["description"], "new shell label");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+        stdin.flush().expect("flush shell/kill");
+    }
+    child.expect_event("shell-kill", "shell_completed");
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_mode_starts_runtime_shell_session_with_pty() {
