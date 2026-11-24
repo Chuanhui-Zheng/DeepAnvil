@@ -4977,3 +4977,832 @@ fn server_mode_bash_inherits_thread_active_permission_profile_network_policy() {
         assert_eq!(resolved["decision"], "deny");
         let _completed = child.expect_event("turn", "turn_completed");
 
+        child.close_stdin();
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+    });
+}
+
+#[cfg(not(windows))]
+#[test]
+fn server_mode_bash_network_permission_allow_resumes_without_replay() {
+    with_deepanvil_home(|home| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local test server");
+        let port = listener.local_addr().expect("server addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("read request") != 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 15\r\n\r\nbash-network-ok")
+                .expect("write response");
+        });
+        let workspace = tempdir().expect("workspace");
+        let replay_marker = workspace.path().join("network-command-runs");
+        std::fs::write(
+            home.join("config.toml"),
+            "mode = \"full-auto\"\n\n[permission_profiles.net]\nextends = \":danger-full-access\"\n\n[permission_profiles.net.network]\nenabled = true\n\n[permission_profiles.net.network.domains]\n\"api.example.com\" = \"allow\"\n",
+        )
+        .expect("write permission profile config");
+
+        let mut child = deepanvil_command()
+            .args([
+                "--mode",
+                "server",
+                "--provider",
+                "mock",
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+            ])
+            .env("DEEPANVIL_HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn deepanvil server");
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"thread","method":"thread/start","params":{{}}}}"#
+            )
+            .expect("write thread/start request");
+            stdin.flush().expect("flush thread/start request");
+        }
+        let thread_started = child.expect_event("thread", "thread_started");
+        let thread_id = thread_started["threadId"].as_str().expect("thread id");
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{}","activePermissionProfile":{{"id":"net"}},"input":[{{"type":"text","text":"bash printf executed >> network-command-runs; curl --max-time 2 --proxy \"$HTTP_PROXY\" -sS http://127.0.0.1:{}/"}}]}}}}"#,
+                thread_id,
+                port
+            )
+            .expect("write bash turn");
+            stdin.flush().expect("flush bash turn");
+        }
+
+        let permission_request = child.expect_event("turn", "permission_request");
+        assert_eq!(permission_request["threadId"], thread_id);
+        assert_eq!(
+            permission_request["permissions"]["network"]["domains"]["127.0.0.1"],
+            "allow"
+        );
+        let request_id = permission_request["requestId"]
+            .as_str()
+            .expect("permission request id");
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"permission-response","method":"permission/respond","params":{{"requestId":"{}","decision":"allow","scope":"turn","permissions":{{"fileSystem":null,"network":{{"domains":{{"127.0.0.1":"allow"}}}}}}}}}}"#,
+                request_id
+            )
+            .expect("write permission/respond");
+            stdin.flush().expect("flush permission/respond");
+        }
+        let resolved = child.expect_event("permission-response", "permission_resolved");
+        assert_eq!(resolved["requestId"], request_id);
+        assert_eq!(resolved["decision"], "allow");
+        server.join().expect("server joined");
+
+        let completed =
+            child.expect_event_matching("turn", "tool_completed", |event| event["tool"] == "bash");
+        assert_eq!(completed["status"], "completed");
+        let output: serde_json::Value = serde_json::from_str(
+            completed["output"]
+                .as_str()
+                .expect("serialized terminal output"),
+        )
+        .expect("parse terminal output");
+        assert_eq!(output["output"], "bash-network-ok");
+        assert_eq!(
+            std::fs::read_to_string(replay_marker).expect("read command run marker"),
+            "executed",
+            "granting network access must resume the original shell instead of replaying it"
+        );
+        let _turn_completed = child.expect_event("turn", "turn_completed");
+
+        child.close_stdin();
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+    });
+}
+
+#[test]
+fn server_mode_command_exec_configured_permission_profile_materializes_tmpdir() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    with_deepanvil_home(|home| {
+        let workspace = tempdir().expect("workspace");
+        let tmpdir = tempdir().expect("tmpdir");
+        let tmp_file = tmpdir.path().join("allowed.txt");
+        let workspace_file = workspace.path().join("blocked.txt");
+        std::fs::write(
+            home.join("config.toml"),
+            "[permission_profiles.tmp]\nextends = \":read-only\"\n\n[permission_profiles.tmp.filesystem]\n\":tmpdir\" = \"write\"\n",
+        )
+        .expect("write permission profile config");
+        let command = format!(
+            "printf allowed > \"$TMPDIR/allowed.txt\"; printf blocked > {}",
+            workspace_file.display()
+        );
+
+        let mut child = deepanvil_command()
+            .args([
+                "--mode",
+                "server",
+                "--provider",
+                "mock",
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+            ])
+            .env("DEEPANVIL_HOME", home)
+            .env("TMPDIR", tmpdir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn deepanvil server");
+
+        {
+            let stdin = child.stdin_mut();
+            let request = command_exec_request_for_platform_script(
+                "cmd",
+                &command,
+                json!({"permissionProfile": "tmp"}),
+            );
+            writeln!(stdin, "{request}").expect("write tmpdir permissionProfile command/exec");
+            stdin
+                .flush()
+                .expect("flush tmpdir permissionProfile command/exec");
+        }
+        child.close_stdin();
+
+        let completed = child.expect_event("cmd", "command_exec_completed");
+        assert_ne!(completed["exitCode"], 0);
+        assert_eq!(
+            std::fs::read_to_string(&tmp_file).expect("tmp output"),
+            "allowed"
+        );
+        assert!(!workspace_file.exists());
+
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+    });
+}
+
+#[test]
+fn server_mode_command_exec_sandbox_policy_overrides_thread_active_permission_profile() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let workspace_file = workspace.path().join("allowed.txt");
+    let command = format!("printf allowed > {}", workspace_file.display());
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start");
+        stdin.flush().expect("flush thread/start");
+    }
+    let thread = child.expect_event("thread", "thread_started");
+    let thread_id = thread["threadId"].as_str().expect("thread id");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn","method":"turn/start","params":{{"threadId":"{}","activePermissionProfile":{{"id":"locked-down","extends":":read-only"}},"input":[{{"type":"text","text":"mock_history_echo"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write turn/start");
+        stdin.flush().expect("flush turn/start");
+    }
+    child.expect_event("turn", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = command_exec_request_for_platform_script(
+            "cmd",
+            &command,
+            json!({"threadId": thread_id, "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}}),
+        );
+        writeln!(stdin, "{request}").expect("write explicit sandboxPolicy command/exec");
+        stdin
+            .flush()
+            .expect("flush explicit sandboxPolicy command/exec");
+    }
+    child.close_stdin();
+
+    let completed = child.expect_event("cmd", "command_exec_completed");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(
+        std::fs::read_to_string(&workspace_file).expect("workspace output"),
+        "allowed"
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_refuses_an_external_sandbox_on_the_host() {
+    // An external sandbox is one the caller says it provides. DeepAnvil cannot
+    // enforce it, and SECURITY.md rules out falling back to a host shell, so
+    // the command is refused rather than run unsandboxed.
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    let outside_file = outside.path().join("allowed.txt");
+    let command = platform_write_file_command(&outside_file, "allowed");
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = command_exec_request_for_platform_script(
+            "cmd",
+            &command,
+            json!({"sandboxPolicy": {"type": "externalSandbox", "networkAccess": "enabled"}}),
+        );
+        writeln!(stdin, "{request}").expect("write externalSandbox command/exec");
+        stdin.flush().expect("flush externalSandbox command/exec");
+    }
+
+    let error = child.expect_event("cmd", "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("refusing host execution")),
+        "{error}"
+    );
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!outside_file.exists(), "the command must not run");
+}
+
+#[test]
+fn server_mode_command_exec_workspace_write_can_exclude_slash_tmp() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let tmp_file = std::env::temp_dir().join(format!(
+        "deepanvil-command-exclude-slash-tmp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let command = format!("printf blocked > {}", tmp_file.display());
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = command_exec_request_for_platform_script(
+            "cmd",
+            &command,
+            json!({"sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true}}),
+        );
+        writeln!(stdin, "{request}").expect("write workspaceWrite command/exec");
+        stdin.flush().expect("flush workspaceWrite command/exec");
+    }
+    child.close_stdin();
+
+    let completed = child.expect_event("cmd", "command_exec_completed");
+    assert_ne!(completed["exitCode"], 0);
+    assert!(!tmp_file.exists());
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_workspace_write_allows_slash_tmp_by_default() {
+    if !sandbox_seatbelt_available() {
+        return;
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let tmp_file = std::env::temp_dir().join(format!(
+        "deepanvil-command-allow-slash-tmp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let command = format!("printf allowed > {}", tmp_file.display());
+
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = command_exec_request_for_platform_script(
+            "cmd",
+            &command,
+            json!({"sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}}),
+        );
+        writeln!(stdin, "{request}").expect("write workspaceWrite command/exec");
+        stdin.flush().expect("flush workspaceWrite command/exec");
+    }
+    child.close_stdin();
+
+    let completed = child.expect_event("cmd", "command_exec_completed");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(
+        std::fs::read_to_string(&tmp_file).expect("tmp output"),
+        "allowed"
+    );
+    let _ = std::fs::remove_file(tmp_file);
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_respects_buffered_output_cap() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command(
+                    "printf 'abcdef'; printf 'uvwxyz' >&2",
+                    "process.stdout.write('abcdef'); process.stderr.write('uvwxyz')"
+                ),
+                "outputBytesCap": 5
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let completed = events
+        .iter()
+        .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(completed["stdout"], "abcde");
+    assert_eq!(completed["stderr"], "uvwxy");
+}
+
+#[test]
+fn server_mode_command_exec_caps_buffered_output_by_bytes() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command(
+                    "printf 'ééé'; printf 'ééé' >&2",
+                    "process.stdout.write('ééé'); process.stderr.write('ééé')"
+                ),
+                "outputBytesCap": 5
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let completed = events
+        .iter()
+        .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(completed["stdout"], "éé");
+    assert_eq!(completed["stderr"], "éé");
+}
+
+#[test]
+fn server_mode_command_exec_rejects_invalid_option_combinations() {
+    assert_command_exec_error(
+        json!({"command": platform_command("sleep 1", "Start-Sleep -Seconds 1"), "processId": "invalid-timeout", "disableTimeout": true, "timeoutMs": 1000}),
+        "command/exec cannot set both timeoutMs and disableTimeout",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("sleep 1", "Start-Sleep -Seconds 1"), "processId": "invalid-cap", "disableOutputCap": true, "outputBytesCap": 1024}),
+        "command/exec cannot set both outputBytesCap and disableOutputCap",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("sleep 1", "Start-Sleep -Seconds 1"), "processId": "negative-timeout", "timeoutMs": -1}),
+        "command/exec timeoutMs must be non-negative, got -1",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("true", "exit 0"), "sandboxPolicy": {"type": "dangerFullAccess"}, "permissionProfile": "read-only"}),
+        "`permissionProfile` cannot be combined with `sandboxPolicy`",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("cat", "$input | Write-Output"), "streamStdoutStderr": true}),
+        "command/exec tty or streaming requires a client-supplied processId",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("cat", "$input | Write-Output"), "streamStdin": true}),
+        "command/exec tty or streaming requires a client-supplied processId",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("printf tty", "Write-Host -NoNewline 'tty'"), "tty": true}),
+        "command/exec tty or streaming requires a client-supplied processId",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("true", "exit 0"), "processId": "size-without-tty", "size": {"rows": 24, "cols": 80}}),
+        "command/exec size requires tty: true",
+    );
+    assert_command_exec_error(
+        json!({"command": platform_command("true", "exit 0"), "processId": "zero-size", "tty": true, "size": {"rows": 0, "cols": 80}}),
+        "command/exec size rows and cols must be greater than 0",
+    );
+}
+
+#[test]
+fn server_mode_command_exec_with_process_id_can_be_terminated() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let started_marker = workspace.path().join("command-started");
+    let release_marker = workspace.path().join("command-release");
+    let started_marker_arg = started_marker.to_str().expect("marker path");
+    let release_marker_arg = release_marker.to_str().expect("release marker path");
+    let windows_command = format!(
+        "const fs = require('fs'); process.stdout.write('started'); fs.writeFileSync({}, ''); const poll = setInterval(() => {{ if (fs.existsSync({})) {{ clearInterval(poll); process.stdout.write('done'); }} }}, 50);",
+        javascript_path(&started_marker),
+        javascript_path(&release_marker)
+    );
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command_with_args(
+                    "printf started; : > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; printf done",
+                    &windows_command,
+                    &[started_marker_arg, release_marker_arg]
+                ),
+                "processId": "sleep-1",
+                "tty": false,
+                "streamStdin": false,
+                "streamStdoutStderr": false
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+    let started = child.expect_event("cmd", "command_exec_started");
+    assert_eq!(started["processId"], "sleep-1");
+    wait_for_path(&started_marker);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"cmd-kill","method":"command/exec/terminate","params":{{"processId":"sleep-1"}}}}"#
+        )
+        .expect("write command/exec/terminate");
+        stdin.flush().expect("flush command/exec/terminate");
+    }
+
+    let terminated = child.expect_event("cmd-kill", "command_exec_terminated");
+    assert_eq!(terminated["processId"], "sleep-1");
+
+    child.close_stdin();
+    let events = child.drain_events_until_event("cmd", "command_exec_completed");
+    let completed = events
+        .iter()
+        .find(|event| event["event"] == "command_exec_completed")
+        .expect("command_exec_completed event");
+    assert_ne!(completed["exitCode"], 0);
+    assert!(
+        completed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("started")
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_command_exec_stops_active_processes_when_input_closes() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let started_marker = workspace.path().join("command-started");
+    let release_marker = workspace.path().join("command-release");
+    let leaked_marker = workspace.path().join("command-still-running");
+    let started_marker_arg = started_marker.to_str().expect("started marker path");
+    let release_marker_arg = release_marker.to_str().expect("release marker path");
+    let leaked_marker_arg = leaked_marker.to_str().expect("marker path");
+    let windows_command = format!(
+        "const fs = require('fs'); process.stdout.write('started'); fs.writeFileSync({}, ''); const poll = setInterval(() => {{ if (fs.existsSync({})) {{ clearInterval(poll); fs.writeFileSync({}, 'leaked'); }} }}, 50);",
+        javascript_path(&started_marker),
+        javascript_path(&release_marker),
+        javascript_path(&leaked_marker)
+    );
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd",
+            "method": "command/exec",
+            "params": {
+                "command": platform_fixture_command_with_args(
+                    "printf started; : > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; printf leaked > \"$3\"",
+                    &windows_command,
+                    &[started_marker_arg, release_marker_arg, leaked_marker_arg]
+                ),
+                "processId": "eof-cleanup-1",
+                "streamStdoutStderr": true
+            }
+        });
+        writeln!(stdin, "{request}").expect("write command/exec");
+        stdin.flush().expect("flush command/exec");
+    }
+    let started = child.expect_event("cmd", "command_exec_started");
+    assert_eq!(started["processId"], "eof-cleanup-1");
+    wait_for_path(&started_marker);
+
+    child.close_stdin();
+    let output =
+        wait_for_child_output_with_timeout(child, Duration::from_secs(3)).expect("server exited");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    std::fs::write(&release_marker, "release").expect("write release marker");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !leaked_marker.exists(),
+        "active command/exec process should be stopped when server input closes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn server_mode_shell_stops_active_process_group_when_input_closes() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let started_marker = workspace.path().join("shell-started");
+    let release_marker = workspace.path().join("shell-release");
+    let leaked_marker = workspace.path().join("shell-still-running");
+    let shell_quote = |path: &Path| {
+        let value = path.to_string_lossy().replace('\'', r#"'"'"'"#);
+        format!("'{value}'")
+    };
+    let command = format!(
+        "printf started > {}; (while [ ! -e {} ]; do sleep 0.05; done; printf leaked > {}) & wait",
+        shell_quote(&started_marker),
+        shell_quote(&release_marker),
+        shell_quote(&leaked_marker),
+    );
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "id": "shell-start",
+                "method": "shell/start",
+                "params": {
+                    "command": command,
+                    "description": "EOF cleanup server shell",
+                }
+            })
+        )
+        .expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    child.expect_event("shell-start", "shell_started");
+    wait_for_path(&started_marker);
+
+    child.close_stdin();
+    let output =
+        wait_for_child_output_with_timeout(child, Duration::from_secs(3)).expect("server exited");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    std::fs::write(&release_marker, "release").expect("write release marker");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !leaked_marker.exists(),
+        "active shell process group should be stopped when server input closes"
+    );
+}
+
+#[test]
+fn server_mode_command_exec_rejects_duplicate_active_process_id() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let duplicate_marker = workspace.path().join("duplicate-started");
+    let duplicate_marker_arg = duplicate_marker.to_str().expect("marker path");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        let request = json!({
+            "id": "cmd-1",
+            "method": "command/exec",
+            "params": {
+                "command": platform_command("sleep 30", "Start-Sleep -Seconds 30"),
+                "processId": "dup-1"
+            }
+        });
+        writeln!(stdin, "{request}").expect("write first command/exec");
+        stdin.flush().expect("flush first command/exec");
+    }
+    let started = child.expect_event("cmd-1", "command_exec_started");
+    assert_eq!(started["processId"], "dup-1");
+
+    {
