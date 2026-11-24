@@ -930,3 +930,935 @@ fn session_store_preserves_failed_external_tool_metadata_in_dynamic_thread_items
             .create_live_thread(home, "mock", None, "failed external projected thread")
             .expect("create live thread");
         let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "deploy staging".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "external-call-1".to_string(),
+                        function_name: "deploy".to_string(),
+                        arguments: r#"{"env":"staging"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+                Message::Tool {
+                    tool_call_id: "external-call-1".to_string(),
+                    content: r#"{"status":"failed","error":"deploy failed","exit_code":42}"#
+                        .to_string(),
+                    images: Vec::new(),
+                    terminal: None,
+                    pinned: false,
+                },
+            ])
+            .expect("append failed external projection items");
+        thread.complete("failed").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let external_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "external-call-1")
+            .expect("projected external item");
+        assert_eq!(external_item.item["type"], "dynamicToolCall");
+        assert_eq!(external_item.item["status"], "failed");
+        assert_eq!(external_item.item["success"], false);
+        assert_eq!(external_item.item["error"]["message"], "deploy failed");
+        assert_eq!(external_item.item["error"]["exitCode"], 42);
+        assert!(external_item.item["contentItems"].is_null());
+    });
+}
+
+#[test]
+fn session_store_preserves_denied_external_tool_metadata_in_dynamic_thread_items() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "denied external projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "deploy production".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "external-denied-1".to_string(),
+                        function_name: "deploy".to_string(),
+                        arguments: r#"{"env":"production"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append denied external projection items");
+
+        let request = ToolRequest {
+            id: "external-denied-1".to_string(),
+            name: ToolName::External("deploy".to_string()),
+            action: ActionKind::Write,
+            target: Some("production".to_string()),
+            raw_arguments: Some(r#"{"env":"production"}"#.to_string()),
+        };
+        let result = ToolResult::denied(&request, "policy denied deploy");
+        thread
+            .writer_mut()
+            .append_tool_result_message(&result, String::new(), false)
+            .expect("append denied external tool result");
+        thread.complete("failed").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let external_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "external-denied-1")
+            .expect("projected external item");
+        assert_eq!(external_item.item["type"], "dynamicToolCall");
+        assert_eq!(external_item.item["status"], "denied");
+        assert_eq!(external_item.item["success"], false);
+        assert_eq!(
+            external_item.item["error"]["message"],
+            "policy denied deploy"
+        );
+        assert!(external_item.item["contentItems"].is_null());
+    });
+}
+
+#[test]
+fn session_store_preserves_truncated_tool_metadata_in_thread_items() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "truncated projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "run verbose command".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "bash-call-1".to_string(),
+                        function_name: "bash".to_string(),
+                        arguments: r#"{"command":"printf lots"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append tool call");
+
+        let request = ToolRequest {
+            id: "bash-call-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf lots".to_string()),
+            raw_arguments: Some(r#"{"command":"printf lots"}"#.to_string()),
+        };
+        let result = ToolResult::completed(&request, "truncated visible output".to_string(), true);
+        thread
+            .writer_mut()
+            .append_tool_result_message(&result, "truncated visible output".to_string(), false)
+            .expect("append truncated tool result");
+        thread.complete("success").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let tool_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "bash-call-1")
+            .expect("projected tool item");
+        assert_eq!(tool_item.item["type"], "commandExecution");
+        assert_eq!(tool_item.item["status"], "completed");
+        assert_eq!(
+            tool_item.item["aggregatedOutput"],
+            "truncated visible output"
+        );
+        assert!(tool_item.item.get("result").is_none());
+        assert_eq!(tool_item.item["truncated"], true);
+    });
+}
+
+#[test]
+fn session_store_preserves_failed_command_projection_without_aggregated_output() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "failed command projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "run failing command".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "bash-failed-1".to_string(),
+                        function_name: "bash".to_string(),
+                        arguments: r#"{"command":"exit 42"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append tool call");
+
+        let request = ToolRequest {
+            id: "bash-failed-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("exit 42".to_string()),
+            raw_arguments: Some(r#"{"command":"exit 42"}"#.to_string()),
+        };
+        let result = ToolResult::failed(&request, "command failed", Some(42));
+        thread
+            .writer_mut()
+            .append_tool_result_message(&result, String::new(), false)
+            .expect("append failed command result");
+        thread.complete("failed").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let tool_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "bash-failed-1")
+            .expect("projected command item");
+        assert_eq!(tool_item.item["type"], "commandExecution");
+        assert_eq!(tool_item.item["status"], "failed");
+        assert!(tool_item.item["aggregatedOutput"].is_null());
+        assert_eq!(tool_item.item["error"]["message"], "command failed");
+        assert_eq!(tool_item.item["error"]["exitCode"], 42);
+    });
+}
+
+#[test]
+fn session_store_round_trips_tool_terminal_metadata() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "terminal metadata round trip")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+
+        let cancelled_request = ToolRequest {
+            id: "cancelled-call".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("sleep 10".to_string()),
+            raw_arguments: Some(r#"{"command":"sleep 10"}"#.to_string()),
+        };
+        let indeterminate_request = ToolRequest {
+            id: "indeterminate-call".to_string(),
+            name: ToolName::External("deploy".to_string()),
+            action: ActionKind::Write,
+            target: Some("production".to_string()),
+            raw_arguments: Some(r#"{"env":"production"}"#.to_string()),
+        };
+        let cancelled = ToolResult::cancelled(&cancelled_request, "turn interrupted", Some(130));
+        let indeterminate =
+            ToolResult::indeterminate(&indeterminate_request, MISSING_TOOL_TERMINAL_ERROR)
+                .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
+
+        thread
+            .append_items(&[
+                Message::user("run tools".to_string()),
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![
+                        RawToolCall {
+                            id: cancelled_request.id.clone(),
+                            function_name: "bash".to_string(),
+                            arguments: cancelled_request.raw_arguments.clone().unwrap(),
+                        },
+                        RawToolCall {
+                            id: indeterminate_request.id.clone(),
+                            function_name: "deploy".to_string(),
+                            arguments: indeterminate_request.raw_arguments.clone().unwrap(),
+                        },
+                    ],
+                    pinned: false,
+                },
+            ])
+            .expect("append tool calls");
+        thread
+            .writer_mut()
+            .append_tool_result_message(&cancelled, String::new(), false)
+            .expect("append cancelled terminal");
+        thread
+            .writer_mut()
+            .append_tool_result_message(
+                &indeterminate,
+                format!("ERROR: {MISSING_TOOL_TERMINAL_ERROR}"),
+                false,
+            )
+            .expect("append indeterminate terminal");
+
+        let transcript = store.load_session(&thread_id).expect("reload transcript");
+        let raw = std::fs::read_to_string(&transcript.path).expect("read raw transcript");
+        let records = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["type"] == "conversation.message")
+            .filter(|record| record["message"]["role"] == "tool")
+            .collect::<Vec<_>>();
+        let cancelled_record = records
+            .iter()
+            .find(|record| record["message"]["tool_call_id"] == "cancelled-call")
+            .expect("cancelled JSONL record");
+        assert_eq!(cancelled_record["message"]["status"], "cancelled");
+        assert_eq!(cancelled_record["message"]["kind"], "cancelled");
+        assert_eq!(cancelled_record["message"]["invocation_started"], "yes");
+        assert!(cancelled_record["message"].get("terminal_source").is_none());
+        let indeterminate_record = records
+            .iter()
+            .find(|record| record["message"]["tool_call_id"] == "indeterminate-call")
+            .expect("indeterminate JSONL record");
+        assert_eq!(indeterminate_record["message"]["status"], "indeterminate");
+        assert_eq!(indeterminate_record["message"]["kind"], "indeterminate");
+        assert_eq!(
+            indeterminate_record["message"]["terminal_source"],
+            "compatibility_repair"
+        );
+        assert!(
+            indeterminate_record["message"]
+                .get("invocation_started")
+                .is_none()
+        );
+        let terminals = transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    terminal: Some(terminal),
+                    ..
+                } => Some((tool_call_id.as_str(), terminal)),
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+
+        let cancelled_terminal = terminals["cancelled-call"];
+        assert_eq!(cancelled_terminal.status, ToolStatus::Cancelled);
+        assert_eq!(cancelled_terminal.kind, ToolResultKind::Cancelled);
+        assert_eq!(cancelled_terminal.source, ToolTerminalSource::Observed);
+        assert_eq!(cancelled_terminal.started, ToolInvocationStarted::Yes);
+        assert_eq!(
+            cancelled_terminal.error.as_deref(),
+            Some("turn interrupted")
+        );
+        assert_eq!(cancelled_terminal.exit_code, Some(130));
+
+        let indeterminate_terminal = terminals["indeterminate-call"];
+        assert_eq!(indeterminate_terminal.status, ToolStatus::Indeterminate);
+        assert_eq!(indeterminate_terminal.kind, ToolResultKind::Indeterminate);
+        assert_eq!(
+            indeterminate_terminal.source,
+            ToolTerminalSource::CompatibilityRepair
+        );
+        assert_eq!(
+            indeterminate_terminal.started,
+            ToolInvocationStarted::Unknown
+        );
+        assert_eq!(
+            indeterminate_terminal.error.as_deref(),
+            Some(MISSING_TOOL_TERMINAL_ERROR)
+        );
+    });
+}
+
+#[test]
+fn session_store_repairs_missing_tool_terminal_for_recovered_projections() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "recover missing terminal")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::user("run legacy command".to_string()),
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: Some("legacy incomplete invocation".to_string()),
+                    tool_calls: vec![RawToolCall {
+                        id: "legacy-missing-call".to_string(),
+                        function_name: "bash".to_string(),
+                        arguments: r#"{"command":"deploy production"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append incomplete legacy turn");
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[Message::user("continue after recovery".to_string())])
+            .expect("append recovery continuation turn");
+        thread
+            .complete("success")
+            .expect("complete recovered thread");
+
+        let transcript = store.load_session(&thread_id).expect("load raw transcript");
+        let original = std::fs::read(&transcript.path).expect("read source JSONL");
+        let projection = store
+            .read_thread(&thread_id, true, true)
+            .expect("read recovered projection");
+        let items = store
+            .list_thread_items(&thread_id, None, None, 20, SortDirection::Asc)
+            .expect("list recovered items");
+
+        let repaired_message = projection
+            .messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("synthetic repaired tool message");
+        assert_eq!(repaired_message["toolCallId"], "legacy-missing-call");
+        assert!(
+            repaired_message["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(MISSING_TOOL_TERMINAL_ERROR))
+        );
+
+        let repaired_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "legacy-missing-call")
+            .expect("repaired command item");
+        assert_eq!(repaired_item.item["status"], "indeterminate");
+        assert_eq!(repaired_item.item["kind"], "indeterminate");
+        assert_eq!(repaired_item.item["terminalSource"], "compatibility_repair");
+        assert_eq!(
+            std::fs::read(&transcript.path).expect("reread source JSONL"),
+            original,
+            "projection repair must not rewrite the source JSONL"
+        );
+    });
+}
+
+#[test]
+fn session_store_projects_file_edit_calls_as_file_change_thread_items() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "edit projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "edit note".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "edit-call-1".to_string(),
+                        function_name: "edit".to_string(),
+                        arguments: r#"{"path":"note.txt","old_text":"hello","new_text":"hi"}"#
+                            .to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append edit tool call");
+
+        let request = ToolRequest {
+            id: "edit-call-1".to_string(),
+            name: ToolName::Edit,
+            action: ActionKind::Write,
+            target: Some("note.txt".to_string()),
+            raw_arguments: Some(
+                r#"{"path":"note.txt","old_text":"hello","new_text":"hi"}"#.to_string(),
+            ),
+        };
+        let result = ToolResult::completed(&request, "edited note.txt".to_string(), false);
+        thread
+            .writer_mut()
+            .append_tool_result_message(&result, "edited note.txt".to_string(), false)
+            .expect("append edit result");
+        thread.complete("success").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let file_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "edit-call-1:file-change")
+            .expect("projected file change item");
+        assert_eq!(file_item.item["type"], "fileChange");
+        assert_eq!(file_item.item["status"], "completed");
+        assert_eq!(file_item.item["changes"][0]["path"], "note.txt");
+        assert_eq!(file_item.item["changes"][0]["kind"], "edit");
+        assert!(file_item.item["changes"][0]["diff"].as_str().is_some());
+        assert!(file_item.item.get("tool").is_none());
+        assert!(file_item.item.get("output").is_none());
+        assert!(file_item.item.get("error").is_none());
+    });
+}
+
+#[test]
+fn session_store_projects_write_file_calls_as_file_change_thread_items() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "write projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "write note".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "write-call-1".to_string(),
+                        function_name: "write_file".to_string(),
+                        arguments: r#"{"path":"notes/new.txt","content":"hello"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+            ])
+            .expect("append write_file tool call");
+
+        let request = ToolRequest {
+            id: "write-call-1".to_string(),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: Some("notes/new.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"notes/new.txt","content":"hello"}"#.to_string()),
+        };
+        let result = ToolResult::completed(
+            &request,
+            "wrote 5 bytes to notes/new.txt".to_string(),
+            false,
+        );
+        thread
+            .writer_mut()
+            .append_tool_result_message(
+                &result,
+                "wrote 5 bytes to notes/new.txt".to_string(),
+                false,
+            )
+            .expect("append write_file result");
+        thread.complete("success").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let file_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "write-call-1:file-change")
+            .expect("projected file change item");
+        assert_eq!(file_item.item["type"], "fileChange");
+        assert_eq!(file_item.item["status"], "completed");
+        assert_eq!(file_item.item["changes"][0]["path"], "notes/new.txt");
+        assert_eq!(file_item.item["changes"][0]["kind"], "write");
+        assert!(file_item.item["changes"][0]["diff"].as_str().is_some());
+        assert!(file_item.item.get("tool").is_none());
+        assert!(file_item.item.get("output").is_none());
+        assert!(file_item.item.get("error").is_none());
+    });
+}
+
+#[test]
+fn session_store_projects_builtin_read_tool_as_dynamic_thread_item() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "read projected thread")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "read readme".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: "read-call-1".to_string(),
+                        function_name: "read_file".to_string(),
+                        arguments: r#"{"path":"README.md"}"#.to_string(),
+                    }],
+                    pinned: false,
+                },
+                Message::Tool {
+                    tool_call_id: "read-call-1".to_string(),
+                    content: "readme contents".to_string(),
+                    images: Vec::new(),
+                    terminal: None,
+                    pinned: false,
+                },
+            ])
+            .expect("append read projection items");
+        thread.complete("success").expect("complete thread");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list thread items");
+        let read_item = items
+            .data
+            .iter()
+            .find(|item| item.item["id"] == "read-call-1")
+            .expect("projected read item");
+        assert_eq!(read_item.item["type"], "dynamicToolCall");
+        assert_eq!(read_item.item["tool"], "read_file");
+        assert_eq!(read_item.item["status"], "completed");
+        assert_eq!(read_item.item["arguments"]["path"], "README.md");
+        assert_eq!(read_item.item["success"], true);
+        assert_eq!(read_item.item["contentItems"][0]["type"], "text");
+        assert_eq!(read_item.item["contentItems"][0]["text"], "readme contents");
+        assert!(read_item.item["error"].is_null());
+    });
+}
+
+#[test]
+fn session_store_projects_multiple_user_turns_with_stable_item_ids() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "multi turn projection")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        let first_turn_id = enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "first user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("first assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append first turn items");
+        let second_turn_id = enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "second user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("second assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append second turn items");
+        thread.complete("success").expect("complete thread");
+
+        let turns = store
+            .list_thread_turns(
+                &thread_id,
+                None,
+                10,
+                SortDirection::Asc,
+                TurnItemsView::Full,
+            )
+            .expect("list thread turns");
+        assert_eq!(turns.data.len(), 2);
+        assert_eq!(turns.data[0].turn_id, first_turn_id.as_str());
+        assert_eq!(turns.data[0].items.len(), 2);
+        assert_eq!(turns.data[1].turn_id, second_turn_id.as_str());
+        assert_eq!(turns.data[1].items.len(), 2);
+        assert_eq!(turns.data[1].items[0]["content"], "second user");
+
+        let items = store
+            .list_thread_items(&thread_id, None, None, 10, SortDirection::Asc)
+            .expect("list all items");
+        assert_eq!(items.data.len(), 4);
+        assert!(
+            items
+                .data
+                .iter()
+                .all(|item| item.item_id.starts_with("item_"))
+        );
+        assert_eq!(items.data[0].turn_id, first_turn_id.as_str());
+        assert_eq!(items.data[1].turn_id, first_turn_id.as_str());
+        assert_eq!(items.data[2].turn_id, second_turn_id.as_str());
+        assert_eq!(items.data[3].turn_id, second_turn_id.as_str());
+        let item_ids = items
+            .data
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(item_ids.len(), 4);
+
+        let second_turn_items = store
+            .list_thread_items(
+                &thread_id,
+                Some(second_turn_id.as_str()),
+                None,
+                10,
+                SortDirection::Asc,
+            )
+            .expect("list second turn items");
+        assert_eq!(second_turn_items.data.len(), 2);
+        assert_eq!(second_turn_items.data[0].item_id, items.data[2].item_id);
+        assert_eq!(second_turn_items.data[0].item["content"], "second user");
+        assert_eq!(second_turn_items.data[1].item_id, items.data[3].item_id);
+        assert_eq!(
+            second_turn_items.data[1].item["content"],
+            "second assistant"
+        );
+    });
+}
+
+#[test]
+fn session_store_paginates_thread_turns_and_items_with_cursors() {
+    with_deepanvil_home(|home| {
+        let store = SessionStore::new();
+        let mut thread = store
+            .create_live_thread(home, "mock", None, "paginated projection")
+            .expect("create live thread");
+        let thread_id = thread.thread_id().to_string();
+        let first_turn_id = enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "first user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("first assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append first paginated turn");
+        let second_turn_id = enter_test_turn(&mut thread);
+        thread
+            .append_items(&[
+                Message::User {
+                    content: "second user".to_string(),
+                    images: Vec::new(),
+                    pinned: false,
+                    origin: Default::default(),
+                    typed: None,
+                },
+                Message::Assistant {
+                    cut_short: None,
+                    content: Some("second assistant".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                },
+            ])
+            .expect("append second paginated turn");
+        thread.complete("success").expect("complete thread");
+
+        let first_turn_page = store
+            .list_thread_turns(&thread_id, None, 1, SortDirection::Asc, TurnItemsView::Full)
+            .expect("first turn page");
+        assert_eq!(first_turn_page.data.len(), 1);
+        assert_eq!(first_turn_page.data[0].turn_id, first_turn_id.as_str());
+        assert_eq!(first_turn_page.next_cursor.as_deref(), Some("1"));
+        assert_eq!(first_turn_page.backwards_cursor.as_deref(), Some("0"));
+
+        let second_turn_page = store
+            .list_thread_turns(
+                &thread_id,
+                first_turn_page.next_cursor.as_deref(),
+                1,
+                SortDirection::Asc,
+                TurnItemsView::Full,
+            )
+            .expect("second turn page");
+        assert_eq!(second_turn_page.data.len(), 1);
+        assert_eq!(second_turn_page.data[0].turn_id, second_turn_id.as_str());
+        assert_eq!(second_turn_page.next_cursor, None);
+        assert_eq!(second_turn_page.backwards_cursor.as_deref(), Some("1"));
+
+        let first_item_page = store
+            .list_thread_items(&thread_id, None, None, 2, SortDirection::Asc)
+            .expect("first item page");
+        assert_eq!(first_item_page.data.len(), 2);
+        assert!(
+            first_item_page
+                .data
+                .iter()
+                .all(|item| item.item_id.starts_with("item_"))
+        );
+        assert!(
+            first_item_page
+                .data
+                .iter()
+                .all(|item| item.turn_id == first_turn_id.as_str())
+        );
+        assert_eq!(first_item_page.next_cursor.as_deref(), Some("2"));
+
+        let second_item_page = store
+            .list_thread_items(
+                &thread_id,
+                None,
+                first_item_page.next_cursor.as_deref(),
+                2,
+                SortDirection::Asc,
+            )
+            .expect("second item page");
+        assert_eq!(second_item_page.data.len(), 2);
+        assert!(
+            second_item_page
+                .data
+                .iter()
+                .all(|item| item.item_id.starts_with("item_"))
+        );
+        assert!(
+            second_item_page
+                .data
+                .iter()
+                .all(|item| item.turn_id == second_turn_id.as_str())
+        );
+        assert_eq!(second_item_page.next_cursor, None);
+        assert_eq!(second_item_page.backwards_cursor.as_deref(), Some("2"));
+
+        let latest_turn_page = store
+            .list_thread_turns(
+                &thread_id,
+                None,
+                1,
+                SortDirection::Desc,
+                TurnItemsView::Full,
+            )
+            .expect("latest turn page");
+        assert_eq!(latest_turn_page.data.len(), 1);
+        assert_eq!(latest_turn_page.data[0].turn_id, second_turn_id.as_str());
+        assert_eq!(latest_turn_page.next_cursor.as_deref(), Some("1"));
+
+        let unloaded_turn_page = store
+            .list_thread_turns(
+                &thread_id,
+                None,
+                10,
+                SortDirection::Asc,
+                TurnItemsView::NotLoaded,
+            )
+            .expect("unloaded turn page");
+        assert_eq!(unloaded_turn_page.data.len(), 2);
+        assert_eq!(
+            unloaded_turn_page.data[0].items_view,
+            TurnItemsView::NotLoaded
+        );
+        assert!(unloaded_turn_page.data[0].items.is_empty());
+
+        let latest_item_page = store
+            .list_thread_items(&thread_id, None, None, 1, SortDirection::Desc)
+            .expect("latest item page");
+        assert_eq!(latest_item_page.data.len(), 1);
+        assert_eq!(
+            latest_item_page.data[0].item_id,
+            second_item_page.data[1].item_id
+        );
+        assert_eq!(latest_item_page.data[0].item["content"], "second assistant");
+    });
+}
+
+fn with_deepanvil_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = ProcessDeepAnvilHomeGuard::new();
+    let home = tempdir().expect("temp home");
+    let previous = std::env::var_os("DEEPANVIL_HOME");
+    unsafe {
+        std::env::set_var("DEEPANVIL_HOME", home.path());
+    }
+    let result = f(home.path());
+    unsafe {
+        if let Some(previous) = previous {
+            std::env::set_var("DEEPANVIL_HOME", previous);
+        } else {
+            std::env::remove_var("DEEPANVIL_HOME");
+        }
+    }
+    result
+}
+
+fn enter_test_turn(thread: &mut LiveThread) -> TurnId {
+    let turn_id = TurnId::new();
+    thread.writer_mut().enter_turn(turn_id.clone());
+    turn_id
+}
