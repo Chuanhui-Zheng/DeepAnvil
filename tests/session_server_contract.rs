@@ -828,3 +828,833 @@ fn server_mode_unified_mention_discovers_and_expands_mcp_resource() {
 
     let mut child = deepanvil_command()
         .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "thread-start",
+                "method": "thread/start",
+                "params": {"runtimeWorkspaceRoots": [workspace.path()]}
+            })
+        )
+        .expect("write thread start");
+        stdin.flush().expect("flush thread start");
+    }
+    let thread_started = child.expect_event("thread-start", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "mention-start",
+                "method": "mention/search/start",
+                "params": {
+                    "sessionId": "mentions-mcp",
+                    "threadId": thread_id,
+                    "resultLimit": 12
+                }
+            })
+        )
+        .expect("write mention start");
+        stdin.flush().expect("flush mention start");
+    }
+    child.expect_event("mention-start", "mention_search_session_started");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "mention-update",
+                "method": "mention/search/update",
+                "params": {"sessionId": "mentions-mcp", "query": "memo"}
+            })
+        )
+        .expect("write mention update");
+        stdin.flush().expect("flush mention update");
+    }
+    child.expect_event("mention-update", "mention_search_session_update_accepted");
+
+    let resource_update =
+        child.expect_event_matching("mention-start", "mention_search_session_updated", |event| {
+            event["query"] == "memo"
+                && event["candidates"].as_array().is_some_and(|candidates| {
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate["kind"] == "resource")
+                })
+        });
+    let resource_target = resource_update["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "resource")
+        })
+        .map(|candidate| candidate["target"].clone())
+        .expect("resource mention target");
+    assert_eq!(resource_target["type"], "resource");
+    assert_eq!(resource_target["server"], "resources");
+    assert_eq!(resource_target["uri"], "memo://deepanvil/one");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "mention-stop",
+                "method": "mention/search/stop",
+                "params": {"sessionId": "mentions-mcp"}
+            })
+        )
+        .expect("write mention stop");
+        stdin.flush().expect("flush mention stop");
+    }
+    child.expect_event("mention-stop", "mention_search_session_stopped");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-1",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [
+                        {"type": "text", "text": "inspect "},
+                        {"type": "mention", "name": "memo one", "target": resource_target}
+                    ]
+                }
+            })
+        )
+        .expect("write resource mention turn");
+        stdin.flush().expect("flush resource mention turn");
+    }
+    child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-2",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "mock_history_echo"}]
+                }
+            })
+        )
+        .expect("write history echo turn");
+        stdin.flush().expect("flush history echo turn");
+    }
+    let events = child.drain_events_until_event("turn-2", "turn_completed");
+    let echoed = events
+        .iter()
+        .filter(|event| event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+    assert!(
+        echoed.contains("resource body from shared registry"),
+        "resource content should enter model history: {echoed}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_streams_agent_message_item_lifecycle() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"hello item stream"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let item_started = events
+        .iter()
+        .find(|event| event["event"] == "item_started" && event["item"]["type"] == "agent_message")
+        .expect("agent message item_started");
+    let item_id = item_started["item"]["id"].as_str().expect("item id");
+    assert_eq!(item_started["item"]["text"], "");
+
+    let item_delta = events
+        .iter()
+        .find(|event| event["event"] == "item_message_delta" && event["itemId"] == item_id)
+        .expect("agent message item delta");
+    assert!(
+        item_delta["delta"]
+            .as_str()
+            .is_some_and(|delta| delta.contains("Mock runtime completed"))
+    );
+
+    let item_completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == item_id)
+        .expect("agent message item_completed");
+    assert!(
+        item_completed["item"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Mock runtime completed"))
+    );
+}
+
+#[test]
+fn server_mode_streams_reasoning_item_lifecycle() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"hello reasoning item stream"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let item_started = events
+        .iter()
+        .find(|event| event["event"] == "item_started" && event["item"]["type"] == "reasoning")
+        .expect("reasoning item_started");
+    let item_id = item_started["item"]["id"].as_str().expect("item id");
+    assert_eq!(item_started["item"]["summary"], "");
+    assert_eq!(item_started["item"]["content"], "");
+
+    let item_delta = events
+        .iter()
+        .find(|event| event["event"] == "item_reasoning_delta" && event["itemId"] == item_id)
+        .expect("reasoning item delta");
+    assert!(
+        item_delta["delta"]
+            .as_str()
+            .is_some_and(|delta| delta.contains("DeepSeek reasoning channel"))
+    );
+
+    let item_completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == item_id)
+        .expect("reasoning item_completed");
+    assert_eq!(item_completed["item"]["type"], "reasoning");
+    assert!(
+        item_completed["item"]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("DeepSeek reasoning channel"))
+    );
+    assert_eq!(item_completed["item"]["content"], "");
+    assert!(has_event(&events, "reasoning_delta"));
+}
+
+#[test]
+fn server_mode_streams_tool_call_item_lifecycle() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "mode = \"full-auto\"\n").expect("write config");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"bash printf hi"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let started = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_started" && event["item"]["type"] == "commandExecution"
+        })
+        .expect("tool item_started");
+    let item_id = started["item"]["id"].as_str().expect("item id");
+    assert_eq!(started["item"]["tool"], "bash");
+    assert_eq!(started["item"]["command"], "printf hi");
+    assert_eq!(started["item"]["status"], "in_progress");
+
+    let completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == item_id)
+        .expect("tool item_completed");
+    assert_eq!(completed["item"]["type"], "commandExecution");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert!(
+        completed["item"]["aggregatedOutput"]
+            .as_str()
+            .is_some_and(|output| output.contains("hi"))
+    );
+    assert!(completed["item"].get("output").is_none());
+
+    assert!(has_event(&events, "tool_requested"));
+    assert!(has_event(&events, "tool_completed"));
+}
+
+#[test]
+fn server_mode_streams_file_change_item_lifecycle_for_edit() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(
+        home.join("config.toml"),
+        "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"bash\"\npattern = \"**\"\ndecision = \"allow\"\n[[permissions.rules]]\ntool = \"edit\"\npattern = \"**\"\ndecision = \"allow\"\n",
+    )
+    .expect("write config");
+    let file_path = workspace.path().join("note.txt");
+    std::fs::write(&file_path, "hello deepanvil\n").expect("write fixture");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"edit-req","method":"turn/start","params":{{"input":[{{"type":"text","text":"edit note.txt :: hello => hi"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hi deepanvil\n");
+
+    let events = parse_jsonl(&output.stdout);
+    let started = events
+        .iter()
+        .find(|event| event["event"] == "item_started" && event["item"]["type"] == "fileChange")
+        .expect("file_change item_started");
+    let item_id = started["item"]["id"].as_str().expect("file_change item id");
+    assert!(started["item"].get("tool").is_none());
+    assert_eq!(started["item"]["status"], "inProgress");
+    assert_eq!(started["item"]["changes"][0]["path"], "note.txt");
+    assert_eq!(started["item"]["changes"][0]["kind"], "edit");
+    assert!(started["item"]["changes"][0]["diff"].as_str().is_some());
+
+    let completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == item_id)
+        .expect("file_change item_completed");
+    assert_eq!(completed["item"]["type"], "fileChange");
+    assert_eq!(completed["item"]["status"], "completed");
+    assert!(completed["item"].get("output").is_none());
+    assert!(completed["item"].get("error").is_none());
+    assert!(completed["item"].get("tool").is_none());
+    assert_eq!(completed["item"]["changes"][0]["path"], "note.txt");
+    assert_eq!(completed["item"]["changes"][0]["kind"], "edit");
+    assert!(completed["item"]["changes"][0]["diff"].as_str().is_some());
+    assert!(has_event(&events, "tool_requested"));
+    assert!(has_event(&events, "tool_completed"));
+}
+
+#[test]
+fn server_mode_streams_plan_updated_notification() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"plan implementing todo support"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let plan = events
+        .iter()
+        .find(|event| event["event"] == "turn_plan_updated")
+        .expect("turn_plan_updated event");
+    assert!(plan["threadId"].is_null());
+    assert!(plan["turnId"].is_null());
+    assert_eq!(plan["explanation"], "implementing todo support");
+    assert_eq!(plan["plan"][0]["step"], "Inspect references");
+    assert_eq!(plan["plan"][0]["status"], "completed");
+    assert_eq!(plan["plan"][1]["step"], "Implement task plan support");
+    assert_eq!(plan["plan"][1]["status"], "in_progress");
+    assert!(has_event(&events, "tool_requested"));
+    assert!(has_event(&events, "tool_completed"));
+}
+
+#[test]
+#[cfg(unix)]
+fn server_mode_streams_external_tool_as_dynamic_tool_call_item() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_deepanvil_home(|home| {
+        let tools_dir = home.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let workspace = home.join("workspace");
+        let scripts_dir = workspace.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).expect("scripts dir");
+        let output_file = workspace.join("deploy-output.txt");
+        let script = scripts_dir.join("deploy.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat > {}\nprintf 'deployed staging'\n",
+                shell_escape(&output_file)
+            ),
+        )
+        .expect("write deploy script");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod deploy script");
+        std::fs::write(
+            tools_dir.join("deploy.toml"),
+            r#"
+name = "deploy"
+description = "Deploy the current branch"
+action_kind = "write"
+command = "./scripts/deploy.sh"
+schema = { env = { type = "string", description = "environment" } }
+"#,
+        )
+        .expect("write deploy descriptor");
+
+        let mut child = deepanvil_command()
+            .args([
+                "--mode",
+                "server",
+                "--provider",
+                "mock",
+                "--cwd",
+                workspace.to_str().expect("workspace path"),
+            ])
+            .env("DEEPANVIL_MODE", "full-auto")
+            .env("DEEPANVIL_HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn deepanvil server");
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"external deploy {{\"env\":\"staging\"}}"}}]}}}}"#
+            )
+            .expect("write turn/start request");
+        }
+
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&output_file).expect("external tool stdin"),
+            r#"{"env":"staging"}"#
+        );
+
+        let events = parse_jsonl(&output.stdout);
+        let started = events
+            .iter()
+            .find(|event| {
+                event["event"] == "item_started"
+                    && event["item"]["type"] == "dynamicToolCall"
+                    && event["item"]["id"] == "mock-tool-1"
+            })
+            .expect("external dynamic item_started");
+        assert!(started["item"]["namespace"].is_null());
+        assert_eq!(started["item"]["tool"], "deploy");
+        assert_eq!(started["item"]["status"], "in_progress");
+        assert_eq!(started["item"]["arguments"]["env"], "staging");
+
+        let completed = events
+            .iter()
+            .find(|event| {
+                event["event"] == "item_completed"
+                    && event["item"]["type"] == "dynamicToolCall"
+                    && event["item"]["id"] == "mock-tool-1"
+            })
+            .expect("external dynamic item_completed");
+        assert_eq!(completed["item"]["status"], "completed");
+        assert_eq!(completed["item"]["success"], true);
+        assert_eq!(
+            completed["item"]["contentItems"][0]["text"],
+            "deployed staging"
+        );
+        assert!(completed["item"]["error"].is_null());
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn server_mode_projects_failed_external_tool_metadata_in_thread_items() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_deepanvil_home(|home| {
+        let tools_dir = home.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let workspace = home.join("workspace");
+        let scripts_dir = workspace.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).expect("scripts dir");
+        let script = scripts_dir.join("deploy.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'deploy failed' >&2\nexit 42\n")
+            .expect("write failing deploy script");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod deploy script");
+        std::fs::write(
+            tools_dir.join("deploy.toml"),
+            r#"
+name = "deploy"
+description = "Deploy the current branch"
+action_kind = "write"
+command = "./scripts/deploy.sh"
+schema = { env = { type = "string", description = "environment" } }
+"#,
+        )
+        .expect("write deploy descriptor");
+
+        let mut child = deepanvil_command()
+            .args([
+                "--mode",
+                "server",
+                "--provider",
+                "mock",
+                "--cwd",
+                workspace.to_str().expect("workspace path"),
+            ])
+            .env("DEEPANVIL_MODE", "full-auto")
+            .env("DEEPANVIL_HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn deepanvil server");
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+            )
+            .expect("write thread/start request");
+            stdin.flush().expect("flush thread/start request");
+        }
+        let thread_started = child.expect_event("thread-req", "thread_started");
+        let thread_id = thread_started["threadId"]
+            .as_str()
+            .expect("thread id")
+            .to_string();
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"turn-1","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"external deploy {{\"env\":\"staging\"}}"}}]}}}}"#,
+                thread_id
+            )
+            .expect("write failing external turn");
+            stdin.flush().expect("flush failing external turn");
+        }
+        child.expect_event("turn-1", "turn_completed");
+
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"items","method":"thread/items/list","params":{{"threadId":"{}","limit":10}}}}"#,
+                thread_id
+            )
+            .expect("write thread/items/list");
+        }
+        child.close_stdin();
+
+        let items = child.expect_event("items", "thread_items_list");
+        let item_data = items["data"].as_array().expect("thread items data");
+        let external_item = item_data
+            .iter()
+            .find(|item| item["item"]["id"] == "mock-tool-1")
+            .expect("external item");
+        assert_eq!(external_item["item"]["type"], "dynamicToolCall");
+        assert_eq!(external_item["item"]["status"], "failed");
+        assert_eq!(external_item["item"]["success"], false);
+        assert!(
+            external_item["item"]["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("deploy failed"))
+        );
+        assert_eq!(external_item["item"]["error"]["exitCode"], 42);
+        assert!(external_item["item"]["contentItems"].is_null());
+
+        let output = child.wait_with_output().expect("wait for server");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+    });
+}
+
+#[test]
+fn server_mode_streams_workflow_item_lifecycle() {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "mode = \"full-auto\"\n").expect("write config");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    child.set_event_timeout(Duration::from_secs(30));
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"workflow-turn","method":"turn/start","params":{{"input":[{{"type":"text","text":"workflow inline"}}]}}}}"#
+        )
+        .expect("write workflow turn");
+        stdin.flush().expect("flush workflow turn");
+    }
+
+    let events = read_events_until_workflow_item_completed(&mut child, "workflow-turn");
+    let started = events
+        .iter()
+        .find(|event| event["event"] == "item_started" && event["item"]["type"] == "workflow")
+        .expect("workflow item_started");
+    let workflow_id = started["item"]["id"].as_str().expect("workflow item id");
+    assert_eq!(started["item"]["status"], "running");
+    assert_eq!(started["item"]["workflowName"], "mock-workflow");
+
+    let completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == workflow_id)
+        .expect("workflow item_completed");
+    assert_eq!(completed["item"]["type"], "workflow");
+    assert_eq!(
+        completed["item"]["status"], "completed",
+        "workflow events: {events:?}"
+    );
+    assert_eq!(completed["item"]["workflowName"], "mock-workflow");
+    assert!(
+        completed["item"]["result"]
+            .as_str()
+            .is_some_and(|result| result.contains("Workflow completed"))
+    );
+    assert!(events.iter().any(|event| {
+        event["event"] == "workflow_result_available"
+            && event["result"]
+                .as_str()
+                .is_some_and(|result| result.contains("Workflow completed"))
+    }));
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn server_mode_streams_proposed_plan_item_lifecycle() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"req-1","method":"turn/start","params":{{"input":[{{"type":"text","text":"mock_proposed_plan"}}]}}}}"#
+        )
+        .expect("write turn/start request");
+    }
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let events = parse_jsonl(&output.stdout);
+    let plan_started = events
+        .iter()
+        .find(|event| event["event"] == "item_started" && event["item"]["type"] == "plan")
+        .expect("plan item_started");
+    let plan_id = plan_started["item"]["id"].as_str().expect("plan id");
+    assert_eq!(plan_started["item"]["text"], "");
+
+    let plan_delta = events
+        .iter()
+        .find(|event| event["event"] == "item_plan_delta" && event["itemId"] == plan_id)
+        .expect("plan delta");
+    assert_eq!(plan_delta["delta"], "# Final plan\n- first\n- second\n");
+
+    let plan_completed = events
+        .iter()
+        .find(|event| event["event"] == "item_completed" && event["item"]["id"] == plan_id)
+        .expect("plan item_completed");
+    assert_eq!(plan_completed["item"]["type"], "plan");
+    assert_eq!(
+        plan_completed["item"]["text"],
+        "# Final plan\n- first\n- second\n"
+    );
+
+    let agent_completed = events
+        .iter()
+        .find(|event| {
+            event["event"] == "item_completed" && event["item"]["type"] == "agent_message"
+        })
+        .expect("agent message item_completed");
+    assert_eq!(agent_completed["item"]["text"], "Preface\n\nPostscript");
+    assert!(has_event(&events, "message_delta"));
+}
+
+#[test]
+fn server_mode_replays_completed_message_and_reasoning_items_after_restart() {
+    assert_completed_model_items_replay_after_restart(
+        "mock_usage",
+        &["agent_message", "reasoning"],
+    );
+}
+
+#[test]
+fn server_mode_replays_completed_proposed_plan_items_after_restart() {
+    assert_completed_model_items_replay_after_restart(
+        "mock_proposed_plan",
+        &["agent_message", "plan"],
+    );
+}
+
+fn assert_completed_model_items_replay_after_restart(prompt: &str, expected_types: &[&str]) {
+    let workspace = tempdir().expect("workspace");
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().expect("workspace path"),
+        ])
+        .env("DEEPANVIL_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn live deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread","method":"thread/start","params":{{}}}}"#
