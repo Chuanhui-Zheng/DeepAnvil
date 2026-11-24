@@ -7464,3 +7464,832 @@ fn server_mode_updates_runtime_shell_session_description() {
 #[cfg(unix)]
 #[test]
 fn server_mode_starts_runtime_shell_session_with_pty() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-start","method":"shell/start","params":{{"command":"if test -t 0 && test -t 1; then printf tty; else printf pipe; fi","description":"pty server shell","pty":true}}}}"#
+        )
+        .expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+    assert_eq!(started["requestedTerminalMode"], "pty");
+    assert_eq!(started["effectiveTerminalMode"], "pty");
+
+    let completed = loop {
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+                shell_id
+            )
+            .expect("write shell/read");
+            stdin.flush().expect("flush shell/read");
+        }
+        let event = read_shell_read_result(&mut child, "shell-read");
+        if event["event"] == "shell_completed" {
+            break event;
+        }
+        assert_eq!(event["event"], "shell_updated");
+    };
+    child.close_stdin();
+    assert_eq!(completed["shellId"], shell_id);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(
+        completed["stdout"].as_str().unwrap_or_default().trim(),
+        "tty"
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_mode_resizes_runtime_shell_pty_session() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-start","method":"shell/start","params":{{"command":"python3 -c 'import fcntl,termios,struct,sys; sys.stdin.readline(); data=fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, struct.pack(\"HHHH\",0,0,0,0)); rows,cols,_,_=struct.unpack(\"HHHH\", data); print(f\"{{rows}} {{cols}}\")'","description":"resizable pty shell","pty":true}}}}"#
+        )
+        .expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-resize","method":"shell/resize","params":{{"shellId":"{}","cols":120,"rows":33}}}}"#,
+            shell_id
+        )
+        .expect("write shell/resize");
+        stdin.flush().expect("flush shell/resize");
+    }
+    let resized = child.expect_next_for_id("shell-resize");
+    assert_eq!(resized["event"], "shell_updated");
+    assert_eq!(resized["shellId"], shell_id);
+    assert_eq!(resized["status"], "resized");
+    assert_eq!(resized["cols"], 120);
+    assert_eq!(resized["rows"], 33);
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-write","method":"shell/write","params":{{"shellId":"{}","input":"\n"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/write");
+        stdin.flush().expect("flush shell/write");
+    }
+    let _ = child.expect_event("shell-write", "shell_updated");
+
+    let completed = loop {
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+                shell_id
+            )
+            .expect("write shell/read");
+            stdin.flush().expect("flush shell/read");
+        }
+        let event = read_shell_read_result(&mut child, "shell-read");
+        if event["event"] == "shell_completed" {
+            break event;
+        }
+        assert_eq!(event["event"], "shell_updated");
+    };
+    child.close_stdin();
+    assert_eq!(completed["shellId"], shell_id);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["exitCode"], 0);
+    assert!(
+        completed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("33 120"),
+        "resized PTY should report 33 rows and 120 cols, got: {}",
+        completed["stdout"]
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_mode_starts_runtime_shell_pty_session_with_initial_size() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-start","method":"shell/start","params":{{"command":"python3 -c 'import fcntl,termios,struct,sys; data=fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, struct.pack(\"HHHH\",0,0,0,0)); rows,cols,_,_=struct.unpack(\"HHHH\", data); print(f\"{{rows}} {{cols}}\")'","description":"sized pty shell","terminalMode":"pty","cols":132,"rows":41}}}}"#
+        )
+        .expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    let completed = loop {
+        {
+            let stdin = child.stdin_mut();
+            writeln!(
+                stdin,
+                r#"{{"id":"shell-read","method":"shell/read","params":{{"shellId":"{}","timeoutMs":5000}}}}"#,
+                shell_id
+            )
+            .expect("write shell/read");
+            stdin.flush().expect("flush shell/read");
+        }
+        let event = read_shell_read_result(&mut child, "shell-read");
+        if event["event"] == "shell_completed" {
+            break event;
+        }
+        assert_eq!(event["event"], "shell_updated");
+    };
+    child.close_stdin();
+    assert_eq!(completed["shellId"], shell_id);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["exitCode"], 0);
+    assert!(
+        completed["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("41 132"),
+        "initial PTY size should report 41 rows and 132 cols, got: {}",
+        completed["stdout"]
+    );
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_rejects_resize_for_pipe_shell_session() {
+    if host_refuses_restricted_shells() {
+        return;
+    }
+    let workspace = tempdir().expect("workspace");
+    let mut child = deepanvil_command()
+        .args([
+            "--mode",
+            "server",
+            "--provider",
+            "mock",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        let command = platform_shell_script("sleep 30", "Start-Sleep -Seconds 30");
+        let request = json!({
+            "id": "shell-start",
+            "method": "shell/start",
+            "params": {"command": command, "description": "pipe shell", "pty": false}
+        });
+        writeln!(stdin, "{request}").expect("write shell/start");
+        stdin.flush().expect("flush shell/start");
+    }
+    let started = child.expect_event("shell-start", "shell_started");
+    let shell_id = started["shellId"].as_str().expect("shell id").to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-resize","method":"shell/resize","params":{{"shellId":"{}","cols":120,"rows":33}}}}"#,
+            shell_id
+        )
+        .expect("write shell/resize");
+        stdin.flush().expect("flush shell/resize");
+    }
+    let resized = child.expect_next_for_id("shell-resize");
+    assert_eq!(resized["event"], "error");
+    assert!(
+        resized["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not a PTY")
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"shell-kill","method":"shell/kill","params":{{"shellId":"{}"}}}}"#,
+            shell_id
+        )
+        .expect("write shell/kill");
+        stdin.flush().expect("flush shell/kill");
+    }
+
+    child.close_stdin();
+    let killed = child.expect_event("shell-kill", "shell_completed");
+    assert_eq!(killed["status"], "stopped");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_routes_turn_start_to_started_thread() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    assert_eq!(thread_started["id"], "thread-req");
+    assert_eq!(thread_started["event"], "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    assert!(!thread_id.is_empty());
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-req","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"hello bound thread"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write turn/start request");
+    }
+
+    let turn_events = child.drain_events_until_event("turn-req", "turn_completed");
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    assert!(
+        turn_events
+            .iter()
+            .any(|event| event["event"] == "turn_started")
+    );
+    assert!(
+        turn_events
+            .iter()
+            .any(|event| event["event"] == "turn_completed")
+    );
+}
+
+#[test]
+fn server_mode_preserves_thread_conversation_across_turns() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-1","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"first prompt"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write first turn");
+        stdin.flush().expect("flush first turn");
+    }
+
+    child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"turn-2","method":"turn/start","params":{{"threadId":"{}","input":[{{"type":"text","text":"mock_history_echo"}}]}}}}"#,
+            thread_id
+        )
+        .expect("write second turn");
+    }
+
+    let turn_events = child.drain_events_until_event("turn-2", "turn_completed");
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+
+    let echoed = turn_events
+        .iter()
+        .find_map(|event| {
+            (event["event"] == "message_delta")
+                .then(|| event["text"].as_str().map(ToString::to_string))
+                .flatten()
+        })
+        .unwrap_or_default();
+
+    assert!(
+        echoed.contains("first prompt | mock_history_echo"),
+        "expected second turn to see prior thread history, got: {echoed}"
+    );
+}
+
+#[test]
+fn server_mode_atomic_file_mention_uses_the_bound_workspace_root() {
+    let first = tempdir().expect("first root");
+    let second = tempdir().expect("second root");
+    std::fs::write(first.path().join("same.txt"), "content-from-first-root").expect("first file");
+    std::fs::write(second.path().join("same.txt"), "content-from-second-root")
+        .expect("second file");
+    let second_root = second.path().canonicalize().expect("canonical second root");
+
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "thread-req",
+                "method": "thread/start",
+                "params": {
+                    "runtimeWorkspaceRoots": [first.path(), second.path()]
+                }
+            })
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-1",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [
+                        {"type": "text", "text": "inspect "},
+                        {
+                            "type": "mention",
+                            "name": "same.txt",
+                            "target": {
+                                "type": "file",
+                                "root": second_root,
+                                "path": "same.txt",
+                                "kind": "file"
+                            }
+                        }
+                    ]
+                }
+            })
+        )
+        .expect("write atomic mention turn");
+        stdin.flush().expect("flush atomic mention turn");
+    }
+    child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-2",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "mock_history_echo"}]
+                }
+            })
+        )
+        .expect("write history echo turn");
+        stdin.flush().expect("flush history echo turn");
+    }
+    let events = child.drain_events_until_event("turn-2", "turn_completed");
+    let echoed = events
+        .iter()
+        .filter(|event| event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+
+    assert!(
+        echoed.contains("content-from-second-root"),
+        "bound second-root file should enter model history: {echoed}"
+    );
+    assert!(
+        !echoed.contains("content-from-first-root"),
+        "same relative path from first root must not be expanded: {echoed}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_plain_at_file_remains_literal() {
+    let root = tempdir().expect("workspace root");
+    std::fs::write(root.path().join("same.txt"), "must-not-be-injected").expect("workspace file");
+
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "thread-req",
+                "method": "thread/start",
+                "params": {
+                    "runtimeWorkspaceRoots": [root.path()]
+                }
+            })
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-1",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "inspect @same.txt and @oai/sky还能逆向吗"}]
+                }
+            })
+        )
+        .expect("write literal at-token turn");
+        stdin.flush().expect("flush literal at-token turn");
+    }
+    child.expect_event("turn-1", "turn_completed");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-2",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "mock_history_echo"}]
+                }
+            })
+        )
+        .expect("write history echo turn");
+        stdin.flush().expect("flush history echo turn");
+    }
+    let events = child.drain_events_until_event("turn-2", "turn_completed");
+    let echoed = events
+        .iter()
+        .filter(|event| event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect::<String>();
+
+    assert!(
+        echoed.contains("inspect @same.txt and @oai/sky还能逆向吗"),
+        "plain at-token should remain literal in model history: {echoed}"
+    );
+    assert!(
+        !echoed.contains("must-not-be-injected"),
+        "plain at-token must not inject matching file content: {echoed}"
+    );
+    assert!(
+        !echoed.contains("<file"),
+        "plain at-token must not create a file context block: {echoed}"
+    );
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_stale_structured_mention_releases_thread_for_next_turn() {
+    let root = tempdir().expect("workspace root");
+    let root_path = root
+        .path()
+        .canonicalize()
+        .expect("canonical workspace root");
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "thread-req",
+                "method": "thread/start",
+                "params": {"runtimeWorkspaceRoots": [root_path]}
+            })
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-stale",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{
+                        "type": "mention",
+                        "name": "missing.txt",
+                        "target": {
+                            "type": "file",
+                            "root": root_path,
+                            "path": "missing.txt",
+                            "kind": "file"
+                        }
+                    }]
+                }
+            })
+        )
+        .expect("write stale mention turn");
+        stdin.flush().expect("flush stale mention turn");
+    }
+    let rejected = child.expect_event("turn-stale", "error");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("failed to resolve bound @missing.txt")),
+        "unexpected rejection: {rejected}"
+    );
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "id": "turn-after-rejection",
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "thread is still usable"}]
+                }
+            })
+        )
+        .expect("write turn after rejection");
+        stdin.flush().expect("flush turn after rejection");
+    }
+    child.expect_event("turn-after-rejection", "turn_completed");
+
+    child.close_stdin();
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_updates_thread_metadata_and_reads_title() {
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"rename","method":"thread/metadata/update","params":{{"threadId":"{}","title":"CLI renamed thread"}}}}"#,
+            thread_id
+        )
+        .expect("write metadata update");
+        stdin.flush().expect("flush metadata update");
+    }
+
+    let renamed = child.expect_event("rename", "thread_metadata_updated");
+    assert_eq!(renamed["threadId"], thread_id);
+    assert_eq!(renamed["title"], "CLI renamed thread");
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"read","method":"thread/read","params":{{"threadId":"{}"}}}}"#,
+            thread_id
+        )
+        .expect("write thread/read request");
+    }
+
+    child.close_stdin();
+    let read = child.expect_event("read", "thread_read");
+    assert_eq!(read["threadId"], thread_id);
+    assert_eq!(read["title"], "CLI renamed thread");
+
+    let output = child.wait_with_output().expect("wait for server");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn server_mode_lists_started_thread_from_session_store() {
+    let home = tempdir().expect("temp deepanvil home");
+    let mut child = deepanvil_command()
+        .args(["--mode", "server", "--provider", "mock"])
+        .env("DEEPANVIL_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn deepanvil server");
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"thread-req","method":"thread/start","params":{{}}}}"#
+        )
+        .expect("write thread/start request");
+        stdin.flush().expect("flush thread/start request");
+    }
+
+    let thread_started = child.expect_event("thread-req", "thread_started");
+    let thread_id = thread_started["threadId"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    {
+        let stdin = child.stdin_mut();
+        writeln!(
+            stdin,
+            r#"{{"id":"list","method":"thread/list","params":{{"limit":10}}}}"#
+        )
+        .expect("write thread/list");
+    }
+    child.close_stdin();
+
+    let listed = child.expect_event("list", "thread_list");
+    let listed_threads = listed["data"].as_array().expect("thread list data");
+    assert!(
+        listed_threads
+            .iter()
+            .any(|thread| thread["threadId"] == thread_id),
