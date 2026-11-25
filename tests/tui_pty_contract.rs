@@ -1666,3 +1666,837 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             &process,
             &mut output,
             "This agent has finished. Its conversation is read-only.",
+            "the child did not settle after draining",
+        );
+        let finished = reconstruct_screen(&output);
+        assert_eq!(user_lines_showing(&finished, first), 1, "{finished}");
+        assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
+        assert!(!finished.contains("↳ mock_stage3"), "{finished}");
+        process.write(b"\x1b").unwrap();
+        // Wait for Escape to return to main before sending Ctrl+C. A legacy
+        // terminal can read back-to-back Escape and Ctrl+C as one modified key.
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                user_lines_showing(frame, "subagent async") == 1 && !frame.contains("Esc return")
+            },
+            "Esc did not return to main after the agent finished",
+        );
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
+    }
+    if matches!(
+        scenario,
+        ReturnScenario::QuitBySignal | ReturnScenario::QuitByKeyboard
+    ) {
+        assert!(!marker.exists());
+        let (started, trigger, code) = if matches!(scenario, ReturnScenario::QuitByKeyboard) {
+            // Discard the captured frame and any PTY chunks already queued.
+            process.drain_output(&mut output);
+            output.clear();
+            process.write(b"\x03").unwrap();
+            wait_for_screen(
+                &process,
+                &mut output,
+                |frame| {
+                    frame.contains("This agent has finished")
+                        && frame.contains("Main is idle · Esc return")
+                },
+                "the cancelled agent and main did not settle",
+            );
+            process.drain_output(&mut output);
+            output.clear();
+            process.write(b"\x03").unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "Press Ctrl+C again to quit",
+                "keyboard quit was not armed",
+            );
+            let started = Instant::now();
+            let status = await_ctrl_c_exit(&mut process, Duration::from_secs(10));
+            eprintln!(
+                "running agent and main: keyboard Ctrl+C retries to exit {:.3} s",
+                started.elapsed().as_secs_f64()
+            );
+            assert_eq!(status.code(), Some(130));
+            process.close_io_and_join();
+            return;
+        } else {
+            let started = Instant::now();
+            process.sigterm();
+            (started, "SIGTERM", 143)
+        };
+        let status = process.wait_for_exit(Duration::from_secs(10));
+        eprintln!(
+            "running agent and main: {trigger} to exit {:.3} s",
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(status.code(), Some(code));
+        process.close_io_and_join();
+        return;
+    }
+    if queue_next_turn {
+        std::fs::write(&marker, b"").unwrap();
+    }
+    if queued_approval {
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "This agent has finished. Its conversation is read-only.",
+            "the agent did not settle before the queued approval",
+        );
+        process.write(b"/side\r").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "side conversations are unavailable while a child is focused",
+            "controller did not answer in the finished agent's view",
+        );
+    }
+    if approval || queued_approval {
+        std::fs::write(&ask, b"").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Main needs your approval",
+            "main did not ask during the visit",
+        );
+        process.write(b"\x1b").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Approve · edit",
+            "Esc did not restore main's request",
+        );
+        process.write(b"4").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Denied. Tell DeepAnvil what to do instead.",
+            "returned approval did not take the answer",
+        );
+        std::fs::write(&marker, b"").unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("witness.txt")).unwrap(),
+            "before"
+        );
+        return;
+    }
+    if queued_tool {
+        let prefix = "Mock slow tool stream started.";
+        if visit {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !session_contains(
+                &home.path().join("sessions"),
+                &format!(r#""text":"{prefix}\n""#),
+            ) {
+                assert!(Instant::now() < deadline, "queued tool turn did not stream");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            std::fs::write(&ask, b"").unwrap();
+            while !session_contains(
+                &home.path().join("sessions"),
+                r#""name":"read_file","terminal":{"kind":"Success""#,
+            ) {
+                assert!(
+                    Instant::now() < deadline,
+                    "queued tool did not finish during visit"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            process.write(b"\x1b").unwrap();
+        }
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            prefix,
+            "missing open text before tool",
+        );
+        std::fs::write(&ask, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(chunk) = process.receive_output(Duration::from_millis(100)) {
+                output.extend_from_slice(&chunk);
+            }
+            let frame = reconstruct_screen(&output);
+            if let Some((_, after)) = frame.split_once(prefix)
+                && let Some((tool_rows, _)) =
+                    after.split_once("Mock completed after tool execution.")
+                && tool_rows
+                    .lines()
+                    .any(|row| row.contains("✓ read") && row.contains("witness.txt"))
+            {
+                assert_eq!(frame.matches(prefix).count(), 1, "{frame}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued text/tool/tail not in order:\n{frame}"
+            );
+        }
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
+    }
+    if queue_next_turn {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session_contains(
+            &home.path().join("sessions"),
+            r#""text":"Mock slow stream started.""#,
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "queued main turn did not stream while visiting"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // The session file has the text a moment before main's snapshot does.
+        // A return in between reads a snapshot without it, and the text then
+        // streams in as half a line, which is not shown until it is whole.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if interrupt {
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Main is running · Esc return",
+            "queued main is not running behind the finished child",
+        );
+        process.drain_output(&mut output);
+        let queued_record = std::fs::read_dir(home.path().join("operations"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "jsonl")
+                    && std::fs::read_to_string(path).is_ok_and(|record| {
+                        record.contains(r#""type":"turn_started""#)
+                            && !record.contains(r#""type":"operation_terminal""#)
+                    })
+            })
+            .expect("the queued turn is the remaining open operation");
+        process.write(b"\x03").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(chunk) = process.receive_output(Duration::from_millis(100)) {
+                output.extend_from_slice(&chunk);
+            }
+            let frame = reconstruct_screen(&output);
+            assert!(!frame.contains("Press Ctrl+C again"), "{frame}");
+            if std::fs::read_to_string(&queued_record)
+                .unwrap()
+                .contains(r#""terminal":{"cancelled""#)
+                && !frame.contains("Main is running")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{frame}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        process.write(b"\x1b").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Task cancelled",
+            "Esc did not rebuild the interrupted main turn",
+        );
+        let frame = reconstruct_screen(&output);
+        assert!(
+            !frame.contains("Esc interrupt") && !frame.contains("Mock slow stream completed."),
+            "{frame}"
+        );
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
+    }
+    process.write(b"\x1b").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "did not return to main",
+    );
+    if queue_next_turn {
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Mock slow stream started.",
+            "main's open text did not return",
+        );
+    }
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Esc interrupt",
+        "main's running row did not return",
+    );
+    let frame = reconstruct_screen(&output);
+    assert!(
+        !frame.contains("Inherited conversation context."),
+        "{frame}"
+    );
+    assert!(
+        frame.lines().any(|line| line.contains("Running")
+            && line.contains("Esc interrupt")
+            && !line.contains("Main is running")),
+        "{frame}"
+    );
+    if queue_next_turn {
+        assert!(
+            frame.contains("Mock slow stream started.")
+                && frame.contains("Esc interrupt")
+                && !frame.contains("Mock slow stream completed."),
+            "{frame}"
+        );
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Mock slow stream started.Mock slow stream completed.",
+            "the restored reply did not continue",
+        );
+        let frame = reconstruct_screen(&output);
+        assert_eq!(
+            frame
+                .matches("Mock slow stream started.Mock slow stream completed.")
+                .count(),
+            1,
+            "{frame}"
+        );
+        assert_eq!(
+            frame.matches("Mock slow stream started.").count(),
+            1,
+            "{frame}"
+        );
+    } else {
+        assert!(frame.contains("Agents 1 active"), "{frame}");
+        assert_eq!(frame.matches("Delegating to 1 agent").count(), 1, "{frame}");
+        std::fs::write(&marker, b"").unwrap();
+    }
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130));
+}
+
+fn session_contains(path: &std::path::Path, needle: &str) -> bool {
+    std::fs::read_dir(path).unwrap().flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            session_contains(&path, needle)
+        } else {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && std::fs::read_to_string(path).unwrap().contains(needle)
+        }
+    })
+}
+
+#[test]
+fn tui_click_on_a_running_background_agent_opens_its_transcript() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
+        .expect("configure full-auto mode");
+    let release_marker = cwd.path().join("release-clicked-agent");
+    let mut process = PtyProcess::spawn_with_prompt(
+        home.path(),
+        cwd.path(),
+        &format!(
+            "subagent async mock_stream_release_marker {}",
+            release_marker.display()
+        ),
+    )
+    .expect("spawn background-agent TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Agents 1 active",
+        "parent did not expose the running background agent",
+    );
+
+    // The agent's row in the dock under the transcript; the transcript's
+    // own echo of the prompt carries the "subagent" prefix.
+    let screen = reconstruct_screen(&output);
+    let row = screen
+        .lines()
+        .position(|line| line.contains("mock_stream_release_marker") && !line.contains("subagent"))
+        .map(|index| index + 1)
+        .unwrap_or_else(|| panic!("the dock does not list the agent; screen=\n{screen}"));
+    process
+        .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+        .expect("click the running agent");
+    // The parent turn keeps waiting on the agent, and the click is answered
+    // anyway. The agent runs on a thread of this process, and its row names
+    // that thread once the thread has started: a click after that takes the
+    // view to the agent's live conversation. A click that lands first opens
+    // the agent's panel, which says a checkpoint is still to come until the
+    // row names the thread and then shows the agent's live activity.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if screen_contains(&output, "Esc return")
+            || (screen_contains(&output, "Agent Transcript")
+                && screen_contains(&output, "Live activity"))
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "clicking the running agent did not show its live work while the parent turn ran; \
+             reconstructed screen=\n{}",
+            reconstruct_screen(&output)
+        );
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+
+    std::fs::write(&release_marker, b"release").expect("release background agent");
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_escape_cancels_a_running_subagent_and_keeps_the_parent_usable() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
+        .expect("configure full-auto mode");
+    let mut process = PtyProcess::spawn_with_prompt(
+        home.path(),
+        cwd.path(),
+        "subagent mock_stream_delay_ms 30000",
+    )
+    .expect("spawn foreground-subagent TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Agents 1 active",
+        "TUI did not expose the running foreground child",
+    );
+
+    let cancel_start = output.len();
+    process
+        .write(&[0x1b])
+        .expect("cancel running turn with Esc");
+    std::thread::sleep(Duration::from_millis(750));
+    process.drain_output(&mut output);
+    assert!(
+        process.try_wait().expect("poll TUI after Esc").is_none(),
+        "Esc cancellation must not terminate the parent TUI"
+    );
+    assert!(
+        output.len().saturating_sub(cancel_start) < 512 * 1024,
+        "Esc cancellation produced an unbounded redraw loop"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output[cancel_start..]).contains("Mock slow stream completed."),
+        "cancelled subagent emitted a post-terminal completion"
+    );
+    // Under load the cancel can take longer than the pause above; a follow-up
+    // typed before it lands is queued, and an interrupt pauses the queue by
+    // design. Type the follow-up once the parent is visibly idle again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while screen_contains(&output, "Esc interrupt") {
+        assert!(
+            Instant::now() < deadline,
+            "Esc did not return the parent to idle; reconstructed screen=\n{}",
+            reconstruct_screen(&output)
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+
+    let follow_up_start = output.len();
+    process
+        .write(b"parent remains usable\r")
+        .expect("submit follow-up after Esc");
+    receive_until_after(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        follow_up_start,
+        Duration::from_secs(10),
+        "parent TUI did not accept a new turn after subagent cancellation",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_bracketed_image_path_paste_materializes_an_atomic_attachment() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let image_path = cwd.path().join("pty pasted image.png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .expect("decode PNG fixture");
+    std::fs::write(&image_path, png).expect("write PNG fixture");
+    let mut process = PtyProcess::spawn_with_model_and_prompt(
+        home.path(),
+        cwd.path(),
+        deepanvil_core::model::VISION_MODEL,
+        "mock_stream_delay_ms 10000",
+    )
+    .expect("spawn vision TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        "Running 0s",
+        Duration::from_secs(20),
+        "TUI did not render the active turn before image paste",
+    );
+
+    process
+        .write(format!("\x1b[200~{}\x1b[201~", image_path.display()).as_bytes())
+        .expect("paste image path");
+    receive_until(
+        &process,
+        &mut output,
+        "[Image #1]",
+        Duration::from_secs(10),
+        "TUI did not materialize the pasted image attachment",
+    );
+
+    process.write(&[0x15]).expect("clear composer with Ctrl+U");
+    cancel_running_turn_and_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
+    let check_order = |frame: &str| {
+        let launch = "Delegating to 1 agent";
+        let end = "Agent completed: mock_usage";
+        let reply = "Mock completed after tool execution.";
+        for row in [launch, end, reply] {
+            assert_eq!(frame.matches(row).count(), 1, "{frame}");
+        }
+        assert!(
+            frame.find(launch) < frame.find(end) && frame.find(end) < frame.find(reply),
+            "{frame}"
+        );
+    };
+    for resumed in [false, true] {
+        let mut output = Vec::new();
+        let mut process = if resumed {
+            let process =
+                PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest")
+                    .unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "Resumed saved conversation.",
+                "main did not resume",
+            );
+            process
+        } else {
+            let mut process =
+                PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "subagent sync mock_usage")
+                    .unwrap();
+            accept_new_workspace(&mut process, &mut output);
+            let frame = wait_for_screen(
+                &process,
+                &mut output,
+                |frame| {
+                    frame.contains("Agent completed:")
+                        && frame.contains("Mock completed after tool execution.")
+                        && !frame.contains("Esc interrupt")
+                },
+                "main did not finish the delegation",
+            );
+            check_order(&frame);
+            process
+        };
+        process.write(b"/agents\r").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("mock_usage"),
+            "agent row not ready",
+        );
+        process.write(b"\r").unwrap();
+        let frame = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("This agent has finished. Its conversation is read-only.")
+                    && frame.contains("Main is idle · Esc return")
+            },
+            "ended agent did not open",
+        );
+        if resumed {
+            assert!(
+                !frame.contains("You are a delegated child agent"),
+                "{frame}"
+            );
+            assert_eq!(
+                frame
+                    .lines()
+                    .filter_map(|line| line.trim_start().strip_prefix('›'))
+                    .map(str::trim)
+                    .find(|text| !text.is_empty()),
+                Some("mock_usage"),
+                "{frame}"
+            );
+        }
+        assert!(
+            frame.contains("Mock runtime completed with usage accounting."),
+            "{frame}"
+        );
+        assert!(frame.contains("Main is idle · Esc return"), "{frame}");
+        assert!(
+            !frame.contains("Showing its last checkpoint") && !frame.contains("Esc interrupt"),
+            "{frame}"
+        );
+        process.write(b"keep this draft\r").unwrap();
+        let frame = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains(
+                    "this agent has finished: return to the main conversation to send a message",
+                )
+            },
+            "finished message not handed back",
+        );
+        assert!(frame.contains("keep this draft"), "{frame}");
+        assert!(!frame.contains("Input was not accepted"), "{frame}");
+        assert!(
+            !frame.contains("Correct the input and submit it again."),
+            "{frame}"
+        );
+        process.write(&[0x1b]).unwrap();
+        let returned = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Delegating to 1 agent")
+                    && !frame.contains("Its conversation is read-only.")
+            },
+            "Esc did not return to main",
+        );
+        process.write(&[0x15]).unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        assert_eq!(
+            process.wait_for_exit(Duration::from_secs(5)).code(),
+            Some(130)
+        );
+        process.close_io_and_join();
+        check_order(&returned);
+    }
+}
+
+#[test]
+fn tui_resume_shows_what_the_agents_did() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
+    let prompt = "subagent batch async mock_stream_delay_ms 500";
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), prompt).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let ended = "Agent completed: mock_stream_delay_ms 500";
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while reconstruct_screen(&output).matches(ended).count() < 2 {
+        assert!(Instant::now() < deadline, "{}", reconstruct_screen(&output));
+        if let Some(chunk) = process.receive_output(Duration::from_millis(100)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+    let mut resumed =
+        PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest").unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "Resumed saved conversation.",
+        "main was not resumed",
+    );
+    let check_restored = |frame: String| {
+        let (history, later) = frame
+            .split_once("Resumed saved conversation.")
+            .expect("resume label");
+        for line in ["Delegating to 1 agent", ended] {
+            assert_eq!(history.matches(line).count(), 2, "{frame}");
+            assert!(!later.contains(line), "{frame}");
+        }
+    };
+    check_restored(reconstruct_screen(&output));
+    resumed.write(b"mock_history_echo\r").unwrap();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "Mock history users:",
+        "post-resume turn did not answer",
+    );
+    check_restored(reconstruct_screen(&output));
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    resumed.close_io_and_join();
+}
+
+#[test]
+fn tui_restart_recovers_history_from_the_runtime_snapshot() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut source = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "pty restart seed")
+        .expect("spawn source TUI in PTY");
+    let mut source_output = Vec::new();
+    accept_new_workspace(&mut source, &mut source_output);
+    receive_until(
+        &source,
+        &mut source_output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "source TUI did not complete",
+    );
+    arm_idle_exit(&mut source, &mut source_output);
+    let status = source.wait_for_exit(Duration::from_secs(5));
+    source.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "source TUI exited with {status}");
+
+    let mut resumed =
+        PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", "mock_history_echo")
+            .expect("spawn resumed TUI in PTY");
+    let mut resumed_output = Vec::new();
+    receive_until(
+        &resumed,
+        &mut resumed_output,
+        "Mock history users: pty restart seed | mock_history_echo",
+        Duration::from_secs(10),
+        "resumed TUI did not hydrate history from the typed snapshot",
+    );
+    arm_idle_exit(&mut resumed, &mut resumed_output);
+    let status = resumed.wait_for_exit(Duration::from_secs(5));
+    resumed.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "resumed TUI exited with {status}");
+}
+
+#[test]
+fn tui_side_close_restores_running_main_and_stream_once() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process =
+        PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "side close seed").unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_has_text(&process, &mut output, ASSISTANT_SENTINEL, "main seed");
+    process.write(b"/side\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "Ctrl+/ back", "open side");
+    process.write(b"\x1b[47;5u").unwrap();
+    assert_screen_has_text(&process, &mut output, "Side · Ctrl+/", "back on main");
+    let first = cwd.path().join("first");
+    let second = cwd.path().join("second");
+    std::fs::write(cwd.path().join("witness.txt"), "hello").unwrap();
+    process
+        .write(format!("mock_stream_release_marker {}\r", first.display()).as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Esc interrupt",
+        "first main turn running",
+    );
+    process.write(format!("mock_stream_tool_release_marker {}\r",serde_json::json!({"marker":second,"toolPrompt":"read witness.txt","retainText":true})).as_bytes()).unwrap();
+    assert_screen_has_text(&process, &mut output, "Queued 1", "second turn queued");
+    std::fs::write(first, "").unwrap();
+    let prefix = "Mock slow tool stream started.";
+    assert_screen_has_text(&process, &mut output, prefix, "queued turn streaming");
+    process.write(b"\x1b[47;5u").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Ctrl+/ back",
+        "side visible while main runs",
+    );
+    let inherited = "Inherited conversation context.";
+    let side = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(inherited) && screen.contains("Ctrl+/ back"),
+        "side inherited history",
+    );
+    assert_eq!(side.matches(inherited).count(), 1);
+    let assert_main = |frame: &str| {
+        assert!(!frame.contains(inherited), "{frame}");
+        let (_, after_prompt) = frame
+            .rsplit_once("mock_stream_tool_release_marker")
+            .expect("queued prompt visible");
+        let (before_reply, _) = after_prompt.split_once(prefix).expect("reply after prompt");
+        let (_, between) = before_reply.rsplit_once('}').expect("end of queued input");
+        assert!(
+            between.chars().all(|ch| ch.is_whitespace() || ch == '●'),
+            "{frame}"
+        );
+        assert_eq!(frame.matches(prefix).count(), 1, "{frame}");
+    };
+    process.write(b"\x1b[47;5u").unwrap();
+    let returned = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Side · Ctrl+/")
+                && screen.contains(prefix)
+                && screen.contains("Esc interrupt")
+        },
+        "toggle back to streaming main",
+    );
+    assert_main(&returned);
+    process.write(b"\x1b[47;5u").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Ctrl+/ back") && screen.contains(inherited),
+        "side restored before closing",
+    );
+    process.write(&[0x03]).unwrap();
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Running ")
+                && screen.contains("Esc interrupt")
+                && !screen.contains("Ctrl+/ back")
+        },
+        "side close did not restore running main",
+    );
+    assert_main(&frame);
