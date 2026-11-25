@@ -2500,3 +2500,837 @@ fn tui_side_close_restores_running_main_and_stream_once() {
         "side close did not restore running main",
     );
     assert_main(&frame);
+    std::fs::write(second, "").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "main finished",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130));
+}
+
+#[test]
+fn tui_side_conversation_is_separate_disposable_and_returns_to_parent() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "main pty seed")
+        .expect("spawn parent TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "parent TUI did not complete before Side opened",
+    );
+
+    // The slash command opens the empty Side composer. The shortcut resolver is
+    // covered separately; this synthetic PTY does not emulate Kitty negotiation.
+    process
+        .write(b"/side\r")
+        .expect("open Side with slash command");
+    receive_until(
+        &process,
+        &mut output,
+        "Ctrl+/ back",
+        Duration::from_secs(5),
+        "TUI did not open Side",
+    );
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Inherited conversation context.",
+        "Side lost its inherited history label",
+    );
+    process
+        .write(b"mock_history_echo\r")
+        .expect("submit Side question");
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: main pty seed | mock_history_echo",
+        Duration::from_secs(10),
+        "Side did not inherit the parent cutover context",
+    );
+
+    // Toggling back must restore the parent projection. A parent history echo
+    // must not contain the Side-only prompt.
+    process
+        .write(b"\x1b[47;5u")
+        .expect("return to parent with Ctrl+/");
+    let parent_toggle_start = output.len();
+    receive_until_after(
+        &process,
+        &mut output,
+        "Side · Ctrl+/",
+        parent_toggle_start,
+        Duration::from_secs(5),
+        "TUI did not restore the parent while retaining Side",
+    );
+    let parent_echo_start = output.len();
+    process
+        .write(b"mock_history_echo\r")
+        .expect("submit parent history check");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Mock history users: main pty seed | mock_history_echo",
+        parent_echo_start,
+        Duration::from_secs(10),
+        "parent did not resume after Side toggle",
+    );
+    assert!(
+        !String::from_utf8_lossy(&output[parent_echo_start..])
+            .contains("main pty seed | mock_history_echo | mock_history_echo"),
+        "Side prompt leaked into the parent transcript"
+    );
+
+    // Return to Side and close it. Ctrl+C owns Side cleanup and must not
+    // interrupt or close the parent.
+    let side_toggle_start = output.len();
+    process.write(b"\x1b[47;5u").expect("return to Side");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Ctrl+/ back",
+        side_toggle_start,
+        Duration::from_secs(5),
+        "TUI did not reactivate Side",
+    );
+    process.write(&[0x03]).expect("close Side with Ctrl+C");
+    std::thread::sleep(Duration::from_millis(250));
+    process.drain_output(&mut output);
+    let parent_after_close_start = output.len();
+    process
+        .write(b"mock_history_echo\r")
+        .expect("submit after closing Side");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Mock history users: main pty seed | mock_history_echo | mock_history_echo",
+        parent_after_close_start,
+        Duration::from_secs(10),
+        "closing Side did not restore the parent",
+    );
+    assert!(
+        !String::from_utf8_lossy(&output[parent_after_close_start..])
+            .contains("main pty seed | mock_history_echo | mock_history_echo | mock_history_echo"),
+        "Side prompt leaked into the parent after close"
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+
+    let session_files = count_history_files(&home.path().join("sessions"));
+    assert_eq!(session_files, 1, "Side must not create a durable session");
+}
+
+// Regression: switching panes must not blank the transcript. The existing
+// coverage always submits a fresh prompt after each toggle, which forces a
+// re-render and hides whether the toggle itself left the pane empty. This test
+// toggles and then inspects the screen WITHOUT submitting anything.
+#[test]
+fn tui_side_toggle_keeps_transcripts_visible_without_resubmitting() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "main pty seed")
+        .expect("spawn parent TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "parent TUI did not complete before Side opened",
+    );
+
+    // Open Side and echo the inherited history so the Side transcript carries a
+    // marker distinct from the parent.
+    process
+        .write(b"/side\r")
+        .expect("open Side with slash command");
+    receive_until(
+        &process,
+        &mut output,
+        "Ctrl+/ back",
+        Duration::from_secs(5),
+        "TUI did not open Side",
+    );
+    process
+        .write(b"mock_history_echo\r")
+        .expect("submit Side question");
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: main pty seed | mock_history_echo",
+        Duration::from_secs(10),
+        "Side did not inherit the parent cutover context",
+    );
+
+    // Toggle back to the parent. Do NOT submit anything. The parent transcript
+    // (its seed prompt) must remain on the reconstructed screen after the switch.
+    process
+        .write(b"\x1b[47;5u")
+        .expect("return to parent with Ctrl+/");
+    // The mode chip shows only on the parent's status line.
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "⇧Tab full-auto Side · Ctrl+/",
+        "TUI did not restore the parent status line",
+    );
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "›  main pty seed",
+        "parent transcript went blank after toggling back without resubmitting",
+    );
+
+    // Toggle to Side again. Its inherited echo must remain on the reconstructed
+    // screen after the switch, again without submitting.
+    process.write(b"\x1b[47;5u").expect("return to Side");
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Ctrl+/ back",
+        "TUI did not reactivate the Side status line",
+    );
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Mock history users: main pty seed | mock_history_echo",
+        "side transcript went blank after toggling back without resubmitting",
+    );
+
+    process.write(&[0x03]).expect("close Side with Ctrl+C");
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+// Reconstructs the on-screen terminal grid from the full PTY byte stream and
+// asserts `expected` is visible. Incremental renderers only emit cells that
+// change between frames, so a switch that leaves the top rows untouched will
+// not re-print them — checking only the post-switch delta would miss content
+// that is genuinely on screen. Rebuilding the grid reflects what the user sees.
+#[test]
+fn tui_recap_keeps_its_strip_and_collapses_in_the_conversation() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(Some("recap pty seed"));
+    process.write(b"/recap\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("ℹ Recap") && screen.contains("↳ Recap"),
+        "recap transcript and activity strip",
+    );
+    process.write(&[15]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "click or ctrl+o to expand",
+        "collapsed recap transcript",
+    );
+    let screen = reconstruct_screen(&output);
+    assert!(
+        screen.contains("↳ Recap") && !screen.contains("╭ Recap"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_prompt_given_on_the_command_line_waits_for_the_workspace_review() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn(home.path(), cwd.path()).expect("spawn TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "a prompt on the command line skipped the review of a new workspace",
+    );
+    // A prompt sent at launch would have been answered by now.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        process.drain_output(&mut output);
+        assert!(
+            !contains_rendered_text(&output, ASSISTANT_SENTINEL),
+            "the prompt ran before the workspace was accepted"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    process.write(b"\r").expect("trust the workspace");
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "the prompt did not run once the workspace was accepted",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn leaving_the_workspace_review_never_runs_the_command_line_prompt() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn(home.path(), cwd.path()).expect("spawn TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "a prompt on the command line skipped the review of a new workspace",
+    );
+    process.write(b"e").expect("leave the review");
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    process.drain_output(&mut output);
+
+    assert_eq!(status.code(), Some(0), "TUI exited with {status}");
+    assert!(
+        !contains_rendered_text(&output, ASSISTANT_SENTINEL),
+        "the prompt ran although the user left the review"
+    );
+}
+
+#[test]
+fn a_conversation_resumed_on_the_command_line_waits_for_the_workspace_review() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process =
+        PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", "mock_history_echo")
+            .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // A conversation resumed at launch would have loaded by now.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        process.drain_output(&mut output);
+        assert!(
+            !contains_rendered_text(&output, "Resumed saved conversation"),
+            "the conversation was resumed before the workspace was accepted"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    process.write(b"\r").expect("trust the workspace");
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: pty resume seed | mock_history_echo",
+        Duration::from_secs(10),
+        "the resumed conversation did not get the prompt once the workspace was accepted",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn leaving_the_workspace_review_never_resumes_the_conversation() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let fixture = tempfile::tempdir().expect("MCP fixture directory");
+    let server = SlowMcpServer::configure(home.path(), fixture.path());
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process =
+        PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", "mock_history_echo")
+            .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // The resumed conversation would have started its MCP server by now.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_eq!(
+            server.started(),
+            Vec::<String>::new(),
+            "an MCP server started before the workspace was accepted"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    process.write(b"e").expect("leave the review");
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    process.drain_output(&mut output);
+
+    assert_eq!(status.code(), Some(0), "TUI exited with {status}");
+    assert!(
+        !contains_rendered_text(&output, "Mock history users"),
+        "the prompt ran although the user left the review"
+    );
+    assert_eq!(
+        server.started(),
+        Vec::<String>::new(),
+        "choosing Exit started an MCP server"
+    );
+}
+
+#[test]
+fn a_conversation_that_cannot_be_resumed_leaves_the_prompt_to_a_new_one() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_resumed(
+        home.path(),
+        cwd.path(),
+        "00000000-0000-4000-8000-000000000000",
+        "mock_history_echo",
+    )
+    .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: mock_history_echo",
+        Duration::from_secs(10),
+        "the prompt did not go to a new conversation when the named one could not be resumed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn a_message_typed_before_the_resumed_history_loads_runs_after_the_prompt() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process =
+        PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", "mock_history_echo")
+            .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // Accepting the workspace starts the resume, and the message is typed
+    // with it, before the history can have loaded.
+    process
+        .write(b"\rheld message\r")
+        .expect("accept the workspace and send a message");
+
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: pty resume seed | mock_history_echo",
+        Duration::from_secs(10),
+        "the prompt did not run right after the resumed conversation",
+    );
+    // Both turns are over once the sentinel is on screen a second time (the
+    // seed's answer is in the history), and the message is settled once its
+    // line in the conversation is the only place that shows it: while its turn
+    // runs, the queue strip shows it too.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let screen = loop {
+        let screen = reconstruct_screen(&output);
+        if screen.matches(ASSISTANT_SENTINEL).count() >= 2
+            && screen.matches("held message").count() == 1
+            && user_lines_showing(&screen, "held message") == 1
+        {
+            break screen;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the held message is not on screen once, after the answer to the prompt; reconstructed screen=\n{screen}"
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    };
+
+    assert!(
+        !screen.contains("pty resume seed | held message"),
+        "the held message ran before the prompt; reconstructed screen=\n{screen}"
+    );
+    // It reads after the answer to the prompt, as a message sent during that
+    // turn does, not above it.
+    let answer = screen
+        .find("Mock history users: pty resume seed | mock_history_echo")
+        .expect("the answer to the prompt");
+    let held = screen.find("held message").expect("the held message");
+    assert!(
+        answer < held,
+        "the held message is above the answer to the prompt; reconstructed screen=\n{screen}"
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn messages_typed_before_the_resumed_history_loads_run_in_the_order_they_were_typed() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process =
+        PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", "mock_history_echo")
+            .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // The second message asks the mock for the user messages it was given,
+    // which is how the order they ran in shows.
+    process
+        .write(b"\rfirst held\rmock_history_echo\r")
+        .expect("accept the workspace and send two messages");
+
+    // The prompt on the command line comes first, as it asks the same; the
+    // answer to the last message lists all of them.
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock history users: pty resume seed | mock_history_echo | first held | mock_history_echo",
+        "the messages did not run in the order they were typed, after the prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn a_message_typed_before_a_resume_that_fails_follows_the_prompt_in_the_new_conversation() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_resumed(
+        home.path(),
+        cwd.path(),
+        "00000000-0000-4000-8000-000000000000",
+        "first prompt",
+    )
+    .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // The message asks the mock for the user messages it was given, which is
+    // how the order they ran in shows.
+    process
+        .write(b"\rmock_history_echo\r")
+        .expect("accept the workspace and send a message");
+
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock history users: first prompt | mock_history_echo",
+        "the message did not follow the prompt in the new conversation",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs() {
+    const HELD_PROMPT: &str = "mock_stream_release_marker release";
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .current_dir(cwd.path())
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .args(["--resume", "latest", HELD_PROMPT]);
+    let mut process =
+        PtyProcess::spawn_command(command, home.path()).expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // `A` is typed before the history can have loaded.
+    process
+        .write(b"\rA held\r")
+        .expect("accept the workspace and send a message");
+
+    // Keep the provider in flight until the terminal shows the held message
+    // behind the prompt.
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 1")
+                && screen.contains("A held")
+        },
+        "the held message was not shown behind the running prompt",
+    );
+    assert_eq!(
+        screen.matches("A held").count(),
+        1,
+        "A is on screen once; reconstructed screen=\n{screen}"
+    );
+
+    // `B` is typed during that turn, and a last message asks the mock for the
+    // user messages it was given, which is how the order they ran in shows.
+    process
+        .write(b"B typed\r")
+        .expect("send a message during the prompt's turn");
+    process
+        .write(b"mock_history_echo\r")
+        .expect("send the echo during the prompt's turn");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 3")
+        },
+        "the three messages were not queued behind the running prompt",
+    );
+    std::fs::write(cwd.path().join("release"), "").expect("release the prompt's mock stream");
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(
+            "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
+        )
+        },
+        "the messages did not run in the order they were typed, after the prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn messages_held_behind_a_command_typed_before_the_history_still_follow_the_prompt() {
+    const SLOW_PROMPT: &str = "mock_stream_delay_ms 1500";
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", SLOW_PROMPT)
+        .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    // `/compact` is typed before the history can have loaded: it is ahead of
+    // the prompt in the controller's line, and the two messages after it.
+    process
+        .write(b"\r/compact\rA held\rmock_history_echo\r")
+        .expect("accept the workspace and type a command and two messages");
+
+    // The mock lists the user messages it was given: the prompt comes
+    // before the messages typed before it started.
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock history users: pty resume seed | mock_stream_delay_ms 1500 | A held | mock_history_echo",
+        "the messages did not run after the prompt",
+    );
+    // The command did run, ahead of the prompt: this is not the prompt
+    // running alone.
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Compacted conversation context manually",
+        "the command typed before the history did not run",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn a_message_typed_before_a_conversation_that_cannot_be_resumed_is_not_held_for_good() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    // No prompt is given: the empty history that the failed resume sends is
+    // all that tells the TUI that the message it holds may go.
+    let mut process = PtyProcess::spawn_resumed_without_prompt(
+        home.path(),
+        cwd.path(),
+        "00000000-0000-4000-8000-000000000000",
+    )
+    .expect("spawn resumed TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
+    process
+        .write(b"\rmock_history_echo\r")
+        .expect("accept the workspace and send a message");
+
+    receive_until(
+        &process,
+        &mut output,
+        "Mock history users: mock_history_echo",
+        Duration::from_secs(10),
+        "the message went to no conversation when the named one could not be resumed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+/// Records a conversation of one message, `prompt`, from a workspace of its
+/// own that the run accepts first, and returns that workspace.
+fn record_a_conversation(home: &std::path::Path, prompt: &str) -> tempfile::TempDir {
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process =
+        PtyProcess::spawn_with_prompt(home, cwd.path(), prompt).expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "the conversation to resume did not complete",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    cwd
+}
+
+#[test]
+fn tui_quit_stops_an_mcp_server_that_is_still_starting() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let fixture = tempfile::tempdir().expect("MCP fixture directory");
+    let server = SlowMcpServer::configure(home.path(), fixture.path());
+    let mut process =
+        PtyProcess::spawn_without_prompt(home.path(), cwd.path()).expect("spawn TUI in PTY");
+
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let pid = server.wait_for_start();
+
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    assert_server_stops(&pid);
+}
+
+#[test]
+fn tui_exit_from_first_run_setup_starts_no_mcp_server() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let fixture = tempfile::tempdir().expect("MCP fixture directory");
+    let server = SlowMcpServer::configure(home.path(), fixture.path());
+    let mut process =
+        PtyProcess::spawn_without_prompt(home.path(), cwd.path()).expect("spawn TUI in PTY");
+
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "TUI did not ask to review the new workspace",
+    );
+    // A server started with the TUI would have started by now.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_eq!(
+            server.started(),
+            Vec::<String>::new(),
+            "an MCP server started before the workspace was accepted"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    process.write(b"e").expect("choose Exit");
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+
+    assert_eq!(status.code(), Some(0), "TUI exited with {status}");
+    assert_eq!(
+        server.started(),
+        Vec::<String>::new(),
+        "choosing Exit started an MCP server"
+    );
+}
+
+/// Under a job-control shell SIGTSTP stops the TUI as it does any job: the
+/// shell gets the terminal back, and `fg` brings the TUI back where it was.
+/// The stop the TUI sent its process group was caught by the SIGTSTP
+/// listener its terminal session installs, so it put the terminal back,
+/// never stopped, and spun on its own SIGTSTPs.
+#[test]
+fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let pid_file = cwd.path().join("deepanvil.pid");
+    let (mut process, mut output) = job_control_shell(home.path());
