@@ -5002,3 +5002,837 @@ fi
             "note-2d711642 is malformed (missing front matter); the file is kept as you left it.",
         ),
     ] {
+        process.write(b"o").unwrap();
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "MEMORY EDITOR READY",
+            "editor owns the terminal",
+        );
+        process.write(action).unwrap();
+        assert_screen_shows(&process, &mut output, expected, "memory page refreshed");
+    }
+    assert_eq!(fs::read_to_string(entry).unwrap(), "broken by editor\n");
+}
+
+#[test]
+fn tui_review_o_opens_the_editor_and_returns() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
+    let Some((mut process, mut output, _home, cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"input for editor\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review repainted after editor",
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join(".git/editor-marker")).unwrap(),
+        "input for editor"
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review accepts input again",
+    );
+}
+
+#[test]
+fn tui_review_returns_from_the_editor_after_a_focus_report() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\n";
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review before editor",
+    );
+    process.write(b"o\x1b[I").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    assert!(
+        !reconstruct_screen(&output).contains("← Overview · Review"),
+        "the editor's main screen still shows stale Review content",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review repainted after editor",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review accepts input after the Ghostty focus report",
+    );
+}
+
+#[test]
+fn ctrl_c_in_the_review_editor_returns_to_deepanvil() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nexec cat\n";
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"\x03").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Could not start edit:",
+        "DeepAnvil returns from the interrupted editor",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "DeepAnvil still accepts input",
+    );
+}
+
+#[test]
+fn ctrl_z_leaves_the_review_editor_usable_and_restores_deepanvil_job_control() {
+    assert_review_editor_ctrl_z(false);
+}
+
+#[test]
+fn ctrl_z_leaves_a_wrapped_review_editor_usable() {
+    assert_review_editor_ctrl_z(true);
+}
+
+fn assert_review_editor_ctrl_z(wrapped: bool) {
+    let editor = "#!/bin/sh\nprintf '%s' \"$$\" > .git/editor.pid\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
+    let wrapper = "#!/bin/sh\ntrap ':' TSTP\n/bin/sh .git/editor-child\nexit $?\n";
+    let Some((_command, cwd)) =
+        review_editor_command(Some("edit"), Some(if wrapped { wrapper } else { editor }))
+    else {
+        return;
+    };
+    if wrapped {
+        std::fs::write(cwd.path().join(".git/editor-child"), editor).unwrap();
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut process, mut output) = job_control_shell(home.path());
+    let pid_file = cwd.path().join(".git/deepanvil.pid");
+    process.write(format!(
+        "sh -c 'printf %s \"$$\" > {}; unset VISUAL; export EDITOR={}; exec {} --provider mock --cwd {}'\r",
+        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_deepanvil"), cwd.path().display()
+    ).as_bytes()).unwrap();
+    open_editor_review(&mut process, &mut output);
+    let deepanvil = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    let _deepanvil = KillOnDrop(deepanvil);
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    let editor = std::fs::read_to_string(cwd.path().join(".git/editor.pid"))
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    let _editor = KillOnDrop(editor);
+    process.drain_output(&mut output);
+    let editor_started_at = output.len();
+    process.write(b"\x1a").unwrap();
+    // The terminal sends the stop before processing this line of editor input.
+    process.write(b"input after Ctrl+Z\r").unwrap();
+    let mut after_editor = Vec::new();
+    receive_until(
+        &process,
+        &mut after_editor,
+        "← Overview · Review",
+        Duration::from_secs(10),
+        "the editor did not return after Ctrl+Z",
+    );
+    output.extend_from_slice(&after_editor);
+    assert!(!contains_rendered_text(
+        &output[editor_started_at..],
+        "SHELL>"
+    ));
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join(".git/editor-marker")).unwrap(),
+        "input after Ctrl+Z"
+    );
+    assert_eq!(unsafe { libc::kill(deepanvil, libc::SIGTSTP) }, 0);
+    wait_for_process_state(deepanvil, |state| state.contains('T'), "stopped");
+    process.write(b"fg\r").unwrap();
+    wait_for_process_state(deepanvil, |state| !state.contains('T'), "continued");
+    process.write(b"\x03").unwrap();
+    receive_until(
+        &process,
+        &mut output,
+        "Press Ctrl+C again to quit.",
+        Duration::from_secs(10),
+        "arm the idle exit",
+    );
+    process.write(b"\x03").unwrap();
+    wait_for_process_state(deepanvil, str::is_empty, "gone");
+    process.write(b"exit\r").unwrap();
+    process.wait_for_exit(Duration::from_secs(10));
+}
+
+#[test]
+fn o_runs_the_editor_with_the_line_for_known_editors() {
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .git/editor-args.tmp && mv .git/editor-args.tmp .git/editor-args\n";
+    let Some((mut process, mut output, _home, cwd)) =
+        review_editor_terminal(Some("vim"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"\r").unwrap();
+    assert_screen_shows(&process, &mut output, "new line", "open the selected hunk");
+    process.write(b"o").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |_| cwd.path().join(".git/editor-args").exists(),
+        "editor records the arguments",
+    );
+    let args = std::fs::read_to_string(cwd.path().join(".git/editor-args")).unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    let [line, path] = args.as_slice() else {
+        panic!("unexpected arguments: {args:?}")
+    };
+    assert_eq!(*line, "+1");
+    assert_eq!(
+        std::fs::canonicalize(path).unwrap(),
+        cwd.path().canonicalize().unwrap().join("notes.txt")
+    );
+}
+
+#[test]
+fn a_missing_editor_leaves_the_console_intact() {
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("missing-editor"), None)
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Could not start missing-editor:",
+        "Review shows the editor launch error",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review still accepts input",
+    );
+}
+
+#[test]
+fn o_without_an_editor_shows_the_notice() {
+    let Some((mut process, mut output, _home, _cwd)) = review_editor_terminal(None, None) else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Set $EDITOR to open files from Review.",
+        "Review explains how to configure an editor",
+    );
+}
+
+#[test]
+fn tui_console_ctrl_t_opens_and_closes() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "Ctrl+T opens the console");
+    assert_screen_has_text(&process, &mut output, "Overview", "right column");
+    process.write(b"\x14").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Message DeepAnvil"),
+        "Ctrl+T returns to the conversation",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_ctrl_o_expands_mcp_and_back() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "Ctrl+O to expand", "MCP panel");
+    process.write(b"\x0f").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Threads",
+        "Ctrl+O expands MCP into the console",
+    );
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Ctrl+O to shrink",
+        "MCP console page",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Ctrl+O to expand"),
+        "Ctrl+O returns MCP to the panel",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_shows(&process, &mut output, "Message DeepAnvil", "composer restored");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_falls_back_below_100_columns_and_returns() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "wide console");
+    process.resize(90, 30).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Message DeepAnvil"),
+        "narrow conversation fallback",
+    );
+    process.resize(120, 34).unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Threads",
+        "console returns as the terminal grows",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let master = process.writer.as_ref().unwrap();
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(
+        unsafe { settings.assume_init() }.c_iflag & libc::IXON,
+        0,
+        "Ctrl+S must reach DeepAnvil"
+    );
+
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let workspace = cwd.path().canonicalize().unwrap();
+    let mut expected = String::new();
+    for title in ["Login checkpoint", "Release checklist", "Parser follow-up"] {
+        let meta = deepanvil_runtime::history::create_meta(&workspace, "mock", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(catalog.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        if title == "Login checkpoint" {
+            expected = id;
+        }
+    }
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"\x13").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Search conversations",
+        "Ctrl+S focuses Threads search",
+    );
+    process.write(b"login").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("1 matches")
+                && !screen.contains("Searching…")
+                && screen.contains("Login checkpoint")
+                && !screen.contains("Release checklist")
+        },
+        "the login query filters the Threads list",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Resumed saved conversation.")
+                && screen.contains("+ New thread")
+                && screen.contains("Search threads")
+                && screen.contains("Release checklist")
+                && !screen.contains("⌕ login")
+        },
+        "opening restores the full Threads list and clears the query",
+    );
+    process.write(b"/status\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Usage & status") && screen.contains(&expected),
+        "the login conversation ID was resumed",
+    );
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface closed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_preview_then_enter_resumes_that_session() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let mut selected = None;
+    let workspace = cwd.path().canonicalize().unwrap();
+    for title in ["Parser checkpoint", "Release checklist"] {
+        let meta = deepanvil_runtime::history::create_meta(&workspace, "mock", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(catalog.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        if title == "Parser checkpoint" {
+            selected = Some(id);
+        }
+    }
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume parser\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("1 matches")
+                && !screen.contains("Searching…")
+                && screen.contains("Parser checkpoint")
+        },
+        "the search selects the matching conversation",
+    );
+    process.write(b"\x1b[B").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Preview · Enter to switch",
+        "the selected conversation preview loads",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Resumed saved conversation.",
+        "Enter switches to the previewed conversation",
+    );
+    process.write(b"/status\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Usage & status") && screen.contains(selected.as_deref().unwrap()),
+        "the matching conversation ID was resumed",
+    );
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface closed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_rejects_a_preview_that_exceeds_the_decoded_budget() {
+    use deepanvil_core::conversation::Message;
+    use deepanvil_runtime::history::{SessionWriter, compress_session, create_meta};
+
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    let previous_home = deepanvil_core::home::current_test_deepanvil_home();
+    deepanvil_core::home::install_test_deepanvil_home(Some(home.path().to_path_buf()));
+    let workspace = cwd.path().canonicalize().unwrap();
+    let meta = create_meta(&workspace, "mock", None, "Compressed history");
+    let session_id = meta.session_id.clone();
+    let mut writer = SessionWriter::start_from_meta(meta).unwrap();
+    writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+    let message = Message::User {
+        content: "x".repeat(2 * 1024 * 1024),
+        images: vec![],
+        pinned: false,
+        origin: Default::default(),
+        typed: None,
+    };
+    for _ in 0..33 {
+        writer.append_message(&message).unwrap();
+    }
+    drop(writer);
+    let compressed = compress_session(&session_id).unwrap();
+    deepanvil_core::home::install_test_deepanvil_home(previous_home);
+    assert!(compressed.metadata().unwrap().len() < 1024 * 1024);
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume compressed\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the compressed conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "This conversation is too large to preview.",
+        "preview stops at its decoded history budget",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_resume_surface_searches_and_esc_restores_the_draft() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    for title in ["Parser checkpoint", "Release checklist"] {
+        let meta = deepanvil_runtime::history::create_meta(cwd.path(), "deepseek", None, title);
+        let path = catalog.join(format!("{}.jsonl", meta.session_id));
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(path, format!("{record}\n")).unwrap();
+    }
+    process.write(b"/resume\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Release checklist",
+        "initial saved conversations",
+    );
+    process.write(b"Parser").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("⌕ Parser")
+                && screen.contains("Parser checkpoint")
+                && !screen.contains("Release checklist")
+        },
+        "search filters saved conversations",
+    );
+    process.write(&[0x1b]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Release checklist",
+        "first Esc clears search",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("Search saved conversations")
+                && screen.contains("Message DeepAnvil")
+                && !screen.contains("⌕ Parser")
+        },
+        "second Esc returns to the empty draft",
+    );
+    process.write(b"continue writing").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "continue writing",
+        "composer accepts text after Esc",
+    );
+}
+
+#[test]
+fn tui_mode_command_runs_mode_not_model() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(b"/mode\r").unwrap();
+    let before = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.trim_start().starts_with("› mode"))
+        },
+        "approval mode has focus",
+    );
+    let mode = if before.contains("● auto-edit") {
+        "suggest"
+    } else if before.contains("● full-auto") {
+        "auto-edit"
+    } else if before.contains("● plan") {
+        "full-auto"
+    } else {
+        "plan"
+    };
+    process.write(b"\x1b[D").unwrap();
+    if mode == "full-auto" {
+        // Avoid testing a second confirmation flow in the command routing test.
+        process.write(b"\x1b[D").unwrap();
+    }
+    let mode = if mode == "full-auto" {
+        "auto-edit"
+    } else {
+        mode
+    };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &format!("● {mode}"),
+        "the approval choice changes",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Model & mode") && screen.contains(&format!("⇧Tab {mode}")),
+        "Enter applies the approval mode",
+    );
+}
+
+#[test]
+fn tui_mcp_surface_adds_a_server_to_the_user_config() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "Add a server", "MCP add row");
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Tab to move between fields",
+        "MCP add form",
+    );
+    process
+        .write(b"docs_fixture\t\t/bin/echo\tfixture\r")
+        .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("docs_fixture")
+                && screen.contains("Takes effect in new sessions.")
+                && screen.contains("Search MCP")
+        },
+        "MCP save notice and updated server list",
+    );
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let config: toml::Value = toml::from_str(&config).unwrap();
+    let server = &config["mcp_servers"][0];
+    assert_eq!(server["name"].as_str(), Some("docs_fixture"));
+    assert_eq!(server["command"].as_str(), Some("/bin/echo"));
+    assert_eq!(server["args"][0].as_str(), Some("fixture"));
+}
+
+#[test]
+fn tui_rewind_empty_state_is_a_sentence() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(b"/rewind\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "No checkpoints yet. They appear after DeepAnvil edits files.",
+        "rewind empty state",
+    );
+    for forbidden in ["Runtime error", "runtime.failed"] {
+        assert!(!contains_rendered_text(&output, forbidden));
+    }
+}
+
+#[test]
+fn tui_help_surface_finds_a_command() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(&[11]).unwrap();
+    assert_screen_shows(&process, &mut output, "Search shortcuts", "Help keys tab");
+    process.write(b"\t").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Search commands",
+        "Help commands tab",
+    );
+    process.write(b"rewind").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("⌕ rewind") && screen.contains("› /rewind"),
+        "Help command search",
+    );
+}
+
+/// A rewind of the conversation to the second of three messages is kept:
+/// the conversation resumed later shows the first message only.
+#[test]
+fn tui_a_rewound_conversation_resumes_without_the_messages_it_removed() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "pty alpha message")
+        .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "TUI did not complete the first turn",
+    );
+    for message in ["pty bravo message", "pty charlie message"] {
+        process.drain_output(&mut output);
+        let start = output.len();
+        process
+            .write(format!("{message}\r").as_bytes())
+            .expect("send a message");
+        receive_until_after(
+            &process,
+            &mut output,
+            ASSISTANT_SENTINEL,
+            start,
+            Duration::from_secs(10),
+            "TUI did not complete the turn",
+        );
+    }
+
+    process.write(b"/rewind\r").expect("open the rewind picker");
+    receive_until(
+        &process,
+        &mut output,
+        "Enter to choose a restore action",
+        Duration::from_secs(5),
+        "TUI did not open the /rewind picker",
+    );
+    process.write(b"bravo").expect("find the second message");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "pty bravo message",
+        "the picker did not find the second message",
+    );
+    process.write(b"\r").expect("choose the second message");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Rewind conversation only",
+        "the picker did not offer the rewind actions",
+    );
+    process
+        .write(b"\x1b[B")
+        .expect("choose the conversation only");
+    process.drain_output(&mut output);
+    let start = output.len();
+    process.write(b"\r").expect("rewind");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Rewound to message #2",
+        start,
+        Duration::from_secs(10),
+        "the rewind did not apply",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+
+    let mut resumed =
+        PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest").unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "Resumed saved conversation.",
+        "the conversation was not resumed",
+    );
+    let frame = reconstruct_screen(&output);
+    let (history, _) = frame
+        .split_once("Resumed saved conversation.")
+        .expect("resume label");
+    assert!(history.contains("pty alpha message"), "{frame}");
+    for removed in ["pty bravo message", "pty charlie message"] {
+        assert!(!history.contains(removed), "{removed} shows: {frame}");
+    }
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    resumed.close_io_and_join();
+}
+
+#[test]
+fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
