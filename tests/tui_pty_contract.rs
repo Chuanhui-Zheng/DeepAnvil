@@ -4168,3 +4168,837 @@ impl TwoCallEndpoint {
             "id": "two-calls", "object": "chat.completion.chunk", "model": "deepseek-flash",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         });
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        stream.flush()
+    }
+
+    /// The JSON body of a POST to `/chat/completions`; `None` for any other
+    /// request.
+    fn read_request(stream: &TcpStream) -> io::Result<Option<serde_json::Value>> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut start = String::new();
+        reader.read_line(&mut start)?;
+        let mut length = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse::<usize>().map_err(io::Error::other)?;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        if !(start.starts_with("POST ") && start.contains("/chat/completions")) {
+            return Ok(None);
+        }
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+}
+
+impl Drop for TwoCallEndpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A stdio MCP server, in the user config of an DEEPANVIL_HOME, that adds its
+/// process id to a file as it starts, and reads nothing for 30 seconds:
+/// until then it is starting. Dropping it kills the server's process group,
+/// should a failed test have left it running.
+struct SlowMcpServer {
+    pids: std::path::PathBuf,
+}
+
+impl SlowMcpServer {
+    fn configure(home: &std::path::Path, dir: &std::path::Path) -> Self {
+        let script = dir.join("slow.sh");
+        std::fs::write(
+            &script,
+            "printf '%s\\n' \"$$\" >> \"$1/pids\"\nsleep 30\nwhile IFS= read -r line; do :; done\n",
+        )
+        .expect("write the MCP server");
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[[mcp_servers]]\nname = \"slow\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [{:?}, {:?}]\n",
+                script.display().to_string(),
+                dir.display().to_string(),
+            ),
+        )
+        .expect("configure the MCP server");
+        Self {
+            pids: dir.join("pids"),
+        }
+    }
+
+    fn started(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.pids)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The process id of the server's first start, once it has started.
+    fn wait_for_start(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(pid) = self.started().into_iter().next() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the MCP server never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for SlowMcpServer {
+    fn drop(&mut self) {
+        for pid in self.started() {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn process_is_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn assert_screen_shows(process: &PtyProcess, output: &mut Vec<u8>, expected: &str, failure: &str) {
+    // PTY contracts run in parallel and the mock child may not publish its
+    // first activity frame until other test binaries release the CPU. Wait for
+    // the visible state boundary instead of treating scheduler latency as a
+    // missing projection.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if screen_contains(output, expected) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "{failure}; reconstructed screen=\n{}",
+                reconstruct_screen(output)
+            );
+        }
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn wait_for_screen(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    matches: impl Fn(&str) -> bool,
+    failure: &str,
+) -> String {
+    wait_for_screen_until(
+        process,
+        output,
+        Instant::now() + Duration::from_secs(10),
+        matches,
+        failure,
+    )
+}
+
+fn wait_for_screen_until(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    deadline: Instant,
+    matches: impl Fn(&str) -> bool,
+    failure: &str,
+) -> String {
+    loop {
+        let screen = reconstruct_screen(output);
+        if matches(&screen) {
+            return screen;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{failure}; reconstructed screen=\n{screen}"
+        );
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+/// Like `assert_screen_shows`, but `expected` has to be on the screen as it
+/// is, not in pieces somewhere in it: where text comes in an order is what is
+/// checked.
+fn assert_screen_has_text(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    expected: &str,
+    failure: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if reconstruct_screen(output).contains(expected) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "{failure}; reconstructed screen=\n{}",
+                reconstruct_screen(output)
+            );
+        }
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn assert_screen_shows_wrapped_token(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    expected: &str,
+    failure: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let compact: String = reconstruct_screen(output)
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        if compact.contains(expected) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "{failure}; reconstructed screen=\n{}",
+                reconstruct_screen(output)
+            );
+        }
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+/// How many of the lines of `screen` are a message the user sent that shows
+/// `text`: the conversation marks those with `›`.
+fn user_lines_showing(screen: &str, text: &str) -> usize {
+    screen
+        .lines()
+        .filter(|line| line.trim_start().starts_with('›') && line.contains(text))
+        .count()
+}
+
+fn screen_contains(output: &[u8], expected: &str) -> bool {
+    let screen = reconstruct_screen(output);
+    let mut cursor = 0;
+    for token in expected.split_whitespace() {
+        let Some(offset) = screen[cursor..].find(token) else {
+            return false;
+        };
+        cursor += offset + token.len();
+    }
+    true
+}
+
+// Minimal ANSI interpreter: honours cursor positioning (CSI row;col H) and the
+// erase-screen (CSI 2 J) sequence and alternate-screen switches. Other CSI/OSC
+// controls are ignored.
+fn reconstruct_screen(output: &[u8]) -> String {
+    use std::collections::BTreeMap;
+    let text = String::from_utf8_lossy(output);
+    let mut grid: BTreeMap<(usize, usize), char> = BTreeMap::new();
+    let (mut row, mut col) = (1usize, 1usize);
+    let mut inactive = BTreeMap::new();
+    let mut alternate = None;
+    let mut saved_cursor = None;
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == '\u{1b}' {
+            // OSC: ESC ] ... (BEL | ESC \)
+            if bytes.get(i + 1) == Some(&']') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != '\u{07}' && bytes[i] != '\u{1b}' {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&'\u{1b}') {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            // CSI: ESC [ params final
+            if bytes.get(i + 1) == Some(&'[') {
+                let mut j = i + 2;
+                let mut params = String::new();
+                while j < bytes.len() && !bytes[j].is_ascii_alphabetic() {
+                    params.push(bytes[j]);
+                    j += 1;
+                }
+                let final_byte = bytes.get(j).copied().unwrap_or(' ');
+                match final_byte {
+                    'H' | 'f' => {
+                        let mut parts = params.split(';');
+                        row = parts
+                            .next()
+                            .and_then(|p| p.parse().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        col = parts
+                            .next()
+                            .and_then(|p| p.parse().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                    }
+                    'h' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && alternate != Some(true) =>
+                    {
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(true);
+                        if params == "?1049" {
+                            saved_cursor = Some((row, col));
+                            grid.clear();
+                        }
+                    }
+                    'l' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && alternate != Some(false) =>
+                    {
+                        if params == "?1047" {
+                            grid.clear();
+                        }
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(false);
+                        if params == "?1049"
+                            && let Some(cursor) = saved_cursor.take()
+                        {
+                            (row, col) = cursor;
+                        }
+                    }
+                    'J' if params == "2" => grid.clear(),
+                    _ => {}
+                }
+                i = j + 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        match ch {
+            '\n' => {
+                row += 1;
+                col = 1;
+            }
+            '\r' => col = 1,
+            _ => {
+                grid.insert((row, col), ch);
+                col += 1;
+            }
+        }
+        i += 1;
+    }
+    let max_row = grid.keys().map(|(r, _)| *r).max().unwrap_or(0);
+    let mut lines = Vec::new();
+    for r in 1..=max_row {
+        let cols: Vec<usize> = grid
+            .range((r, 0)..(r + 1, 0))
+            .map(|((_, c), _)| *c)
+            .collect();
+        let max_col = cols.iter().copied().max().unwrap_or(0);
+        let line: String = (1..=max_col)
+            .map(|c| grid.get(&(r, c)).copied().unwrap_or(' '))
+            .collect();
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn screen_reconstruction_preserves_main_across_alternate_screen_switches() {
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor"),
+        "\n  editor"
+    );
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor\x1b[4;1H\x1b[?1049lrestored"),
+        "main\n  restored"
+    );
+    for mode in [47, 1047] {
+        let bytes = format!("main\x1b[2;3H\x1b[?{mode}heditor\x1b[3;2H\x1b[?{mode}lrestored");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "main\n\n restored");
+    }
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?47h"),
+        "scratch"
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?1047hscratch\x1b[?1047l\x1b[?47h"),
+        ""
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?1049h"),
+        ""
+    );
+    for mode in [47, 1047, 1049] {
+        let bytes = format!("editor\x1b[?{mode}l");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "");
+    }
+}
+
+fn surface_terminal(
+    prompt: Option<&str>,
+) -> (PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process = match prompt {
+        Some(prompt) => PtyProcess::spawn_with_prompt(home.path(), cwd.path(), prompt),
+        None => PtyProcess::spawn_without_prompt(home.path(), cwd.path()),
+    }
+    .unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let ready = if prompt.is_some() {
+        ASSISTANT_SENTINEL
+    } else {
+        "Message DeepAnvil"
+    };
+    assert_screen_shows(&process, &mut output, ready, "composer ready");
+    (process, output, home, cwd)
+}
+
+fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    process.resize(160, 40).unwrap();
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.starts_with('─') && line.chars().count() == 160)
+        },
+        "the composer separator fills the new width before any further input",
+    );
+}
+
+#[test]
+fn tui_new_conversation_shows_the_centred_welcome_again() {
+    const TITLE: &str = "DeepAnvil  v";
+    const TIP: &str = "/resume to continue a saved conversation";
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .env_remove("NO_COLOR")
+        .env("FORCE_COLOR", "1");
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+    let assert_welcome = |screen: &str| {
+        let title = screen
+            .lines()
+            .find(|line| line.trim_start().starts_with(TITLE))
+            .unwrap();
+        let title_text = title.trim();
+        let indent = title.len() - title.trim_start().len();
+        assert_eq!(indent, (160 - title_text.len()) / 2, "{screen}");
+        assert!(
+            screen
+                .lines()
+                .take_while(|line| *line != title)
+                .any(|line| line.contains(['▀', '▄'])),
+            "{screen}"
+        );
+        assert!(!screen.contains("Started a new conversation."), "{screen}");
+    };
+    let startup = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(TIP),
+        "welcome at startup",
+    );
+    assert_welcome(&startup);
+
+    process.write(b"welcome lifecycle prompt\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(ASSISTANT_SENTINEL) && !screen.contains("Esc interrupt"),
+        "the first turn replaces the welcome",
+    );
+    process.write(b"/new\r").unwrap();
+    let fresh = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(TIP) && screen.contains("Message DeepAnvil"),
+        "welcome after /new",
+    );
+    assert_welcome(&fresh);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+/// A command the model left running shows its output in the console's
+/// terminal drawer as it prints, and the drawer can stop it.
+#[test]
+fn tui_terminal_drawer_streams_a_background_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
+        .expect("configure full-auto mode");
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message DeepAnvil", "composer ready");
+    resize_console_wide(&mut process, &mut output);
+
+    // Prints `start`, waits for the test, prints `done`, then keeps running.
+    process
+        .write(
+            b"bash_wait 200 :: echo drawer-start; while [ ! -f release ]; do sleep 0.05; done; echo drawer-done; sleep 30\r",
+        )
+        .unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "the turn that left the command running did not end",
+    );
+    process.write(b"\x14").unwrap();
+    let is_running_row = |line: &str| {
+        let right = line.chars().skip(113).collect::<String>();
+        right.contains("echo drawer-start") && right.contains("· running")
+    };
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(is_running_row),
+        "the Overview did not list the running command",
+    );
+    let row = frame.lines().position(is_running_row).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    let drawer_shows = |screen: &str, text: &str| {
+        screen
+            .lines()
+            .skip_while(|line| !line.contains("▾ Terminal"))
+            .skip(1)
+            .any(|line| line.contains(text))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-start"),
+        "the drawer did not show the command's output",
+    );
+    std::fs::write(cwd.path().join("release"), "").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-done"),
+        "the drawer did not show output printed after the call returned",
+    );
+
+    process.write(b"x").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "The process is ended. The model sees the command as stopped.",
+        "x did not ask before stopping",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Stopped echo drawer-start",
+        "the drawer did not say the command stopped",
+    );
+    process.write(b"\x1b[B").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .find(|line| line.contains("▾ Terminal"))
+                .is_some_and(|line| line.trim_end().trim_end_matches('│').ends_with("stopped"))
+        },
+        "the drawer's state did not read stopped",
+    );
+}
+
+#[test]
+fn tui_console_overview_click_opens_a_running_agents_conversation() {
+    let (mut process, mut output, _home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+
+    let marker = cwd.path().join("release-overview-agent");
+    process
+        .write(
+            format!(
+                "subagent async mock_stream_release_marker {}\r",
+                marker.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    // The dock shows when the running task has started its own turn.
+    assert_screen_has_text(&process, &mut output, "thinking,", "child has not started");
+    process.write(b"\x14").unwrap();
+    let is_running_agent_row = |line: &str| {
+        let right = line.chars().skip(113).collect::<String>();
+        right.contains("mock_stream_release_marker") && right.contains("· running")
+    };
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Subagents · 1")
+                && screen.lines().any(is_running_agent_row)
+                && screen.contains("· local")
+        },
+        "Overview did not show the running agent",
+    );
+    assert!(!frame.contains("Agents 1 active"), "{frame}");
+    let row = frame.lines().position(is_running_agent_row).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "click did not open the running agent conversation",
+    );
+    process.write(b"\x1b[<0;38;2M\x1b[<0;38;2m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("← Main ·") && screen.contains("Subagents · 1"),
+        "clicking the header did not return to main",
+    );
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "reopen the agent before main finishes",
+    );
+    std::fs::write(marker, b"release").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.lines().any(|line| {
+                line.contains("← Main · mock_stream_release_marker") && line.contains("· done")
+            })
+        },
+        "the agent view did not settle after release",
+    );
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Main is idle", "main did not settle");
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "reopen the console");
+    process.write(b"\x1b[<0;10;3M\x1b[<0;10;3m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("← Main ·")
+                && screen.contains("/resume to continue a saved conversation")
+                && screen.contains("Idle")
+        },
+        "new thread from agent did not start a conversation and return to idle",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn review_editor_terminal(
+    editor: Option<&str>,
+    script: Option<&str>,
+) -> Option<(PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir)> {
+    use std::os::unix::process::CommandExt;
+
+    let (mut command, cwd) = review_editor_command(editor, script)?;
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: give the test child a controlling PTY so terminal Ctrl+C raises SIGINT.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    open_editor_review(&mut process, &mut output);
+    Some((process, output, home, cwd))
+}
+
+fn write_editor_script(program: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(program, script).unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn review_editor_command(
+    editor: Option<&str>,
+    script: Option<&str>,
+) -> Option<(Command, tempfile::TempDir)> {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return None;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(cwd.path().join("notes.txt"), "old line\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&[
+        "-c",
+        "user.name=DeepAnvil Test",
+        "-c",
+        "user.email=deepanvil@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=.git/fixture-hooks",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    std::fs::write(cwd.path().join("notes.txt"), "new line\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .env_remove("VISUAL")
+        .env_remove("EDITOR");
+    if let Some(editor) = editor {
+        let program = cwd.path().join(".git").join(editor);
+        if let Some(script) = script {
+            write_editor_script(&program, script);
+        }
+        command.env("EDITOR", program);
+    }
+    Some((command, cwd))
+}
+
+fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    accept_new_workspace(process, output);
+    assert_screen_shows(process, output, "Message DeepAnvil", "composer ready");
+    resize_console_wide(process, output);
+    process.write(b"\x14").unwrap();
+    assert_screen_shows(process, output, "Overview", "open the console");
+    process.write(b"\t\r").unwrap();
+    assert_screen_shows(process, output, "notes.txt", "Review lists the file");
+}
+
+#[test]
+fn tui_memory_page_editor_refreshes_a_valid_edit_and_keeps_a_malformed_file() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let program = workspace.path().join("memory-editor");
+    write_editor_script(
+        &program,
+        r#"#!/bin/sh
+echo 'MEMORY EDITOR READY'
+IFS= read -r action
+if [ "$action" = break ]; then
+    printf 'broken by editor\n' > "$1"
+else
+    sed 's/^description: .*/description: Edited in terminal/' "$1" > "$1.next" && mv "$1.next" "$1"
+fi
+"#,
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(workspace.path())
+        .env_remove("VISUAL")
+        .env("EDITOR", program);
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message DeepAnvil", "composer ready");
+    let entry = home
+        .path()
+        .join("memory/agents/default/entries/note-2d711642.md");
+    process.write(b"/remember x\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "Remembered in", "entry saved notice");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entry.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "memory entry was not saved at {}",
+            entry.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    process.write(b"/memory\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "o to open in editor",
+        "memory page open",
+    );
+    for (action, expected) in [
+        (b"edit\r".as_slice(), "Edited in terminal"),
+        (
+            b"break\r".as_slice(),
+            "note-2d711642 is malformed (missing front matter); the file is kept as you left it.",
+        ),
+    ] {
