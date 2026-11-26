@@ -5836,3 +5836,836 @@ fn tui_a_rewound_conversation_resumes_without_the_messages_it_removed() {
 
 #[test]
 fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "rewind pty seed")
+        .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "TUI did not complete the seed turn before /rewind",
+    );
+
+    process
+        .write(b"/resume\r")
+        .expect("open the sessions surface");
+    assert_screen_shows(&process, &mut output, "Sessions", "sessions surface title");
+    process.write(&[0x1b]).expect("close the sessions surface");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while screen_contains(&output, "Search saved conversations") {
+        assert!(
+            Instant::now() < deadline,
+            "Esc did not close the sessions surface"
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+
+    // `/rewind` lists the conversation's checkpoints in the rewind surface.
+    process.write(b"/rewind\r").expect("open the rewind picker");
+    receive_until(
+        &process,
+        &mut output,
+        "Enter to choose a restore action",
+        Duration::from_secs(5),
+        "TUI did not open the /rewind picker",
+    );
+    assert_screen_shows(&process, &mut output, "Rewind", "rewind surface title");
+
+    // Esc closes it without rewinding: the composer takes the next prompt.
+    // A lone ESC byte is only delivered as `Esc` if nothing follows it
+    // immediately, so wait for the dialog's keys to leave the screen before
+    // typing into the composer again.
+    process.write(&[0x1b]).expect("close the rewind picker");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while screen_contains(&output, "Enter to choose a restore action") {
+        assert!(
+            Instant::now() < deadline,
+            "Esc did not close the /rewind picker; reconstructed screen=\n{}",
+            reconstruct_screen(&output)
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+    process.drain_output(&mut output);
+    let closed = output.len();
+    process
+        .write(b"mock_history_echo\r")
+        .expect("submit after closing the picker");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Mock history users: rewind pty seed | mock_history_echo",
+        closed,
+        Duration::from_secs(10),
+        "the /rewind picker did not close on Esc",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_schedule_lists_and_cancels_an_alarm() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+
+    process.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms") && screen.contains("a1 ·") && screen.contains("◷")
+        },
+        "Schedule panel lists a1 with the dock above it",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Threads")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+                && !screen.contains("◷")
+        },
+        "Schedule page shows the alarm and its note with the dock hidden",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("a1 ·") && screen.contains("◷"),
+        "Ctrl+O restores the panel and dock",
+    );
+
+    process.write(b"\x04").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Cancel alarm a1?",
+        "alarm confirmation",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Nothing is scheduled.")
+                && !screen.contains("a1 ·")
+                && !screen.contains("◷")
+        },
+        "confirming the cancellation removes the alarm from the list and the dock",
+    );
+    process.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_schedule_opens_a_recorded_run_and_returns_to_its_task() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process
+        .write(br#"external schedule {"action":"create","name":"Records fixture","prompt":"Review the build.","every":{"n":1,"unit":"days"}}"#)
+        .unwrap();
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Approve · schedule",
+        "schedule approval",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Message DeepAnvil") && !screen.contains("Approve · schedule"),
+        "schedule created",
+    );
+    process.write(b"/schedule\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "s1 ·", "task in Schedule");
+    process.write(b"\x12").unwrap();
+    assert_screen_has_text(&process, &mut output, "last report", "mock run settled");
+    process.write(b" ").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records:   1 run ·",
+        "mock run recorded",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records fixture · 1 run ·",
+        "runs page",
+    );
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Outcome: report",
+        "completed run detail",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "This run has ended.",
+        "read-only conversation",
+    );
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "saved mock reply",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records fixture · 1 run ·",
+        "same runs page",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Search alarms and tasks",
+        "task list restored",
+    );
+    process.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .arg("--continue");
+    let mut resumed = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "◷",
+        "the saved alarm returns to the dock",
+    );
+    resumed.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &resumed,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+        },
+        "Schedule lists the saved alarm after resume",
+    );
+    resumed.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn set_schedule_fixture_alarm(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    process
+        .write(
+            b"external alarm {\"action\":\"set\",\"in_minutes\":10,\"note\":\"Check the build\"}\r",
+        )
+        .unwrap();
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains("◷") && line.contains("Check the build"))
+                && screen.contains("Message DeepAnvil")
+        },
+        "the scripted alarm call adds a dock row and the turn ends",
+    );
+}
+
+fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
+    let mut process = PtyProcess::spawn_without_prompt(home, cwd).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+fn launch_resume_picker(home: &std::path::Path, cwd: &std::path::Path) -> PtyProcess {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd)
+        .arg("--resume");
+    PtyProcess::spawn_command(command, home).unwrap()
+}
+
+#[test]
+fn tui_launch_resume_empty_catalog_leaves_the_welcome_composer_ready() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Message DeepAnvil",
+        "empty catalog welcome composer",
+    );
+    process.write(b"welcome composer prompt\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        "welcome composer accepted a prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+#[test]
+fn tui_launch_resume_finds_the_current_project_and_resumes_the_confirmed_id() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let workspace = cwd.path();
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let mut selected = String::new();
+    for index in 0..21 {
+        let (path, title) = if index == 0 {
+            (workspace, "Chosen project session")
+        } else {
+            (
+                std::path::Path::new("/other-project"),
+                "Other project session",
+            )
+        };
+        let meta = deepanvil_runtime::history::create_meta(path, "deepseek", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        let path = catalog.join(format!("session-{index:02}-{id}.jsonl"));
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - Duration::from_secs((22 - index) as u64 * 60),
+        )
+        .unwrap();
+        if index == 0 {
+            selected = id;
+        }
+    }
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Chosen project session",
+        "current project session below the first catalog page",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Resumed saved conversation.",
+        "resume completed",
+    );
+    process.write(b"/status\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Usage & status") && screen.contains(&selected),
+        "the confirmed session ID was resumed",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface did not close",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+#[test]
+fn tui_saved_mcp_server_changes_only_the_next_conversations_offered_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let history = home.path().join("sessions");
+    let offered = |process: &mut PtyProcess, output: &mut Vec<u8>| {
+        let start = output.len();
+        process.write(b"mock_offered_tools\r").unwrap();
+        receive_until_after(
+            process,
+            output,
+            "Mock offered tools:",
+            start,
+            Duration::from_secs(10),
+            "provider did not report the offered tools",
+        );
+    };
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    let server = home.path().join("docs.sh");
+    std::fs::write(&server, r#"while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"docs","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"search","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[[mcp_servers]]\nname = 'docs'\ndisabled = true\ncommand = '/bin/sh'\nargs = [{:?}]\n",
+            server.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "docs", "saved docs server");
+    process.write(&[5]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Takes effect in new sessions.",
+        "MCP save notice",
+    );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Add a server"),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    process.write(b"/new\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("/resume to continue a saved conversation")
+                && screen.contains("Message DeepAnvil")
+                && !screen.contains("mock_offered_tools")
+        },
+        "new conversation started and composer ready",
+    );
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "connected",
+        "new conversation's docs connection",
+    );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Add a server"),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session_contains(&history, "mcp__docs__search") {
+        assert!(
+            Instant::now() < deadline,
+            "docs search was missing from the next conversation's request"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+struct PtyProcess {
+    child: Option<Child>,
+    writer: Option<File>,
+    reader: Option<JoinHandle<()>>,
+    output_rx: Receiver<Vec<u8>>,
+    /// Stops the reader, which then closes its end of the terminal.
+    stop_reading: Arc<AtomicBool>,
+}
+
+impl PtyProcess {
+    fn spawn(home: &std::path::Path, cwd: &std::path::Path) -> io::Result<Self> {
+        Self::spawn_with_prompt(home, cwd, PROMPT)
+    }
+
+    fn spawn_with_prompt(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_with_history_and_model(home, cwd, None, None, prompt)
+    }
+
+    fn spawn_with_model_and_prompt(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        model: &str,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_with_history_and_model(home, cwd, None, Some(model), prompt)
+    }
+
+    fn spawn_resumed(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        selector: &str,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_with_history(home, cwd, Some(selector), prompt)
+    }
+
+    /// `deepanvil --resume selector` in `cwd` with no prompt.
+    fn spawn_resumed_without_prompt(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        selector: &str,
+    ) -> io::Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+        command.args(["--provider", "mock", "--cwd"]).arg(cwd);
+        command.args(["--resume", selector]);
+        Self::spawn_command(command, home)
+    }
+
+    fn spawn_with_history(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        resume: Option<&str>,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_with_history_and_model(home, cwd, resume, None, prompt)
+    }
+
+    fn spawn_with_history_and_model(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        resume: Option<&str>,
+        model: Option<&str>,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+        command.args(["--provider", "mock", "--cwd"]).arg(cwd);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+        if let Some(selector) = resume {
+            command.args(["--resume", selector]);
+        }
+        command.arg(prompt);
+        Self::spawn_command(command, home)
+    }
+
+    /// `deepanvil` in `cwd` with no prompt, as a user opens it.
+    fn spawn_without_prompt(home: &std::path::Path, cwd: &std::path::Path) -> io::Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
+        command.args(["--provider", "mock", "--cwd"]).arg(cwd);
+        Self::spawn_command(command, home)
+    }
+
+    /// Runs `command` on a terminal of its own, with `home` as its DEEPANVIL_HOME.
+    fn spawn_command(command: Command, home: &std::path::Path) -> io::Result<Self> {
+        Self::spawn_with_home(command, Some(home), None)
+    }
+
+    fn spawn_account_home_command(
+        command: Command,
+        account_home: &std::path::Path,
+    ) -> io::Result<Self> {
+        Self::spawn_with_home(command, None, Some(account_home))
+    }
+
+    fn spawn_with_home(
+        mut command: Command,
+        home_override: Option<&std::path::Path>,
+        account_home: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        remove_brand_env(&mut command);
+        let (master, slave) = open_pty(120, 40)?;
+        let stdout = duplicate_fd(&slave)?;
+        let stderr = duplicate_fd(&slave)?;
+        let writer = File::from(duplicate_fd(&master)?);
+        let mut terminal_reader = File::from(master);
+        let stdin = File::from(slave);
+
+        if let Some(home) = home_override {
+            command.env("DEEPANVIL_HOME", home);
+        } else {
+            command
+                .env(
+                    "HOME",
+                    account_home.expect("account HOME for migration prompt"),
+                )
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("CARGO_MANIFEST_DIR");
+        }
+        let child = command
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .env("DEEPANVIL_API_KEY", "pty-test-key")
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(File::from(stdout)))
+            .stderr(Stdio::from(File::from(stderr)))
+            .spawn()?;
+
+        let (output_tx, output_rx) = mpsc::channel();
+        let stop_reading = Arc::new(AtomicBool::new(false));
+        let reader = std::thread::spawn({
+            let stop_reading = Arc::clone(&stop_reading);
+            move || {
+                let mut buffer = [0_u8; 4096];
+                // It waits for output a little at a time, so that `hang_up`
+                // can stop it while the TUI still runs.
+                while !stop_reading.load(Ordering::SeqCst) {
+                    if !readable(&terminal_reader, Duration::from_millis(25)) {
+                        continue;
+                    }
+                    match terminal_reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            if output_tx.send(buffer[..read].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                        Err(error) => panic!("read TUI PTY: {error}"),
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child: Some(child),
+            writer: Some(writer),
+            reader: Some(reader),
+            output_rx,
+            stop_reading,
+        })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("PTY child remains owned").id()
+    }
+
+    fn sigterm(&self) {
+        self.signal(libc::SIGTERM);
+    }
+
+    /// Sends `signal` to the TUI, as `kill` does.
+    fn signal(&self, signal: libc::c_int) {
+        let pid = libc::pid_t::try_from(self.pid()).expect("the TUI's pid");
+        assert_eq!(
+            unsafe { libc::kill(pid, signal) },
+            0,
+            "send signal {signal} to the TUI"
+        );
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        let master = self.writer.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // The TUI uses the slave for I/O without acquiring it as a
+        // controlling terminal, so the resize needs an explicit wakeup.
+        let pid = libc::pid_t::try_from(self.pid()).expect("the TUI's pid");
+        if unsafe { libc::kill(pid, libc::SIGWINCH) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer is closed"))?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
+    fn receive_output(&self, timeout: Duration) -> Option<Vec<u8>> {
+        self.output_rx.recv_timeout(timeout).ok()
+    }
+
+    fn drain_output(&self, output: &mut Vec<u8>) {
+        output.extend(self.output_rx.try_iter().flatten());
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .expect("PTY child remains owned")
+                .try_wait()
+                .expect("poll TUI process")
+            {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TUI did not exit within {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child
+            .as_mut()
+            .expect("PTY child remains owned")
+            .try_wait()
+    }
+
+    fn close_io_and_join(&mut self) {
+        self.writer.take();
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("join PTY reader");
+        }
+    }
+
+    /// Closes the terminal from this end while the TUI runs, as closing its
+    /// window does: stops reading it and closes every descriptor of the
+    /// PTY's master, so the TUI's reads end and its writes fail. What it
+    /// writes from then on is lost.
+    fn hang_up(&mut self) {
+        self.stop_reading.store(true, Ordering::SeqCst);
+        self.writer.take();
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("join PTY reader");
+        }
+    }
+}
+
+impl Drop for PtyProcess {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        self.child.take();
+        self.writer.take();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn arm_idle_exit(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    cancel_running_turn_and_exit(process, output);
+}
+
+fn cancel_running_turn_and_exit(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    const IDLE_EXIT_NOTICE: &str = "Press Ctrl+C again to quit.";
+
+    process.drain_output(output);
+    let notice_start = output.len();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if send_ctrl_c_or_observe_idle_exit(process, "interrupt the running turn or arm idle exit")
+        {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "TUI did not settle the cancelled turn within 5s; output={}",
+            String::from_utf8_lossy(output)
+        );
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+        process.drain_output(output);
+        if let Some(status) = process.try_wait().expect("poll cancelled TUI exit") {
+            assert_eq!(
+                status.code(),
+                Some(130),
+                "cancelled TUI exited with {status}"
+            );
+            return;
+        }
+        if contains_rendered_text(&output[notice_start..], IDLE_EXIT_NOTICE) {
+            break;
+        }
+    }
