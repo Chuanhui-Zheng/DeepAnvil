@@ -6669,3 +6669,836 @@ fn cancel_running_turn_and_exit(process: &mut PtyProcess, output: &mut Vec<u8>) 
             break;
         }
     }
+    await_idle_ctrl_c_exit(process);
+}
+
+fn send_ctrl_c_or_observe_idle_exit(process: &mut PtyProcess, action: &str) -> bool {
+    match process.write(&[0x03]) {
+        Ok(()) => false,
+        Err(error) => {
+            let status = process.wait_for_exit(Duration::from_secs(1));
+            assert_eq!(
+                status.code(),
+                Some(130),
+                "{action} failed with {error}; TUI exited with {status}"
+            );
+            true
+        }
+    }
+}
+
+fn await_idle_ctrl_c_exit(process: &mut PtyProcess) {
+    let _ = await_ctrl_c_exit(process, Duration::from_secs(2));
+}
+
+fn await_ctrl_c_exit(process: &mut PtyProcess, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match process.write(&[0x03]) {
+            Ok(()) => {}
+            Err(error) => {
+                if let Some(status) = process.try_wait().expect("poll idle Ctrl-C exit") {
+                    assert_eq!(
+                        status.code(),
+                        Some(130),
+                        "idle Ctrl-C closed the PTY with {error}, but TUI exited with {status}"
+                    );
+                    return status;
+                }
+            }
+        }
+        if let Some(status) = process.try_wait().expect("poll idle Ctrl-C exit") {
+            assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TUI did not consume Ctrl+C within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Accepts the review of a new workspace. A TUI launched in a fresh
+/// DEEPANVIL_HOME shows it before it runs anything, a prompt given on the command
+/// line included.
+fn accept_new_workspace(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    receive_until(
+        process,
+        output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "TUI did not ask to review the new workspace",
+    );
+    process.write(b"\r").expect("trust the workspace");
+}
+
+fn receive_until(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    expected: &str,
+    timeout: Duration,
+    failure: &str,
+) {
+    let deadline = Instant::now() + timeout;
+    while !contains_rendered_text(output, expected) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{failure}; output={}",
+            String::from_utf8_lossy(output)
+        );
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn receive_until_after(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    expected: &str,
+    start: usize,
+    timeout: Duration,
+    failure: &str,
+) {
+    let deadline = Instant::now() + timeout;
+    while !contains_rendered_text(&output[start..], expected) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{failure}; output={}",
+            String::from_utf8_lossy(output)
+        );
+        if let Some(chunk) = process.receive_output(remaining.min(Duration::from_millis(250))) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+}
+
+fn contains_rendered_text(output: &[u8], expected: &str) -> bool {
+    let rendered = String::from_utf8_lossy(output);
+    let mut cursor = 0;
+    for token in expected.split_whitespace() {
+        let Some(offset) = rendered[cursor..].find(token) else {
+            return false;
+        };
+        cursor += offset + token.len();
+    }
+    true
+}
+
+fn count_history_files(root: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_history_files(&path)
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                1
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn open_pty(columns: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut master = -1;
+    let mut slave = -1;
+    let mut size = libc::winsize {
+        ws_row: rows,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // Tests spawn their TUIs in parallel: an inheritable PTY would leak into
+    // every other test's child, and a detached subagent worker outliving that
+    // child would hold this terminal open so its reader never saw EOF. Keep
+    // close-on-exec duplicates and let the inheritable originals close; each
+    // child still gets its own terminal, which spawning puts on fds 0-2.
+    Ok((duplicate_fd(&master)?, duplicate_fd(&slave)?))
+}
+
+/// Whether `file` has something to read, or has reached its end, within
+/// `timeout`.
+fn readable(file: &File, timeout: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    unsafe { libc::poll(&mut poll, 1, timeout) > 0 }
+}
+
+fn duplicate_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    // `try_clone` duplicates with close-on-exec.
+    fd.try_clone()
+}
+
+#[test]
+fn tui_running_slash_menu_closes_without_interrupting_and_opens_status() {
+    let home = tempfile::tempdir().expect("temporary DEEPANVIL_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let release = cwd.path().join("release");
+    let mut process = PtyProcess::spawn_with_prompt(
+        home.path(),
+        cwd.path(),
+        &format!("mock_stream_release_marker {}", release.display()),
+    )
+    .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let running = |screen: &str| {
+        screen
+            .lines()
+            .any(|line| line.contains("Running ") && line.contains("Esc interrupt"))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        running,
+        "the mock turn did not start",
+    );
+
+    process.write(b"/sta").expect("type the status prefix");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("/status") && screen.contains("Show session status"),
+        "the running slash menu did not show /status",
+    );
+
+    process.write(b"\x1b").expect("dismiss the slash menu");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("Show session status") && screen.contains("/sta") && running(screen)
+        },
+        "Esc did not leave the draft and the running turn on screen",
+    );
+
+    process
+        .write(b"\x15/sta")
+        .expect("replace the draft with the status prefix");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Show session status",
+        "the menu did not reopen",
+    );
+    process
+        .write(b"\r")
+        .expect("accept the highlighted status command");
+    let status_open =
+        |screen: &str| screen.contains("Usage & status") && screen.contains("Endpoint");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "highlighted /status did not open the Status tab",
+    );
+    process.write(b"\x1b").expect("close the Status tab");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !status_open(screen) && running(screen),
+        "the held turn was lost after closing Status",
+    );
+    process
+        .write(b"/status \r")
+        .expect("submit typed /status with the menu closed");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "typed /status did not open the same tab",
+    );
+
+    cancel_running_turn_and_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
+    use deepanvil_core::conversation::{Message, RawToolCall};
+    use deepanvil_runtime::history::{SessionWriter, create_meta};
+
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let previous_home = deepanvil_core::home::current_test_deepanvil_home();
+    deepanvil_core::home::install_test_deepanvil_home(Some(home.path().to_path_buf()));
+    let workspace = cwd.path().canonicalize().unwrap();
+    let parent = create_meta(&workspace, "mock", None, "Preview parent");
+    let mut child = create_meta(&workspace, "mock", None, "Preview saved agent");
+    child.parent_id = Some(parent.session_id.clone());
+    drop(SessionWriter::start_from_meta(parent).unwrap());
+    let mut writer = SessionWriter::start_from_meta(child).unwrap();
+    writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+    writer
+        .append_message(&Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "preview-call".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"preview-proof.txt"}"#.into(),
+            }],
+            pinned: false,
+        })
+        .unwrap();
+    writer
+        .append_message(&Message::Tool {
+            tool_call_id: "preview-call".into(),
+            content: "The saved tool result".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        })
+        .unwrap();
+    drop(writer);
+    deepanvil_core::home::install_test_deepanvil_home(previous_home);
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume Preview parent\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the parent conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
+    let agent_in_overview = |line: &str| {
+        line.chars()
+            .skip(113)
+            .collect::<String>()
+            .contains("Preview saved agent")
+    };
+    let overview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(agent_in_overview),
+        "the parent preview did not list its saved agent in Overview",
+    );
+    let row = overview.lines().position(agent_in_overview).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    let preview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Preview · Agent conversation, read only")
+                && screen.contains("preview-proof.txt")
+        },
+        "the saved agent preview did not show the tool row",
+    );
+    assert_eq!(preview.matches("preview-proof.txt").count(), 1, "{preview}");
+    assert!(
+        !preview.contains("Previous assistant requested tools"),
+        "{preview}"
+    );
+
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Preview · Agent conversation, read only"),
+        "Esc did not close the saved agent preview",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+const ALARMS_PAUSE_ON_LEAVING: &str =
+    "1 alarm of the previous conversation pauses until it is resumed.";
+const ALARM_PAUSES_ON_EXIT: &str = "1 alarm pauses until this conversation is resumed.";
+
+fn first_alarm_fixture_session(dir: &std::path::Path) -> std::path::PathBuf {
+    fn find_session(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().flatten().find_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                find_session(&path)
+            } else {
+                path.extension()
+                    .is_some_and(|ext| ext == "jsonl")
+                    .then_some(path)
+            }
+        })
+    }
+    find_session(&dir.join("sessions")).expect("the fixture recorded its first conversation")
+}
+
+fn alarm_fixture_session_id(path: &std::path::Path) -> String {
+    let contents = std::fs::read_to_string(path).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
+    assert_eq!(meta["type"], "session.meta");
+    meta["session_id"].as_str().unwrap().to_owned()
+}
+
+fn resume_delivers_an_overdue_alarm_after_the_history(at_launch: bool) {
+    const SEED: &str = "Overdue alarm history seed";
+    const RESUMED: &str = "Resumed saved conversation.";
+    const WAKE: &str = "Alarm due";
+    let home = tempfile::tempdir().unwrap();
+    let cwd = record_a_conversation(home.path(), SEED);
+    let path = first_alarm_fixture_session(home.path());
+    let id = alarm_fixture_session_id(&path);
+    let mut file = File::options().append(true).open(path).unwrap();
+    writeln!(file, r#"{{"type":"runtime.alarms.snapshot","ignorable":true,"version":1,"next_id":2,"alarms":[{{"id":"a1","note":"Check the overdue build","set_at_ms":0,"due_at_ms":60000}}]}}"#).unwrap();
+    drop(file);
+
+    let mut output = Vec::new();
+    let mut process = if at_launch {
+        PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), &id).unwrap()
+    } else {
+        let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+        assert_screen_has_text(&process, &mut output, "Message DeepAnvil", "composer ready");
+        process.write(b"/resume\r").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Sessions · this project",
+            "the saved conversations picker opened",
+        );
+        process.write(b"\x14").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |screen| {
+                screen
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('›') && line.contains(SEED))
+            },
+            "the saved conversation is ready to select",
+        );
+        process.write(b"\r").unwrap();
+        process
+    };
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.matches(ASSISTANT_SENTINEL).count() >= 2 && !screen.contains("Esc interrupt")
+        },
+        "the saved reply and the completed alarm wake reply are visible",
+    );
+    assert_eq!(screen.matches(WAKE).count(), 1, "{screen}");
+    let saved_reply = screen.find(ASSISTANT_SENTINEL).unwrap();
+    let resumed = screen.find(RESUMED).unwrap();
+    let wake = screen.find(WAKE).unwrap();
+    assert!(saved_reply < resumed && resumed < wake, "{screen}");
+    assert!(wake < screen.rfind(ASSISTANT_SENTINEL).unwrap(), "{screen}");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_resume_delivers_an_overdue_alarm_after_the_history() {
+    resume_delivers_an_overdue_alarm_after_the_history(false);
+}
+
+#[test]
+fn tui_launch_resume_delivers_an_overdue_alarm_after_the_history() {
+    resume_delivers_an_overdue_alarm_after_the_history(true);
+}
+
+fn assert_leaving_alarm_pause_notice(process: &PtyProcess, output: &mut Vec<u8>, receipt: &str) {
+    assert_screen_has_text(process, output, receipt, "the conversation switched");
+    let screen = wait_for_screen(
+        process,
+        output,
+        |screen| screen.contains(ALARMS_PAUSE_ON_LEAVING),
+        "the new view must say the previous conversation's alarm pauses",
+    );
+    assert_eq!(
+        screen.matches(ALARMS_PAUSE_ON_LEAVING).count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        screen.find(receipt).unwrap() < screen.find(ALARMS_PAUSE_ON_LEAVING).unwrap(),
+        "{screen}"
+    );
+    assert!(!screen.contains('◷'), "{screen}");
+}
+
+fn leave_fixture_alarm_pending(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    set_schedule_fixture_alarm(process, output);
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen.contains("Mock completed after tool execution.")
+                && !screen.contains("Esc interrupt")
+        },
+        "the alarm-setting turn finished before switching conversations",
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_says_its_alarms_pause() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    process.write(b"/new\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "? keys");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_on_fork_says_its_alarms_pause() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    process.write(b"/fork Alarm fork\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "Forked saved conversation.");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_through_threads_says_its_alarms_pause() {
+    const TITLE: &str = "Alarm switch destination";
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+
+    let workspace = cwd.path().canonicalize().unwrap();
+    let meta = deepanvil_runtime::history::create_meta(&workspace, "mock", None, TITLE);
+    let path = home
+        .path()
+        .join("sessions")
+        .join(format!("{}.jsonl", meta.session_id));
+    let mut record = serde_json::to_value(meta).unwrap();
+    record["type"] = serde_json::json!("session.meta");
+    std::fs::write(path, format!("{record}\n")).unwrap();
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process
+        .write(format!("/resume {TITLE}\r").as_bytes())
+        .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the alarm destination search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
+    let preview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Preview · Enter to switch") && screen.contains(TITLE),
+        "Threads previews the matching conversation",
+    );
+    assert!(!preview.contains(ALARMS_PAUSE_ON_LEAVING), "{preview}");
+    process.write(b"\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "Resumed saved conversation.");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn assert_exit_alarm_pause_notice(process: &mut PtyProcess, output: &mut Vec<u8>, id: &str) {
+    process.close_io_and_join();
+    process.drain_output(output);
+    let rendered = String::from_utf8_lossy(output);
+    let hint = rendered
+        .find(&format!("deepanvil --resume {id}"))
+        .unwrap_or_else(|| panic!("resume hint must name main ({id})"));
+    assert_eq!(
+        rendered.matches(ALARM_PAUSES_ON_EXIT).count(),
+        1,
+        "quit must print a single alarm pause line"
+    );
+    assert!(hint < rendered.find(ALARM_PAUSES_ON_EXIT).unwrap());
+    assert!(!rendered.contains(ALARMS_PAUSE_ON_LEAVING));
+}
+
+#[test]
+fn tui_quitting_from_side_says_mains_alarm_pauses() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    let id = alarm_fixture_session_id(&first_alarm_fixture_session(home.path()));
+    process.write(b"/side\r").unwrap();
+    let side = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Inherited conversation context.") && screen.contains("Ctrl+/ back")
+        },
+        "Side is on screen",
+    );
+    assert!(!side.contains(ALARMS_PAUSE_ON_LEAVING), "{side}");
+    // Ctrl+C closes Side. SIGTERM quits with that view still open.
+    process.sigterm();
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(143)
+    );
+    assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
+}
+
+#[test]
+fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    let id = alarm_fixture_session_id(&first_alarm_fixture_session(home.path()));
+    process.write(b"subagent sync mock_usage\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message DeepAnvil"),
+        "main finished delegating",
+    );
+    process.write(b"/agents\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Tasks Workspace") && screen.contains("mock_usage"),
+        "agent row is ready",
+    );
+    process.write(b"\r").unwrap();
+    let agent = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("This agent has finished. Its conversation is read-only.")
+                && screen.contains("Main is idle · Esc return")
+        },
+        "the agent's conversation is on screen",
+    );
+    assert!(!agent.contains(ALARMS_PAUSE_ON_LEAVING), "{agent}");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
+}
+
+fn work_location_terminal(
+    extra_branch: Option<&str>,
+) -> Option<(PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir)> {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return None;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(cwd.path().join("notes.txt"), "initial\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&[
+        "-c",
+        "user.name=DeepAnvil Test",
+        "-c",
+        "user.email=deepanvil@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=.git/fixture-hooks",
+        "commit",
+        "-qm",
+        "initial commit",
+    ]);
+    git(&["branch", "-M", "main"]);
+    if let Some(branch) = extra_branch {
+        git(&["checkout", "-qb", branch]);
+        std::fs::write(cwd.path().join("branch.txt"), "branch\n").unwrap();
+        git(&["add", "branch.txt"]);
+        git(&[
+            "-c",
+            "user.name=DeepAnvil Test",
+            "-c",
+            "user.email=deepanvil@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/fixture-hooks",
+            "commit",
+            "-qm",
+            "branch commit",
+        ]);
+        git(&["checkout", "-q", "main"]);
+    }
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message DeepAnvil", "composer ready");
+    resize_console_wide(&mut process, &mut output);
+    Some((process, output, home, cwd))
+}
+
+#[test]
+fn tui_work_location_starts_a_conversation_in_a_new_worktree() {
+    let Some((mut process, mut output, _home, cwd)) = work_location_terminal(None) else {
+        return;
+    };
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console open");
+    process.write(b"/worktree\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "New worktree", "Work location page");
+
+    process.write(b"\x1b[B\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("worktree wt-")
+                && screen.contains("· worktree wt-")
+                && screen.contains("DeepAnvil  v")
+                && screen.contains("Message DeepAnvil")
+        },
+        "new worktree conversation started and status bar updated",
+    );
+    let managed_root = cwd.path().join(".deepanvil").join("worktrees");
+    assert!(
+        std::fs::read_dir(&managed_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("wt-")),
+        "expected managed worktree under {}",
+        managed_root.display()
+    );
+
+    process.write(b"/worktree\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "Local", "Work location reopened");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "New worktree",
+        "worktree list loaded",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("· local") && screen.contains("git:main"),
+        "Local restored the project folder",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_branch_switch_updates_top_bar_and_workspace_branch() {
+    let Some((mut process, mut output, _home, _cwd)) =
+        work_location_terminal(Some("feature/pty-branch"))
+    else {
+        return;
+    };
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "git:main",
+        "console top bar shows main",
+    );
+    process.write(b"/branch\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "feature/pty-branch",
+        "Branches tab loaded feature/pty-branch",
+    );
+
+    process.write(b"feature/pty-branch").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("› feature/pty-branch") || screen.contains("›  feature/pty-branch")
+        },
+        "filtered branch selected",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("git:feature/pty-branch") && !screen.contains("Search branches"),
+        "top bar updated to switched branch",
+    );
+
+    process.write(b"/branch\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "New branch", "Branches reopened");
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "branch name",
+        "New branch form opened",
+    );
+    process.write(b"topic/pty-created\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("git:topic/pty-created") && !screen.contains("New branch"),
+        "top bar updated to newly created branch",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
