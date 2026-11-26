@@ -832,3 +832,837 @@ fn workflow_runner_marks_task_and_run_failed_on_host_error() {
 
     let error = runner
         .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("boom from workflow"),
+        "unexpected host error: {error}"
+    );
+
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert!(record.error.as_deref().is_some());
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.status, WorkflowRunStatus::Failed);
+    assert!(state.error.as_deref().is_some());
+}
+
+#[test]
+fn workflow_runner_marks_task_and_run_failed_on_child_agent_error() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'child-failure', description: 'Child failure test', phases: [] };\nawait agent('mock_fail');\nexport default 'unreachable';",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+
+    let error = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(error.to_string().contains("mock child failure requested"));
+
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert!(
+        record
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mock child failure requested")
+    );
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.status, WorkflowRunStatus::Failed);
+    assert!(
+        state
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mock child failure requested")
+    );
+}
+
+#[test]
+fn workflow_runner_keeps_provider_retry_inside_single_child_agent_attempt() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let flaky_prompt = format!("mock_flaky_once {}", uuid::Uuid::new_v4());
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        format!(
+            "export const meta = {{ name: 'child-retry', description: 'Child retry test', phases: [] }};\nconst result = await agent({});\nexport default result.result;",
+            serde_json::to_string(&flaky_prompt).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap();
+
+    assert!(
+        launched
+            .summary
+            .contains("Mock runtime completed after transient failure")
+    );
+
+    let record = tasks.get(&launched.task_id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Completed);
+    let progress = record.workflow_progress.expect("workflow progress");
+    assert_eq!(progress.total_agents, 1);
+    assert_eq!(progress.running_agents, 0);
+    assert_eq!(progress.completed_agents, 1);
+    assert_eq!(progress.failed_agents, 0);
+    assert_eq!(record.workflow_agents.len(), 1);
+    assert_eq!(record.workflow_agents[0].call_path, "root:1");
+    assert_eq!(
+        record.workflow_agents[0].status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Completed
+    );
+    assert_eq!(record.workflow_agents[0].attempt, 1);
+    assert_eq!(record.workflow_agents[0].max_attempts, 2);
+    assert!(record.workflow_agents[0].previous_errors.is_empty());
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.status, WorkflowRunStatus::Completed);
+    assert_eq!(state.total_agent_count, 1);
+    let evidence = store.load_evidence_bundle(run_id).expect("evidence");
+    assert_eq!(evidence.total_agent_count, 1);
+    assert_eq!(evidence.agents.len(), 1);
+    assert_eq!(evidence.agents[0].attempt, 1);
+    assert_eq!(evidence.agents[0].max_attempts, 2);
+    assert!(evidence.agents[0].previous_errors.is_empty());
+    assert_eq!(evidence.agents[0].retryable, None);
+    assert!(!evidence.agents[0].retry_attempted);
+    assert_eq!(evidence.agents[0].failure_kind, None);
+    assert!(
+        store
+            .cached_agent_result(run_id, "root:1", &input_hash(&flaky_prompt, &json!({})))
+            .unwrap()
+            .is_some()
+    );
+    let cache_path = store.run_dir(run_id).join("agent-cache.json");
+    let cache_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cache_path).unwrap()).unwrap();
+    let cache_key = format!("root:1:{}", input_hash(&flaky_prompt, &json!({})));
+    let record = &cache_json[cache_key];
+    assert_eq!(record["attempt"], 1);
+    assert_eq!(record["maxAttempts"], 2);
+    assert!(record["previousErrors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn workflow_agent_summary_surfaces_token_usage() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'usage', description: 'Usage test', phases: [] };\n\
+         export default await agent('mock_usage');",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let runner = WorkflowRunner::new(config, tasks.clone(), temp.path().join("session"));
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("usage workflow runs");
+
+    let record = tasks.get(&launched.task_id).expect("task record");
+    let usage = record.workflow_agents[0]
+        .usage
+        .expect("agent usage should be surfaced");
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(usage.output_tokens, 30);
+    assert_eq!(usage.cache_tokens, 10);
+}
+
+#[test]
+fn workflow_agent_summary_surfaces_team_from_agent_options() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'teams', description: 'Team test', phases: [] };\n\
+         await Promise.all([\n\
+           agent('inspect api', { team: 'backend' }),\n\
+           agent('inspect ui', { team: 'frontend' })\n\
+         ]);\n\
+         export default 'done';",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("team workflow runs");
+
+    let record = tasks.get(&launched.task_id).expect("task record");
+    assert_eq!(record.workflow_agents.len(), 2);
+    let teams = record
+        .workflow_agents
+        .iter()
+        .map(|agent| (agent.call_path.as_str(), agent.team.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        teams,
+        vec![("root:1", Some("backend")), ("root:2", Some("frontend")),]
+    );
+
+    let run_id = launched.output.run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let summaries = store.agent_summaries(run_id).expect("agent summaries");
+    assert_eq!(summaries[0].team.as_deref(), Some("backend"));
+    assert_eq!(summaries[1].team.as_deref(), Some("frontend"));
+}
+
+#[test]
+fn workflow_team_policy_enforces_team_token_budget() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'team-policy', description: 'Team policy test', phases: [] };\n\
+         export default await agent('mock_usage', { team: 'backend' });",
+    )
+    .unwrap();
+
+    let mut config = mock_run_config(temp.path());
+    config.workflows.teams.insert(
+        "backend".to_string(),
+        WorkflowTeamConfig {
+            max_agent_retries: Some(0),
+            max_agent_tokens: Some(100),
+            allowed_tools: None,
+        },
+    );
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let error = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("150 tokens exceeded per-agent token budget 100"),
+        "team token budget should fail backend agent: {error}"
+    );
+
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert_eq!(record.workflow_agents.len(), 1);
+    let agent = &record.workflow_agents[0];
+    assert_eq!(agent.team.as_deref(), Some("backend"));
+    assert_eq!(
+        agent.status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Failed
+    );
+    assert_eq!(agent.attempt, 1);
+    assert_eq!(agent.max_attempts, 1);
+    assert_eq!(
+        agent
+            .usage
+            .expect("usage should be preserved")
+            .total_tokens(),
+        150
+    );
+}
+
+#[test]
+fn workflow_team_policy_blocks_disallowed_tools() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'team-tools', description: 'Team tool policy test', phases: [] };\n\
+         export default await agent('bash printf hi', { team: 'backend' });",
+    )
+    .unwrap();
+
+    let mut config = mock_run_config(temp.path());
+    config.workflows.teams.insert(
+        "backend".to_string(),
+        WorkflowTeamConfig {
+            max_agent_retries: Some(0),
+            max_agent_tokens: None,
+            allowed_tools: Some(vec!["read_file".to_string()]),
+        },
+    );
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let error = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("workflow team 'backend' disallows tool 'bash'"),
+        "team tool policy should fail backend agent: {error}"
+    );
+
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert_eq!(record.workflow_agents.len(), 1);
+    let agent = &record.workflow_agents[0];
+    assert_eq!(agent.team.as_deref(), Some("backend"));
+    assert_eq!(
+        agent.status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Failed
+    );
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let evidence = store.load_evidence_bundle(run_id).expect("evidence");
+    assert_eq!(evidence.agents.len(), 1);
+    assert_eq!(
+        evidence.agents[0].failure_kind,
+        Some(WorkflowAgentFailureKind::ToolFailure)
+    );
+    assert_eq!(evidence.agents[0].retryable, Some(false));
+    assert!(!evidence.agents[0].retry_attempted);
+    assert!(evidence.failures.iter().any(|failure| failure.kind
+        == WorkflowEvidenceFailureKind::AgentFailed
+        && failure.call_id.as_deref() == Some(evidence.agents[0].call_id.as_str())));
+}
+
+#[test]
+fn workflow_evidence_classifies_mcp_tool_failures_without_stopping_independent_branches() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'mcp-diagnostics', description: 'MCP diagnostics test', phases: ['fanout'] };\n\
+         const results = await phase('fanout', async () => parallel([\n\
+           agent('mcp__broken__tool', { team: 'mcp' }),\n\
+           agent('inspect still runs', { team: 'control' })\n\
+         ]), { fallback: 'continue' });\n\
+         export default 'continued after mcp failure';",
+    )
+    .unwrap();
+
+    let mut config = mock_run_config(temp.path());
+    config.workflows.max_agent_retries = 0;
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("fallback keeps workflow running after mcp branch fails");
+
+    assert!(launched.summary.contains("continued after mcp failure"));
+    let run_id = launched.output.run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let evidence = store.load_evidence_bundle(run_id).expect("evidence");
+    assert_eq!(evidence.status, WorkflowRunStatus::Completed);
+    assert_eq!(evidence.agents.len(), 2);
+    let mcp_agent = evidence
+        .agents
+        .iter()
+        .find(|agent| agent.team.as_deref() == Some("mcp"))
+        .expect("mcp agent evidence");
+    assert_eq!(mcp_agent.status, WorkflowAgentStatus::Failed);
+    assert_eq!(
+        mcp_agent.failure_kind,
+        Some(WorkflowAgentFailureKind::McpFailure)
+    );
+    assert_eq!(mcp_agent.retryable, Some(false));
+    assert!(!mcp_agent.retry_attempted);
+    let control_agent = evidence
+        .agents
+        .iter()
+        .find(|agent| agent.team.as_deref() == Some("control"))
+        .expect("control agent evidence");
+    assert_eq!(control_agent.status, WorkflowAgentStatus::Completed);
+    assert!(evidence.failures.iter().any(|failure| failure.kind
+        == WorkflowEvidenceFailureKind::PhaseFailedContinue
+        && failure.phase_name.as_deref() == Some("fanout")));
+}
+
+#[test]
+fn workflow_evidence_classifies_tool_policy_failures_without_stopping_independent_branches() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'tool-diagnostics', description: 'Tool diagnostics test', phases: ['fanout'] };\n\
+         await phase('fanout', async () => parallel([\n\
+           agent('bash printf hi', { team: 'blocked' }),\n\
+           agent('inspect still runs', { team: 'control' })\n\
+         ]), { fallback: 'continue' });\n\
+         export default 'continued after tool failure';",
+    )
+    .unwrap();
+
+    let mut config = mock_run_config(temp.path());
+    config.workflows.max_agent_retries = 0;
+    config.workflows.teams.insert(
+        "blocked".to_string(),
+        WorkflowTeamConfig {
+            max_agent_retries: Some(0),
+            max_agent_tokens: None,
+            allowed_tools: Some(vec!["read_file".to_string()]),
+        },
+    );
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("fallback keeps workflow running after tool branch fails");
+
+    assert!(launched.summary.contains("continued after tool failure"));
+    let run_id = launched.output.run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let evidence = store.load_evidence_bundle(run_id).expect("evidence");
+    assert_eq!(evidence.status, WorkflowRunStatus::Completed);
+    assert_eq!(evidence.agents.len(), 2);
+    let blocked_agent = evidence
+        .agents
+        .iter()
+        .find(|agent| agent.team.as_deref() == Some("blocked"))
+        .expect("blocked agent evidence");
+    assert_eq!(blocked_agent.status, WorkflowAgentStatus::Failed);
+    assert_eq!(
+        blocked_agent.failure_kind,
+        Some(WorkflowAgentFailureKind::ToolFailure)
+    );
+    assert_eq!(blocked_agent.retryable, Some(false));
+    assert!(!blocked_agent.retry_attempted);
+    let control_agent = evidence
+        .agents
+        .iter()
+        .find(|agent| agent.team.as_deref() == Some("control"))
+        .expect("control agent evidence");
+    assert_eq!(control_agent.status, WorkflowAgentStatus::Completed);
+    assert!(evidence.failures.iter().any(|failure| failure.kind
+        == WorkflowEvidenceFailureKind::PhaseFailedContinue
+        && failure.phase_name.as_deref() == Some("fanout")));
+}
+
+#[test]
+fn workflow_agent_token_budget_fails_agent_after_usage_exceeds_limit() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'usage-budget', description: 'Usage budget test', phases: [] };\n\
+         export default await agent('mock_usage');",
+    )
+    .unwrap();
+
+    let mut config = mock_run_config(temp.path());
+    config.workflows.max_agent_tokens = Some(100);
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let error = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("exceeded per-agent token budget"),
+        "error should explain the budget failure: {error}"
+    );
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert_eq!(record.workflow_agents.len(), 1);
+    let agent = &record.workflow_agents[0];
+    assert_eq!(
+        agent.status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Failed
+    );
+    assert_eq!(agent.attempt, 1);
+    assert_eq!(agent.max_attempts, 2);
+    assert!(agent.previous_errors.is_empty());
+    assert_eq!(
+        agent
+            .usage
+            .expect("usage should be preserved")
+            .total_tokens(),
+        150
+    );
+    assert!(
+        agent
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("150 tokens exceeded per-agent token budget 100")
+    );
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.status, WorkflowRunStatus::Failed);
+    assert!(
+        state
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exceeded per-agent token budget")
+    );
+}
+
+#[test]
+fn workflow_agent_schema_failure_fails_agent_and_run() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'schema-failure', description: 'Schema failure test', phases: [] };\n\
+         export default await agent('mock_usage', {\n\
+           schema: {\n\
+             type: 'object',\n\
+             required: ['result'],\n\
+             properties: { result: { type: 'object' } }\n\
+           }\n\
+         });",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let error = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("workflow agent output schema validation failed"),
+        "error should explain schema validation failure: {error}"
+    );
+    assert!(
+        error.to_string().contains("result"),
+        "schema error should identify the failing property: {error}"
+    );
+
+    let task = tasks
+        .list()
+        .into_iter()
+        .find(|task| task.task_type == TaskType::Workflow)
+        .expect("workflow task");
+    let record = tasks.get(&task.id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Failed);
+    assert_eq!(record.workflow_agents.len(), 1);
+    let agent = &record.workflow_agents[0];
+    assert_eq!(
+        agent.status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Failed
+    );
+    assert!(
+        agent
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("workflow agent output schema validation failed")
+    );
+
+    let run_id = record.workflow_run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.status, WorkflowRunStatus::Failed);
+}
+
+#[test]
+fn workflow_agent_schema_accepts_matching_output() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'schema-success', description: 'Schema success test', phases: [] };\n\
+         const result = await agent('mock_usage', {\n\
+           schema: {\n\
+             type: 'object',\n\
+             required: ['prompt', 'result'],\n\
+             properties: {\n\
+               prompt: { type: 'string' },\n\
+               result: { type: 'string' }\n\
+             }\n\
+           }\n\
+         });\n\
+         export default `${result.prompt}:${typeof result.result}`;",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let runner = WorkflowRunner::new(config, tasks.clone(), temp.path().join("session"));
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("schema-matching workflow runs");
+
+    assert_eq!(launched.summary, "mock_usage:string");
+    let record = tasks.get(&launched.task_id).expect("task record");
+    assert_eq!(record.status, TaskStatus::Completed);
+    assert_eq!(record.workflow_agents.len(), 1);
+    assert_eq!(
+        record.workflow_agents[0].status,
+        deepanvil_core::workflow_types::WorkflowAgentStatus::Completed
+    );
+}
+
+#[test]
+fn workflow_agent_worktree_isolation_preserves_parent_checkout() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let repo = tempdir().unwrap();
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["config", "user.email", "deepanvil@example.test"]);
+    run_git(repo.path(), &["config", "user.name", "DeepAnvil Test"]);
+    fs::write(repo.path().join("file.txt"), "placeholder").unwrap();
+    run_git(repo.path(), &["add", "file.txt"]);
+    run_git(repo.path(), &["commit", "-m", "seed"]);
+
+    let script = repo.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'workflow-worktree', description: 'Worktree test', phases: [] };\n\
+         export default await agent('edit file.txt :: placeholder => child', { isolation: 'worktree' });",
+    )
+    .unwrap();
+
+    let config = mock_run_config(repo.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let runner = WorkflowRunner::new(config, tasks.clone(), repo.path().join("session"));
+    runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .expect("workflow runs");
+
+    assert_eq!(
+        fs::read_to_string(repo.path().join("file.txt")).unwrap(),
+        "placeholder"
+    );
+    let changed_worktree = fs::read_dir(repo.path().join(".deepanvil/worktrees"))
+        .expect("worktree directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.join("file.txt").exists())
+        .expect("dirty workflow worktree was preserved");
+    assert_eq!(
+        fs::read_to_string(changed_worktree.join("file.txt")).unwrap(),
+        "child"
+    );
+}
+
+#[test]
+fn parallel_preserves_order_and_records_phase() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'parallel', description: 'Parallel test', phases: ['fanout'] };\nconst result = await phase('fanout', async () => parallel([agent('first'), agent('second')]));\nexport default result.map(item => item.prompt).join(',');",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap();
+
+    assert!(launched.summary.contains("first,second"));
+
+    let run_id = launched.output.run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.total_agent_count, 2);
+    assert_eq!(state.phases.len(), 1);
+    let phase = &state.phases[0];
+    assert_eq!(phase.name, "fanout");
+    assert_eq!(phase.status, WorkflowRunStatus::Completed);
+    assert_eq!(phase.agent_count, 2);
+    assert!(phase.started_at_ms.is_some());
+    assert!(phase.completed_at_ms.is_some());
+
+    assert!(
+        store
+            .cached_agent_result(run_id, "fanout:1", &input_hash("first", &json!({})))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .cached_agent_result(run_id, "fanout:2", &input_hash("second", &json!({})))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn workflow_runner_persists_marker_phase_for_following_agents() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
+        &script,
+        "export const meta = { name: 'marker-runtime', description: 'Marker runtime test', phases: ['scan'] };\nphase('scan');\nawait agent('inspect repo');\nexport default 'done';",
+    )
+    .unwrap();
+
+    let config = mock_run_config(temp.path());
+    let tasks = TaskRegistry::new("session-1".to_string());
+    let session_dir = temp.path().join("session");
+    let runner = WorkflowRunner::new(config, tasks.clone(), session_dir.clone());
+    let launched = runner
+        .launch(WorkflowLaunchRequest::from_script_path(
+            script.display().to_string(),
+        ))
+        .unwrap();
+
+    let run_id = launched.output.run_id.as_deref().expect("run id");
+    let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+    let state = store.load_run(run_id).expect("run state");
+    assert_eq!(state.phases.len(), 1);
+    assert_eq!(state.phases[0].name, "scan");
+    assert_eq!(state.phases[0].status, WorkflowRunStatus::Completed);
+    assert_eq!(state.phases[0].agent_count, 1);
+}
+
+#[test]
+fn failing_phase_is_persisted_as_failed_and_completed() {
+    if !deepanvil_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let script = temp.path().join("workflow.js");
+    fs::write(
