@@ -809,3 +809,814 @@ fn workflow_verifier_rejects_read_only_contract_when_mutation_tool_completes() {
             WorkflowAgentRecord {
                 call_id: "agent-1".to_string(),
                 call_path: "scan:1".to_string(),
+                phase: Some("scan".to_string()),
+                prompt: "scan".to_string(),
+                opts: json!({}),
+                team: None,
+                input_hash: "hash".to_string(),
+                status: WorkflowAgentStatus::Completed,
+                attempt: 1,
+                max_attempts: 1,
+                previous_errors: Vec::new(),
+                output: Some(json!("done")),
+                error: None,
+                transcript_path: Some(transcript.display().to_string()),
+                started_at_ms: Some(100),
+                completed_at_ms: Some(200),
+                usage: None,
+                task: None,
+                tool_events: vec![WorkflowEvidenceToolEvent {
+                    id: Some("tool-1".to_string()),
+                    name: "edit".to_string(),
+                    status: Some("completed".to_string()),
+                    target: Some("src/lib.rs".to_string()),
+                    error: None,
+                    is_mcp: false,
+                    file_effect_count: 0,
+                }],
+                continuation: None,
+            },
+        )
+        .unwrap();
+    let mut evidence = store
+        .build_evidence_bundle(
+            &state,
+            WorkflowEvidenceIdentity {
+                app_version: "test".to_string(),
+                binary_path: None,
+                generated_at_ms: 400,
+            },
+        )
+        .unwrap();
+    evidence.contract = Some(WorkflowEvidenceContract {
+        required_tool_calls: Vec::new(),
+        expected_tool_failures: Vec::new(),
+        expected_mcp_failures: Vec::new(),
+        mutation_policy: Some(WorkflowMutationPolicy::ReadOnly),
+        min_observed_concurrency: None,
+    });
+    store.write_evidence_bundle(&evidence).unwrap();
+
+    let verified = verify_workflow_run(&store, &state.run_id).unwrap();
+
+    assert_eq!(verified.status, WorkflowVerificationStatus::NotProven);
+    assert!(verified.contract_failures.iter().any(|failure| {
+        failure.contains("read-only mutation policy") && failure.contains("edit")
+    }));
+}
+
+#[test]
+fn workflow_report_is_bound_to_evidence() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-report".to_string(),
+        task_id: "task-report".to_string(),
+        session_id: "session-report".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 3,
+        final_summary: Some("evidence says three agents".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+    for index in 0..3 {
+        store
+            .record_agent_completed(
+                &state.run_id,
+                WorkflowAgentRecord {
+                    call_id: format!("call-{index}"),
+                    call_path: format!("root:{index}"),
+                    phase: Some("root".to_string()),
+                    prompt: format!("agent {index}"),
+                    opts: json!({}),
+                    team: None,
+                    input_hash: format!("hash-{index}"),
+                    status: WorkflowAgentStatus::Completed,
+                    attempt: 1,
+                    max_attempts: 1,
+                    previous_errors: Vec::new(),
+                    output: Some(json!({ "index": index })),
+                    error: None,
+                    transcript_path: Some(format!("/tmp/transcript-{index}.json")),
+                    started_at_ms: Some(100 + index),
+                    completed_at_ms: Some(200 + index),
+                    usage: None,
+                    task: None,
+                    tool_events: Vec::new(),
+                    continuation: None,
+                },
+            )
+            .unwrap();
+    }
+    let bundle = store
+        .build_evidence_bundle(
+            &state,
+            WorkflowEvidenceIdentity {
+                app_version: "0.0.0-test".to_string(),
+                binary_path: None,
+                generated_at_ms: 300,
+            },
+        )
+        .unwrap();
+    store.write_evidence_bundle(&bundle).unwrap();
+
+    let markdown = render_evidence_markdown(&bundle);
+    assert!(markdown.contains("workflow-run-report"));
+    assert!(markdown.contains("| Total agents | 3 |"));
+    assert!(!markdown.contains("| Total agents | 11 |"));
+
+    let report = render_report_for_run(&store, &state.run_id).unwrap();
+    assert!(report.markdown.contains("| Total agents | 3 |"));
+    assert_eq!(report.json["totalAgentCount"], 3);
+}
+
+#[test]
+fn workflow_report_blocks_without_verified_evidence() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-missing-evidence".to_string(),
+        task_id: "task-missing-evidence".to_string(),
+        session_id: "session-missing-evidence".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 11,
+        final_summary: Some("should not be enough".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let error = render_report_for_run(&store, &state.run_id).unwrap_err();
+    assert!(
+        error.to_string().contains("no verified workflow evidence"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn state_store_reads_legacy_agent_cache_shape() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-legacy".to_string(),
+        task_id: "task-legacy".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let legacy_record = serde_json::json!({
+        "phases.scan:1234": {
+            "call_path": "phases.scan",
+            "input_hash": "1234",
+            "output": {
+                "status": "completed",
+                "summary": "cached"
+            }
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&legacy_record).unwrap(),
+    )
+    .unwrap();
+
+    let cached = store
+        .cached_agent_result(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(
+        cached,
+        Some(WorkflowAgentCacheRecord {
+            call_path: "phases.scan".to_string(),
+            input_hash: "1234".to_string(),
+            output: json!({
+                "status": "completed",
+                "summary": "cached"
+            }),
+        })
+    );
+
+    let found = store
+        .find_cached_agent_value(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(
+        found,
+        Some(json!({
+            "status": "completed",
+            "summary": "cached"
+        }))
+    );
+}
+
+#[test]
+fn state_store_reads_legacy_string_agent_cache_without_json_quoting() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-legacy-string".to_string(),
+        task_id: "task-legacy-string".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let legacy_record = serde_json::json!({
+        "phases.scan:1234": {
+            "call_path": "phases.scan",
+            "input_hash": "1234",
+            "output": "legacy result"
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&legacy_record).unwrap(),
+    )
+    .unwrap();
+
+    let found = store
+        .find_cached_agent_value(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(found, Some(json!("legacy result")));
+}
+
+#[test]
+fn state_store_preserves_legacy_json_looking_string_cache_values() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-legacy-json-string".to_string(),
+        task_id: "task-legacy-json-string".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    for (input_hash, output) in [
+        ("1234", "123"),
+        ("false", "false"),
+        ("null", "null"),
+        ("array", "[1]"),
+        ("object", "{\"k\":1}"),
+    ] {
+        let legacy_record = serde_json::json!({
+            format!("phases.scan:{input_hash}"): {
+                "call_path": "phases.scan",
+                "input_hash": input_hash,
+                "output": output
+            }
+        });
+        fs::write(
+            store.run_dir(&state.run_id).join("agent-cache.json"),
+            serde_json::to_string_pretty(&legacy_record).unwrap(),
+        )
+        .unwrap();
+
+        let found = store
+            .find_cached_agent_value(&state.run_id, "phases.scan", input_hash)
+            .unwrap();
+        assert_eq!(found, Some(json!(output)), "case {output}");
+    }
+}
+
+#[test]
+fn state_store_reads_legacy_null_agent_cache_as_null_value() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-legacy-null".to_string(),
+        task_id: "task-legacy-null".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let legacy_record = serde_json::json!({
+        "phases.scan:1234": {
+            "call_path": "phases.scan",
+            "input_hash": "1234",
+            "output": null
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&legacy_record).unwrap(),
+    )
+    .unwrap();
+
+    let found = store
+        .find_cached_agent_value(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(found, Some(serde_json::Value::Null));
+}
+
+#[test]
+fn state_store_returns_legacy_object_cache_as_object_value() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-legacy-object-value".to_string(),
+        task_id: "task-legacy-object-value".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let legacy_record = serde_json::json!({
+        "phases.scan:1234": {
+            "call_path": "phases.scan",
+            "input_hash": "1234",
+            "output": {
+                "kind": "legacy-object"
+            }
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&legacy_record).unwrap(),
+    )
+    .unwrap();
+
+    let found = store
+        .find_cached_agent_value(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(found, Some(json!({ "kind": "legacy-object" })));
+}
+
+#[test]
+fn state_store_reads_current_null_output_as_null_value() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-current-null".to_string(),
+        task_id: "task-current-null".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let current_record = serde_json::json!({
+        "phases.scan:1234": {
+            "callId": "call-1",
+            "callPath": "phases.scan",
+            "prompt": "inspect repo",
+            "opts": null,
+            "inputHash": "1234",
+            "status": "completed",
+            "output": null,
+            "error": null,
+            "transcriptPath": null
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&current_record).unwrap(),
+    )
+    .unwrap();
+
+    let found = store
+        .find_cached_agent_value(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(found, Some(serde_json::Value::Null));
+
+    let cached = store
+        .cached_agent_result(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(
+        cached,
+        Some(WorkflowAgentCacheRecord {
+            call_path: "phases.scan".to_string(),
+            input_hash: "1234".to_string(),
+            output: serde_json::Value::Null,
+        })
+    );
+}
+
+#[test]
+fn state_store_reads_current_string_agent_output_as_string_value() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-current-string".to_string(),
+        task_id: "task-current-string".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let current_record = serde_json::json!({
+        "phases.scan:1234": {
+            "callId": "call-1",
+            "callPath": "phases.scan",
+            "prompt": "inspect repo",
+            "opts": null,
+            "inputHash": "1234",
+            "status": "completed",
+            "output": "current result",
+            "error": null,
+            "transcriptPath": null
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&current_record).unwrap(),
+    )
+    .unwrap();
+
+    let cached = store
+        .cached_agent_result(&state.run_id, "phases.scan", "1234")
+        .unwrap();
+    assert_eq!(
+        cached,
+        Some(WorkflowAgentCacheRecord {
+            call_path: "phases.scan".to_string(),
+            input_hash: "1234".to_string(),
+            output: json!("current result"),
+        })
+    );
+}
+
+#[test]
+fn state_store_preserves_current_json_looking_string_outputs() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-current-json-string".to_string(),
+        task_id: "task-current-json-string".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 1,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    for (index, input_hash, output) in [
+        (1usize, "1234", "123"),
+        (2, "false", "false"),
+        (3, "null", "null"),
+        (4, "array", "[1]"),
+        (5, "object", "{\"k\":1}"),
+    ] {
+        store
+            .record_agent_completed(
+                &state.run_id,
+                WorkflowAgentRecord {
+                    call_id: format!("call-{index}"),
+                    call_path: "phases.scan".to_string(),
+                    phase: Some("scan".to_string()),
+                    prompt: "inspect repo".to_string(),
+                    opts: json!(null),
+                    team: None,
+                    input_hash: input_hash.to_string(),
+                    status: WorkflowAgentStatus::Completed,
+                    attempt: 1,
+                    max_attempts: 1,
+                    previous_errors: Vec::new(),
+                    output: Some(json!(output)),
+                    error: None,
+                    transcript_path: None,
+                    started_at_ms: Some(1_000 + index as i64),
+                    completed_at_ms: Some(2_000 + index as i64),
+                    usage: None,
+                    task: None,
+                    tool_events: Vec::new(),
+                    continuation: None,
+                },
+            )
+            .unwrap();
+
+        let found = store
+            .find_cached_agent_value(&state.run_id, "phases.scan", input_hash)
+            .unwrap();
+        assert_eq!(found, Some(json!(output)), "find case {output}");
+
+        let cached = store
+            .cached_agent_result(&state.run_id, "phases.scan", input_hash)
+            .unwrap();
+        assert_eq!(
+            cached,
+            Some(WorkflowAgentCacheRecord {
+                call_path: "phases.scan".to_string(),
+                input_hash: input_hash.to_string(),
+                output: json!(output),
+            }),
+            "cached case {output}"
+        );
+    }
+}
+
+#[test]
+fn state_store_preserves_missing_output_field_when_appending_completed_record() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-missing-output-fidelity".to_string(),
+        task_id: "task-missing-output-fidelity".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 2,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let cache_path = store.run_dir(&state.run_id).join("agent-cache.json");
+    let current_records = serde_json::json!({
+        "phases.scan:missing-output": {
+            "callId": "call-1",
+            "callPath": "phases.scan",
+            "prompt": "inspect repo",
+            "opts": null,
+            "inputHash": "missing-output",
+            "status": "completed",
+            "error": null,
+            "transcriptPath": null
+        }
+    });
+    fs::write(
+        &cache_path,
+        serde_json::to_string_pretty(&current_records).unwrap(),
+    )
+    .unwrap();
+
+    store
+        .record_agent_completed(
+            &state.run_id,
+            WorkflowAgentRecord {
+                call_id: "call-2".to_string(),
+                call_path: "phases.scan".to_string(),
+                phase: Some("scan".to_string()),
+                prompt: "inspect repo again".to_string(),
+                opts: json!(null),
+                team: None,
+                input_hash: "with-output".to_string(),
+                status: WorkflowAgentStatus::Completed,
+                attempt: 1,
+                max_attempts: 1,
+                previous_errors: Vec::new(),
+                output: Some(json!("cached result")),
+                error: None,
+                transcript_path: None,
+                started_at_ms: Some(1_000),
+                completed_at_ms: Some(2_000),
+                usage: None,
+                task: None,
+                tool_events: Vec::new(),
+                continuation: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        store
+            .find_cached_agent_value(&state.run_id, "phases.scan", "missing-output")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .cached_agent_result(&state.run_id, "phases.scan", "missing-output")
+            .unwrap(),
+        None
+    );
+
+    let rewritten_cache: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    let original = &rewritten_cache["phases.scan:missing-output"];
+    assert!(
+        original.get("output").is_none(),
+        "missing output field should stay omitted after cache rewrite: {original}"
+    );
+    assert_eq!(
+        rewritten_cache["phases.scan:with-output"]["output"],
+        json!("cached result")
+    );
+}
+
+#[test]
+fn state_store_cached_agent_result_ignores_incomplete_or_outputless_current_records() {
+    let temp = tempdir().unwrap();
+    let store = WorkflowStateStore::new(temp.path().join("runs"));
+    let state = WorkflowRunState {
+        run_id: "workflow-run-current-incomplete".to_string(),
+        task_id: "task-current-incomplete".to_string(),
+        session_id: "session-1".to_string(),
+        cwd: "/tmp/project".to_string(),
+        workflow_name: "audit".to_string(),
+        meta: WorkflowMeta {
+            name: "audit".to_string(),
+            description: "Audit code".to_string(),
+            phases: vec!["scan".to_string()],
+            tags: Vec::new(),
+            version: None,
+        },
+        script_digest: "abcd".repeat(16),
+        args_digest: "ef01".repeat(16),
+        status: WorkflowRunStatus::Completed,
+        phases: Vec::new(),
+        total_agent_count: 2,
+        final_summary: Some("done".to_string()),
+        error: None,
+    };
+    store.create_run(&state).unwrap();
+
+    let current_records = serde_json::json!({
+        "phases.scan:in-progress": {
+            "callId": "call-1",
+            "callPath": "phases.scan",
+            "prompt": "inspect repo",
+            "opts": null,
+            "inputHash": "in-progress",
+            "status": "running",
+            "output": "result",
+            "error": null,
+            "transcriptPath": null
+        },
+        "phases.scan:missing-output": {
+            "callId": "call-2",
+            "callPath": "phases.scan",
+            "prompt": "inspect repo",
+            "opts": null,
+            "inputHash": "missing-output",
+            "status": "completed",
+            "error": null,
+            "transcriptPath": null
+        }
+    });
+    fs::write(
+        store.run_dir(&state.run_id).join("agent-cache.json"),
+        serde_json::to_string_pretty(&current_records).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .cached_agent_result(&state.run_id, "phases.scan", "in-progress")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .cached_agent_result(&state.run_id, "phases.scan", "missing-output")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .find_cached_agent_value(&state.run_id, "phases.scan", "missing-output")
+            .unwrap(),
+        None
+    );
+}
