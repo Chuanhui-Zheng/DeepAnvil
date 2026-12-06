@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "axis": "K",
+  "backend": "local",
+  "fixture": "fixture",
+  "prompt": "prompts/task.md",
+  "verify": [
+    "python3 verify.py"
+  ],
+  "verify_env": {
+    "CAPABILITY_VERIFY_PROVIDER": "1"
+  },
+  "limits": {
+    "wall_seconds": 600,
+    "verify_seconds": 120
+  },
+  "anti_cheat": [],
+  "diagnostics": [
+    "test_log",
+    "trajectory"
+  ],
+  "provider": "deepseek",
+  "id": "K-4-doctor-online",
+  "rung": 4,
+  "difficulty": {
+    "level": 4,
+    "kind": "doctor-online"
+  }
+}
