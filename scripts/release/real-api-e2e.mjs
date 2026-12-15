@@ -890,3 +890,895 @@ async function runServerThread(args, home) {
     );
     if (threadStarted.event === "error") {
       throw new Error(`Server thread/start failed: ${JSON.stringify(threadStarted)}`);
+    }
+    const threadId = threadStarted.threadId;
+    if (typeof threadId !== "string" || threadId.length === 0) {
+      throw new Error(`Server thread/start did not return a threadId: ${JSON.stringify(threadStarted)}`);
+    }
+
+    send({
+      id: "server-thread-turn-1",
+      method: "turn/start",
+      params: {
+        threadId,
+        input: [
+          {
+            type: "text",
+            text: `Remember this exact token for the next turn: ${serverThreadSentinel}. Reply with exactly: ${serverThreadReadySentinel}.`,
+          },
+        ],
+      },
+    });
+    let turnOneText = "";
+    await readUntil("server thread turn 1", (event) => {
+      if (event.id !== "server-thread-turn-1") {
+        return false;
+      }
+      if (event.event === "message_delta") {
+        turnOneText += event.text ?? "";
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread turn 1 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_completed";
+    });
+    if (!turnOneText.includes(serverThreadReadySentinel)) {
+      throw new Error(`Server thread turn 1 missing sentinel ${serverThreadReadySentinel}:\n${JSON.stringify(events)}`);
+    }
+
+    send({
+      id: "server-thread-turn-2",
+      method: "turn/start",
+      params: {
+        threadId,
+        input: [
+          {
+            type: "text",
+            text: "Reply with exactly the token I asked you to remember.",
+          },
+        ],
+      },
+    });
+    let turnTwoText = "";
+    const turnTwoCompleted = await readUntil("server thread turn 2", (event) => {
+      if (event.id !== "server-thread-turn-2") {
+        return false;
+      }
+      if (event.event === "message_delta") {
+        turnTwoText += event.text ?? "";
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread turn 2 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_completed";
+    });
+    if (turnTwoCompleted.status !== "success") {
+      throw new Error(`Server thread turn 2 completed with unexpected status: ${JSON.stringify(turnTwoCompleted)}`);
+    }
+    if (!turnTwoText.includes(serverThreadSentinel)) {
+      throw new Error(`Server thread e2e missing sentinel ${serverThreadSentinel}:\n${JSON.stringify(events)}`);
+    }
+
+    send({
+      id: "server-resume-thread",
+      method: "thread/start",
+      params: {},
+    });
+    const resumeThreadStarted = await readUntil(
+      "server active-resume thread/start",
+      (event) => event.id === "server-resume-thread" && (event.event === "thread_started" || event.event === "error"),
+    );
+    if (resumeThreadStarted.event === "error") {
+      throw new Error(`Server active-resume thread/start failed: ${JSON.stringify(resumeThreadStarted)}`);
+    }
+    const resumeThreadId = resumeThreadStarted.threadId;
+    if (typeof resumeThreadId !== "string" || resumeThreadId.length === 0 || resumeThreadId === threadId) {
+      throw new Error(`Server active-resume thread/start returned malformed threadId: ${JSON.stringify(resumeThreadStarted)}`);
+    }
+
+    send({
+      id: "server-resume-turn",
+      method: "turn/start",
+      params: {
+        threadId: resumeThreadId,
+        approvalPolicy: "never",
+        input: [
+          {
+            type: "text",
+            text: `Do not call tools or inspect files. This is a text-only streaming test. Write 80 short numbered lines containing STREAM. The final line must be exactly: ${serverResumeSentinel}`,
+          },
+        ],
+      },
+    });
+    const resumeTurnStarted = await readUntil("server active-resume turn/start", (event) => {
+      if (event.id !== "server-resume-turn") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server active-resume turn/start failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_started";
+    });
+    const resumeTurnId = resumeTurnStarted.turnId;
+    if (typeof resumeTurnId !== "string" || resumeTurnId.length === 0) {
+      throw new Error(`Server active-resume turn/start did not expose a turnId: ${JSON.stringify(resumeTurnStarted)}`);
+    }
+    const resumeTaskId = resumeTurnStarted.task?.task_id;
+    if (typeof resumeTaskId !== "string" || resumeTaskId.length === 0 || resumeTaskId === resumeTurnId) {
+      throw new Error(
+        `Server active-resume turn/start did not separate logical turn and runtime task identity: ${JSON.stringify(resumeTurnStarted)}`,
+      );
+    }
+    await readUntil("server active-resume first stream delta", (event) => {
+      if (event.id !== "server-resume-turn") {
+        return false;
+      }
+      if (event.event === "error" || event.event === "turn_completed") {
+        throw new Error(`Server active-resume turn ended before interrupt: ${JSON.stringify(event)}`);
+      }
+      return event.event === "reasoning_delta" || event.event === "message_delta";
+    });
+
+    send({
+      id: "server-resume-interrupt",
+      method: "turn/interrupt",
+      params: { threadId: resumeThreadId, turnId: resumeTurnId },
+    });
+    send({
+      id: "server-resume-resume",
+      method: "turn/resume",
+      params: { threadId: resumeThreadId, turnId: resumeTurnId },
+    });
+    const activeInterrupt = await readUntil("server active turn/interrupt", (event) => {
+      if (event.id !== "server-resume-interrupt") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server active turn/interrupt failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_controlled";
+    });
+    if (activeInterrupt.status !== "interrupted" || activeInterrupt.turnId !== resumeTurnId) {
+      throw new Error(`Server active turn/interrupt returned malformed control event: ${JSON.stringify(activeInterrupt)}`);
+    }
+    const activeResume = await readUntil("server active turn/resume", (event) => {
+      if (event.id !== "server-resume-resume") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server active turn/resume failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_controlled";
+    });
+    if (activeResume.status !== "resumed" || activeResume.turnId !== resumeTurnId) {
+      throw new Error(`Server active turn/resume returned malformed control event: ${JSON.stringify(activeResume)}`);
+    }
+    const activeResumeCompleted = await readUntil("server active resumed turn completion", (event) => {
+      if (event.id !== "server-resume-turn") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server active resumed turn failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_completed";
+    });
+    const activeResumeText = events
+      .filter((event) => event.id === "server-resume-turn" && event.event === "message_delta")
+      .map((event) => event.text ?? "")
+      .join("");
+    const activeResumeTerminals = events.filter(
+      (event) => event.id === "server-resume-turn" && event.event === "turn_completed",
+    );
+    if (
+      activeResumeCompleted.status !== "success" ||
+      !activeResumeText.includes(serverResumeSentinel) ||
+      activeResumeTerminals.length !== 1
+    ) {
+      throw new Error(
+        `Server active turn resume returned unexpected output: ${JSON.stringify({
+          activeResumeCompleted,
+          activeResumeText,
+          activeResumeTerminals,
+        })}`,
+      );
+    }
+
+    send({
+      id: "server-turn-interrupt",
+      method: "turn/interrupt",
+      params: {
+        turnId: "turn-idle-real-api",
+      },
+    });
+    const turnInterrupt = await readUntil("server turn/interrupt", (event) => {
+      if (event.id !== "server-turn-interrupt") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server turn/interrupt failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_controlled";
+    });
+    if (
+      turnInterrupt.action !== "interrupt" ||
+      turnInterrupt.turnId !== "turn-idle-real-api" ||
+      turnInterrupt.status !== "idle"
+    ) {
+      throw new Error(`Server turn/interrupt returned malformed control event: ${JSON.stringify(turnInterrupt)}`);
+    }
+
+    send({
+      id: "server-turn-resume",
+      method: "turn/resume",
+      params: {
+        turnId: "turn-idle-real-api",
+      },
+    });
+    const turnResume = await readUntil("server turn/resume", (event) => {
+      if (event.id !== "server-turn-resume") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server turn/resume failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_controlled";
+    });
+    if (
+      turnResume.action !== "resume" ||
+      turnResume.turnId !== "turn-idle-real-api" ||
+      turnResume.status !== "idle"
+    ) {
+      throw new Error(`Server turn/resume returned malformed control event: ${JSON.stringify(turnResume)}`);
+    }
+
+    send({
+      id: "server-turn-steer",
+      method: "turn/steer",
+      params: {
+        turnId: "turn-idle-real-api",
+        input: [
+          {
+            type: "text",
+            text: "steer this idle turn",
+          },
+        ],
+      },
+    });
+    const turnSteer = await readUntil("server turn/steer", (event) => {
+      if (event.id !== "server-turn-steer") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server turn/steer failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_controlled";
+    });
+    if (
+      turnSteer.action !== "steer" ||
+      turnSteer.turnId !== "turn-idle-real-api" ||
+      turnSteer.status !== "idle" ||
+      turnSteer.input !== "steer this idle turn"
+    ) {
+      throw new Error(`Server turn/steer returned malformed control event: ${JSON.stringify(turnSteer)}`);
+    }
+
+    send({
+      id: "server-thread-metadata",
+      method: "thread/metadata/update",
+      params: {
+        threadId,
+        title: serverThreadTitle,
+      },
+    });
+    const metadataUpdated = await readUntil("server thread/metadata/update", (event) => {
+      if (event.id !== "server-thread-metadata") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/metadata/update failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_metadata_updated";
+    });
+    if (metadataUpdated.threadId !== threadId || metadataUpdated.title !== serverThreadTitle) {
+      throw new Error(`Server thread/metadata/update returned malformed projection: ${JSON.stringify(metadataUpdated)}`);
+    }
+
+    send({
+      id: "server-thread-extra",
+      method: "thread/start",
+      params: {},
+    });
+    const extraThreadStarted = await readUntil(
+      "server extra thread/start",
+      (event) => event.id === "server-thread-extra" && (event.event === "thread_started" || event.event === "error"),
+    );
+    if (extraThreadStarted.event === "error") {
+      throw new Error(`Server extra thread/start failed: ${JSON.stringify(extraThreadStarted)}`);
+    }
+    const extraThreadId = extraThreadStarted.threadId;
+    if (typeof extraThreadId !== "string" || extraThreadId.length === 0 || extraThreadId === threadId) {
+      throw new Error(`Server extra thread/start returned malformed threadId: ${JSON.stringify(extraThreadStarted)}`);
+    }
+
+    send({
+      id: "server-thread-extra-turn",
+      method: "turn/start",
+      params: {
+        threadId: extraThreadId,
+        input: [
+          {
+            type: "text",
+            text: `Reply with exactly this token for list pagination coverage: ${serverThreadSentinel}.`,
+          },
+        ],
+      },
+    });
+    let extraTurnText = "";
+    const extraTurnCompleted = await readUntil("server extra thread turn", (event) => {
+      if (event.id !== "server-thread-extra-turn") {
+        return false;
+      }
+      if (event.event === "message_delta") {
+        extraTurnText += event.text ?? "";
+      }
+      if (event.event === "error") {
+        throw new Error(`Server extra thread turn failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "turn_completed";
+    });
+    if (extraTurnCompleted.status !== "success" || !extraTurnText.includes(serverThreadSentinel)) {
+      throw new Error(`Server extra thread turn returned unexpected output: ${JSON.stringify({ extraTurnCompleted, extraTurnText })}`);
+    }
+
+    const extraThreadTitle = `DEEPANVIL server extra thread ${serverThreadSentinel}`;
+    send({
+      id: "server-thread-extra-metadata",
+      method: "thread/metadata/update",
+      params: {
+        threadId: extraThreadId,
+        title: extraThreadTitle,
+      },
+    });
+    const extraMetadataUpdated = await readUntil("server extra thread/metadata/update", (event) => {
+      if (event.id !== "server-thread-extra-metadata") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server extra thread/metadata/update failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_metadata_updated";
+    });
+    if (extraMetadataUpdated.threadId !== extraThreadId || extraMetadataUpdated.title !== extraThreadTitle) {
+      throw new Error(`Server extra thread/metadata/update returned malformed projection: ${JSON.stringify(extraMetadataUpdated)}`);
+    }
+
+    send({
+      id: "server-thread-list",
+      method: "thread/list",
+      params: {
+        searchTerm: serverThreadSentinel,
+        sortKey: "updatedAt",
+        limit: 1,
+      },
+    });
+    const threadList = await readUntil("server thread/list", (event) => {
+      if (event.id !== "server-thread-list") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/list failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_list";
+    });
+    const listedThreads = Array.isArray(threadList.data) ? threadList.data : [];
+    if (listedThreads.length !== 1 || typeof threadList.nextCursor !== "string") {
+      throw new Error(`Server thread/list first page did not paginate: ${JSON.stringify(threadList)}`);
+    }
+    send({
+      id: "server-thread-list-page-2",
+      method: "thread/list",
+      params: {
+        cursor: threadList.nextCursor,
+        searchTerm: serverThreadSentinel,
+        sortKey: "updatedAt",
+        limit: 10,
+      },
+    });
+    const threadListPage2 = await readUntil("server thread/list page 2", (event) => {
+      if (event.id !== "server-thread-list-page-2") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/list page 2 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_list";
+    });
+    const allListedThreads = listedThreads.concat(Array.isArray(threadListPage2.data) ? threadListPage2.data : []);
+    if (
+      !allListedThreads.some((thread) => thread.threadId === threadId && thread.title === serverThreadTitle) ||
+      !allListedThreads.some((thread) => thread.threadId === extraThreadId)
+    ) {
+      throw new Error(`Server thread/list did not include both created threads: ${JSON.stringify({ threadList, threadListPage2 })}`);
+    }
+    const firstListedThread = allListedThreads.find((thread) => thread.threadId === threadId);
+    if (!firstListedThread?.cwd || !firstListedThread?.provider || !firstListedThread?.model) {
+      throw new Error(`Server thread/list missing metadata for filter coverage: ${JSON.stringify(allListedThreads)}`);
+    }
+
+    send({
+      id: "server-thread-list-metadata-filter",
+      method: "thread/list",
+      params: {
+        searchTerm: serverThreadSentinel,
+        cwd: firstListedThread.cwd,
+        modelProviders: [firstListedThread.provider],
+        model: firstListedThread.model,
+        sortKey: "updatedAt",
+        limit: 10,
+      },
+    });
+    const threadListMetadataFilter = await readUntil("server thread/list metadata filter", (event) => {
+      if (event.id !== "server-thread-list-metadata-filter") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/list metadata filter failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_list";
+    });
+    const metadataFilteredThreads = Array.isArray(threadListMetadataFilter.data) ? threadListMetadataFilter.data : [];
+    if (
+      metadataFilteredThreads.length !== 2 ||
+      metadataFilteredThreads.some(
+        (thread) =>
+          thread.cwd !== firstListedThread.cwd ||
+          thread.provider !== firstListedThread.provider ||
+          thread.model !== firstListedThread.model,
+      )
+    ) {
+      throw new Error(`Server thread/list metadata filter returned unexpected threads: ${JSON.stringify(threadListMetadataFilter)}`);
+    }
+
+    send({
+      id: "server-thread-list-metadata-filter-miss",
+      method: "thread/list",
+      params: {
+        searchTerm: serverThreadSentinel,
+        cwd: `${firstListedThread.cwd}/missing`,
+        modelProviders: [firstListedThread.provider],
+        model: firstListedThread.model,
+        sortKey: "updatedAt",
+        limit: 10,
+      },
+    });
+    const threadListMetadataFilterMiss = await readUntil("server thread/list metadata filter miss", (event) => {
+      if (event.id !== "server-thread-list-metadata-filter-miss") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/list metadata filter miss failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_list";
+    });
+    if ((Array.isArray(threadListMetadataFilterMiss.data) ? threadListMetadataFilterMiss.data : []).length !== 0) {
+      throw new Error(
+        `Server thread/list metadata filter miss should be empty: ${JSON.stringify(threadListMetadataFilterMiss)}`,
+      );
+    }
+
+    send({
+      id: "server-thread-search",
+      method: "thread/search",
+      params: {
+        searchTerm: serverThreadSentinel,
+        sortKey: "updatedAt",
+        limit: 1,
+      },
+    });
+    const threadSearch = await readUntil("server thread/search", (event) => {
+      if (event.id !== "server-thread-search") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/search failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_search";
+    });
+    const searchHits = Array.isArray(threadSearch.data) ? threadSearch.data : [];
+    if (searchHits.length !== 1 || typeof threadSearch.nextCursor !== "string") {
+      throw new Error(`Server thread/search first page did not paginate: ${JSON.stringify(threadSearch)}`);
+    }
+    send({
+      id: "server-thread-search-page-2",
+      method: "thread/search",
+      params: {
+        searchTerm: serverThreadSentinel,
+        cursor: threadSearch.nextCursor,
+        sortKey: "updatedAt",
+        limit: 10,
+      },
+    });
+    const threadSearchPage2 = await readUntil("server thread/search page 2", (event) => {
+      if (event.id !== "server-thread-search-page-2") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/search page 2 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_search";
+    });
+    const allSearchHits = searchHits.concat(Array.isArray(threadSearchPage2.data) ? threadSearchPage2.data : []);
+    if (
+      !allSearchHits.some((hit) => hit.thread?.threadId === threadId && String(hit.snippet ?? "").includes(serverThreadSentinel)) ||
+      !allSearchHits.some((hit) => hit.thread?.threadId === extraThreadId && String(hit.snippet ?? "").includes(serverThreadSentinel))
+    ) {
+      throw new Error(`Server thread/search did not include both created threads: ${JSON.stringify({ threadSearch, threadSearchPage2 })}`);
+    }
+
+    send({
+      id: "server-thread-turns-list",
+      method: "thread/turns/list",
+      params: {
+        threadId,
+        limit: 1,
+      },
+    });
+    const threadTurns = await readUntil("server thread/turns/list", (event) => {
+      if (event.id !== "server-thread-turns-list") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/turns/list failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_turns_list";
+    });
+    const turns = Array.isArray(threadTurns.data) ? threadTurns.data : [];
+    if (typeof threadTurns.nextCursor !== "string") {
+      throw new Error(`Server thread/turns/list did not return a next cursor: ${JSON.stringify(threadTurns)}`);
+    }
+
+    send({
+      id: "server-thread-turns-list-page-2",
+      method: "thread/turns/list",
+      params: {
+        threadId,
+        cursor: threadTurns.nextCursor,
+        limit: 10,
+      },
+    });
+    const threadTurnsPage2 = await readUntil("server thread/turns/list page 2", (event) => {
+      if (event.id !== "server-thread-turns-list-page-2") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/turns/list page 2 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_turns_list";
+    });
+    const turnsPage2 = Array.isArray(threadTurnsPage2.data) ? threadTurnsPage2.data : [];
+    const allTurns = [...turns, ...turnsPage2];
+    if (
+      allTurns.some(
+        (turn) =>
+          !Array.isArray(turn.items) ||
+          turn.items.filter((item) => item?.role === "user").length !== 1,
+      )
+    ) {
+      throw new Error(
+        `Server thread/turns/list did not expose exactly one user item per turn: ${JSON.stringify({ threadTurns, threadTurnsPage2 })}`,
+      );
+    }
+    const turnText = turns
+      .concat(turnsPage2)
+      .flatMap((turn) => (Array.isArray(turn.items) ? turn.items : []))
+      .map((item) => item.content ?? "")
+      .join("\n");
+    const turnWithRecallAndAssistant = allTurns.find((turn) => {
+      const items = Array.isArray(turn.items) ? turn.items : [];
+      return (
+        turn.threadId === threadId &&
+        items.some(
+          (item) =>
+            item.role === "user" &&
+            String(item.content ?? "").includes("Reply with exactly the token I asked you to remember."),
+        ) &&
+        items.some((item) => canonicalAgentMessageIncludes(item, serverThreadSentinel))
+      );
+    });
+    if (
+      !allTurns.some((turn) => turn.threadId === threadId && typeof turn.turnId === "string") ||
+      !turnText.includes(`Remember this exact token for the next turn: ${serverThreadSentinel}`) ||
+      !turnWithRecallAndAssistant
+    ) {
+      throw new Error(
+        `Server thread/turns/list missing expected projection: ${JSON.stringify({ threadTurns, threadTurnsPage2 })}`,
+      );
+    }
+
+    send({
+      id: "server-thread-turns-list-desc",
+      method: "thread/turns/list",
+      params: {
+        threadId,
+        limit: 1,
+        sortDirection: "desc",
+      },
+    });
+    const threadTurnsDesc = await readUntil("server thread/turns/list desc", (event) => {
+      if (event.id !== "server-thread-turns-list-desc") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/turns/list desc failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_turns_list";
+    });
+    const descTurns = Array.isArray(threadTurnsDesc.data) ? threadTurnsDesc.data : [];
+    const firstDescTurnItems = Array.isArray(descTurns[0]?.items) ? descTurns[0].items : [];
+    if (
+      descTurns.length !== 1 ||
+      !firstDescTurnItems.some((item) => canonicalAgentMessageIncludes(item, serverThreadSentinel))
+    ) {
+      throw new Error(`Server thread/turns/list desc did not return latest turn first: ${JSON.stringify(threadTurnsDesc)}`);
+    }
+
+    send({
+      id: "server-thread-turns-list-not-loaded",
+      method: "thread/turns/list",
+      params: {
+        threadId,
+        limit: 1,
+        itemsView: "notLoaded",
+      },
+    });
+    const threadTurnsNotLoaded = await readUntil("server thread/turns/list notLoaded", (event) => {
+      if (event.id !== "server-thread-turns-list-not-loaded") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/turns/list notLoaded failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_turns_list";
+    });
+    const notLoadedTurns = Array.isArray(threadTurnsNotLoaded.data) ? threadTurnsNotLoaded.data : [];
+    if (
+      notLoadedTurns.length !== 1 ||
+      notLoadedTurns[0]?.itemsView !== "notLoaded" ||
+      !Array.isArray(notLoadedTurns[0]?.items) ||
+      notLoadedTurns[0].items.length !== 0
+    ) {
+      throw new Error(`Server thread/turns/list notLoaded returned unexpected items: ${JSON.stringify(threadTurnsNotLoaded)}`);
+    }
+
+    send({
+      id: "server-thread-items-list",
+      method: "thread/items/list",
+      params: {
+        threadId,
+        limit: 2,
+      },
+    });
+    const threadItems = await readUntil("server thread/items/list", (event) => {
+      if (event.id !== "server-thread-items-list") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/items/list failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_items_list";
+    });
+    const items = Array.isArray(threadItems.data) ? threadItems.data : [];
+    if (typeof threadItems.nextCursor !== "string") {
+      throw new Error(`Server thread/items/list did not return a next cursor: ${JSON.stringify(threadItems)}`);
+    }
+    send({
+      id: "server-thread-items-list-page-2",
+      method: "thread/items/list",
+      params: {
+        threadId,
+        cursor: threadItems.nextCursor,
+        limit: 10,
+      },
+    });
+    const threadItemsPage2 = await readUntil("server thread/items/list page 2", (event) => {
+      if (event.id !== "server-thread-items-list-page-2") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/items/list page 2 failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_items_list";
+    });
+    const itemsPage2 = Array.isArray(threadItemsPage2.data) ? threadItemsPage2.data : [];
+    const allItems = [...items, ...itemsPage2];
+    const userItemTurnIds = allItems
+      .filter((entry) => entry.item?.role === "user")
+      .map((entry) => entry.turnId);
+    if (
+      allTurns.some(
+        (turn) => userItemTurnIds.filter((turnId) => turnId === turn.turnId).length !== 1,
+      )
+    ) {
+      throw new Error(
+        `Server thread/items/list did not expose exactly one user item per turn: ${JSON.stringify({ allTurns, allItems })}`,
+      );
+    }
+    const itemText = allItems.map((entry) => entry.item?.content ?? entry.item?.text ?? "").join("\n");
+    if (
+      !allItems.some((entry) => entry.threadId === threadId && typeof entry.itemId === "string") ||
+      !itemText.includes(`Remember this exact token for the next turn: ${serverThreadSentinel}`) ||
+      !allItems.some((entry) => canonicalAgentMessageEntryIncludes(entry, serverThreadSentinel))
+    ) {
+      throw new Error(
+        `Server thread/items/list missing expected projection: ${JSON.stringify({ threadItems, threadItemsPage2 })}`,
+      );
+    }
+
+    send({
+      id: "server-thread-items-list-desc",
+      method: "thread/items/list",
+      params: {
+        threadId,
+        limit: 1,
+        sortDirection: "desc",
+      },
+    });
+    const threadItemsDesc = await readUntil("server thread/items/list desc", (event) => {
+      if (event.id !== "server-thread-items-list-desc") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/items/list desc failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_items_list";
+    });
+    const descItems = Array.isArray(threadItemsDesc.data) ? threadItemsDesc.data : [];
+    if (
+      descItems.length !== 1 ||
+      allItems.length === 0 ||
+      !isDeepStrictEqual(descItems[0], allItems.at(-1))
+    ) {
+      throw new Error(`Server thread/items/list desc did not return latest item first: ${JSON.stringify(threadItemsDesc)}`);
+    }
+
+    send({
+      id: "server-thread-read",
+      method: "thread/read",
+      params: {
+        threadId,
+        includeMessages: true,
+        includeTurns: true,
+      },
+    });
+    const threadRead = await readUntil("server thread/read", (event) => {
+      if (event.id !== "server-thread-read") {
+        return false;
+      }
+      if (event.event === "error") {
+        throw new Error(`Server thread/read failed: ${JSON.stringify(event)}`);
+      }
+      return event.event === "thread_read";
+    });
+    const messages = Array.isArray(threadRead.messages) ? threadRead.messages : [];
+    const readTurns = Array.isArray(threadRead.turns) ? threadRead.turns : [];
+    if (
+      readTurns.some(
+        (turn) =>
+          !Array.isArray(turn.items) ||
+          turn.items.filter((item) => item?.role === "user").length !== 1,
+      )
+    ) {
+      throw new Error(
+        `Server thread/read did not expose exactly one user item per turn: ${JSON.stringify(threadRead)}`,
+      );
+    }
+    const userText = messages
+      .filter((message) => message.role === "user")
+      .map((message) => message.content ?? "")
+      .join("\n");
+    const assistantText = messages
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.content ?? "")
+      .join("\n");
+    if (threadRead.threadId !== threadId || !Number.isInteger(threadRead.messageCount)) {
+      throw new Error(`Server thread/read returned malformed projection: ${JSON.stringify(threadRead)}`);
+    }
+    if (threadRead.title !== serverThreadTitle) {
+      throw new Error(`Server thread/read did not reflect metadata update: ${JSON.stringify(threadRead)}`);
+    }
+    if (
+      !userText.includes(`Remember this exact token for the next turn: ${serverThreadSentinel}`) ||
+      !userText.includes("Reply with exactly the token I asked you to remember.")
+    ) {
+      throw new Error(`Server thread/read missing expected user history: ${JSON.stringify(threadRead)}`);
+    }
+    if (!assistantText.includes(serverThreadSentinel)) {
+      throw new Error(`Server thread/read missing expected assistant history: ${JSON.stringify(threadRead)}`);
+    }
+    const readTurnWithRecallAndAssistant = readTurns.find((turn) => {
+      const items = Array.isArray(turn.items) ? turn.items : [];
+      return (
+        turn.threadId === threadId &&
+        items.some(
+          (item) =>
+            item.role === "user" &&
+            String(item.content ?? "").includes("Reply with exactly the token I asked you to remember."),
+        ) &&
+        items.some((item) => canonicalAgentMessageIncludes(item, serverThreadSentinel))
+      );
+    });
+    if (!readTurnWithRecallAndAssistant) {
+      throw new Error(`Server thread/read includeTurns missing expected projection: ${JSON.stringify(threadRead)}`);
+    }
+  } finally {
+    child.stdin.end();
+    stdout.close();
+    try {
+      result = await closed;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  if (timedOut) {
+    throw new Error(`Server thread real API e2e timed out after ${args.timeoutMs}ms${stderr ? `\nstderr:\n${stderr}` : ""}`);
+  }
+  if (result.code !== 0) {
+    throw new Error(
+      `Server thread real API e2e exited with code ${result.code}${result.signal ? ` signal ${result.signal}` : ""}${
+        stderr ? `\nstderr:\n${stderr}` : ""
+      }`,
+    );
+  }
+
+  console.log(`Server thread real API e2e verified: ${serverThreadSentinel}`);
+  console.log(`Server active turn resume e2e verified: ${serverResumeSentinel}`);
+  console.log("Server thread/read e2e verified");
+  console.log("Server thread/metadata/update e2e verified");
+  console.log("Server turn controls e2e verified");
+  console.log("Server thread/list e2e verified");
+  console.log("Server thread/list metadata filters e2e verified");
+  console.log("Server thread/search e2e verified");
+  console.log("Server thread/turns/list e2e verified");
+  console.log("Server thread/items/list e2e verified");
+}
+
+async function runServer(args) {
+  if (args.skipServer) {
+    console.log("Server real API e2e skipped");
+    return;
+  }
+
+  runServerSubmit(args);
+  const home = path.join(args.home, "server-thread");
+  mkdirSync(home);
+  writeRealApiConfig(home);
+  await runServerThread(args, home);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  args.key = sourceApiKey();
+  if (!args.key) throw new Error("Set DEEPANVIL_API_KEY, DEEPANVIL_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the DeepAnvil home auth.json");
+  args.home = mkdtempSync(path.join(os.tmpdir(), "deepanvil-release-e2e-"));
+  try {
+    writeRealApiConfig(args.home);
+    runBuild(args);
+    runProviderSummary(args);
+    runProviderVision(args);
+    runGoalMode(args);
+    runCli(args);
+    runHistoryReplay(args);
+    runStableThreadIdentityResume(args);
+    await runServer(args);
+  } finally {
+    rmSync(args.home, { recursive: true, force: true });
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
