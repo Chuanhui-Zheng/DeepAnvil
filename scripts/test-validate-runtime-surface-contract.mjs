@@ -1693,3 +1693,850 @@ expectFailure(
   const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
   const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
   const withoutPendingDelegation = source.replace(
+    /runtime_inbox\.pending\(\)/,
+    "runtime_inbox.removed_pending()",
+  );
+  assert.notEqual(
+    withoutPendingDelegation,
+    source,
+    "renderer runtime inbox fixture must remove loop pending delegation",
+  );
+  assert.match(
+    withoutPendingDelegation,
+    /RendererRuntimeInboxOwner/,
+    "renderer runtime inbox fixture must preserve the masking owner field and import",
+  );
+  expectFailure(
+    "renderer runtime inbox validation rejects removed loop delegation while owner references remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutPendingDelegation),
+      }),
+    /renderer_runtime_inbox source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_runtime_inbox.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "receiver retention",
+      /events:\s*TuiEventReceiver,/,
+      "events: RemovedTuiEventReceiver,",
+      /use\s+crate::channels::TuiEventReceiver;/,
+    ],
+    [
+      "receiver construction",
+      /Self\s*\{\s*events,\s*buffered:\s*Mutex::new\(None\),\s*\}/,
+      "Self { events: removed_receiver(events), buffered: Mutex::new(None) }",
+      /RendererRuntimeInboxOwner::new\(event_rx\)/,
+    ],
+    [
+      "nonblocking pending iteration",
+      /self\.events\.try_iter\(\)/,
+      "removed_nonblocking_iteration()",
+      /pending_events_preserve_fifo_partial_consumption_and_receiver_identity/,
+    ],
+    [
+      "explicit receiver close",
+      /drop\(self\.events\);/,
+      "removed_receiver_close(self.events);",
+      /shutdown_releases_a_capacity_blocked_runtime_producer/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import or owner test`,
+    );
+    expectFailure(
+      `renderer runtime inbox validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_runtime_inbox source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_runtime_inbox\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "owner construction",
+      /RendererIterationEventRouter::new\s*\(/,
+      "RemovedIterationEventRouter::new(",
+      /use\s+crate::renderer_event_router::RendererIterationEventRouter;/,
+    ],
+    [
+      "iteration delegation",
+      /\.route\(event,\s*Instant::now\(\),/,
+      ".removed_route(event, Instant::now(),",
+      /RendererIterationEventRouter::new/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production loop path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner reference`,
+    );
+    expectFailure(
+      `renderer event routing validation rejects removed ${label} while owner references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_event_routing source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_event_router.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "route entry",
+      /pub\(crate\)\s+fn\s+route\s*\(/,
+      "pub(crate) fn removed_route(",
+      /RendererIterationEventRouter::new/,
+    ],
+    [
+      "input branch",
+      /IterationEvent::Input\(input\)\s*=>/,
+      "RemovedInputEvent(input) =>",
+      /RendererInputRouter::new/,
+    ],
+    [
+      "runtime branch",
+      /IterationEvent::Runtime\(tui_event\)\s*=>/,
+      "RemovedRuntimeEvent(tui_event) =>",
+      /self\.runtime\.handle/,
+    ],
+    [
+      "runtime continuation",
+      /Ok\(None\)/,
+      "Ok(Some(removed_runtime_exit_code()))",
+      /runtime_event_delegates_once_and_never_fabricates_an_exit/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking lower-owner or test reference`,
+    );
+    expectFailure(
+      `renderer event routing validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_event_routing source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_event_router\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerCall = source.replace(
+    /\bframe\.prepare_iteration\s*\(/,
+    "frame.removed_prepare_iteration(",
+  );
+  assert.notEqual(
+    withoutOwnerCall,
+    source,
+    "renderer frame fixture must remove the production loop caller",
+  );
+  assert.match(
+    withoutOwnerCall,
+    /frame:\s*RendererFrameOwner::new/,
+    "renderer frame fixture must preserve the owner import and construction",
+  );
+  expectFailure(
+    "renderer frame validation rejects a removed loop caller while the owner construction remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerCall),
+      }),
+    /renderer_frame source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_frame.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved, expected] of [
+    [
+      "iteration preparation",
+      /state\.poll_edit_highlight_results\(\)/,
+      "state.removed_poll_edit_highlight_results()",
+      /fn\s+prepare_iteration/,
+      /renderer_frame source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_frame\.rs/,
+    ],
+    [
+      "clipboard consumption",
+      /state\.viewport\.pending_clipboard_copy\.take\(\)/,
+      "state.viewport.pending_clipboard_copy.removed_take()",
+      /pending_clipboard_copy/,
+      /(?:terminal_clipboard_notifications|renderer_frame) source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_frame\.rs/,
+    ],
+    [
+      "pending presentation output",
+      /write_pending\(terminal,\s*presentation,\s*state\.status\);/,
+      "removed_pending_output(terminal, presentation, state.status);",
+      /WritePending/,
+      /renderer_frame source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_frame\.rs/,
+    ],
+    [
+      "terminal draw",
+      /terminal\s*\.draw\(/,
+      "terminal.removed_draw(",
+      /\.draw\(/,
+      /renderer_frame source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_frame\.rs/,
+    ],
+    [
+      "successful draw acknowledgement",
+      /self\.scheduler\.did_draw\(draw_at\);/,
+      "self.scheduler.removed_did_draw(draw_at);",
+      /scheduler\.did_draw\(initial_draw_at\)/,
+      /renderer_frame source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_frame\.rs/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import, parameter, constructor, or test reference`,
+    );
+    expectFailure(
+      `renderer frame validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      expected,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/app.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "pending owner construction",
+      /PendingTerminalSession::start\(/,
+      "PendingTerminalSession::removed_start(",
+      /use\s+crate::terminal_session::PendingTerminalSession/,
+    ],
+    [
+      "agent startup failure route",
+      /pending_terminal_session\.fail_after_agent_startup\(error\)/,
+      "pending_terminal_session.removed_agent_failure_route(error)",
+      /pending_terminal_session\.activate\(\)/,
+    ],
+    [
+      "terminal activation",
+      /pending_terminal_session\.activate\(\)/,
+      "pending_terminal_session.removed_activate()",
+      /PendingTerminalSession/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production app path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner reference`,
+    );
+    expectFailure(
+      `terminal session startup validation rejects removed ${label} while owner references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_startup source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/app.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "activated-session run delegation",
+      /terminal_session\.run\(/,
+      "removed_terminal_session_run(",
+      /pending_terminal_session\.activate\(\)/,
+    ],
+    [
+      "bootstrap status and shared context delegation",
+      /state\.status,\s*\(&mut state, &mut textarea\),/,
+      "removed_initial_status, (&mut state, &mut textarea),",
+      /ui::render\(/,
+    ],
+    [
+      "first-frame render delegation",
+      /ui::render\(f, state, textarea, theme\)/,
+      "removed_first_frame_render(f, state, textarea, theme)",
+      /RendererLoopOwner::new\(/,
+    ],
+    [
+      "activation error folding",
+      /(Ok\(terminal_session\)\s*=>\s*terminal_session\.run\([\s\S]*?\),\s*)Err\(error\)\s*=>\s*Err\(error\),(\s*\};\s*let\s+exit_code\s*=\s*finish_tui_run)/,
+      "$1Err(error) => return Err(error),$2",
+      /finish_tui_run\(/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production app path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking lifecycle reference`,
+    );
+    expectFailure(
+      `terminal session lifecycle validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_lifecycle source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+    );
+  }
+
+  const withRestoredAppInitializer = `${source}\nfn restored_app_initializer() { initialize_terminal_presentation(); }\n`;
+  expectFailure(
+    "terminal session lifecycle validation rejects a restored direct app initializer",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withRestoredAppInitializer),
+      }),
+    /terminal_session_lifecycle source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/terminal_session.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "activated resource retention",
+      /terminal:\s*Terminal,/,
+      "terminal: RemovedTerminal,",
+      /ActivatedTerminalSession::<Vec<&str>,\s*Vec<&str>>/,
+    ],
+    [
+      "body cleanup scope",
+      /with_terminal_presentation_cleanup\(/,
+      "removed_terminal_presentation_cleanup(",
+      /use\s+crate::presentation::\{/,
+    ],
+    [
+      "initializer before renderer body",
+      /initialize\(terminal, presentation, &theme, &mut context\)\?;/,
+      "skipped_bootstrap(terminal, presentation, &theme, &mut context)?;",
+      /body\(terminal, presentation, &input_wake, &theme, &mut context\)/,
+    ],
+    [
+      "production presentation initializer",
+      /initialize_terminal_presentation\(\s*terminal,/,
+      "removed_terminal_presentation_initializer(terminal,",
+      /use\s+crate::presentation::\{[\s\S]*?initialize_terminal_presentation/,
+    ],
+    [
+      "initial pending title",
+      /\.write_pending\(terminal\.backend_mut\(\)\.inner_mut\(\), initial_status\)/,
+      ".removed_write_pending(terminal.backend_mut().inner_mut(), initial_status)",
+      /initialize_terminal_presentation\(/,
+    ],
+    [
+      "initial draw delegation",
+      /draw_initial\(terminal, theme, context\)/,
+      "removed_initial_draw(terminal, theme, context)",
+      /initialize_terminal_presentation\(/,
+    ],
+    [
+      "total presentation finish",
+      /finish_terminal_presentation\(/,
+      "removed_total_finish(",
+      /activated_session_owns_input_wake_body_and_total_cleanup/,
+    ],
+    [
+      "production input finish",
+      /(self\.run_with\([\s\S]*?\r?\n\s*)InputRuntime::finish,(\r?\n\s*\)\r?\n\s*\})/,
+      "$1removed_input_finish,$2",
+      /finish_startup_failure_with\(&mut self\.input_runtime,\s*error,\s*InputRuntime::finish\)/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production terminal-session path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner, import, or test reference`,
+    );
+    expectFailure(
+      `terminal session lifecycle validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_lifecycle source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/terminal_session\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/presentation.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "recorded reset result",
+      /let\s+reset_result\s*=\s*reset_title\(&mut terminal\);/,
+      "reset_title(&mut terminal)?; let reset_result = Ok(());",
+      /reset_failure_still_drops_terminal_and_finishes_input/,
+    ],
+    [
+      "terminal drop before input finish",
+      /drop_terminal\(terminal\);\s*let\s+finish_result\s*=\s*finish_input\(\);/,
+      "let finish_result = finish_input(); drop_terminal(terminal);",
+      /presentation_exit_resets_drops_then_finishes_input/,
+    ],
+    [
+      "reset error precedence",
+      /reset_result\.and\(finish_result\)/,
+      "finish_result.and(reset_result)",
+      /reset_failure_still_drops_terminal_and_finishes_input/,
+    ],
+    [
+      "body error precedence",
+      /Err\(error\)\s*=>\s*Err\(error\),\s*Ok\(value\)\s*=>\s*cleanup_result\.map\(\|\(\)\|\s*value\),/,
+      "Err(error) => cleanup_result.and(Err(error)), Ok(value) => Ok(value),",
+      /presentation_exit_cleanup_runs_after_body_error/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove or reorder its production presentation path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve masking presentation evidence`,
+    );
+    expectFailure(
+      `terminal session lifecycle validation rejects removed ${label} while tests remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_lifecycle source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/presentation\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/tui_run_lifecycle.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "renderer-inbox-agent shutdown order",
+      /shutdown_renderer\(\);\s*shutdown_inbox\(\);\s*let\s+agent_result\s*=\s*shutdown_agent\(\);/,
+      "shutdown_inbox(); shutdown_renderer(); let agent_result = shutdown_agent();",
+      /renderer_error_still_runs_all_shutdown_and_remains_primary/,
+    ],
+    [
+      "renderer error precedence",
+      /Err\(error\)\s*=>\s*Err\(error\),/,
+      "Err(_) => agent_result.and(Err(io::Error::other(\"removed renderer error\"))),",
+      /renderer failed/,
+    ],
+    [
+      "agent error propagation after renderer success",
+      /Ok\(value\)\s*=>\s*agent_result\.map\(\|\(\)\|\s*value\),/,
+      "Ok(value) => Ok(value),",
+      /successful_renderer_returns_agent_shutdown_error_after_all_cleanup/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove or reorder its production lifecycle path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve masking lifecycle test evidence`,
+    );
+    expectFailure(
+      `terminal session lifecycle validation rejects removed ${label} while tests remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_lifecycle source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/tui_run_lifecycle\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/terminal_session.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "production input start",
+      /InputRuntime::start\(/,
+      "InputRuntime::removed_start(",
+      /InputRuntime::finish/,
+    ],
+    [
+      "agent failure finish delegation",
+      /finish_startup_failure_with\(&mut self\.input_runtime,\s*error,\s*InputRuntime::finish\)/,
+      "removed_finish_route(&mut self.input_runtime, error, InputRuntime::finish)",
+      /finish_startup_failure_with::<\(\), _>/,
+    ],
+    [
+      "terminal construction",
+      /InlineTerminal::new,/,
+      "InlineTerminal::removed_new,",
+      /activate_terminal_session_with\(/,
+    ],
+    [
+      "startup clear",
+      /InlineTerminal::new,\s*clear_terminal,/,
+      "InlineTerminal::new, removed_clear_terminal,",
+      /clear_calls/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking type, helper, or test reference`,
+    );
+    expectFailure(
+      `terminal session startup validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /terminal_session_startup source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/terminal_session\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/terminal_session.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerConstruction = source.replace(
+    /RendererInputWakeOwner::new\(input_receivers,\s*max_input_events\)/,
+    "RemovedInputWakeOwner::new(input_receivers, max_input_events)",
+  );
+  assert.notEqual(
+    withoutOwnerConstruction,
+    source,
+    "renderer input wake fixture must remove production terminal-session construction",
+  );
+  assert.match(
+    withoutOwnerConstruction,
+    /use\s+crate::renderer_input_wake::RendererInputWakeOwner;/,
+    "renderer input wake fixture must preserve the masking owner import",
+  );
+  expectFailure(
+    "renderer input wake validation rejects removed terminal-session construction while the import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerConstruction),
+      }),
+    /renderer_input_wake source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/terminal_session\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerCall = source.replace(
+    /input_wake\.receive\s*\(/,
+    "input_wake.removed_receive(",
+  );
+  assert.notEqual(
+    withoutOwnerCall,
+    source,
+    "renderer input wake fixture must remove the production loop caller",
+  );
+  assert.match(
+    withoutOwnerCall,
+    /RendererInputWakeOwner/,
+    "renderer input wake fixture must preserve the masking owner import and field",
+  );
+  expectFailure(
+    "renderer input wake validation rejects a removed loop caller while owner references remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerCall),
+      }),
+    /renderer_input_wake source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_input_wake.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "receiver transfer",
+      /receivers\.into_parts\(\)/,
+      "receivers.removed_into_parts()",
+      /pub\(crate\)\s+fn\s+new/,
+    ],
+    [
+      "priority selection",
+      /receive_prioritized_input_or_control\(/,
+      "removed_priority_selection(",
+      /pub\(crate\)\s+fn\s+receive/,
+    ],
+    [
+      "motion filtering",
+      /filter\(should_queue_input_event\)/,
+      "removed_motion_filter()",
+      /should_queue_input_event/,
+    ],
+    [
+      "first suspend acknowledgement",
+      /acknowledge\.send\(\(\)\)\.map_err\(/,
+      "removed_first_ack.map_err(",
+      /acknowledged\.blocking_recv/,
+    ],
+    [
+      "resumed callback",
+      /Ok\(InputControl::Resumed\)\s*=>\s*\{\s*resume\(\)\?;/,
+      "Ok(InputControl::Resumed) => { removed_resume();",
+      /resume failed/,
+    ],
+    [
+      "repeated suspend acknowledgement",
+      /Ok\(InputControl::Suspend\s*\{\s*acknowledge\s*\}\)\s*=>\s*\{\s*let _ = acknowledge\.send\(\(\)\);/,
+      "Ok(InputControl::Suspend { acknowledge }) => { removed_repeat_ack();",
+      /InputControl::Suspend \{/,
+    ],
+    [
+      "suspended disconnect",
+      /terminal input runtime disconnected while suspended/,
+      "removed_suspended_disconnect",
+      /suspended_control_disconnect_keeps_exact_error/,
+    ],
+    [
+      "ordinary disconnect",
+      /terminal input runtime disconnected"/,
+      "removed ordinary disconnect",
+      /disconnected_control_wake_keeps_exact_error/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner or test reference`,
+    );
+    expectFailure(
+      `renderer input wake validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_input_wake source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_input_wake\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_event_router.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerCall = source.replace(
+    /RendererInputRouter::new\s*\(/,
+    "RemovedInputRouter::new(",
+  );
+  assert.notEqual(
+    withoutOwnerCall,
+    source,
+    "renderer input routing fixture must remove the production event-router delegation",
+  );
+  assert.match(
+    withoutOwnerCall,
+    /use\s+crate::renderer_input_router::RendererInputRouter;/,
+    "renderer input routing fixture must preserve the masking owner import",
+  );
+  expectFailure(
+    "renderer input routing validation rejects removed event-router delegation while the import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerCall),
+      }),
+    /renderer_input_routing source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_event_router\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_input_router.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const testSource = readFileSync(
+    path.join(repoRoot, "crates/deepanvil-tui/src/renderer_input_router/tests.rs"),
+    "utf8",
+  );
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "scroll flush order",
+      /handle_scroll_lines\(self\.state,\s*lines,\s*now\);/,
+      "removed_scroll(self.state, lines, now);",
+      /scroll_flushes_insert_escape_and_cancels_pending_vim_command_first/,
+    ],
+    [
+      "positioned wheel routing",
+      /self\.route_scroll\(\s*lines,\s*Some\(ratatui::layout::Position::new\(column,\s*row\)\),\s*now,?\s*\);/,
+      "removed_positioned_wheel(lines, column, row, now);",
+      /scroll_flushes_insert_escape_and_cancels_pending_vim_command_first/,
+    ],
+    [
+      "focus short circuit",
+      /if\s+consume_focus_event\(&event,\s*self\.presentation\)\s*\{/,
+      "if removed_focus_event(&event, self.presentation) {",
+      /focus_is_consumed_before_other_semantic_routing/,
+    ],
+    [
+      "insert escape resolution",
+      /&&\s+resolve_pending_insert_escape_before_routing\(\s*&event,/,
+      "&& removed_insert_escape_resolution(\n                    &event,",
+      /resolve_pending_insert_escape_before_routing/,
+    ],
+    [
+      "paste preflush",
+      /if\s+!surface_owns_input\s+&&\s+matches!\(event,\s*Event::Paste\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
+      "if !surface_owns_input && matches!(event, Event::Paste(_)) {\n                    removed_paste_preflush(",
+      /paste_flushes_insert_escape_before_paste_ownership/,
+    ],
+    [
+      "resize short circuit",
+      /if\s+handle_resize_event\(&event,\s*self\.state\)\s*\{/,
+      "if removed_resize_event(&event, self.state) {",
+      /resize_invalidates_selection_without_key_fallthrough/,
+    ],
+    [
+      "mouse preflush",
+      /if\s+!surface_owns_input\s+&&\s+matches!\(event,\s*Event::Mouse\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
+      "if !surface_owns_input && matches!(event, Event::Mouse(_)) {\n                    removed_mouse_preflush(",
+      /mouse_confirmation_dispatches_the_selected_plan_action/,
+    ],
+    [
+      "handled mouse cancellation",
+      /(MouseFlow::Handled\s*=>\s*\{\s*crate::surfaces::schedule::request_records\(self\.state,\s*self\.action_tx\);\s*)self\.vim_state\.cancel_pending_command\(\);/,
+      "$1removed_mouse_cancel();",
+      /MouseFlow::Handled/,
+    ],
+    [
+      "synthetic Enter direct status routing",
+      /return\s+self\.route_status_key\(&event,\s*&key,\s*&mut\s+clear_terminal\);/,
+      "return removed_synthetic_status(&event, &key, &mut clear_terminal);",
+      /KeyEvent::new\(KeyCode::Enter,\s*KeyModifiers::NONE\)/,
+    ],
+    [
+      "real key preflight",
+      /match\s+handle_key_event_preflight\(\s*\*key,/,
+      "match removed_key_preflight(\n                    *key,",
+      /handle_key_event_preflight/,
+    ],
+    [
+      "preflight exit folding",
+      /KeyEventFlow::Exit\(code\)\s*=>\s*return\s+Ok\(Some\(code\)\),/,
+      "KeyEventFlow::Exit(code) => return removed_preflight_exit(code),",
+      /KeyEventFlow::Exit/,
+    ],
+    [
+      "status exit folding",
+      /StatusKeyFlow::Exit\(code\)\s*=>\s*Ok\(Some\(code\)\),/,
+      "StatusKeyFlow::Exit(code) => removed_status_exit(code),",
+      /StatusKeyFlow::Exit/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      `${withoutProductionPath}\n${testSource}`,
+      preserved,
+      `${label} fixture must preserve a masking import, branch, or owner test`,
+    );
+    expectFailure(
