@@ -1666,3 +1666,837 @@ function requireNonemptyString(value, label) {
   return value;
 }
 
+function assertExactArray(actual, expected, label) {
+  if (
+    actual.length !== expected.length ||
+    actual.some((value, index) => value !== expected[index])
+  ) {
+    if (label.includes("EventType")) fail("source_facts does not match current EventType");
+    if (label.includes("UserAction")) {
+      const missing = expected.filter((value) => !actual.includes(value));
+      const unexpected = actual.filter((value) => !expected.includes(value));
+      const details = [
+        missing.length > 0 ? `missing: ${missing.join(", ")}` : undefined,
+        unexpected.length > 0 ? `unexpected: ${unexpected.join(", ")}` : undefined,
+      ].filter(Boolean);
+      fail(
+        `current_tui_user_actions does not match current UserAction${
+          details.length > 0 ? `; ${details.join("; ")}` : ""
+        }`,
+      );
+    }
+    fail(`${label} does not match the baseline inventory`);
+  }
+}
+
+function assertUnique(values, label) {
+  const seen = new Set();
+  for (const value of values) {
+    requireNonemptyString(value, `${label} id`);
+    if (seen.has(value)) {
+      fail(`${label} contains duplicate id ${value}`);
+    }
+    seen.add(value);
+  }
+}
+
+function validateStringList(values, label, { allowEmpty = false } = {}) {
+  requireArray(values, label);
+  if (!allowEmpty && values.length === 0) fail(`${label} must not be empty`);
+  for (const value of values) requireNonemptyString(value, `${label} value`);
+  assertUnique(values, label);
+  return values;
+}
+
+function assertCondition(condition, message) {
+  if (!condition) fail(message);
+}
+
+function assertContractKeys(value, keys, label) {
+  const contract = requireObject(value, label);
+  for (const key of keys) {
+    if (!(key in contract)) fail(`${label} is missing ${key}`);
+  }
+}
+
+function assertContractText(value, required, label) {
+  const text = JSON.stringify(value);
+  for (const needle of required) {
+    if (!text.includes(needle)) fail(`${label} is missing ${needle}`);
+  }
+}
+
+function hasContent(value) {
+  if (Array.isArray(value) || typeof value === "string") return value.length > 0;
+  return value !== null && typeof value === "object" && Object.keys(value).length > 0;
+}
+
+function getPath(root, dottedPath) {
+  let current = root;
+  for (const segment of dottedPath.split(".")) {
+    if (current === null || typeof current !== "object" || !(segment in current)) {
+      return undefined;
+    }
+    current = current[segment];
+  }
+  return current;
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function tracedManifest(manifest, paths) {
+  return new Proxy(manifest, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && Object.hasOwn(target, property)) paths.add(property);
+      return Reflect.get(target, property, receiver);
+    },
+  });
+}
+
+function assertReviewedFragment(candidate, reviewed, pathName, label) {
+  if (!Object.hasOwn(reviewed, pathName)) {
+    fail(`reviewed manifest is missing bound path ${pathName} for ${label}`);
+  }
+  if (canonicalJson(candidate[pathName]) !== canonicalJson(reviewed[pathName])) {
+    fail(`reviewed manifest ${pathName} drift for ${label}`);
+  }
+}
+
+export function canonicalSha256(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function canonicalSourceSha256(content) {
+  return canonicalSha256(content.replace(/\r\n?/g, "\n"));
+}
+
+export function parseManifestText(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    fail(`malformed manifest JSON: ${error.message}`);
+  }
+}
+
+function validateTables(manifest) {
+  const declaredColumnKeys = Object.keys(manifest).filter((key) => key.endsWith("_columns"));
+  assertExactArray(declaredColumnKeys.sort(), Object.keys(TABLES).sort(), "declared table schemas");
+
+  for (const [columnsKey, tableKey] of Object.entries(TABLES)) {
+    const columns = requireArray(manifest[columnsKey], columnsKey);
+    const rows = requireArray(manifest[tableKey], tableKey);
+    assertUnique(columns, columnsKey);
+    rows.forEach((row, index) => {
+      if (!Array.isArray(row)) {
+        fail(`${tableKey} row ${index} must be an array`);
+      }
+      if (row.length !== columns.length) {
+        fail(`${tableKey} row ${index} has width ${row.length}; expected ${columns.length}`);
+      }
+    });
+    if (ID_TABLES.has(tableKey)) {
+      assertUnique(rows.map((row) => row[0]), tableKey);
+    }
+    assertUnique(rows.map((row) => JSON.stringify(row)), `${tableKey} rows`);
+  }
+}
+
+function validateClosedInventories(manifest) {
+  const closed = requireObject(manifest.closed_inventory, "closed_inventory");
+  for (const [name, values] of Object.entries(closed)) {
+    if (Array.isArray(values) && values.every((value) => typeof value === "string")) {
+      assertUnique(values, `closed_inventory.${name}`);
+    }
+  }
+
+  const sourceFamilies = new Set([...closed.surface_event_families, "None"]);
+  const sourceTargets = new Set(closed.source_target_variants);
+  const sourceScopes = new Set(closed.source_scopes);
+  const tuiDispositions = new Set(manifest.adapter_dispositions.tui);
+  const acpDispositions = new Set(manifest.adapter_dispositions.acp);
+  const jsonlDispositions = new Set(manifest.adapter_dispositions.jsonl);
+  for (const row of manifest.source_facts) {
+    const [variant, , , family, target, scope, , , , tui, acp, jsonl] = row;
+    if (!sourceFamilies.has(family)) fail(`${variant} has unknown target family ${family}`);
+    if (!sourceTargets.has(target)) fail(`${variant} has unknown target variant ${target}`);
+    if (!sourceScopes.has(scope)) fail(`${variant} has unknown source scope ${scope}`);
+    if (!tuiDispositions.has(tui)) fail(`${variant} has unknown TUI disposition ${tui}`);
+    if (!acpDispositions.has(acp)) fail(`${variant} has unknown ACP disposition ${acp}`);
+    if (!jsonlDispositions.has(jsonl)) fail(`${variant} has unknown JSONL disposition ${jsonl}`);
+  }
+
+  const nonEventTargets = new Set([
+    ...closed.source_target_variants,
+    ...closed.non_event_target_variants,
+  ]);
+  const materializations = new Set(closed.non_event_materialization);
+  for (const row of manifest.non_event_sources) {
+    const [id, , , , family, target, materialization] = row;
+    if (!sourceFamilies.has(family)) fail(`${id} has unknown target family ${family}`);
+    if (!nonEventTargets.has(target)) fail(`${id} has unknown target variant ${target}`);
+    if (!materializations.has(materialization)) {
+      fail(`${id} has unknown materialization ${materialization}`);
+    }
+  }
+}
+
+function validateRuntimeSurfacePublicExportManifest(manifest) {
+  const exportsByModule = requireObject(
+    manifest.runtime_surface_public_exports,
+    "runtime_surface_public_exports",
+  );
+  assertExactArray(
+    Object.keys(exportsByModule),
+    RUNTIME_SURFACE_MODULES,
+    "runtime_surface_public_exports modules",
+  );
+  for (const moduleName of RUNTIME_SURFACE_MODULES) {
+    const names = requireArray(
+      exportsByModule[moduleName],
+      `runtime_surface_public_exports.${moduleName}`,
+    );
+    names.forEach((name, index) =>
+      requireNonemptyString(name, `runtime_surface_public_exports.${moduleName}[${index}]`),
+    );
+    assertUnique(names, `runtime_surface_public_exports.${moduleName}`);
+    assertExactArray(
+      names,
+      [...names].sort(),
+      `runtime_surface_public_exports.${moduleName} sorted order`,
+    );
+  }
+  assertUnique(
+    RUNTIME_SURFACE_MODULES.flatMap((moduleName) => exportsByModule[moduleName]),
+    "runtime_surface_public_exports flattened names",
+  );
+}
+
+function validateCommands(manifest, tableKey, inventoryKey, dispositionKey) {
+  const closed = manifest.closed_inventory;
+  const rows = manifest[tableKey];
+  assertExactArray(
+    rows.map((row) => row[0]),
+    closed[inventoryKey],
+    `${tableKey} names`,
+  );
+
+  const targets = new Set(closed.command_targets);
+  const dispositions = new Set(closed[dispositionKey]);
+  const acknowledgements = new Set(closed.acknowledgement_forms);
+  const deferredValues = new Set(closed.deferred_command_values);
+  const emittedFacts = new Set(closed.emitted_fact_forms);
+
+  for (const row of rows) {
+    const name = row[0];
+    const target = row[2];
+    const capabilities = validateStringList(row[3], `${name} capabilities`);
+    const fences = validateStringList(row[4], `${name} fences`, { allowEmpty: true });
+    validateStringList(row[5], `${name} legal states or preconditions`);
+    const normalDispositions = requireArray(row[7], `${name} normal dispositions`);
+    const requiredAcknowledgements = requireArray(row[9], `${name} required acknowledgements`);
+    const legalDeferredValues = requireArray(row[10], `${name} legal deferred values`);
+    if (!targets.has(target)) fail(`${name} has unknown target ${target}`);
+    if (capabilities.length === 0) fail(`${name} has no capability`);
+    if (normalDispositions.length === 0) fail(`${name} has no normal disposition`);
+    for (const disposition of normalDispositions) {
+      if (!dispositions.has(disposition)) {
+        fail(`${name} has unknown disposition ${disposition}`);
+      }
+    }
+    for (const capability of capabilities) {
+      if (!COMMAND_CAPABILITIES.has(capability)) {
+        fail(`${name} has unknown capability ${capability}`);
+      }
+    }
+    for (const fence of fences) {
+      if (!COMMAND_FENCES.has(fence)) fail(`${name} has unknown fence ${fence}`);
+    }
+    for (const acknowledgement of requiredAcknowledgements) {
+      if (!acknowledgements.has(acknowledgement)) {
+        fail(`${name} has unknown acknowledgement ${acknowledgement}`);
+      }
+    }
+    for (const deferred of legalDeferredValues) {
+      if (!deferredValues.has(deferred)) fail(`${name} has unknown deferred value ${deferred}`);
+    }
+    if (
+      normalDispositions.some((value) => value === "Accepted" || value === "AlreadyApplied") &&
+      requiredAcknowledgements.length === 0
+    ) {
+      fail(`${name} has no required acknowledgements`);
+    }
+    if (tableKey === "thread_commands") {
+      for (const emitted of requireArray(row[11], `${name} emitted facts`)) {
+        if (!emittedFacts.has(emitted)) fail(`${name} has unknown emitted fact ${emitted}`);
+      }
+    }
+    const errors = validateStringList(row[12], `${name} command errors`);
+    for (const error of errors) {
+      if (!COMMAND_ERRORS.has(error)) fail(`${name} has unknown command error ${error}`);
+    }
+  }
+}
+
+function validateAcpDispositions(manifest) {
+  for (const tableKey of ["acp_projection_matrix", "acp_family_dispositions"]) {
+    for (const row of manifest[tableKey]) {
+      for (const disposition of row.slice(1, 3)) {
+        if (!ACP_PROJECTION_DISPOSITIONS.has(disposition)) {
+          fail(`unknown ACP projection disposition ${disposition}`);
+        }
+      }
+    }
+  }
+  for (const row of manifest.acp_terminal_mapping) {
+    if (!ACP_TERMINAL_DISPOSITIONS.has(row[1])) {
+      fail(`unknown ACP terminal disposition ${row[1]}`);
+    }
+  }
+  for (const row of manifest.acp_pre_reservation_prompt_failure_matrix) {
+    if (!ACP_PROMPT_FAILURE_DISPOSITIONS.has(row[1])) {
+      fail(`unknown ACP pre-reservation disposition ${row[1]}`);
+    }
+  }
+}
+
+function validateAcknowledgementForms(manifest) {
+  const closedForms = new Set(manifest.closed_inventory.acknowledgement_forms);
+  const semantics = requireObject(
+    manifest.acknowledgement_form_semantics,
+    "acknowledgement_form_semantics",
+  );
+  for (const inventoryName of [
+    "thread_conditional_acknowledgement_forms",
+    "host_conditional_acknowledgement_forms",
+  ]) {
+    const forms = requireArray(manifest[inventoryName], inventoryName);
+    assertUnique(forms, inventoryName);
+    for (const form of forms) {
+      if (!closedForms.has(form)) fail(`${inventoryName} contains unknown form ${form}`);
+      if (!Object.hasOwn(semantics, form)) fail(`${form} has no acknowledgement semantics`);
+    }
+  }
+}
+
+function validateTransitions(manifest) {
+  for (const [tableKey, allowedStates] of Object.entries(TRANSITION_STATE_SETS)) {
+    for (const [source, target] of manifest[tableKey]) {
+      if (!allowedStates.has(source)) {
+        fail(`${tableKey} has unknown source state ${source}`);
+      }
+      if (!allowedStates.has(target)) {
+        fail(`${tableKey} has unknown target state ${target}`);
+      }
+    }
+  }
+  for (const tableKey of ["operation_transitions", "generation_transitions"]) {
+    manifest[tableKey].forEach((row, index) => {
+      if (typeof row[2] !== "string" || row[2].length === 0) {
+        fail(`${tableKey} row ${index} has no trigger`);
+      }
+      validateStringList(row[3], `${tableKey} row ${index} invariants`);
+    });
+  }
+  for (const [tableKey, terminals] of Object.entries(TERMINAL_TRANSITION_STATES)) {
+    const seen = new Set();
+    for (const [source, target] of manifest[tableKey]) {
+      const edge = `${source}->${target}`;
+      if (seen.has(edge)) fail(`${tableKey} contains duplicate transition ${edge}`);
+      seen.add(edge);
+      const sourceBase = source.split("(")[0];
+      if (terminals.includes(sourceBase)) {
+        fail(`${tableKey} allows terminal source ${sourceBase} to transition`);
+      }
+    }
+  }
+
+  if (manifest.operation_transitions.length !== 11) {
+    fail("operation_transitions must contain exactly 11 legal edges");
+  }
+  if (manifest.generation_transitions.length !== 5) {
+    fail("generation_transitions must contain exactly 5 legal edges");
+  }
+  if (manifest.operation_terminal_mapping.length !== 66) {
+    fail("operation_terminal_mapping must contain exactly 66 rows");
+  }
+}
+
+function validateGeneratorReference(manifest, generatorId, reference) {
+  if (typeof reference !== "string" || getPath(manifest, reference) === undefined) {
+    fail(`test generator ${generatorId} references missing source ${reference}`);
+  }
+}
+
+function validateTestGenerators(manifest) {
+  const generators = requireArray(manifest.test_vector_generators, "test_vector_generators");
+  assertUnique(generators.map((generator) => generator.id), "test_vector_generators");
+  for (const generator of generators) {
+    requireObject(generator, `test generator ${generator.id}`);
+    const references = [];
+    if (generator.source !== undefined) references.push(...[].concat(generator.source));
+    if (generator.variants_from !== undefined) references.push(generator.variants_from);
+    if (generator.patches_from !== undefined) references.push(generator.patches_from);
+    for (const reference of references) {
+      validateGeneratorReference(manifest, generator.id, reference);
+    }
+    if (Object.keys(generator).length < 2) {
+      fail(`test generator ${generator.id} has no generator axes`);
+    }
+  }
+}
+
+function commandRow(manifest, table, name) {
+  const row = manifest[table].find((candidate) => candidate[0] === name);
+  if (!row) fail(`${table} is missing ${name}`);
+  return row;
+}
+
+function invariantRegistry() {
+  return new Map([
+    [
+      "source_facts has exactly 59 unique variants matching EventType source facts",
+      (manifest) => {
+        assertCondition(manifest.source_facts.length === 59, "source_facts must contain 59 rows");
+        assertUnique(manifest.source_facts.map((row) => row[0]), "source_facts");
+      },
+    ],
+    [
+      "closed_inventory.current_tui_user_actions has exactly 66 unique variants matching UserAction at baseline",
+        (manifest) => {
+        assertCondition(
+          manifest.closed_inventory.current_tui_user_actions.length === 66,
+          "current_tui_user_actions must contain 66 variants",
+        );
+        assertUnique(
+          manifest.closed_inventory.current_tui_user_actions,
+          "current_tui_user_actions",
+        );
+      },
+    ],
+    [
+      "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
+      (manifest) =>
+        assertExactArray(
+          manifest.thread_commands.map((row) => row[0]),
+          manifest.closed_inventory.surface_commands,
+          "thread_commands names",
+        ),
+    ],
+    [
+      "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
+      (manifest) => {
+        assertExactArray(
+          manifest.host_commands.map((row) => row[0]),
+          manifest.closed_inventory.surface_host_commands,
+          "host_commands names",
+        );
+        assertCondition(
+          manifest.closed_inventory.surface_host_commands.includes("ControlJsonlTurn"),
+          "surface_host_commands must include ControlJsonlTurn",
+        );
+      },
+    ],
+    [
+      "every row length equals its declared column count and every inventory id is unique",
+      (manifest) => {
+        assertCondition(Object.keys(TABLES).length === 38, "all 38 declared tables must be validated");
+        for (const [columns, table] of Object.entries(TABLES)) {
+          assertCondition(
+            manifest[table].every((row) => row.length === manifest[columns].length),
+            `${table} contains a wrong-width row`,
+          );
+        }
+      },
+    ],
+    [
+      "every source fact has a closed source scope, explicit target migration, and closed TUI ACP JSONL disposition",
+      (manifest) => {
+        const scopes = new Set(manifest.closed_inventory.source_scopes);
+        assertCondition(
+          manifest.source_facts.every(
+            (row) =>
+              scopes.has(row[5]) &&
+              typeof row[8] === "string" &&
+              row[8].length > 0 &&
+              manifest.adapter_dispositions.tui.includes(row[9]) &&
+              manifest.adapter_dispositions.acp.includes(row[10]) &&
+              manifest.adapter_dispositions.jsonl.includes(row[11]),
+          ),
+          "source_facts contains an open scope, migration, or adapter disposition",
+        );
+      },
+    ],
+    [
+      "every non-event source has explicit source identity and closed materialization disposition",
+      (manifest) => {
+        const dispositions = new Set(manifest.closed_inventory.non_event_materialization);
+        assertCondition(
+          manifest.non_event_sources.every(
+            (row) => typeof row[3] === "string" && row[3].length > 0 && dispositions.has(row[6]),
+          ),
+          "non_event_sources contains an open identity or materialization",
+        );
+      },
+    ],
+    [
+      "every command has target capability precondition or legal state fences idempotency closed normal dispositions result required acknowledgements legal deferred values effect or emitted facts and closed errors",
+      (manifest) => {
+        for (const row of [...manifest.thread_commands, ...manifest.host_commands]) {
+          assertCondition(
+            row[2] && row[3].length && row[4] && row[5].length && row[6] && row[7].length &&
+              row[8] && row[10].length && row[11] !== undefined && row[12].length,
+            `${row[0]} has an incomplete command contract`,
+          );
+        }
+      },
+    ],
+    [
+      "every command disposition acknowledgement deferred value and target belongs to its closed inventory",
+      (manifest) => {
+        const closed = manifest.closed_inventory;
+        for (const row of [...manifest.thread_commands, ...manifest.host_commands]) {
+          assertCondition(closed.command_targets.includes(row[2]), `${row[0]} has an open target`);
+          assertCondition(
+            row[9].every((value) => closed.acknowledgement_forms.includes(value)),
+            `${row[0]} has an open acknowledgement`,
+          );
+          assertCondition(
+            row[10].every((value) => closed.deferred_command_values.includes(value)),
+            `${row[0]} has an open deferred value`,
+          );
+        }
+      },
+    ],
+    [
+      "AdmitReserved does not emit a duplicate GenerationReserved fact because Operation.Admitted carries first_generation",
+      (manifest) => {
+        const emits = commandRow(manifest, "thread_commands", "AdmitReserved")[11];
+        assertCondition(emits.includes("Operation.Admitted"), "AdmitReserved must emit Operation.Admitted");
+        assertCondition(
+          !emits.includes("Operation.GenerationReserved"),
+          "AdmitReserved must not emit duplicate GenerationReserved",
+        );
+      },
+    ],
+    [
+      "RetryFinalization emits only missing settlement or Operation.Terminal and never FinalizationStarted",
+      (manifest) => {
+        const emits = commandRow(manifest, "thread_commands", "RetryFinalization")[11];
+        assertCondition(
+          emits.every(
+            (value) =>
+              value === "Operation.FinalizationSettlementRecorded" || value === "Operation.Terminal",
+          ),
+          "RetryFinalization has an illegal emitted fact",
+        );
+        assertCondition(
+          !emits.some((value) => value.includes("FinalizationStarted")),
+          "RetryFinalization must not emit FinalizationStarted",
+        );
+      },
+    ],
+    [
+      "CancelOperation terminal retry is AlreadyApplied and CloseThread or ShutdownHost unresolved terminals are Deferred",
+      (manifest) => {
+        const terminal = manifest.cancel_operation_source_state_matrix.find(
+          (row) => row[0] === "Terminal",
+        );
+        assertCondition(terminal?.[1] === "AlreadyApplied", "terminal cancel must be AlreadyApplied");
+        for (const name of ["CloseThread", "ShutdownHost"]) {
+          assertCondition(
+            commandRow(manifest, "host_commands", name)[10].includes("NoValue/ShutdownDeferred"),
+            `${name} must allow ShutdownDeferred`,
+          );
+        }
+      },
+    ],
+    [
+      "ACP projection matrix is total for StandardOnly and DeepAnvilSurfaceV1 and every cell is a closed AcpProjectionDisposition",
+      (manifest) => {
+        assertExactArray(
+          manifest.acp_projection_profiles,
+          ["StandardOnly", "DeepAnvilSurfaceV1"],
+          "ACP projection profiles",
+        );
+        assertCondition(manifest.acp_projection_matrix.length === 28, "ACP projection matrix must be total");
+        assertCondition(
+          manifest.acp_projection_matrix.every((row) =>
+            row.slice(1, 3).every((value) => ACP_PROJECTION_DISPOSITIONS.has(value)),
+          ),
+          "ACP projection matrix contains an open disposition",
+        );
+      },
+    ],
+    [
+      "JSONL request event ordering permission router multi-loop turn control history and permission override inventories are exact to baseline",
+      (manifest) => {
+        assertCondition(manifest.jsonl_request_inventory.length === 38, "JSONL requests must remain exact");
+        assertCondition(manifest.jsonl_event_inventory.length === 41, "JSONL events must remain exact");
+        for (const key of [
+          "jsonl_ordering_vectors",
+          "jsonl_permission_router_vectors",
+          "jsonl_multi_loop_turn_vector",
+          "jsonl_legacy_turn_control_vectors",
+          "jsonl_history_query_vectors",
+          "jsonl_resume_override_vectors",
+        ]) {
+          assertCondition(hasContent(manifest[key]), `${key} must not be empty`);
+        }
+      },
+    ],
+    [
+      "bootstrap credential persistence is isolated from runtime surface authority and has one closed command",
+      (manifest) => {
+        assertCondition(
+          manifest.bootstrap_credential_commands.length === 1 &&
+            manifest.bootstrap_credential_commands[0][0] === "StoreProviderCredential",
+          "bootstrap credential command inventory must remain singular",
+        );
+        assertContractText(
+          manifest.bootstrap_credential_commands[0],
+          ["never_surface_event_or_snapshot"],
+          "bootstrap credential command",
+        );
+      },
+    ],
+    [
+      "every mutation-capable TUI entrypoint has target route required fences result consumer and Phase 3 disposition",
+      (manifest) =>
+        assertCondition(
+          manifest.tui_entrypoints.every(
+            (row) => row[4] && Array.isArray(row[5]) && row[6] && row[7],
+          ),
+          "TUI entrypoint has an incomplete migration boundary",
+        ),
+    ],
+    [
+      "no authoritative recorded fact lacks coordinator receipt or recorded durability",
+      (manifest) =>
+        assertCondition(
+          manifest.source_facts.every(
+            (row) =>
+              row[2] !== "recorded" ||
+              row[3] === "None" ||
+              String(row[6]).includes("recorded"),
+          ),
+          "recorded source fact lacks recorded target durability",
+        ),
+    ],
+    [
+      "no open JSON value wildcard terminal or implementation-decides outcome exists",
+      (manifest) => {
+        const serialized = JSON.stringify(manifest);
+        for (const forbidden of [
+          "serde_json::Value",
+          "implementation_decides",
+          "WildcardTerminal",
+        ]) {
+          assertCondition(!serialized.includes(forbidden), `manifest contains forbidden ${forbidden}`);
+        }
+      },
+    ],
+    [
+      "ACP capability call and remote terminal lease inventories match the private settlement matrix",
+      (manifest) => {
+        assertCondition(manifest.acp_capability_call_inventory.length === 7, "ACP calls must have 7 kinds");
+        assertCondition(
+          manifest.acp_capability_settlement_matrix.length === 5,
+          "ACP capability settlement matrix must have 5 rows",
+        );
+        assertExactArray(
+          manifest.acp_remote_terminal_lease_states,
+          ["Live", "KillPending", "ReleasePending", "Released", "IdentityUnknown", "CleanupAmbiguous"],
+          "ACP remote terminal lease states",
+        );
+      },
+    ],
+    [
+      "JSONL permission/respond routes through one opaque router before owner selection",
+      (manifest) => {
+        const route = manifest.jsonl_routing_matrix.find((row) => row[0] === "permission/respond");
+        assertCondition(
+          route?.[1] === "OpaquePermissionRouter",
+          "permission/respond must be owned by OpaquePermissionRouter",
+        );
+      },
+    ],
+    [
+      "JSONL permission and direct ledgers enforce one bounded atomic live-admission counter, repair-authority permit, and owner-specific rejection settlement before frame encoding",
+      (manifest) => {
+        assertContractKeys(
+          manifest.jsonl_live_request_contract,
+          ["shared_count", "per_connection_limit", "permit_lifecycle", "rejection_settlements"],
+          "jsonl_live_request_contract",
+        );
+        assertCondition(
+          manifest.jsonl_permission_publication_transitions.length > 0 &&
+            manifest.jsonl_direct_interaction_entry_transitions.length > 0,
+          "JSONL permission/direct ledgers must be closed",
+        );
+      },
+    ],
+    [
+      "JSONL transport retirement tombstones only after an exact owner settlement; DeferredToRuntime creates and transfers its durable repair record first",
+      (manifest) => {
+        assertContractKeys(
+          manifest.jsonl_tombstone_contract,
+          ["transport_retirement", "retirement_sequence_allocator", "owner_rank"],
+          "jsonl_tombstone_contract",
+        );
+        assertContractText(
+          manifest.jsonl_runtime_durable_repair_contract,
+          ["DeferredToRuntime", "transfer"],
+          "jsonl_runtime_durable_repair_contract",
+        );
+      },
+    ],
+    [
+      "JSONL lookup and insertion expire tombstones with one shared sequence allocator and closed owner ranks",
+      (manifest) =>
+        assertContractKeys(
+          manifest.jsonl_tombstone_contract,
+          ["cleanup_before", "retirement_sequence_allocator", "owner_rank", "expiry_order"],
+          "jsonl_tombstone_contract",
+        ),
+    ],
+    [
+      "JSONL close freezes an exact repair plan, transfers each durable repair record to the runtime recovery owner before tombstoning, requires exact repair and fixed four-service coverage, and retains one typed IO failure before the sole ShutdownHost rail",
+      (manifest) => {
+        assertContractKeys(
+          manifest.jsonl_committed_repair_contract,
+          ["plan_freeze", "settlement_set", "shutdown_barrier"],
+          "jsonl_committed_repair_contract",
+        );
+        assertContractKeys(
+          manifest.jsonl_service_settlement_contract,
+          ["coverage", "fixed_fields", "result_precedence"],
+          "jsonl_service_settlement_contract",
+        );
+        assertCondition(
+          manifest.jsonl_supervisor_close_matrix.length === 6,
+          "JSONL supervisor close matrix must have 6 triggers",
+        );
+      },
+    ],
+    [
+      "interaction reverse response failure authority is separate from runtime capability-ledger and owning-tool settlement failure authority",
+      (manifest) => {
+        const boundaries = manifest.authority_boundaries;
+        assertCondition(
+          boundaries.interaction_reverse_response_failure_authority !==
+            boundaries.capability_ledger_failure_authority,
+          "interaction and capability failure authority must be separate",
+        );
+      },
+    ],
+    [
+      "ACP transport never publishes or fabricates OperationTerminal",
+      (manifest) =>
+        assertCondition(
+          manifest.authority_boundaries.acp_transport_terminal_authority ===
+            "TransportNeverPublishesOperationTerminal",
+          "ACP transport terminal authority has drifted",
+        ),
+    ],
+    [
+      "ACP pre-reservation InvalidInput OperationActive and CapacityExceeded are RPC failures and never fabricated NotAdmitted terminals",
+      (manifest) =>
+        assertExactArray(
+          manifest.acp_pre_reservation_prompt_failure_matrix.map((row) => row[0]),
+          ["InvalidInput", "OperationActive", "CapacityExceeded"],
+          "ACP pre-reservation failures",
+        ),
+    ],
+    [
+      "interaction snapshots and events contain no response or grant secrets; response authority is injected by the bound handle",
+      (manifest) => {
+        assertContractText(
+          manifest.interaction_secret_boundary.snapshot_fields_forbidden,
+          ["response_secret", "grant_secret", "authority_fingerprint_secret"],
+          "interaction secret boundary",
+        );
+        assertCondition(
+          manifest.interaction_secret_boundary.response_authority ===
+            "attachment_bound_handle_injected",
+          "interaction response authority must be handle injected",
+        );
+      },
+    ],
+    [
+      "operation and generation transition inventories are closed and every unlisted transition is IllegalTransition",
+      (manifest) => {
+        assertCondition(manifest.operation_transitions.length === 11, "operation transitions must be closed");
+        assertCondition(manifest.generation_transitions.length === 5, "generation transitions must be closed");
+        assertContractText(
+          [manifest.operation_transition_columns, manifest.generation_transition_columns],
+          ["source_phase", "target_phase", "trigger_or_patch"],
+          "transition schemas",
+        );
+      },
+    ],
+    [
+      "operation-generation cross-field invariants are mandatory reducer checks",
+      (manifest) =>
+        assertCondition(
+          manifest.operation_generation_invariants.length === 16 &&
+            manifest.operation_generation_invariants.every((value) => value.length > 0),
+          "operation_generation_invariants must contain 16 mandatory checks",
+        ),
+    ],
+    [
+      "history status role item metadata orphan tool result and workflow shapes match the released baseline",
+      (manifest) => {
+        assertCondition(manifest.history_statuses.length === 9, "history statuses must have 9 rows");
+        assertCondition(manifest.history_items.length === 12, "history items must have 12 rows");
+        assertCondition(
+          manifest.history_contract_invariants.length === 7,
+          "history contract invariants must have 7 rows",
+        );
+        assertCondition(Object.keys(manifest.history_message_role_map).length > 0, "history role map is empty");
+      },
+    ],
+    [
+      "FreshAttachRequest and CursorAttachRequest have disjoint success DTOs and cursor attach carries no snapshot",
+      (manifest) => {
+        assertExactArray(
+          manifest.attach_contract.request_variants,
+          ["FreshAttachRequest", "CursorAttachRequest"],
+          "attach request variants",
+        );
+        assertCondition(
+          !JSON.stringify(manifest.attach_contract.cursor_attachment_fields).includes("snapshot"),
+          "cursor attachment must not carry a snapshot",
+        );
+      },
+    ],
+    [
+      "Requested CancelOperation commits NotAdmitted CancelledBeforeAdmission synchronously with cursor then terminal witness and no control intent",
+      (manifest) => {
+        const requested = manifest.cancel_operation_source_state_matrix.find(
+          (row) => row[0] === "Requested",
+        );
+        assertExactArray(
+          requested[2],
+          ["ThreadCursor(Operation)", "OperationTerminal(operation_id)"],
+          "Requested CancelOperation acknowledgements",
+        );
+        assertContractText(requested[4], ["CancelledBeforeAdmission"], "Requested cancel facts");
+        assertCondition(
+          !JSON.stringify(requested[4]).includes("ControlIntentCommitted"),
+          "Requested cancel must not emit control intent",
+        );
+      },
+    ],
+    [
+      "Goal generation identity is exact across Goal admission generation records replay and predecessor authorization",
+      (manifest) => {
+        assertContractKeys(
