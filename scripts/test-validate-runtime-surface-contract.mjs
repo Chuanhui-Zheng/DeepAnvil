@@ -846,3 +846,850 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
       /\bHostedSideAction::Toggle\s*=>/,
       "HostedSideAction::RemovedToggle =>",
     ],
+    [
+      "CloseSideConversation",
+      "Close",
+      /\bHostedSideAction::Close\s*=>/,
+      "HostedSideAction::RemovedClose =>",
+    ],
+  ]) {
+    const withoutOwnerBranch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutOwnerBranch,
+      source,
+      `${actionId} mutation fixture must remove its production owner branch`,
+    );
+    assert.match(
+      withoutOwnerBranch,
+      new RegExp(`\\b${variant}\\b`),
+      `${actionId} mutation fixture must preserve its enum or test reference`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production owner while other references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_side\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_controller.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, pattern, replacement] of [
+    [
+      "Remember",
+      /\bHostedContextAction::Remember\s*\{\s*scope\s*,\s*note\s*\}/,
+      "HostedContextAction::RemovedRemember { scope, note }",
+    ],
+    ["Compact", /\bHostedContextAction::Compact\b/, "HostedContextAction::RemovedCompact"],
+    ["Backtrack", /\bHostedContextAction::Backtrack\b/, "HostedContextAction::RemovedBacktrack"],
+  ]) {
+    const withoutDispatch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutDispatch,
+      source,
+      `${actionId} mutation fixture must remove its production dispatch`,
+    );
+    assert.match(
+      withoutDispatch,
+      /handle_hosted_context_action/,
+      `${actionId} mutation fixture must preserve the owner import`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production dispatch while the import remains`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutDispatch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_controller\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_context.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, variant, pattern, replacement] of [
+    [
+      "Remember",
+      "Remember",
+      /\bHostedContextAction::Remember\s*\{\s*scope\s*,\s*note\s*\}\s*=>/,
+      "HostedContextAction::RemovedRemember { scope, note } =>",
+    ],
+    [
+      "Compact",
+      "Compact",
+      /\bHostedContextAction::Compact\s*=>/,
+      "HostedContextAction::RemovedCompact =>",
+    ],
+    [
+      "Backtrack",
+      "Backtrack",
+      /\bHostedContextAction::Backtrack\s*=>/,
+      "HostedContextAction::RemovedBacktrack =>",
+    ],
+  ]) {
+    const withoutOwnerBranch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutOwnerBranch,
+      source,
+      `${actionId} mutation fixture must remove its production owner branch`,
+    );
+    assert.match(
+      withoutOwnerBranch,
+      new RegExp(`\\b${variant}\\b`),
+      `${actionId} mutation fixture must preserve its enum or test reference`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production owner while other references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_context\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_controller.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutDispatch = source.replace(
+    /\bHostedWorkflowAction::Run\s*\{\s*name\s*,\s*args\s*\}/,
+    "HostedWorkflowAction::RemovedRun { name, args }",
+  );
+  assert.notEqual(withoutDispatch, source, "RunWorkflow fixture must remove its production dispatch");
+  assert.match(
+    withoutDispatch,
+    /handle_hosted_workflow_action/,
+    "RunWorkflow fixture must preserve the owner import",
+  );
+  expectFailure(
+    "RunWorkflow validation rejects removed production dispatch while the import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutDispatch]]),
+      }),
+    /RunWorkflow source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/hosted_controller\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_workflow.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerBranch = source.replace(
+    /\bHostedWorkflowAction::Run\s*\{\s*name\s*,\s*args\s*\}\s*=>/,
+    "HostedWorkflowAction::RemovedRun { name, args } =>",
+  );
+  assert.notEqual(
+    withoutOwnerBranch,
+    source,
+    "RunWorkflow fixture must remove its production owner branch",
+  );
+  assert.match(
+    withoutOwnerBranch,
+    /\bRun\b/,
+    "RunWorkflow fixture must preserve an enum or test reference",
+  );
+  expectFailure(
+    "RunWorkflow validation rejects removed production owner while other references remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+      }),
+    /RunWorkflow source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/hosted_workflow\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_controller.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, pattern, replacement] of [
+    [
+      "ResumeOperation",
+      /\bHostedOperationAction::Resume\s*\{\s*operation_id\s*\}/,
+      "HostedOperationAction::RemovedResume { operation_id }",
+    ],
+    [
+      "CancelOperation",
+      /\bHostedOperationAction::Cancel\s*\{\s*operation_id\s*\}/,
+      "HostedOperationAction::RemovedCancel { operation_id }",
+    ],
+  ]) {
+    const withoutDispatch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutDispatch,
+      source,
+      `${actionId} fixture must remove its production dispatch`,
+    );
+    assert.match(
+      withoutDispatch,
+      /handle_hosted_operation_action/,
+      `${actionId} fixture must preserve the owner import`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production dispatch while the import remains`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutDispatch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_controller\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_operation.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, variant, pattern, replacement] of [
+    [
+      "ResumeOperation",
+      "Resume",
+      /\bHostedOperationAction::Resume\s*\{\s*operation_id\s*\}\s*=>/,
+      "HostedOperationAction::RemovedResume { operation_id } =>",
+    ],
+    [
+      "CancelOperation",
+      "Cancel",
+      /\bHostedOperationAction::Cancel\s*\{\s*operation_id\s*\}\s*=>/,
+      "HostedOperationAction::RemovedCancel { operation_id } =>",
+    ],
+  ]) {
+    const withoutOwnerBranch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutOwnerBranch,
+      source,
+      `${actionId} fixture must remove its production owner branch`,
+    );
+    assert.match(
+      withoutOwnerBranch,
+      new RegExp(`HostedOperationAction::${variant}`),
+      `${actionId} fixture must preserve its enum or test reference`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production owner while other references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_operation\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_controller.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutDispatch = source.replace(
+    /\bHostedPlanAction::ImplementApproved\s*\{\s*prompt\s*,\s*approval_mode\s*,?\s*\}/,
+    "HostedPlanAction::RemovedImplementApproved { prompt, approval_mode }",
+  );
+  assert.notEqual(
+    withoutDispatch,
+    source,
+    "ImplementApprovedPlan fixture must remove its production dispatch",
+  );
+  assert.match(
+    withoutDispatch,
+    /handle_hosted_plan_action/,
+    "ImplementApprovedPlan fixture must preserve the owner import",
+  );
+  expectFailure(
+    "ImplementApprovedPlan validation rejects removed dispatch while the import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutDispatch]]),
+      }),
+    /ImplementApprovedPlan source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/hosted_controller\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_plan.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerBranch = source.replace(
+    /\bHostedPlanAction::ImplementApproved\s*\{\s*prompt\s*,\s*approval_mode\s*,?\s*\}\s*=>/,
+    "HostedPlanAction::RemovedImplementApproved { prompt, approval_mode } =>",
+  );
+  assert.notEqual(
+    withoutOwnerBranch,
+    source,
+    "ImplementApprovedPlan fixture must remove its production owner branch",
+  );
+  assert.match(
+    withoutOwnerBranch,
+    /HostedPlanAction::ImplementApproved/,
+    "ImplementApprovedPlan fixture must preserve its enum or test reference",
+  );
+  expectFailure(
+    "ImplementApprovedPlan validation rejects removed owner while other references remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+      }),
+    /ImplementApprovedPlan source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/hosted_plan\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/hosted_controller.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, pattern, replacement] of [
+    [
+      "ResolveBackgroundApproval",
+      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}/,
+      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest, kept_rule, by_the_mode }",
+    ],
+    [
+      "StopTask",
+      /\bHostedTaskAction::Stop\s*\{\s*task_id\s*\}/,
+      "HostedTaskAction::RemovedStop { task_id }",
+    ],
+    [
+      "ForegroundTask",
+      /\bHostedTaskAction::Foreground\s*\{\s*task_id\s*\}/,
+      "HostedTaskAction::RemovedForeground { task_id }",
+    ],
+  ]) {
+    const withoutDispatch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutDispatch,
+      source,
+      `${actionId} fixture must remove its production dispatch`,
+    );
+    assert.match(
+      withoutDispatch,
+      /handle_hosted_task_action/,
+      `${actionId} fixture must preserve the owner import`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production dispatch while the import remains`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutDispatch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/hosted_controller\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/background_tasks.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [actionId, variant, pattern, replacement] of [
+    [
+      "ResolveBackgroundApproval",
+      "ResolveBackgroundApproval",
+      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}\s*=>/,
+      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest, kept_rule, by_the_mode } =>",
+    ],
+    [
+      "StopTask",
+      "Stop",
+      /\bHostedTaskAction::Stop\s*\{\s*task_id\s*\}\s*=>/,
+      "HostedTaskAction::RemovedStop { task_id } =>",
+    ],
+    [
+      "ForegroundTask",
+      "Foreground",
+      /\bHostedTaskAction::Foreground\s*\{\s*task_id\s*\}\s*=>/,
+      "HostedTaskAction::RemovedForeground { task_id } =>",
+    ],
+  ]) {
+    const withoutOwnerBranch = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutOwnerBranch,
+      source,
+      `${actionId} fixture must remove its production owner branch`,
+    );
+    assert.match(
+      withoutOwnerBranch,
+      new RegExp(`HostedTaskAction::${variant}`),
+      `${actionId} fixture must preserve its enum or test reference`,
+    );
+    expectFailure(
+      `${actionId} validation rejects removed production owner while other references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: new Map([[relativePath, withoutOwnerBranch]]),
+        }),
+      new RegExp(
+        `${actionId} source does not contain its reviewed action anchor: crates\\/deepanvil-tui\\/src\\/background_tasks\\.rs`,
+      ),
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/idle_submit_actions.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const pattern =
+    /\blet\s+_\s*=\s*action_tx\.send\(UserAction::RespondToInteraction\s*\{\s*key\s*,\s*response\s*\}\);/;
+  const withoutPendingInputDispatch = source.replace(
+    pattern,
+    "let _ = action_tx.send(UserAction::RemovedRespondToInteraction { key, response });",
+  );
+  assert.notEqual(
+    withoutPendingInputDispatch,
+    source,
+    "RespondToInteraction fixture must remove its pending-input production dispatch",
+  );
+  assert.match(
+    withoutPendingInputDispatch,
+    /RespondToInteraction/,
+    "RespondToInteraction fixture must preserve its tests and other references",
+  );
+  expectFailure(
+    "RespondToInteraction validation rejects removed pending-input dispatch while tests remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutPendingInputDispatch]]),
+      }),
+    /RespondToInteraction source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/idle_submit_actions\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/action_dispatcher.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const pattern =
+    /\bUserAction::RespondToInteraction\s*\{\s*key\s*,\s*response\s*\}\s*=>/;
+  const withoutPrioritizedOwner = source.replace(
+    pattern,
+    "UserAction::RemovedRespondToInteraction { key, response } =>",
+  );
+  assert.notEqual(
+    withoutPrioritizedOwner,
+    source,
+    "RespondToInteraction fixture must remove its prioritized owner branch",
+  );
+  assert.match(
+    withoutPrioritizedOwner,
+    /RespondToInteraction/,
+    "RespondToInteraction fixture must preserve its tests and other references",
+  );
+  expectFailure(
+    "RespondToInteraction validation rejects removed prioritized owner while tests remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutPrioritizedOwner]]),
+      }),
+    /RespondToInteraction source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/action_dispatcher\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_interaction_acks.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const pattern = /use\s+crate::runtime_event_actions::handle_interaction_response_ack;/;
+  const withoutInteractionAckDrain = source.replace(
+    pattern,
+    "use crate::runtime_event_actions::removed_interaction_response_ack;",
+  );
+  assert.notEqual(
+    withoutInteractionAckDrain,
+    source,
+    "RespondToInteraction fixture must remove its production acknowledgement drain",
+  );
+  assert.match(
+    withoutInteractionAckDrain,
+    /handle_interaction_response_ack\(acknowledgement,\s*state,\s*textarea,\s*vim_state,\s*theme\);/,
+    "RespondToInteraction fixture must preserve its masking production reducer call",
+  );
+  expectFailure(
+    "RespondToInteraction validation rejects removed acknowledgement drain while tests remain",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: new Map([[relativePath, withoutInteractionAckDrain]]),
+      }),
+    /RespondToInteraction source does not contain its reviewed action anchor: crates\/deepanvil-tui\/src\/renderer_interaction_acks\.rs/,
+  );
+}
+
+{
+  const manifest = cloneManifest();
+  const appPath = path.join(repoRoot, "crates/deepanvil-tui/src/app.rs");
+  const syntheticApp = `${readFileSync(appPath, "utf8")}\n\
+fn synthetic_surface_mutation(runtime_thread: &RuntimeThreadHandle) {\n\
+    let _ = runtime_thread.mutate(RuntimeThreadMutation::SetModel(None));\n\
+}\n`;
+  expectFailure(
+    "unlisted mutation-capable TUI call sites are rejected",
+    () =>
+      validateCurrentInventories(manifest, {
+        repoRoot,
+        sourceOverrides: new Map([["crates/deepanvil-tui/src/app.rs", syntheticApp]]),
+      }),
+    /unlisted mutation-capable TUI entrypoint synthetic_surface_mutation/,
+  );
+}
+
+for (const [label, functionName, body] of [
+  [
+    "UFCS RuntimeThreadHandle::mutate is detected",
+    "synthetic_ufcs_mutate",
+    "RuntimeThreadHandle::mutate(runtime_thread, RuntimeThreadMutation::SetModel(None));",
+  ],
+  ["RuntimeThreadHandle::start_turn is detected", "synthetic_start_turn", "thread.start_turn(request, sink);"],
+  [
+    "RuntimeThreadHandle::start_turn_with_config is detected",
+    "synthetic_start_turn_with_config",
+    "thread.start_turn_with_config(request, sink, config);",
+  ],
+  ["runtime thread shutdown is detected", "synthetic_thread_shutdown", "runtime_thread.shutdown();"],
+  ["RuntimeHost::shutdown UFCS is detected", "synthetic_host_shutdown", "RuntimeHost::shutdown(host);"],
+  ["workflow launch is detected", "synthetic_launch_workflow", "runtime_thread.launch_workflow(request);"],
+  [
+    "backtrack mutation is detected",
+    "synthetic_backtrack",
+    "RuntimeThreadHandle::backtrack_last_user(runtime_thread);",
+  ],
+  ["host thread creation is detected", "synthetic_start_thread", "host.start_thread_with_request(request);"],
+]) {
+  expectUnlistedRuntimeMutation(label, functionName, body);
+}
+
+for (const [label, source] of [
+  [
+    "type aliases cannot evade associated shutdown detection",
+    `type RuntimeAlias = RuntimeThreadHandle;
+fn synthetic_type_alias_shutdown() { RuntimeAlias::shutdown(runtime_thread); }`,
+  ],
+  [
+    "import aliases cannot evade associated shutdown detection",
+    `use deepanvil_runtime::RuntimeThreadHandle as RuntimeAlias;
+fn synthetic_import_alias_shutdown() { RuntimeAlias::shutdown(runtime_thread); }`,
+  ],
+  [
+    "associated function items cannot evade shutdown detection",
+    `fn synthetic_function_item_shutdown() { let stop = RuntimeThreadHandle::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "qualified associated function items cannot evade shutdown detection",
+    `fn synthetic_qualified_function_item_shutdown() { let stop = <RuntimeThreadHandle>::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "trait-qualified associated function items cannot evade shutdown detection",
+    `fn synthetic_trait_qualified_function_item_shutdown() { let stop = <RuntimeThreadHandle as RuntimeThreadOps>::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "multiline associated function paths cannot evade shutdown detection",
+    `fn synthetic_multiline_associated_shutdown() {
+  <deepanvil_runtime::
+    RuntimeThreadHandle>::
+    shutdown(runtime_thread);
+}`,
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(source),
+      }),
+    /unlisted mutation-capable TUI entrypoint synthetic_/,
+  );
+}
+
+for (const [label, source] of [
+  [
+    "same-line import aliases cannot suppress associated scanning",
+    `use deepanvil_runtime::RuntimeThreadHandle as RuntimeAlias; fn synthetic_same_line_alias() { RuntimeAlias::shutdown(runtime_thread); }`,
+  ],
+  [
+    "same-line imports cannot suppress direct associated items",
+    `use std::sync::Arc; fn synthetic_same_line_direct() { let stop = RuntimeThreadHandle::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "multiline use groups mask only the declaration span",
+    `use std::{
+  collections::HashMap,
+  sync::Arc,
+}; fn synthetic_multiline_use_group() { let stop = RuntimeThreadHandle::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "masked comments and strings do not extend use declaration spans",
+    `use std::sync::Arc; /* use bogus::RuntimeThreadHandle; */ fn synthetic_use_comment_edge() { let text = "use bogus::RuntimeThreadHandle;"; let stop = RuntimeThreadHandle::shutdown; stop(runtime_thread); }`,
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(source),
+      }),
+    /unlisted mutation-capable TUI entrypoint synthetic_/,
+  );
+}
+
+expectFailure(
+  "raw use identifiers cannot be mistaken for use declarations",
+  () =>
+    validateCurrentInventories(cloneManifest(), {
+      repoRoot,
+      sourceOverrides: appSourceOverride(
+        `fn probe_raw_use() { let r#use = RuntimeThreadHandle::shutdown; r#use(runtime_thread); }`,
+      ),
+    }),
+  /unlisted mutation-capable TUI entrypoint probe_raw_use/,
+);
+
+for (const [label, source] of [
+  [
+    "comments and whitespace before true use items preserve later tokens",
+    `pub /* visibility comment */ use std::sync::Arc; fn synthetic_commented_true_use() { let stop = RuntimeThreadHandle::shutdown; stop(runtime_thread); }`,
+  ],
+  [
+    "other raw identifiers remain visible to associated scanning",
+    `fn synthetic_other_raw_identifier() { let r#user = RuntimeThreadHandle::shutdown; r#user(runtime_thread); }`,
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(source),
+      }),
+    /unlisted mutation-capable TUI entrypoint synthetic_/,
+  );
+}
+
+for (const [label, functionName, item] of [
+  ["policy function items cannot evade detection", "synthetic_policy_function_item", "folder_trust::set_trust"],
+  ["memory function items cannot evade detection", "synthetic_memory_function_item", "deepanvil_runtime::memory::remember_user"],
+  ["credential function items cannot evade detection", "synthetic_credential_function_item", "crate::save_api_key"],
+  ["Goal helper function items cannot evade detection", "synthetic_goal_helper_function_item", "crate::update_goal_status_for_session"],
+  ["catalog function items cannot evade detection", "synthetic_catalog_function_item", "deepanvil_mcp::initialize_registry"],
+  ["MCP reconnect function items cannot evade detection", "synthetic_mcp_reconnect_function_item", "deepanvil_mcp::McpRegistry::reconnect_server"],
+  ["MCP prompt function items cannot evade detection", "synthetic_mcp_prompt_function_item", "McpRegistry::get_prompt"],
+]) {
+  expectUnlistedRuntimeMutation(label, functionName, `let authority = ${item};`);
+}
+
+expectFailure(
+  "unknown generic associated function items fail closed",
+  () =>
+    validateCurrentInventories(cloneManifest(), {
+      repoRoot,
+      sourceOverrides: appSourceOverride(
+        `fn synthetic_unknown_generic_associated_shutdown<T>(value: T) { let stop = T::shutdown; stop(value); }`,
+      ),
+    }),
+  /unclassified associated TUI function item synthetic_unknown_generic_associated_shutdown/,
+);
+
+for (const [label, source] of [
+  [
+    "free authority function import aliases retain authority",
+    `use folder_trust::set_trust as update_trust;
+fn synthetic_authority_function_import_alias() { update_trust(&cwd, TrustLevel::Trusted); }`,
+  ],
+  [
+    "qualified UserAction paths retain routing authority",
+    `fn synthetic_qualified_user_action() { action_tx.send(crate::protocol::UserAction::Cancel); }`,
+  ],
+  [
+    "UserAction parameters retain routing authority",
+    `fn synthetic_user_action_parameter(action_tx: Sender<UserAction>, action: UserAction) { action_tx.send(action); }`,
+  ],
+  [
+    "UserAction type import aliases retain routing authority",
+    `use crate::protocol::UserAction as Action;
+fn synthetic_user_action_type_alias() { action_tx.send(Action::Cancel); }`,
+  ],
+  [
+    "UserAction variant import aliases retain routing authority",
+    `use crate::protocol::UserAction::Cancel as Stop;
+fn synthetic_user_action_variant_alias() { action_tx.send(Stop); }`,
+  ],
+  [
+    "UserAction typed locals retain routing authority",
+    `fn synthetic_user_action_typed_local() { let action: UserAction = UserAction::Cancel; action_tx.send(action); }`,
+  ],
+  [
+    "UserAction assignment retains routing authority",
+    `fn synthetic_user_action_assignment() { let mut action; action = UserAction::Cancel; action_tx.send(action); }`,
+  ],
+  [
+    "UserAction alias chains retain routing authority",
+    `fn synthetic_user_action_alias_chain() { let first = UserAction::Cancel; let action = first; action_tx.send(action); }`,
+  ],
+  [
+    "imported authority function items retain authority through rebinding",
+    `use folder_trust::set_trust as update_trust;
+fn synthetic_authority_function_rebinding() { let apply = update_trust; apply(&cwd, TrustLevel::Trusted); }`,
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(source),
+      }),
+    /unlisted mutation-capable TUI entrypoint synthetic_/,
+  );
+}
+
+expectFailure(
+  "unresolved values sent through an action sender fail closed",
+  () =>
+    validateCurrentInventories(cloneManifest(), {
+      repoRoot,
+      sourceOverrides: appSourceOverride(
+        `fn synthetic_unresolved_user_action_send() { action_tx.send(possibly_action); }`,
+      ),
+    }),
+  /unresolved possible UserAction send synthetic_unresolved_user_action_send/,
+);
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_event_router.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerCall = source.replace(
+    /\bself\.runtime\.handle\s*\(/,
+    "self.removed_runtime.handle(",
+  );
+  assert.notEqual(
+    withoutOwnerCall,
+    source,
+    "renderer runtime fixture must remove the production event-router delegation",
+  );
+  assert.match(
+    withoutOwnerCall,
+    /use\s+crate::renderer_runtime::RendererRuntimeEventOwner;/,
+    "renderer runtime fixture must preserve the owner import",
+  );
+  expectFailure(
+    "renderer runtime validation rejects a removed event-router delegation while the owner import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerCall),
+      }),
+    /renderer_runtime_events source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_event_router\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_runtime.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "attachment admission",
+      /match\s+accept_attached_tui_event\s*\(/,
+      "match removed_accept_attached_tui_event(",
+      /use crate::attachment_routing::accept_attached_tui_event/,
+    ],
+    [
+      "deferred prompt consumption",
+      /self\.pending_initial_prompt\.take\(\)/,
+      "self.pending_initial_prompt.removed_take()",
+      /pending_initial_prompt/,
+    ],
+    [
+      "general reducer delegation",
+      /tui_event\s*=>\s*\{\s*handle_runtime_event\s*\(/,
+      "tui_event => { removed_handle_runtime_event(",
+      /use crate::runtime_event_actions::handle_runtime_event/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import, field, or test reference`,
+    );
+    expectFailure(
+      `renderer runtime validation rejects removed ${label} while other references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_runtime_events source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_runtime\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/app.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "owner construction",
+      /RendererRuntimeInboxOwner::new\(pending_event_rx\)/,
+      "RemovedRuntimeInboxOwner::new(pending_event_rx)",
+      /use\s+crate::renderer_runtime_inbox::RendererRuntimeInboxOwner;/,
+    ],
+    [
+      "mention-inbox-agent shutdown order",
+      /finish_tui_run\(\s*renderer_result,\s*\|\|\s*renderer_runtime\.shutdown\(\),\s*\|\|\s*renderer_runtime_inbox\.shutdown\(\),\s*\|\|\s*agent_runtime\.shutdown\(\),\s*\)\?;/,
+      "finish_tui_run(renderer_result, || renderer_runtime_inbox.shutdown(), || renderer_runtime.shutdown(), || agent_runtime.shutdown())?;",
+      /RendererRuntimeInboxOwner::new\(pending_event_rx\)/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production app path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import, construction, or shutdown call`,
+    );
+    expectFailure(
+      `renderer runtime inbox validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_runtime_inbox source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutPendingDelegation = source.replace(
