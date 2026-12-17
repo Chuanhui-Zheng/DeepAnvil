@@ -2540,3 +2540,850 @@ expectFailure(
       `${label} fixture must preserve a masking import, branch, or owner test`,
     );
     expectFailure(
+      `renderer input routing validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_input_routing source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_input_router\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/app.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const withoutOwnerConstruction = source.replace(
+    /RendererInteractionAckOwner::new\(agent_runtime\.interaction_ack_receiver\(\)\)/,
+    "RemovedInteractionAckOwner::new(agent_runtime.interaction_ack_receiver())",
+  );
+  assert.notEqual(
+    withoutOwnerConstruction,
+    source,
+    "renderer interaction acknowledgement fixture must remove app construction",
+  );
+  assert.match(
+    withoutOwnerConstruction,
+    /use\s+crate::renderer_interaction_acks::RendererInteractionAckOwner;/,
+    "renderer interaction acknowledgement fixture must preserve the masking import",
+  );
+  expectFailure(
+    "renderer interaction acknowledgement validation rejects removed app construction while the import remains",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: sourceOverride(relativePath, withoutOwnerConstruction),
+      }),
+    /renderer_interaction_acks source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "owner drain",
+      /if\s+interaction_acks\.drain\(/,
+      "if interaction_acks.removed_drain(",
+      /RendererInteractionAckOwner/,
+    ],
+    [
+      "nonempty batch dirty marking",
+      /if\s+interaction_acks\.drain\(state,\s*textarea,\s*vim_state,\s*theme\)\s*\{\s*frame\.mark_dirty\(\);\s*\}/,
+      "if interaction_acks.drain(state, textarea, vim_state, theme) { removed_ack_dirty(); }",
+      /frame\.mark_dirty\(\)/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production loop path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner or unrelated dirty call`,
+    );
+    expectFailure(
+      `renderer interaction acknowledgement validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_interaction_acks source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_interaction_acks.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "receiver retention",
+      /acknowledgements:\s*Receiver<InteractionResponseAck>,/,
+      "acknowledgements: RemovedInteractionAckReceiver,",
+      /Receiver<InteractionResponseAck>/,
+    ],
+    [
+      "receiver construction",
+      /Self\s*\{\s*acknowledgements\s*\}/,
+      "Self { acknowledgements: removed_receiver(acknowledgements) }",
+      /RendererInteractionAckOwner::new\(ack_rx\)/,
+    ],
+    [
+      "nonblocking queue iteration",
+      /self\.acknowledgements\.try_iter\(\)/,
+      "removed_nonblocking_iteration()",
+      /empty_and_disconnected_drains_are_inert/,
+    ],
+    [
+      "existing reducer delegation",
+      /handle_interaction_response_ack\(acknowledgement,\s*state,\s*textarea,\s*vim_state,\s*theme\);/,
+      "removed_ack_reducer(acknowledgement, state, textarea, vim_state, theme);",
+      /handle_interaction_response_ack/,
+    ],
+    [
+      "nonempty activity tracking",
+      /received\s*=\s*true;/,
+      "removed_batch_activity = true;",
+      /no_op_acknowledgement_still_reports_batch_activity/,
+    ],
+    [
+      "batch activity return",
+      /\r?\n\s*received\r?\n\s*\}\r?\n\}/,
+      "\n        removed_batch_result\n    }\n}",
+      /assert!\(fixture\.drain\(&owner\)\)/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production owner path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import, helper, or owner test`,
+    );
+    expectFailure(
+      `renderer interaction acknowledgement validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_interaction_acks source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_interaction_acks\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/app.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "owner construction",
+      /RendererLoopOwner::new\s*\(/,
+      "RemovedLoopOwner::new(",
+      /use\s+crate::renderer_loop::RendererLoopOwner;/,
+    ],
+    [
+      "owner run delegation",
+      /(\r?\n\s*&workspace_root,\r?\n\s*\)\r?\n\s*)\.run\s*\(/,
+      "$1.removed_run(",
+      /RendererLoopOwner::new/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove its production app path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking import or constructor`,
+    );
+    expectFailure(
+      `renderer loop validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_loop source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/app\.rs/,
+    );
+  }
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/renderer_loop.rs";
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  for (const [label, pattern, replacement, preserved] of [
+    [
+      "owner declaration",
+      /pub\(crate\)\s+struct\s+RendererLoopOwner/,
+      "pub(crate) struct RemovedLoopOwner",
+      /RendererLoopOwner::new/,
+    ],
+    [
+      "run entry",
+      /pub\(crate\)\s+fn\s+run</,
+      "pub(crate) fn removed_run<",
+      /pub\(crate\)\s+struct\s+RendererLoopOwner/,
+    ],
+    [
+      "expired insert escape before frame preparation",
+      /&&\s+flush_expired_insert_escape\(/,
+      "&& removed_expired_insert_escape(",
+      /use\s+crate::insert_escape::flush_expired_insert_escape;/,
+    ],
+    [
+      "frame preparation before input wake",
+      /let\s+poll_timeout\s*=\s*frame\.prepare_iteration\(now,\s*state,\s*presentation\);[\s\S]*?let\s+mut\s+raw_input\s*=\s*if\s+deferred_input\.is_empty\(\)\s*\{\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?\s*\}\s*else\s*\{\s*std::mem::take\(&mut\s+deferred_input\)\s*\};/,
+      "let mut raw_input = if deferred_input.is_empty() { input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))? } else { std::mem::take(&mut deferred_input) };\n            let poll_timeout = frame.prepare_iteration(now, state, presentation);",
+      /frame\.prepare_iteration/,
+    ],
+    [
+      "input coalescing distance",
+      /coalesce_input_events_with_offsets\(raw_input\.iter\(\)\.cloned\(\),\s*3,/,
+      "coalesce_input_events_with_offsets(raw_input.iter().cloned(), 4,",
+      /use\s+crate::input_event_actions::\{BatchedInputEvent,\s*coalesce_input_events_with_offsets\};/,
+    ],
+    [
+      "input and runtime admission limits",
+      /runtime_inbox\.pending\(\),\s*usize::MAX,\s*max_runtime_events,/,
+      "runtime_inbox.pending(), max_runtime_events, usize::MAX,",
+      /max_runtime_events:\s*usize/,
+    ],
+    [
+      "composer synchronization after dispatch",
+      /runtime\.sync_composer\(/,
+      "runtime.removed_sync_composer(",
+      /input_exit_syncs_then_skips_presentation/,
+    ],
+    [
+      "exit folding before presentation",
+      /if\s+let\s+Some\(code\)\s*=\s*iteration\.exit_code/,
+      "if let Some(code) = removed_iteration_exit_code",
+      /input_exit_syncs_then_skips_presentation/,
+    ],
+  ]) {
+    const withoutProductionPath = source.replace(pattern, replacement);
+    assert.notEqual(
+      withoutProductionPath,
+      source,
+      `${label} fixture must remove or reorder its production loop path`,
+    );
+    assert.match(
+      withoutProductionPath,
+      preserved,
+      `${label} fixture must preserve a masking owner, lower call, import, or test reference`,
+    );
+    expectFailure(
+      `renderer loop validation rejects removed ${label} while masking references remain`,
+      () =>
+        validateCurrentInventories(cloneManifest(), {
+          repoRoot,
+          sourceOverrides: sourceOverride(relativePath, withoutProductionPath),
+        }),
+      /renderer_loop source does not contain its reviewed entrypoint anchor: crates\/deepanvil-tui\/src\/renderer_loop\.rs/,
+    );
+  }
+}
+
+for (const [label, functionName, parameter, body] of [
+  [
+    "operation controller shutdown retains runtime authority",
+    "synthetic_controller_shutdown",
+    "controller: &TuiOperationController",
+    "controller.shutdown();",
+  ],
+  [
+    "action dispatcher shutdown retains controller authority",
+    "synthetic_dispatcher_shutdown",
+    "dispatcher: &mut TuiActionDispatcher",
+    "dispatcher.shutdown();",
+  ],
+  [
+    "agent runtime shutdown retains host authority",
+    "synthetic_agent_runtime_shutdown",
+    "agent_runtime: &mut TuiAgentRuntime",
+    "agent_runtime.shutdown();",
+  ],
+  [
+    "pending interaction store insert retains projection authority",
+    "synthetic_pending_interaction_insert",
+    "store: &RuntimePendingInteractionStore",
+    "store.insert(record);",
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(
+          `fn ${functionName}(${parameter}) { ${body} }`,
+        ),
+      }),
+    new RegExp(`unlisted mutation-capable TUI entrypoint ${functionName}`),
+  );
+}
+
+{
+  const functionName = "synthetic_broker_pending_insert";
+  expectFailure(
+    "broker state aliases retain interaction authority",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(
+          `impl TuiInteractionBroker { fn ${functionName}(&self) { let mut state = self.lock_state(); state.pending.insert(key, pending); } }`,
+        ),
+      }),
+    new RegExp(`unlisted mutation-capable TUI entrypoint ${functionName}`),
+  );
+}
+
+for (const [family, functionName, body] of [
+  ["settings mutation", "synthetic_settings_mutation", "cycle_approval_mode(config, shared_config, state);"],
+  ["policy store mutation", "synthetic_policy_mutation", "folder_trust::set_trust(&cwd, TrustLevel::Trusted);"],
+  ["memory store mutation", "synthetic_memory_mutation", "deepanvil_runtime::memory::remember_user(&note);"],
+  ["credential store mutation", "synthetic_credential_mutation", "save_api_key(&key);"],
+  ["UserAction mutation routing", "synthetic_user_action_route", "action_tx.send(UserAction::GoalPause);"],
+  ["UserAction try_send routing", "synthetic_user_action_try_send", "action_tx.try_send(UserAction::GoalPause);"],
+  ["operation handle control", "synthetic_operation_interrupt", "operation.interrupt();"],
+  ["operation UFCS control", "synthetic_operation_ufcs_interrupt", "OperationHandle::interrupt(operation);"],
+  ["controller control", "synthetic_controller_interrupt", "controller.interrupt_current();"],
+  ["interaction broker response", "synthetic_broker_respond", "controller.broker().respond(&key, response);"],
+  ["interaction registration", "synthetic_interaction_register", "control.register_interaction(kind, request_id);"],
+  ["Goal pause mutation", "synthetic_goal_pause", "runtime.pause(session_id, revision, now);"],
+  ["Goal resume mutation", "synthetic_goal_resume", "runtime.resume(session_id, revision, now);"],
+  ["Goal status helper", "synthetic_goal_status", "update_goal_status_for_session(thread, session, status, event_tx);"],
+  ["workflow continuation", "synthetic_workflow_continuation", "submit_pending_workflow_notification(state, action_tx, true);"],
+  ["task stop mutation", "synthetic_task_stop", "stop_task_for_tui(registry, task_id, event_tx);"],
+  ["task foreground mutation", "synthetic_task_foreground", "foreground_task_for_tui(registry, task_id, event_tx);"],
+  ["background approval mutation", "synthetic_background_approval", "submit_background_approval_response_for_tui(registry, id, approved, event_tx);"],
+  ["session transition", "synthetic_session_transition", "resume_selected_session(state, config, shared, preloaded, clear);"],
+  ["catalog mutation", "synthetic_catalog_mutation", "mention_search.install_registry(registry);"],
+  ["MCP server reconnect", "synthetic_mcp_reconnect", "registry.reconnect_server(server);"],
+  ["MCP prompt expansion", "synthetic_mcp_prompt", "registry.get_prompt(server, prompt, &arguments);"],
+  ["input history mutation", "synthetic_input_history", "state.record_prompt(prompt);"],
+  ["approval allowlist mutation", "synthetic_allowlist_mutation", "state.approval_allowlist.insert(key);"],
+]) {
+  expectUnlistedRuntimeMutation(`${family} API is detected`, functionName, body);
+}
+
+for (const [label, functionName, body] of [
+  [
+    "runtime thread direct aliases cannot evade shutdown detection",
+    "synthetic_thread_direct_alias",
+    "let h = runtime_thread; h.shutdown();",
+  ],
+  [
+    "runtime thread reference aliases cannot evade shutdown detection",
+    "synthetic_thread_reference_alias",
+    "let h = &runtime_thread; h.shutdown();",
+  ],
+  [
+    "runtime thread clone aliases cannot evade shutdown detection",
+    "synthetic_thread_clone_alias",
+    "let h = runtime_thread.clone(); h.shutdown();",
+  ],
+  [
+    "runtime thread alias chains cannot evade shutdown detection",
+    "synthetic_thread_alias_chain",
+    "let first = runtime_thread; let h = &first; h.shutdown();",
+  ],
+  [
+    "runtime host aliases cannot evade shutdown detection",
+    "synthetic_host_alias",
+    "let h = host.clone(); h.shutdown();",
+  ],
+  [
+    "Goal runtime direct aliases cannot evade pause detection",
+    "synthetic_goal_direct_alias",
+    "let g = runtime; g.pause(session_id, revision, now);",
+  ],
+  [
+    "Goal runtime reference aliases cannot evade resume detection",
+    "synthetic_goal_reference_alias",
+    "let g = &runtime; g.resume(session_id, revision, now);",
+  ],
+  [
+    "Goal runtime clone alias chains cannot evade clear detection",
+    "synthetic_goal_clone_alias_chain",
+    "let first = goal_runtime.clone(); let g = first; g.clear(session_id);",
+  ],
+  [
+    "GoalRuntimeHandle UFCS mutations are detected",
+    "synthetic_goal_ufcs",
+    "GoalRuntimeHandle::pause(&runtime, session_id, revision, now);",
+  ],
+  [
+    "interaction broker aliases cannot evade response detection",
+    "synthetic_broker_alias",
+    "let interactions = controller.broker(); interactions.respond(&key, response);",
+  ],
+  [
+    "task registry aliases cannot evade stop detection",
+    "synthetic_task_registry_alias",
+    "let tasks = task_registry.clone(); tasks.request_stop(task_id);",
+  ],
+  [
+    "task registry aliases cannot evade approval settlement detection",
+    "synthetic_approval_registry_alias",
+    "let tasks = &task_registry; tasks.finish_denied_pending_tool_approval(task_id);",
+  ],
+  [
+    "approval allowlist aliases cannot evade insert detection",
+    "synthetic_allowlist_alias",
+    "let allowlist = &mut state.approval_allowlist; allowlist.insert(key);",
+  ],
+]) {
+  expectUnlistedRuntimeMutation(label, functionName, body);
+}
+
+for (const [label, functionName, body] of [
+  [
+    "runtime thread clone receiver chains cannot evade shutdown detection",
+    "synthetic_thread_clone_receiver_chain",
+    "runtime_thread.clone().shutdown();",
+  ],
+  [
+    "parenthesized runtime thread clone chains cannot evade shutdown detection",
+    "synthetic_parenthesized_thread_clone_chain",
+    "(runtime_thread.clone()).shutdown();",
+  ],
+  [
+    "associated Arc clone chains cannot evade shutdown detection",
+    "synthetic_arc_clone_chain",
+    "Arc::clone(&runtime_thread).shutdown();",
+  ],
+  [
+    "parenthesized runtime thread references cannot evade shutdown detection",
+    "synthetic_parenthesized_thread_reference",
+    "(&runtime_thread).shutdown();",
+  ],
+  [
+    "Goal runtime clone receiver chains cannot evade resume detection",
+    "synthetic_goal_clone_receiver_chain",
+    "goal_runtime.clone().resume(session_id, revision, now);",
+  ],
+  [
+    "qualified RuntimeThreadHandle UFCS mutations are detected",
+    "synthetic_qualified_thread_ufcs",
+    "<RuntimeThreadHandle>::shutdown(runtime_thread);",
+  ],
+  [
+    "namespaced qualified RuntimeThreadHandle UFCS mutations are detected",
+    "synthetic_namespaced_thread_ufcs",
+    "<deepanvil_runtime::RuntimeThreadHandle>::shutdown(runtime_thread);",
+  ],
+  [
+    "qualified GoalRuntimeHandle UFCS mutations are detected",
+    "synthetic_qualified_goal_ufcs",
+    "<GoalRuntimeHandle>::pause(&runtime, session_id, revision, now);",
+  ],
+]) {
+  expectUnlistedRuntimeMutation(label, functionName, body);
+}
+
+for (const [label, functionName, body] of [
+  [
+    "TuiInteractionBroker self interrupt is mutation authority",
+    "synthetic_broker_self_interrupt",
+    "self.interrupt(operation_id);",
+  ],
+  [
+    "TuiInteractionBroker self shutdown is mutation authority",
+    "synthetic_broker_self_shutdown",
+    "self.shutdown();",
+  ],
+  [
+    "TuiInteractionBroker self aliases retain mutation authority",
+    "synthetic_broker_self_alias",
+    "let broker = self.clone(); broker.shutdown();",
+  ],
+]) {
+  expectFailure(
+    label,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(
+          `impl TuiInteractionBroker { fn ${functionName}(&self) { ${body} } }`,
+        ),
+      }),
+    new RegExp(`unlisted mutation-capable TUI entrypoint ${functionName}`),
+  );
+}
+
+{
+  const unrelatedMethods = `
+fn synthetic_unrelated_same_name_methods() {
+    let widget = unrelated_widget;
+    widget.shutdown();
+    let pager = unrelated_pager;
+    pager.pause(session_id, revision, now);
+}`;
+  expectFailure(
+    "unrelated same-name methods require an explicit harmless classification",
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(unrelatedMethods),
+      }),
+    /unclassified same-name TUI method synthetic_unrelated_same_name_methods/,
+  );
+}
+
+{
+  const cfgTestCalls = `
+#[cfg(test)]
+fn ignored_cfg_test_helper() {
+    runtime_thread.mutate(RuntimeThreadMutation::SetModel(None));
+    RuntimeThreadHandle::mutate(runtime_thread, RuntimeThreadMutation::SetModel(None));
+    thread.start_turn(request, sink);
+    thread.start_turn_with_config(request, sink, config);
+    runtime_thread.shutdown();
+    RuntimeHost::shutdown(host);
+    runtime_thread.launch_workflow(request);
+    RuntimeThreadHandle::backtrack_last_user(runtime_thread);
+    host.start_thread_with_request(request);
+}
+
+#[cfg(test)]
+mod ignored_cfg_test_module {
+    fn helper() {
+        runtime_thread.mutate(RuntimeThreadMutation::SetModel(None));
+        thread.start_turn(request, sink);
+        runtime_thread.shutdown();
+    }
+}`;
+  assert.doesNotThrow(
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(cfgTestCalls),
+      }),
+    "cfg(test) functions and modules do not enter the production mutation baseline",
+  );
+}
+
+{
+  const cfgAllTestCalls = `
+#[cfg(all(test, unix))]
+fn ignored_cfg_all_test_helper() {
+    runtime_thread.mutate(RuntimeThreadMutation::SetModel(None));
+    operation.interrupt();
+    runtime.pause(session_id, revision, now);
+}`;
+  assert.doesNotThrow(
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(cfgAllTestCalls),
+      }),
+    "cfg(all(test, unix)) functions do not enter the production mutation baseline",
+  );
+}
+
+for (const [predicate, functionName] of [
+  ["any(test, unix)", "synthetic_cfg_any_test"],
+  ["not(test)", "synthetic_cfg_not_test"],
+]) {
+  expectFailure(
+    `cfg(${predicate}) remains in the production mutation scan`,
+    () =>
+      validateCurrentInventories(cloneManifest(), {
+        repoRoot,
+        sourceOverrides: appSourceOverride(
+          `#[cfg(${predicate})] fn ${functionName}() { runtime_thread.mutate(mutation); }`,
+        ),
+      }),
+    new RegExp(`unlisted mutation-capable TUI entrypoint ${functionName}`),
+  );
+}
+
+{
+  const sources = new Map([
+    [
+      "crates/deepanvil-tui/src/synthetic/file_module/foo.rs",
+      "#[cfg(test)] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/file_module/foo/tests.rs",
+      "fn ignored_foo_file_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/directory_module/foo/mod.rs",
+      "#[cfg(test)] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/directory_module/foo/tests.rs",
+      "fn ignored_foo_mod_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/mod_rs_candidate/bar.rs",
+      "#[cfg(all(test, unix))] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/mod_rs_candidate/bar/tests/mod.rs",
+      "fn ignored_bar_tests_mod() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/crate_root/lib.rs",
+      "#[cfg(test)] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/crate_root/tests.rs",
+      "fn ignored_crate_root_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/inline/lib.rs",
+      "mod outer { mod inner { #[cfg(test)] mod tests; } }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/inline/outer/inner/tests.rs",
+      "fn ignored_nested_inline_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit/lib.rs",
+      'mod outer { #[cfg(test)] #[path = "fixtures/custom.rs"] mod tests; }',
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit/outer/fixtures/custom.rs",
+      "fn ignored_explicit_path_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit_non_mod/foo.rs",
+      'mod outer { #[cfg(test)] #[path = "fixtures/custom.rs"] mod tests; }',
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit_non_mod/foo/outer/fixtures/custom.rs",
+      "fn ignored_explicit_non_mod_path_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit_parent/lib.rs",
+      '#[path = "thread_files"] mod outer { #[cfg(test)] #[path = "custom.rs"] mod tests; }',
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/explicit_parent/thread_files/custom.rs",
+      "fn ignored_explicit_parent_path_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/sibling/foo.rs",
+      "#[cfg(test)] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/sibling/foo/tests.rs",
+      "fn ignored_nested_sibling_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/sibling/tests.rs",
+      "fn synthetic_sibling_production_tests() { runtime_thread.mutate(mutation); }",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/predicate/lib.rs",
+      "#[cfg(any(test, unix))] mod tests;",
+    ],
+    [
+      "crates/deepanvil-tui/src/synthetic/predicate/tests.rs",
+      "fn synthetic_cfg_any_external_module() { runtime_thread.mutate(mutation); }",
+    ],
+  ]);
+  const syntheticSites = [
+    ...validator.scanTuiMutationEntrypoints({
+      repoRoot,
+      sourcePaths: [...sources.keys()],
+      sourceOverrides: sources,
+    }),
+  ]
+    .filter(([site]) => site.includes("/synthetic/"))
+    .sort(([left], [right]) => left.localeCompare(right));
+  assert.deepEqual(
+    syntheticSites,
+    [
+      [
+        "crates/deepanvil-tui/src/synthetic/predicate/tests.rs:synthetic_cfg_any_external_module:thread.mutate",
+        1,
+      ],
+      [
+        "crates/deepanvil-tui/src/synthetic/sibling/tests.rs:synthetic_sibling_production_tests:thread.mutate",
+        1,
+      ],
+    ],
+    "external cfg(test) module paths follow Rust file, directory, inline, explicit-path, and predicate rules",
+  );
+}
+
+{
+  const appPath = path.join(repoRoot, "crates/deepanvil-tui/src/app.rs");
+  const syntheticApp = `${readFileSync(appPath, "utf8")}\n\
+// ignored_comment.mutate(RuntimeThreadMutation::SetModel(None));\n\
+const IGNORED_LITERAL: &str = ".mutate(";\n`;
+  assert.deepEqual(
+    [...validator.scanTuiMutationEntrypoints({
+      repoRoot,
+      sourceOverrides: new Map([["crates/deepanvil-tui/src/app.rs", syntheticApp]]),
+    })],
+    productionMutationSites,
+    "comment and string contents do not create mutation-capable TUI entrypoints",
+  );
+}
+
+{
+  const relativePath = "crates/deepanvil-tui/src/synthetic/scanner.rs";
+  const source = String.raw`
+trait BodylessDeclarations {
+    async fn wait_for<'a>(&'a self, callback: fn(char)) -> Result<(), Error>;
+    fn array(&self, bytes: [u8; 32]);
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::let_unit_value)]
+fn ignored_test_only<'a>(value: &'a str) {
+    let _character = '\u{7b}';
+    runtime_thread.mutate(mutation);
+}
+
+#[inline(always)]
+fn discovered_mixed_syntax<'a>(value: &'a str) {
+    let _raw = r###"fn fake() { runtime_thread.mutate(mutation); }"###;
+    let _character = '\x7b';
+    nested_macro!({ inner_macro!({ value.len() }) });
+    /* fn commented() { runtime_thread.mutate(mutation); } */
+    runtime_thread.mutate(mutation);
+}
+`;
+  assert.deepEqual(
+    [...validator.scanTuiMutationEntrypoints({
+      repoRoot,
+      sourcePaths: [relativePath],
+      sourceOverrides: new Map([[relativePath, source]]),
+    })],
+    [[`${relativePath}:discovered_mixed_syntax:thread.mutate`, 1]],
+    "Rust scanning handles attributes, bodyless declarations, raw strings, nested macro tokens, comments, lifetimes, character literals, and cfg(test)",
+  );
+}
+
+for (const [relativePath, minimumOccurrences] of [
+  [".github/workflows/release.yml", 1],
+  [".github/workflows/windows-ci.yml", 2],
+]) {
+  const workflow = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const fullHistoryCheckouts = workflow.match(
+    /- uses: actions\/checkout@v5\r?\n\s+with:\r?\n\s+fetch-depth: 0/g,
+  );
+  assert.ok(
+    (fullHistoryCheckouts?.length ?? 0) >= minimumOccurrences,
+    `${relativePath} must fetch full history for every runtime contract job`,
+  );
+  for (const command of [
+    "node scripts/test-validate-runtime-surface-contract.mjs",
+    "node scripts/validate-runtime-surface-contract.mjs",
+  ]) {
+    assert.ok(
+      workflow.split(command).length - 1 >= minimumOccurrences,
+      `${relativePath} must run ${command} in every required job`,
+    );
+  }
+}
+
+{
+  const attributes = readFileSync(path.join(repoRoot, ".gitattributes"), "utf8");
+  for (const rule of [
+    "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-* text eol=lf",
+    "docs/superpowers/plans/2026-07-21-runtime-owned-typed-surface-implementation.md text eol=lf",
+  ]) {
+    assert.ok(
+      attributes.split(/\r?\n/).includes(rule),
+      `reviewed artifact bytes require ${rule}`,
+    );
+  }
+}
+
+{
+  const workflow = readFileSync(
+    path.join(repoRoot, ".github/workflows/runtime-contract.yml"),
+    "utf8",
+  );
+  assert.match(
+    workflow,
+    /- uses: actions\/checkout@v5\r?\n\s+with:\r?\n\s+fetch-depth: 0/,
+    "runtime contract workflow must fetch the reviewed design commit",
+  );
+  for (const command of [
+    "node scripts/test-validate-runtime-surface-contract.mjs",
+    "node scripts/validate-runtime-surface-contract.mjs",
+    "cargo nextest run -p deepanvil-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants)'",
+  ]) {
+    assert.ok(workflow.includes(command), `runtime contract workflow must run ${command}`);
+  }
+}
+
+assert.equal(typeof validator.parseRustEnum, "function", "the Rust enum parser is testable");
+assert.deepEqual(
+  validator.parseRustEnum(`
+pub enum Fixture {
+    #[serde(rename = "tuple,renamed")]
+    Tuple(String, Vec<u8>), // line comment, with comma
+    /* block comment containing FakeVariant, */
+    /// doc comment, with comma
+    Struct { value: Option<(u8, u8)> },
+    #[cfg_attr(feature = "nested", serde(rename = "right]bracket"))]
+    #[serde(rename = "right]bracket")]
+    RightBracket,
+    Final
+}`, "pub enum Fixture {"),
+  ["Tuple", "Struct", "RightBracket", "Final"],
+  "Rust enum parsing handles attributes, comments, payloads, and a final variant without a comma",
+);
+
+assert.deepEqual(
+  validator.parseRustEnum(String.raw`
+pub enum LifetimeFixture<'a> {
+    Existing,
+    #[doc = "borrowed, static"]
+    Hidden(&'static str),
+    Named { value: &'a str },
+    Character(char),
+    Plain = 'x' as isize,
+    Newline = '\n' as isize,
+    Backslash = '\\' as isize,
+    Quote = '\'' as isize,
+    Unicode = '界' as isize,
+}`, "pub enum LifetimeFixture<'a> {"),
+  [
+    "Existing",
+    "Hidden",
+    "Named",
+    "Character",
+    "Plain",
+    "Newline",
+    "Backslash",
+    "Quote",
+    "Unicode",
+  ],
+  "Rust enum parsing distinguishes lifetimes from character literals",
+);
+
+assert.doesNotThrow(
+  () => validateNoLegacyInteractionSymbols({ repoRoot }),
+  "the standalone legacy interaction deletion gate accepts the shim-free source tree",
+);
+
+assert.doesNotThrow(
+  () => validateRuntimeSurfaceContract({ repoRoot, manifestPath, emitSuccess: false }),
+  "the main runtime surface validator accepts the shim-free source tree",
+);
+console.log("runtime surface contract validator self-tests passed");
