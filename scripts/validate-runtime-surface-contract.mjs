@@ -832,3 +832,837 @@ const TUI_ACTION_SOURCE_ANCHORS = new Map([
         "crates/deepanvil-tui/src/hosted_controller.rs",
         /\bHostedTaskAction::Foreground\s*\{\s*task_id\s*\}/,
       ],
+      [
+        "crates/deepanvil-tui/src/background_tasks.rs",
+        /\bHostedTaskAction::Foreground\s*\{\s*task_id\s*\}\s*=>/,
+      ],
+    ]),
+  ],
+  [
+    "RespondToInteraction",
+    new Map([
+      [
+        "crates/deepanvil-tui/src/idle_submit_actions.rs",
+        /\blet\s+_\s*=\s*action_tx\.send\(UserAction::RespondToInteraction\s*\{\s*key\s*,\s*response\s*\}\);/,
+      ],
+      [
+        "crates/deepanvil-tui/src/action_dispatcher.rs",
+        /\bUserAction::RespondToInteraction\s*\{\s*key\s*,\s*response\s*\}\s*=>/,
+      ],
+      [
+        "crates/deepanvil-tui/src/renderer_interaction_acks.rs",
+        /use\s+crate::runtime_event_actions::handle_interaction_response_ack;[\s\S]*?for\s+acknowledgement\s+in\s+self\.acknowledgements\.try_iter\(\)\s*\{\s*handle_interaction_response_ack\(acknowledgement,\s*state,\s*textarea,\s*vim_state,\s*theme\);/,
+      ],
+    ]),
+  ],
+]);
+
+function tuiEntrypointAnchor(entrypoint, relativePath) {
+  return (
+    TUI_ENTRYPOINT_SOURCE_ANCHORS.get(entrypoint)?.get(relativePath) ??
+    TUI_ENTRYPOINT_ANCHORS.get(entrypoint)
+  );
+}
+
+function tuiActionSourceAnchor(action, relativePath) {
+  return TUI_ACTION_SOURCE_ANCHORS.get(action)?.get(relativePath);
+}
+
+const NON_EVENT_SOURCE_ANCHORS = new Map([
+  [
+    "task.registry",
+    {
+      relativePath: "crates/deepanvil-runtime/src/tasks.rs",
+      anchor: /pub\(crate\)\s+fn\s+with_terminal_main_session_reconciliation\s*</,
+    },
+  ],
+  [
+    "task.reconciliation_commit_authority",
+    {
+      relativePath: "crates/deepanvil-runtime/src/runtime_surface/commit.rs",
+      anchor: /pub\(crate\)\s+fn\s+commit_terminal_task_reconciliation_batch\s*\(/,
+    },
+  ],
+  [
+    "task.active_adoption_registry_receipt",
+    {
+      relativePath: "crates/deepanvil-runtime/src/tasks.rs",
+      anchor: /pub\(crate\)\s+fn\s+with_active_main_session_adoption\s*</,
+    },
+  ],
+  [
+    "task.active_adoption_commit_authority",
+    {
+      relativePath: "crates/deepanvil-runtime/src/runtime_surface/commit.rs",
+      anchor: /pub\(crate\)\s+fn\s+commit_active_task_adoption_batch\s*\(/,
+    },
+  ],
+]);
+
+const TUI_RUNTIME_MUTATION_APIS = new Map([
+  [
+    "thread.mutate",
+    [/\.\s*mutate\s*\(/g],
+  ],
+  [
+    "thread.start_turn",
+    [
+      /\.\s*start_turn\s*\(/g,
+    ],
+  ],
+  [
+    "thread.start_turn_with_config",
+    [
+      /\.\s*start_turn_with_config\s*\(/g,
+    ],
+  ],
+  [
+    "thread.shutdown",
+    [],
+  ],
+  [
+    "host.shutdown",
+    [],
+  ],
+  [
+    "thread.launch_workflow",
+    [
+      /\.\s*launch_workflow\s*\(/g,
+    ],
+  ],
+  [
+    "thread.backtrack_last_user",
+    [
+      /\.\s*backtrack_last_user\s*\(/g,
+    ],
+  ],
+  [
+    "host.start_thread_with_request",
+    [
+      /\.\s*start_thread_with_request\s*\(/g,
+    ],
+  ],
+  ["settings.update", [/\bcycle_approval_mode\s*\(/g]],
+  ["policy.update", [/(?<!:)\bset_trust\s*\(/g]],
+  [
+    "memory.update",
+    [/(?<!:)\bremember_(?:user|project)\s*\(/g],
+  ],
+  ["credentials.update", [/\bsave_api_key\s*\(/g]],
+  ["user_action.route", []],
+  [
+    "operation.interrupt",
+    [/\.\s*interrupt\s*\(\s*\)/g],
+  ],
+  [
+    "controller.control",
+    [/\.\s*(?:interrupt_current|pause_current_goal|request_background_current)\s*\(/g],
+  ],
+  [
+    "interaction_projection.mutate",
+    [
+      /\.\s*register_interaction\s*\(/g,
+      /\b(?:project_pending_interaction|remove_projected_interaction)\s*\(/g,
+    ],
+  ],
+  [
+    "goal.mutate",
+    [
+      /\bupdate_goal_status_for_session\s*\(/g,
+    ],
+  ],
+  ["schedule.mutate", []],
+  ["workflow.continue", [/\bsubmit_pending_workflow_notification\s*\(/g]],
+  [
+    "task.mutate",
+    [/\b(?:stop_task_for_tui|foreground_task_for_tui|continue_subagent_for_tui)\s*\(/g],
+  ],
+  [
+    "background_approval.respond",
+    [/\bsubmit_background_approval_response_for_tui\s*\(/g],
+  ],
+  ["session.resume", [/\bresume_selected_session\s*\(/g]],
+  // The MCP servers: creating or installing a registry, and acting on one
+  // directly. A reconnect republishes a server, and a prompts/get can mark it
+  // as needing a login or ready again, so both change the catalog; once a
+  // thread has the servers, the TUI must go through its typed surface.
+  [
+    "catalog.mutate",
+    [
+      /\.\s*install_registry\s*\(/g,
+      /(?<!:)\binitialize_registry\s*\(/g,
+      /\.\s*reconnect_server\s*\(/g,
+      /\.\s*get_prompt\s*\(/g,
+    ],
+  ],
+  ["input_history.record", [/\.\s*record_prompt\s*\(/g]],
+]);
+
+const TUI_RUNTIME_RECEIVER_METHODS = new Map([
+  ["tool_result_images", [["thread", "thread.tool_result_images"]]],
+  ["schedule_control", [["thread", "schedule.mutate"]]],
+  ["clear_schedule_history", [["thread", "schedule.mutate"]]],
+  [
+    "shutdown",
+    [
+      ["thread", "thread.shutdown"],
+      ["host", "host.shutdown"],
+      ["interaction_broker", "interaction_broker.mutate"],
+      ["operation_controller", "controller.control"],
+      ["action_dispatcher", "controller.control"],
+      ["agent_runtime", "host.shutdown"],
+    ],
+  ],
+  [
+    "create",
+    [["goal", "goal.mutate"]],
+  ],
+  [
+    "edit",
+    [["goal", "goal.mutate"]],
+  ],
+  [
+    "clear",
+    [["goal", "goal.mutate"]],
+  ],
+  [
+    "pause",
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
+  ],
+  [
+    "resume",
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
+  ],
+  [
+    "resume_into",
+    [["goal", "goal.mutate"]],
+  ],
+  [
+    "respond",
+    [["interaction_broker", "interaction_broker.mutate"]],
+  ],
+  [
+    "interrupt",
+    [["interaction_broker", "interaction_broker.mutate"]],
+  ],
+  [
+    "activate",
+    [["interaction_broker", "interaction_broker.mutate"]],
+  ],
+  [
+    "complete",
+    [["interaction_broker", "interaction_broker.mutate"]],
+  ],
+  [
+    "register",
+    [["interaction_broker", "interaction_broker.mutate"]],
+  ],
+  [
+    "stop",
+    [["task_registry", "task.mutate"]],
+  ],
+  [
+    "request_stop",
+    [["task_registry", "task.mutate"]],
+  ],
+  [
+    "mark_foregrounded",
+    [["task_registry", "task.mutate"]],
+  ],
+  [
+    "submit_pending_tool_approval_response_by_request_id",
+    [["task_registry", "background_approval.respond"]],
+  ],
+  [
+    "finish_denied_pending_tool_approval",
+    [["task_registry", "background_approval.respond"]],
+  ],
+  [
+    "insert",
+    [
+      ["approval_allowlist", "approval_allowlist.insert"],
+      ["interaction_broker", "interaction_broker.mutate"],
+      ["interaction_projection", "interaction_projection.mutate"],
+    ],
+  ],
+]);
+
+function tuiRuntimeAssociatedMethods() {
+  const methods = new Map(
+    [...TUI_RUNTIME_RECEIVER_METHODS].map(([method, classifications]) => [
+      method,
+      classifications.map((classification) => [...classification]),
+    ]),
+  );
+  const add = (method, family, api) => {
+    const classifications = methods.get(method) ?? [];
+    classifications.push([family, api]);
+    methods.set(method, classifications);
+  };
+  const addUnqualified = (method, api) => add(method, "*", api);
+  add("mutate", "thread", "thread.mutate");
+  add("start_turn", "thread", "thread.start_turn");
+  add("start_turn_with_config", "thread", "thread.start_turn_with_config");
+  add("launch_workflow", "thread", "thread.launch_workflow");
+  add("backtrack_last_user", "thread", "thread.backtrack_last_user");
+  add("start_thread_with_request", "host", "host.start_thread_with_request");
+  add("interrupt", "operation", "operation.interrupt");
+  add("interrupt_current", "operation_controller", "controller.control");
+  add("pause_current_goal", "operation_controller", "controller.control");
+  add("request_background_current", "operation_controller", "controller.control");
+  add("register_interaction", "interaction_projection", "interaction_projection.mutate");
+  add("install_registry", "mention_search", "catalog.mutate");
+  add("record_prompt", "app_state", "input_history.record");
+  addUnqualified("cycle_approval_mode", "settings.update");
+  addUnqualified("set_trust", "policy.update");
+  addUnqualified("remember_user", "memory.update");
+  addUnqualified("remember_project", "memory.update");
+  addUnqualified("save_api_key", "credentials.update");
+  addUnqualified("project_pending_interaction", "interaction_projection.mutate");
+  addUnqualified("remove_projected_interaction", "interaction_projection.mutate");
+  addUnqualified("update_goal_status_for_session", "goal.mutate");
+  addUnqualified("submit_pending_workflow_notification", "workflow.continue");
+  addUnqualified("stop_task_for_tui", "task.mutate");
+  addUnqualified("foreground_task_for_tui", "task.mutate");
+  addUnqualified(
+    "submit_background_approval_response_for_tui",
+    "background_approval.respond",
+  );
+  addUnqualified("resume_selected_session", "session.resume");
+  addUnqualified("initialize_registry", "catalog.mutate");
+  addUnqualified("reconnect_server", "catalog.mutate");
+  addUnqualified("get_prompt", "catalog.mutate");
+  methods.set("send", []);
+  return methods;
+}
+
+const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
+
+const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 3],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:stop_scheduled_run:schedule.mutate", 1],
+  ["crates/deepanvil-tui/src/hosted_controller.rs:hosted_tui_controller_loop:schedule.mutate", 1],
+  ["crates/deepanvil-tui/src/hosted_session_lifecycle.rs:install_hosted_session:schedule.mutate", 1],
+  ["crates/deepanvil-tui/src/console/review/keys.rs:comment_key:user_action.route", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
+  ["crates/deepanvil-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
+  ["crates/deepanvil-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
+  ["crates/deepanvil-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
+  ["crates/deepanvil-tui/src/surfaces/schedule.rs:request_records:user_action.route", 1],
+  ["crates/deepanvil-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
+  ["crates/deepanvil-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
+  ["crates/deepanvil-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
+  ["crates/deepanvil-tui/src/surfaces/work_location.rs:apply_worktree_created:user_action.route", 1],
+  ["crates/deepanvil-tui/src/console/terminal.rs:tick:user_action.route", 1],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:enqueue_action:user_action.route", 1],
+  ["crates/deepanvil-tui/src/composer_image_actions.rs:begin_image_paste:user_action.route", 1],
+  ["crates/deepanvil-tui/src/queued_input_actions.rs:dispatch_follow_up:user_action.route", 1],
+  ["crates/deepanvil-tui/src/queued_input_actions.rs:restore_latest_queued_message:user_action.route", 1],
+  ["crates/deepanvil-tui/src/renderer_input_router.rs:route:user_action.route", 1],
+  ["crates/deepanvil-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:drop:controller.control", 1],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:run_dispatcher:controller.control", 1],
+  ["crates/deepanvil-tui/src/action_dispatcher.rs:route_action:interaction_broker.mutate", 1],
+  ["crates/deepanvil-tui/src/agent_runtime.rs:shutdown:host.shutdown", 2],
+  ["crates/deepanvil-tui/src/agent_runtime.rs:spawn_with_dispatch_capacities:controller.control", 1],
+  ["crates/deepanvil-tui/src/agent_runtime.rs:shutdown:controller.control", 3],
+  ["crates/deepanvil-tui/src/agent_runtime.rs:drop:host.shutdown", 1],
+  [
+    "crates/deepanvil-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.shutdown",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:resume_latest_active_goal_hosted:thread.shutdown",
+    2,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_workflow.rs:handle_hosted_workflow_action:thread.launch_workflow",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_context.rs:handle_hosted_context_action:thread.backtrack_last_user",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:ensure_hosted_thread:host.start_thread_with_request",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:resume_latest_active_goal_hosted:host.start_thread_with_request",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session_with_config:host.start_thread_with_request",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:start_forked_hosted_session:host.start_thread_with_request",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:switch_saved_hosted_session:host.start_thread_with_request",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/hosted_session_lifecycle.rs:reap_hosted_thread:thread.shutdown", 2],
+  // The MCP servers of a conversation not started yet: the TUI connects them
+  // at launch, and the first thread to start takes the registry over. Until
+  // then `/mcp` reconnects them, and a prompt command expands their prompts,
+  // on that registry; after, both go through the thread.
+  ["crates/deepanvil-tui/src/prestart_mcp.rs:start_prestart_mcp:catalog.mutate", 1],
+  ["crates/deepanvil-tui/src/mcp_server_actions.rs:reconnect_prestarted:catalog.mutate", 1],
+  ["crates/deepanvil-tui/src/mcp_prompt_actions.rs:expand_prompt_on:catalog.mutate", 1],
+  ["crates/deepanvil-tui/src/app.rs:run_tui_inner:host.shutdown", 1],
+  ["crates/deepanvil-tui/src/background_tasks.rs:handle_hosted_task_action:task.mutate", 5],
+  [
+    "crates/deepanvil-tui/src/agent_workspace_actions.rs:handle_agent_workspace_key:user_action.route",
+    2,
+  ],
+  ["crates/deepanvil-tui/src/agent_workspace_actions.rs:open_agent_task:user_action.route", 2],
+  ["crates/deepanvil-tui/src/agent_workspace_actions.rs:return_to_main:user_action.route", 1],
+  [
+    "crates/deepanvil-tui/src/background_tasks.rs:handle_hosted_task_action:background_approval.respond",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/approval_actions.rs:resolve_approval:user_action.route", 2],
+  [
+    "crates/deepanvil-tui/src/background_approval_actions.rs:continue_allowed_background_approvals:user_action.route",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/approval_actions.rs:resolve_approval_option:approval_allowlist.insert", 5],
+  [
+    "crates/deepanvil-tui/src/full_access_confirmation_actions.rs:send_settings_change:user_action.route",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/full_access_confirmation_actions.rs:handle_full_access_confirmation_key:user_action.route",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/global_actions.rs:handle_global_shortcut:user_action.route", 4],
+  // Quitting on SIGINT, SIGTERM or SIGHUP as an ordinary exit does: the
+  // interrupt of a turn still running, then the cancel the idle exit sends.
+  ["crates/deepanvil-tui/src/global_actions.rs:quit_on_termination_signal:user_action.route", 2],
+  ["crates/deepanvil-tui/src/idle_navigation_actions.rs:handle_idle_navigation_shortcut:user_action.route", 1],
+  ["crates/deepanvil-tui/src/idle_submit_actions.rs:handle_idle_submit:user_action.route", 1],
+  ["crates/deepanvil-tui/src/idle_submit_actions.rs:send_user_message:user_action.route", 1],
+  ["crates/deepanvil-tui/src/idle_submit_actions.rs:handle_idle_submit:input_history.record", 1],
+  ["crates/deepanvil-tui/src/key_event_actions.rs:handle_key_event_preflight:settings.update", 1],
+  ["crates/deepanvil-tui/src/key_event_actions.rs:handle_key_event_preflight:user_action.route", 1],
+  ["crates/deepanvil-tui/src/plan_approval_actions.rs:implement:user_action.route", 1],
+  ["crates/deepanvil-tui/src/queued_input.rs:request_runtime_queue_pause:user_action.route", 1],
+  ["crates/deepanvil-tui/src/queued_input.rs:request_runtime_queue_start:user_action.route", 1],
+  ["crates/deepanvil-tui/src/running_actions.rs:handle_running_shortcut:user_action.route", 2],
+  ["crates/deepanvil-tui/src/runtime_event_actions.rs:handle_runtime_event:user_action.route", 1],
+  ["crates/deepanvil-tui/src/runtime_event_actions.rs:handle_runtime_event:workflow.continue", 2],
+  ["crates/deepanvil-tui/src/setup_actions.rs:handle_setup_key:credentials.update", 2],
+  // Ending first-run setup starts the MCP servers held back for it
+  // (SetupFinished), and then sends the initial prompt.
+  ["crates/deepanvil-tui/src/setup_actions.rs:finish_setup:user_action.route", 1],
+  ["crates/deepanvil-tui/src/slash_command_actions.rs:dispatch_slash_command:user_action.route", 14],
+  ["crates/deepanvil-tui/src/slash_command_actions.rs:handle_conversation_stop:user_action.route", 1],
+  ["crates/deepanvil-tui/src/slash_command_actions.rs:request_recap:user_action.route", 1],
+  ["crates/deepanvil-tui/src/mcp_dialog_actions.rs:start_action:user_action.route", 1],
+  ["crates/deepanvil-tui/src/slash_command_actions.rs:run_mcp_prompt:user_action.route", 1],
+  ["crates/deepanvil-tui/src/slash_command_actions.rs:run_mcp_prompt:input_history.record", 1],
+  [
+    "crates/deepanvil-tui/src/idle_submit_actions.rs:submit_pending_user_input_response:user_action.route",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/slash_command_actions.rs:dispatch_slash_command:input_history.record",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/status_key_actions.rs:handle_recovery_prompt_key:user_action.route", 1],
+  ["crates/deepanvil-tui/src/surface_actions.rs:backtrack_last_user:thread.backtrack_last_user", 1],
+  ["crates/deepanvil-tui/src/surface_actions.rs:remember:memory.update", 2],
+  ["crates/deepanvil-tui/src/surface_actions.rs:save_api_key:credentials.update", 2],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:input_history.record", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:user_action.route", 1],
+  ["crates/deepanvil-tui/src/workflow_notifications.rs:submit_pending_workflow_notification:user_action.route", 1],
+  [
+    "crates/deepanvil-tui/src/workflow_panel.rs:refresh_open_task_transcript:user_action.route",
+    1,
+  ],
+]);
+
+// Direct calls with an approved typed-surface replacement may be added here
+// while they are being retired. The current production baseline has none.
+const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
+
+const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
+  // Background replies update the local transcript and its render tracking.
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.transcript.handed_off_reply_revisions.insert", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:apply_background_reply:self.transcript.shown_background_replies.insert", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:present_background_rows:rows.insert", 1],
+  ["crates/deepanvil-tui/src/surface_client.rs:publish_background_replies:shown.insert", 1],
+  ["crates/deepanvil-tui/src/surface_projection.rs:positioned_history_after_rewinds:rows.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:splice_background_reply_rows:self.transcript.background_reply_revisions.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:replace_rows:self.transcript.handed_off_reply_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_message_tracking:self.transcript.background_reply_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.shown_background_replies.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.handed_off_reply_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.background_reply_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:touch_message:self.transcript.background_reply_revisions.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:touch_message:handed_off.insert", 1],
+  ["crates/deepanvil-tui/src/rewound_view.rs:show_rewound_conversation:self.returned_queue_notices.clear", 1],
+  ["crates/deepanvil-tui/src/rewound_view.rs:carry_over_live_details:tools.insert", 1],
+  [
+    "crates/deepanvil-tui/src/rewound_view.rs:show_reprojected_conversation:self.transcript.pending_deliveries.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/console/actions.rs:set_threads_query:threads.search_collapsed.clear", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:open_threads_result:console.threads.query.clear", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:open_threads_result:console.threads.expanded.insert", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:handle_console_key:threads.search_collapsed.insert", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:handle_console_key:threads.expanded.insert", 1],
+  ["crates/deepanvil-tui/src/console/actions.rs:handle_console_key:text.insert", 1],
+  ["crates/deepanvil-tui/src/console/mod.rs:clear_painted_hit_targets:self.agent_hit_areas.clear", 1],
+  ["crates/deepanvil-tui/src/console/mod.rs:clear_painted_hit_targets:console.threads.hits.clear", 1],
+  ["crates/deepanvil-tui/src/console/overview.rs:clear_hits:self.hits.clear", 1],
+  ["crates/deepanvil-tui/src/console/preview.rs:close_saved_agent:console.preview.clear", 1],
+  ["crates/deepanvil-tui/src/console/preview.rs:sync_preview:state.console.as_mut().unwrap().preview.clear", 1],
+  ["crates/deepanvil-tui/src/console/preview.rs:open_preview:previews.clear", 1],
+  ["crates/deepanvil-tui/src/console/review.rs:show_diff_result:self.hunk_rows.clear", 1],
+  ["crates/deepanvil-tui/src/console/review.rs:refresh_diff:diff.hunks.clear", 1],
+  ["crates/deepanvil-tui/src/console/review.rs:refresh_diff:diff.hunk_rows.clear", 1],
+  ["crates/deepanvil-tui/src/console/review/keys.rs:comment_key:console.preview.clear", 1],
+  ["crates/deepanvil-tui/src/console/review/render.rs:render_diff:diff.hunk_rows.clear", 1],
+  ["crates/deepanvil-tui/src/console/review/render.rs:render_diff:line.spans.insert", 1],
+  ["crates/deepanvil-tui/src/console/review/git.rs:numstat:stats.insert", 1],
+  ["crates/deepanvil-tui/src/worktrees.rs:taken_names:taken.insert", 1],
+  ["crates/deepanvil-tui/src/console/terminal.rs:append:self.raw.clear", 1],
+  ["crates/deepanvil-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.conversation_drafts.insert", 1],
+  ["crates/deepanvil-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.atomic_skill_tokens.clear", 1],
+  ["crates/deepanvil-tui/src/session_catalog.rs:rebuild_child_index:self.children.clear", 1],
+  ["crates/deepanvil-tui/src/session_catalog.rs:from_page:seen.insert", 1],
+  ["crates/deepanvil-tui/src/session_catalog.rs:replace_page:self.seen.clear", 1],
+  ["crates/deepanvil-tui/src/session_catalog.rs:replace_page:self.seen.insert", 1],
+  ["crates/deepanvil-tui/src/session_catalog.rs:load_more_with:self.seen.insert", 1],
+  // Local surface hints, settings receipts and rewind previews.
+  ["crates/deepanvil-tui/src/surfaces/goals_workflows.rs:goal_view:view.hints.insert", 1],
+  ["crates/deepanvil-tui/src/surfaces/schedule.rs:apply_clear_result:page.rows.clear", 1],
+  ["crates/deepanvil-tui/src/surfaces/schedule.rs:end_visit:page.rows.clear", 1],
+  ["crates/deepanvil-tui/src/surfaces/schedule.rs:update_selection:page.rows.clear", 1],
+  ["crates/deepanvil-tui/src/surfaces/schedule.rs:runs_view:items.insert", 1],
+  ["crates/deepanvil-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
+  ["crates/deepanvil-tui/src/surfaces/model_mode.rs:on_command:state.settings_receipts.insert", 1],
+  ["crates/deepanvil-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
+  ["crates/deepanvil-tui/src/surfaces/work_location.rs:apply_worktree_created:project.worktrees.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.settings_receipts.clear", 1],
+  ["crates/deepanvil-tui/src/surfaces/skills.rs:open:entry.insert", 1],
+  // Entry detail text belongs to the local memory-page presentation state.
+  ["crates/deepanvil-tui/src/surfaces/memory.rs:editor_finished:data.text.clear", 2],
+  // The route tracks pending display request IDs locally; none of these settles a runtime request.
+  ["crates/deepanvil-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.insert", 1],
+  ["crates/deepanvil-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.clear", 1],
+  // Function-local collections in a pure read of a &SurfaceSnapshot, not runtime mutations.
+  ["crates/deepanvil-tui/src/subagent_lines.rs:positioned_lines:tool_results.insert", 1],
+  ["crates/deepanvil-tui/src/subagent_lines.rs:positioned_lines:last_item.insert", 1],
+  // The TUI's local map of followed operations, not a runtime mutation.
+  ["crates/deepanvil-tui/src/operation_controller.rs:bind_followed_surface:self.lock_hosted().followed_surfaces.insert", 1],
+  ["crates/deepanvil-tui/src/hosted_view.rs:deliver_agent_input:slot.insert", 1],
+  ["crates/deepanvil-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 2],
+  ["crates/deepanvil-tui/src/state_reducer.rs:reset_child_view:self.returned_queue_notices.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:reset_main_projection:self.returned_queue_notices.clear", 1],
+  // What the TUI remembered of the calls parked in the conversation it
+  // leaves; not a runtime mutation.
+  [
+    "crates/deepanvil-tui/src/state_reducer.rs:reset_main_projection:self.continued_background_approvals.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/state_reducer.rs:reset_main_projection:self.asked_parked_calls.clear", 1],
+  [
+    "crates/deepanvil-tui/src/state_reducer.rs:reset_main_projection:self.calls_the_mode_could_not_let_go.clear",
+    1,
+  ],
+  // A parked call the mode could not let go on waits for the person; the
+  // TUI's own set, not a runtime mutation.
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.calls_the_mode_could_not_let_go.insert", 1],
+  [
+    "crates/deepanvil-tui/src/background_approval_actions.rs:continue_allowed_background_approvals:state.continued_background_approvals.insert",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/hosted_controller.rs:spawn_recap_request:successes.insert", 1],
+  // Esc force-kill clears the registered process-group slot; not a runtime mutation.
+  ["crates/deepanvil-tui/src/process_interrupt.rs:force_kill:self.clear", 1],
+  ["crates/deepanvil-tui/src/mcp_dialog_actions.rs:start_action:state.mcp_actions_in_flight.insert", 1],
+  ["crates/deepanvil-tui/src/acp_client.rs:text:self.indices.insert", 1],
+  ["crates/deepanvil-tui/src/acp_client.rs:image:self.indices.insert", 1],
+  ["crates/deepanvil-tui/src/acp_client.rs:request_permission:self.pending.borrow_mut().insert", 1],
+  ["crates/deepanvil-tui/src/acp_client.rs:run:client.respond", 1],
+  [
+    "crates/deepanvil-tui/src/state_reducer.rs:update:self.announced_startup_warnings.insert",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.workflow_provider_retries.insert", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.accepted_mcp_definitions.insert", 1],
+  ["crates/deepanvil-tui/src/approval_actions.rs:resolve_approval:state.asked_parked_calls.insert", 1],
+  [
+    "crates/deepanvil-tui/src/background_approval_actions.rs:ask_for_a_call_parked_in_the_foreground:state.asked_parked_calls.insert",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.workflow_provider_retries.clear", 1],
+  [
+    "crates/deepanvil-tui/src/types.rs:reset_view_projection:self.announced_startup_warnings.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/hosted_child.rs:return_to_parent:bridge.stop", 1],
+  // Each deferral starts with an empty local Vec; clearing it is not a runtime mutation.
+  ["crates/deepanvil-tui/src/attachment_routing.rs:defer_parent:self.deferred_parent_events.clear", 1],
+  ["crates/deepanvil-tui/src/app.rs:run_tui_inner:pending_terminal_session.activate", 1],
+  // The stderr capture's own lifecycle and buffers, not runtime mutations.
+  ["crates/deepanvil-tui/src/app.rs:run_tui_inner:stderr_capture.stop", 1],
+  ["crates/deepanvil-tui/src/stderr_capture.rs:stop:capture.stop", 1],
+  ["crates/deepanvil-tui/src/stderr_capture.rs:drop:self.stop", 1],
+  ["crates/deepanvil-tui/src/stderr_capture.rs:forward_lines:line.clear", 1],
+  ["crates/deepanvil-tui/src/stderr_capture.rs:forward_lines:shown.clear", 1],
+  ["crates/deepanvil-tui/src/stderr_capture.rs:forward_lines:shown.insert", 1],
+  ["crates/deepanvil-tui/src/renderer_loop.rs:run:frame.resume", 2],
+  ["crates/deepanvil-tui/src/renderer_loop.rs:run:deferred_input.clear", 1],
+  ["crates/deepanvil-tui/src/app.rs:run_tui_inner:renderer_runtime.shutdown", 1],
+  ["crates/deepanvil-tui/src/app.rs:run_tui_inner:renderer_runtime_inbox.shutdown", 1],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:install_hosted_session:pending_workflow_notifications.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/renderer_runtime.rs:shutdown:self.mention_search.shutdown", 1],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:start_forked_hosted_session:next_config.prompt.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session_with_config:next_config.prompt.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/hosted_session_lifecycle.rs:switch_saved_hosted_session:next_config.prompt.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/capability_backend.rs:clear:self.inner.clear", 1],
+  ["crates/deepanvil-tui/src/commands/mod.rs:builtin_command_names:names.insert", 3],
+  ["crates/deepanvil-tui/src/commands/mod.rs:collect_workflow_dir:seen.insert", 1],
+  ["crates/deepanvil-tui/src/diff_highlight.rs:accepts:self.hunk_ranges.insert", 1],
+  ["crates/deepanvil-tui/src/diff_highlight.rs:cluster_inline_segments:segments.insert", 4],
+  ["crates/deepanvil-tui/src/diff_highlight.rs:compute_file_scoped_styles_with:expected.insert", 1],
+  ["crates/deepanvil-tui/src/diff_highlight.rs:compute_file_scoped_styles_with:refined.insert", 1],
+  ["crates/deepanvil-tui/src/diff_highlight.rs:reset:self.hunk_ranges.clear", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:reset_for_session:self.expanded_task_ids.clear", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:handle_tree_key:self.expanded_task_ids.insert", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:ensure_task_visible:self.expanded_task_ids.insert", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:append_visible_tree_rows:visited.insert", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:task_tree_matching:visible.insert", 1],
+  ["crates/deepanvil-tui/src/workflow_panel.rs:valid_parent_index:seen.insert", 1],
+  ["crates/deepanvil-tui/src/edit_highlight_worker.rs:clear_pending:self.pending.clear", 1],
+  ["crates/deepanvil-tui/src/edit_highlight_worker.rs:coalesce_jobs_until_shutdown:positions.insert", 2],
+  ["crates/deepanvil-tui/src/edit_highlight_worker.rs:submit:self.pending.clear", 1],
+  ["crates/deepanvil-tui/src/edit_highlight_worker.rs:submit:self.pending.insert", 1],
+  [
+    "crates/deepanvil-tui/src/composer_input_actions.rs:clear_composer_input:state.atomic_skill_tokens.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/composer_input_actions.rs:recall_previous_history:state.atomic_skill_tokens.clear",
+    2,
+  ],
+  [
+    "crates/deepanvil-tui/src/composer_input_actions.rs:recall_next_history:state.atomic_skill_tokens.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/idle_submit_actions.rs:handle_idle_submit:state.atomic_skill_tokens.clear",
+    4,
+  ],
+  ["crates/deepanvil-tui/src/idle_submit_actions.rs:handle_idle_submit:state.mention_bindings.clear", 4],
+  ["crates/deepanvil-tui/src/idle_submit_actions.rs:handle_idle_submit:state.pending_pastes.clear", 4],
+  ["crates/deepanvil-tui/src/input_adapter.rs:adapt_key:modifiers.insert", 1],
+  ["crates/deepanvil-tui/src/input_adapter.rs:adapt_key:state.insert", 2],
+  ["crates/deepanvil-tui/src/input_adapter.rs:adapt_modifiers:adapted.insert", 1],
+  ["crates/deepanvil-tui/src/input_adapter.rs:adapt:key.modifiers.insert", 1],
+  // A refused suspend resumes the terminal at once.
+  ["crates/deepanvil-tui/src/input_runtime.rs:drive_terminal:driver.resume", 2],
+  ["crates/deepanvil-tui/src/input_runtime.rs:resume:self.session.resume", 1],
+  ["crates/deepanvil-tui/src/mention_search_manager.rs:drop:self.shutdown", 1],
+  ["crates/deepanvil-tui/src/mention_search_manager.rs:sync_at_cursor:state.mention.candidates.clear", 2],
+  [
+    "crates/deepanvil-tui/src/operation_controller.rs:remember_surface_delivery_watermark:self.lock_hosted().surface_delivery_watermarks.insert",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/operation_controller.rs:remember_surface_terminal_delivery:self.lock_hosted().surface_terminal_deliveries.insert",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/operation_controller.rs:hand_off_deliveries:last_delivery_ids.insert",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/operation_controller.rs:await_queue_interaction:hosted.queue_interactions.insert",
+    1,
+  ],
+  // Records local ordering metadata after a typed settings commit. The map
+  // does not mutate runtime policy or resolve an interaction.
+  [
+    "crates/deepanvil-tui/src/hosted_settings.rs:commit_hosted_settings:self.confirmed_full_access.insert",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/queued_input.rs:replace_runtime_projection:self.composers_by_id.insert",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/queued_input_actions.rs:send_composer_follow_up:state.atomic_skill_tokens.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/queued_input_actions.rs:send_composer_follow_up:state.mention_bindings.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/queued_input_actions.rs:send_composer_follow_up:state.pending_pastes.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/runtime_event_actions.rs:handle_runtime_event:state.atomic_skill_tokens.clear",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/queued_input_actions.rs:reset_after_running_slash:state.atomic_skill_tokens.clear",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/queued_input_actions.rs:reset_after_running_slash:state.mention_bindings.clear", 1],
+  ["crates/deepanvil-tui/src/queued_input_actions.rs:reset_after_running_slash:state.pending_pastes.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.announced_subagent_terminals.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.focused_workflow_tasks.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:apply_surface_projection_state:self.focused_workflow_tasks.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.focused_workflow_tasks.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.announced_subagent_terminals.clear", 1],
+  [
+    "crates/deepanvil-tui/src/workflow_panel.rs:emit_subagent_terminal_notices:self.announced_subagent_terminals.insert",
+    1,
+  ],
+  ["crates/deepanvil-tui/src/shortcuts.rs:normalize_key_parts:modifiers.insert", 1],
+  ["crates/deepanvil-tui/src/streaming_markdown.rs:finish:self.current_block.clear", 1],
+  ["crates/deepanvil-tui/src/streaming_markdown.rs:finish:self.partial_line.clear", 1],
+  ["crates/deepanvil-tui/src/surface_client.rs:parse_workflow_args:args.insert", 2],
+  ["crates/deepanvil-tui/src/terminal_presentation.rs:write_pending:self.pending_notifications.clear", 1],
+  ["crates/deepanvil-tui/src/terminal_presentation.rs:write_reset_title:self.pending_notifications.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:clear_matches:self.matches.clear", 1],
+  ["crates/deepanvil-tui/src/command_surface.rs:clear_query:self.query.clear", 1],
+  ["crates/deepanvil-tui/src/command_surface_actions.rs:handle_form_key:value.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:clear_query:self.matches.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:clear_query:self.query.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:insert_char:self.query.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:open_new:self.matches.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_search.rs:open_new:self.query.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:extract_text:current_line.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:invalidate:self.dirty_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:insert_rows:self.dirty_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:prepare_entry:self.spinner_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:rebuild_cumulative_heights:self.cumulative_heights.clear", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:reconcile_len:self.dirty_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:retain:self.dirty_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:retain:self.spinner_indices.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:search:search_index.entries.clear", 1],
+  ["crates/deepanvil-tui/src/input_history.rs:append_input_history:std::fs::OpenOptions::new().create", 1],
+  ["crates/deepanvil-tui/src/edit_highlight.rs:apply_edit_highlight_result:self.edit_highlights.applied.insert", 1],
+  ["crates/deepanvil-tui/src/edit_highlight.rs:clear_applied:self.applied.clear", 1],
+  ["crates/deepanvil-tui/src/edit_highlight.rs:reconfigure_edit_highlighting:self.applied.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_projection:self.candidates.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.messages.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.message_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.tool_call_indices.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.render_cache.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.script_runs.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear:queue.clear", 1],
+  ["crates/deepanvil-tui/src/input_history.rs:load_input_history:seen.insert", 2],
+  ["crates/deepanvil-tui/src/types.rs:rebuild_tool_call_indices:self.transcript.tool_call_indices.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_message_tracking:self.transcript.message_revisions.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_message_tracking:self.transcript.render_cache.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.approval_allowlist.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.pending_workflow_notifications.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.atomic_skill_tokens.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.mention_bindings.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.pending_pastes.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.returned_queue_entries.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.returned_queue_notices.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.announced_subagent_batches.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:sync_subagent_transcript_messages:self.announced_subagent_batches.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.announced_subagent_batches.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:reset_view_projection:self.background_workflow_tasks.clear", 1],
+  ["crates/deepanvil-tui/src/ui.rs:append_code_block:source_line.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:append_proposed_plan_lines:line.spans.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:render_markdown:opts.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:render_markdown:current_cell.clear", 1],
+  ["crates/deepanvil-tui/src/ui.rs:render_markdown:table_rows.clear", 2],
+  ["crates/deepanvil-tui/src/ui.rs:render_table_as_records:lines.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:render_textarea_visual_line:attached_zero_width.clear", 1],
+  ["crates/deepanvil-tui/src/hosted_session.rs:place_deliveries:seen.insert", 1],
+  ["crates/deepanvil-tui/src/hosted_session.rs:from_messages:saved.workflow_notes.insert", 1],
+  ["crates/deepanvil-tui/src/hosted_session.rs:convert_transcript:seen.insert", 1],
+  ["crates/deepanvil-tui/src/types.rs:replace_messages:self.transcript.pending_deliveries.clear", 1],
+  ["crates/deepanvil-tui/src/types.rs:clear_messages:self.transcript.pending_deliveries.clear", 1],
+  ["crates/deepanvil-tui/src/ui.rs:append_message_lines:line.spans.insert", 1],
+  ["crates/deepanvil-tui/src/hosted_session.rs:convert:self.tool_names.insert", 1],
+  ["crates/deepanvil-tui/src/hosted_session.rs:convert:self.scripts.insert", 1],
+  ["crates/deepanvil-tui/src/operation_controller.rs:newest_first_order:ordered_ids.insert", 1],
+  ["crates/deepanvil-tui/src/transcript_view.rs:materialize_rows:spans.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:append_assistant_markdown:line.spans.insert", 1],
+  ["crates/deepanvil-tui/src/ui.rs:append_diff_lines:line.spans.insert", 1],
+  ["crates/deepanvil-tui/src/command_ends.rs:learn:self.known.insert", 1],
+  ["crates/deepanvil-tui/src/command_ends.rs:saw_running:self.seen_running.insert", 1],
+  ["crates/deepanvil-tui/src/command_ends.rs:clear:self.known.clear", 1],
+  ["crates/deepanvil-tui/src/command_ends.rs:clear:self.seen_running.clear", 1],
+  ["crates/deepanvil-tui/src/state_reducer.rs:update:self.command_ends.clear", 1],
+  ["crates/deepanvil-tui/src/terminal_output.rs:with_end:fields.insert", 4],
+  ["crates/deepanvil-tui/src/welcome_art.rs:eye_pixels:eye.insert", 2],
+]);
+
+const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_ITEM_SITES = new Map([
+  [
+    "crates/deepanvil-tui/src/surface_actions.rs:launch_workflow:crate::surface_client::launch_workflow",
+    1,
+  ],
+  [
+    "crates/deepanvil-tui/src/surface_client.rs:stop_task:WorkflowControlAction::stop",
+    1,
+  ],
+]);
+const BASELINE_UNRESOLVED_USER_ACTION_SEND_SITES = new Map([]);
+
+const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
+  [
+    "crates/deepanvil-tui/src/surface_actions.rs:launch_workflow",
+    "580c07fc16f85dd8fcab1fc16c56b3647a6d550a9a5aef0c5889c68041c151dc",
+  ],
+  [
+    "crates/deepanvil-tui/src/surface_client.rs:stop_task",
+    "48622b931a8b00b98f0cad55fdfb19c665d1a70e0596feba00c75044d05f009e",
+  ],
+]);
+const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function requireArray(value, label) {
+  if (!Array.isArray(value)) {
+    fail(`${label} must be an array`);
+  }
+  return value;
+}
+
+function requireObject(value, label) {
+  if (value === null || Array.isArray(value) || typeof value !== "object") {
+    fail(`${label} must be an object`);
+  }
+  return value;
+}
+
+function requireNonemptyString(value, label) {
+  if (typeof value !== "string" || value.length === 0) {
+    fail(`${label} must be a nonempty string`);
+  }
+  return value;
+}
+
