@@ -618,3 +618,623 @@ const capabilitySource = readFileSync(
   path.join(repoRoot, "crates/deepanvil-windows-sandbox/src/capabilities.rs"),
   "utf8",
 );
+for (const marker of ["Sha256", "receipt_path", "verify_setup_for_workspace"]) {
+  assert.ok(
+    capabilitySource.includes(marker),
+    `Windows setup receipts must be workspace-scoped: ${marker}`,
+  );
+}
+const terminalServiceSource = readFileSync(
+  path.join(repoRoot, "crates/deepanvil-runtime/src/terminal_service.rs"),
+  "utf8",
+);
+assert.ok(
+  terminalServiceSource.includes("domain-restricted network sandbox is unavailable"),
+  "Windows domain-restricted network policy must fail closed until direct bypass is enforced",
+);
+const serverSource = readFileSync(
+  path.join(repoRoot, "crates/deepanvil-runtime/src/server.rs"),
+  "utf8",
+);
+assert.ok(
+  serverSource.includes("Windows domain-restricted network sandbox is unavailable"),
+  "Windows command/exec domain network policy must fail closed until direct bypass is enforced",
+);
+
+const workflowPath = path.join(repoRoot, ".github/workflows/windows-ci.yml");
+assert.ok(existsSync(workflowPath), "native Windows CI workflow must exist");
+const workflow = normalizeLineEndings(readFileSync(workflowPath, "utf8"));
+const releaseWorkflowPath = path.join(repoRoot, ".github/workflows/release.yml");
+assert.ok(existsSync(releaseWorkflowPath), "release workflow must exist");
+const releaseWorkflow = normalizeLineEndings(readFileSync(releaseWorkflowPath, "utf8"));
+const linuxWorkflowPath = path.join(
+  repoRoot,
+  ".github/workflows/runtime-contract.yml",
+);
+assert.ok(existsSync(linuxWorkflowPath), "Linux CI workflow must exist");
+const linuxWorkflow = normalizeLineEndings(
+  readFileSync(linuxWorkflowPath, "utf8"),
+);
+const pinnedNextestAction =
+  "taiki-e/install-action@4dc1969decfa71b34f25aa7f3dd4656654d9ad1e";
+for (const [source, label] of [
+  [workflow, "Windows CI"],
+  [linuxWorkflow, "Linux CI"],
+  [releaseWorkflow, "Release dry-run"],
+]) {
+  assert.ok(
+    source.includes(pinnedNextestAction) &&
+      !source.includes("taiki-e/install-action@nextest"),
+    `${label} must pin the nextest installer to the reviewed commit`,
+  );
+  const nextestCommands = source
+    .split("\n")
+    .filter((line) => line.includes("cargo nextest run"));
+  assert.ok(nextestCommands.length > 0, `${label} must run nextest`);
+  for (const command of nextestCommands) {
+    assert.ok(
+      command.includes("--retries 0"),
+      `${label} nextest commands must disable framework retries: ${command.trim()}`,
+    );
+  }
+}
+const installerSource = readFileSync(path.join(repoRoot, "install.ps1"), "utf8");
+const pullRequest = workflow.match(/  pull_request:\n([\s\S]*?)\n  push:/);
+assert.ok(pullRequest, "Windows CI must validate pull requests before merge");
+const push = workflow.match(/  push:\n([\s\S]*?)\n\npermissions:/);
+assert.ok(push, "Windows CI must validate relevant main-branch pushes");
+for (const marker of [
+  "branches: [main]",
+  '"npm/deepanvil/**"',
+  '"npm/deepanvil/**"',
+  '"install.ps1"',
+  '"scripts/release/**"',
+  '".github/workflows/release.yml"',
+  '".github/workflows/windows-ci.yml"',
+]) {
+  assert.ok(
+    pullRequest[1].includes(marker),
+    `Windows pull-request trigger must contain ${marker}`,
+  );
+}
+for (const marker of [
+  '"npm/deepanvil/**"',
+  '"npm/deepanvil/**"',
+  '"install.ps1"',
+  '"scripts/release/**"',
+  '".github/workflows/release.yml"',
+]) {
+  assert.ok(
+    push[1].includes(marker),
+    `Windows push trigger must contain ${marker}`,
+  );
+}
+const linuxPullRequest = linuxWorkflow.match(
+  /  pull_request:\n([\s\S]*?)\n  push:/,
+);
+assert.ok(linuxPullRequest, "Linux CI must validate pull requests before merge");
+const linuxPush = linuxWorkflow.match(/  push:\n([\s\S]*?)\n\npermissions:/);
+assert.ok(linuxPush, "Linux CI must validate relevant main-branch pushes");
+for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
+  for (const marker of [
+    "branches: [main]",
+    '"**/Cargo.toml"',
+    '"Cargo.lock"',
+    '".cargo/**"',
+    '"src/**"',
+    '"crates/**"',
+    '"tests/**"',
+    '"terminal_bench/**"',
+    '"npm/deepanvil/**"',
+    '"npm/deepanvil/**"',
+    '"scripts/**"',
+    '".config/nextest.toml"',
+    '".github/**"',
+  ]) {
+    assert.ok(
+      trigger.includes(marker),
+      `Linux PR/main trigger must contain ${marker}`,
+    );
+  }
+}
+for (const marker of [
+  "name: Linux",
+  "  linux-checks:",
+  "  linux-runtime:",
+  "  linux-tui-and-root:",
+  "  linux-full:",
+  "needs: [linux-checks, linux-runtime, linux-tui-and-root]",
+  "runs-on: ubuntu-22.04",
+  "timeout-minutes: 45",
+  pinnedNextestAction,
+  "sudo apt-get install -y ripgrep bubblewrap",
+  "python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v",
+  "node scripts/test-repository-hygiene.mjs",
+  "cargo nextest run --test tui_pty_contract --locked --profile ci-serial",
+  "cargo clippy --workspace --all-targets --locked",
+  "not (package(=deepanvil-runtime) | package(=deepanvil-tui) | package(=deepanvil-agent))",
+  "-p deepanvil-runtime --all-targets --locked --profile ci --no-fail-fast",
+  "-p deepanvil-tui -p deepanvil-agent --all-targets --locked --profile ci --no-fail-fast",
+  "generation_stop_terminal_mapping_preserves_not_started_reasons",
+  "surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch",
+]) {
+  assert.ok(
+    linuxWorkflow.includes(marker),
+    `Linux full CI workflow must contain ${marker}`,
+  );
+}
+for (const marker of [
+  "windows-latest",
+  "windows-11-arm",
+  "aarch64-pc-windows-msvc",
+  "shell: pwsh",
+  '$ErrorActionPreference = "Stop"',
+  "$PSNativeCommandUseErrorActionPreference = $true",
+  "node scripts/test-validate-windows-platform-boundaries.mjs",
+  "cargo check --workspace --all-targets --locked",
+  "cargo clippy --workspace --all-targets --locked",
+  pinnedNextestAction,
+  "cargo nextest list --workspace --all-targets --locked --color never",
+  "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
+  "cargo build --release --locked",
+  "target/release/deepanvil.exe",
+  "--version",
+  "restricted_windows_pty_session_keeps_terminal_and_resizes",
+  "deepanvil-windows-runner",
+  "deepanvil-windows-sandbox-setup",
+  "prompt_names_powershell_7_as_the_active_shell_dialect",
+  "altgr_char_is_normalized_to_text_input_on_windows_only",
+  "windows_standalone_update_uses_downloaded_powershell_installer",
+  "windows_npm_update_waits_for_running_deepanvil_before_replacing_package",
+]) {
+  assert.ok(workflow.includes(marker), `Windows CI workflow must contain ${marker}`);
+}
+const windowsX64ChecksJob = workflow.match(
+  /  native-x64-checks:\n([\s\S]*?)\n  native-x64-suite:/,
+);
+assert.ok(windowsX64ChecksJob, "Windows CI must define a native x64 checks shard");
+const windowsX64SuiteJob = workflow.match(
+  /  native-x64-suite:\n([\s\S]*?)\n  native-x64:/,
+);
+assert.ok(windowsX64SuiteJob, "Windows CI must define a native x64 suite shard");
+const windowsX64Gate = workflow.match(
+  /  native-x64:\n([\s\S]*?)\n  native-arm64-checks:/,
+);
+assert.ok(
+  windowsX64Gate?.[1].includes("needs: [native-x64-checks, native-x64-suite]"),
+  "Windows CI must aggregate x64 shards behind native-x64",
+);
+const windowsArm64ChecksJob = workflow.match(
+  /  native-arm64-checks:\n([\s\S]*?)\n  native-arm64-suite:/,
+);
+assert.ok(windowsArm64ChecksJob, "Windows CI must define a native ARM64 checks shard");
+const windowsArm64SuiteJob = workflow.match(
+  /  native-arm64-suite:\n([\s\S]*?)\n  native-arm64:/,
+);
+assert.ok(windowsArm64SuiteJob, "Windows CI must define a native ARM64 suite shard");
+const windowsArm64Gate = workflow.match(/  native-arm64:\n([\s\S]*)$/);
+assert.ok(
+  windowsArm64Gate?.[1].includes("needs: [native-arm64-checks, native-arm64-suite]"),
+  "Windows CI must aggregate ARM64 shards behind native-arm64",
+);
+const windowsX64Job = [null, `${windowsX64ChecksJob[1]}\n${windowsX64SuiteJob[1]}`];
+const windowsArm64Job = [null, `${windowsArm64ChecksJob[1]}\n${windowsArm64SuiteJob[1]}`];
+for (const [checksJob, suiteJob, label] of [
+  [windowsX64ChecksJob[1], windowsX64SuiteJob[1], "x64"],
+  [windowsArm64ChecksJob[1], windowsArm64SuiteJob[1], "ARM64"],
+]) {
+  const runnerBuild = "cargo build -p deepanvil-windows-runner --locked";
+  const fullSuite = "cargo nextest run --workspace --all-targets --locked";
+  const resourceSensitiveFilter =
+    "binary(=task_output_store) | binary(=subagent_recovery_contract) | binary(=subagent_contract) | binary(=session_server_contract) | test(/^acp::supervisor::tests::/)";
+  const resourceSensitiveGate =
+    `cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E '${resourceSensitiveFilter}'`;
+  const remainingSuiteGate =
+    `cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (${resourceSensitiveFilter})'`;
+  for (const [shard, shardName] of [[checksJob, `${label} checks`], [suiteJob, `${label} suite`]]) {
+    assert.ok(
+      shard.includes(runnerBuild),
+      `Windows ${shardName} CI must materialize the async-worker runner before integration tests`,
+    );
+    assert.ok(
+      shard.indexOf(runnerBuild) < shard.indexOf(fullSuite),
+      `Windows ${shardName} CI must build the runner before running nextest`,
+    );
+  }
+  assert.ok(
+    checksJob.includes(resourceSensitiveGate),
+    `Windows ${label} checks shard must run process- and persistence-heavy contracts in an isolated gate`,
+  );
+  assert.ok(
+    suiteJob.includes(remainingSuiteGate),
+    `Windows ${label} suite shard must exclude the resource-sensitive contracts from the remaining parallel suite`,
+  );
+}
+const nextestConfig = readFileSync(
+  path.join(repoRoot, ".config/nextest.toml"),
+  "utf8",
+);
+for (const marker of [
+  "[profile.ci]",
+  'default-filter = "not binary(=tui_pty_contract)"',
+  "fail-fast = false",
+  "test-threads = 2",
+  "retries = 2",
+  'slow-timeout = { period = "60s", terminate-after = 2 }',
+  "[profile.ci-serial]",
+  "test-threads = 1",
+  "threads-required = 2",
+  "console::review::",
+  "binary(=runtime_host)",
+  "test(/^subagent_observability_contract::/)",
+  "binary(=runtime_surface_interaction)",
+  "capability_mark_rails",
+  "older_incomplete_background_completion",
+  "external_tool_timeout_",
+  "in_flight_summary_request_stops_waiting_for_headers_when_cancelled",
+  "workflow_pause_resume_and_clone_control_persisted_run",
+  "server_mode_input_eof_cancels_pending_permission_request",
+  "production_connection_enforces_terminal_wait_canonical_result_limit",
+  "cancelling_prompt_terminalizes_outstanding_read_text_file_call",
+  "concurrent_terminals_from_one_tool_keep_cleanup_identity_exact",
+  "hook_timeout_kills_descendant_processes",
+  "subagent_batch_cancellation_stops_blocked_hook_and_unstarted_sibling",
+  "bash_commands_receive_eof_on_stdin_instead_of_inheriting_terminal",
+  "command_exec_streaming_filesystem_sandbox_denial_requests_permission_and_retries",
+  "binary(=task_output_store)",
+  "verifier_command_timeout_kills_descendant_processes",
+  "server_mode_interrupt_cancels_active_bash_tool_wait_and_accepts_next_turn",
+  "server_mode_reads_runtime_shell_session_incrementally",
+  "surface_goal_max_inner_continuation_is_durable_before_successor_execution",
+  "workflow_submit_streams_background_result",
+  "operation_panic_has_one_terminal_and_actor_reclaims_thread_state",
+  "panicking_goal_run_settles_outer_turn_and_fails_closed_to_paused",
+  "runtime_host_launches_saved_workflow_without_blocking_the_next_turn",
+  "binary(=subagent_contract)",
+  "binary(=session_server_contract)",
+  "test(/^acp::supervisor::tests::/)",
+  "failed_private_winner_append_retries_before_capability_reroute",
+  "distinct_capability_loss_is_reconciled_after_retained_retry",
+  "typed_task_foreground_commits_ownership_before_registry_visibility",
+]) {
+  assert.ok(
+    nextestConfig.includes(marker),
+    `nextest CI profile must contain ${marker}`,
+  );
+}
+const acpSupervisorSource = readNormalizedSource(
+  "crates/deepanvil-runtime/src/acp/supervisor/tests.rs",
+);
+assert.ok(
+  acpSupervisorSource.includes(
+    "#[cfg(windows)]\nconst TEST_TIMEOUT: Duration = Duration::from_secs(10);",
+  ),
+  "Windows ACP protocol tests must allow the ARM64 runner ten seconds per frame",
+);
+const runtimeHostContractSource = readNormalizedSource(
+  "crates/deepanvil-runtime/tests/runtime_host.rs",
+);
+assert.ok(
+  runtimeHostContractSource.includes(
+    "#[cfg(windows)]\nconst TEST_TIMEOUT: Duration = Duration::from_secs(10);",
+  ),
+  "Windows runtime host integration tests must allow ten seconds for process-backed workflows",
+);
+const taskRegistrySource = readNormalizedSource(
+  "crates/deepanvil-runtime/src/tasks.rs",
+);
+for (const marker of [
+  "ExclusiveFileLock::acquire(&self.index_lock_path())",
+  "ExclusiveFileLock::acquire(&target.index_lock_path())",
+  "ProcessJob::open_named(&async_worker_job_name(agent_id))",
+  ".contains_process(pid)",
+  "job.terminate(137)",
+]) {
+  assert.ok(
+    taskRegistrySource.includes(marker),
+    `task persistence and recovered workers must contain ${marker}`,
+  );
+}
+const workflowStateSource = readNormalizedSource(
+  "crates/deepanvil-runtime/src/workflow/state.rs",
+);
+for (const marker of [
+  "ExclusiveFileLock",
+  'join("run-state.lock")',
+  "with_run_mutation_lock",
+  "write_state_unlocked",
+]) {
+  assert.ok(
+    workflowStateSource.includes(marker),
+    `workflow state and control mutations must share the cross-process run lock: ${marker}`,
+  );
+}
+const providerSource = readNormalizedSource(
+  "crates/deepanvil-provider/src/lib.rs",
+);
+const runtimeHostSource = readNormalizedSource(
+  "crates/deepanvil-runtime/src/runtime_host.rs",
+);
+assert.ok(
+  runtimeHostSource.includes(
+    "Err(mpsc::TryRecvError::Disconnected) => {\n                                Some((HostShutdownActorState::NeedsDispatch, None))",
+  ),
+  "host shutdown must recheck an actor that exits after accepting idempotent shutdown",
+);
+assert.ok(
+  providerSource.includes(
+    "const STREAM_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50)",
+  ),
+  "synchronous provider cancellation must not wait on a one-second receive poll",
+);
+assert.ok(
+  pullRequest[1].includes('".config/nextest.toml"') &&
+    push[1].includes('".config/nextest.toml"'),
+  "Windows CI must run when the nextest profile changes",
+);
+
+for (const relativePath of [
+  "tests/session_server_contract.rs",
+  "tests/subagent_contract.rs",
+]) {
+  const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  assert.ok(
+    source.includes("Start-Sleep -Milliseconds"),
+    `${relativePath} must use the active Windows shell dialect for sleep hooks`,
+  );
+}
+const subagentContract = readFileSync(
+  path.join(repoRoot, "tests/subagent_contract.rs"),
+  "utf8",
+);
+const asyncSubagentLaunchContract = subagentContract.match(
+  /fn async_subagent_launches_without_blocking_parent_tool\(\) \{([\s\S]*?)\n}/,
+);
+assert.ok(
+  asyncSubagentLaunchContract,
+  "async subagent launch contract test must remain present",
+);
+assert.ok(
+  asyncSubagentLaunchContract[1].includes("async subagent launch failed") &&
+    asyncSubagentLaunchContract[1].includes(
+      "String::from_utf8_lossy(&output.stdout)",
+    ) &&
+    asyncSubagentLaunchContract[1].includes(
+      "String::from_utf8_lossy(&output.stderr)",
+    ),
+  "async subagent launch failures must report captured stdout and stderr",
+);
+const sessionServerContract = readFileSync(
+  path.join(repoRoot, "tests/session_server_contract.rs"),
+  "utf8",
+);
+const incrementalShellReadContract = sessionServerContract.slice(
+  sessionServerContract.indexOf(
+    "fn server_mode_reads_runtime_shell_session_incrementally()",
+  ),
+  sessionServerContract.indexOf(
+    "fn server_mode_shell_read_honors_output_byte_cap()",
+  ),
+);
+assert.ok(
+  incrementalShellReadContract.includes(
+    'assert_eq!(output_delta["final"], false)',
+  ) &&
+    incrementalShellReadContract.includes(
+      'assert_eq!(update["status"], "running")',
+    ) &&
+    !incrementalShellReadContract.includes(
+      "read_sent_at.elapsed() < Duration::from_millis(500)",
+    ),
+  "incremental shell reads must be proven by protocol state instead of runner wall-clock speed",
+);
+const workflowCliContract = readFileSync(
+  path.join(repoRoot, "tests/workflow_cli_contract.rs"),
+  "utf8",
+);
+assert.ok(
+  workflowCliContract.includes("mock_stream_delay_ms"),
+  "tests/workflow_cli_contract.rs must use the provider-native cross-platform delay",
+);
+assert.ok(
+  workflowCliContract.includes("wait_until_active"),
+  "tests/workflow_cli_contract.rs must wait for persisted active state instead of racing worker startup",
+);
+assert.ok(
+  workflowCliContract.includes(
+    'wait_for_workflow_status(temp.path(), Some(&home), task_id, "running")',
+  ),
+  "workflow pause/resume must wait for the persisted worker to be running before requesting pause",
+);
+const pauseResumeFixture = workflowCliContract.slice(
+  workflowCliContract.indexOf(
+    "fn workflow_pause_resume_and_clone_control_persisted_run()",
+  ),
+  workflowCliContract.indexOf(
+    "fn workflow_restart_commands_launch_from_persisted_run_record()",
+  ),
+);
+assert.ok(
+  pauseResumeFixture.includes("agent('first', { minHoldMs: 6000 })") &&
+    !pauseResumeFixture.includes("agent('mock_stream_delay_ms 6000')"),
+  "workflow pause/resume must create its pause window at the workflow runner boundary",
+);
+const terminalStopFixture = terminalServiceSource.slice(
+  terminalServiceSource.indexOf(
+    "fn stop_task_terminates_the_owned_process()",
+  ),
+  terminalServiceSource.indexOf(
+    "fn background_command_settles_without_poll()",
+  ),
+);
+assert.ok(
+  terminalStopFixture.includes("Duration::from_secs(10)") &&
+    terminalStopFixture.includes("host_long_running_command()"),
+  "Windows shell cancellation must stay bounded well below the fixture's natural completion",
+);
+for (const marker of [
+  "fn host_long_running_command()",
+  "ShellResolver::for_current_host()",
+  "ShellKind::Cmd",
+  "Start-Sleep -Seconds 30",
+  "ping 127.0.0.1 -n 31",
+]) {
+  assert.ok(
+    terminalServiceSource.includes(marker),
+    `terminal stop fixture must follow the resolved host shell: ${marker}`,
+  );
+}
+const bashToolSource = readNormalizedSource("crates/deepanvil-tools/src/bash.rs");
+const noisyCancelFixture = bashToolSource.slice(
+  bashToolSource.indexOf(
+    "fn noisy_streaming_cancel_does_not_deadlock_reader_shutdown()",
+  ),
+  bashToolSource.indexOf(
+    "fn bash_command_allows_additional_working_directory_writes()",
+  ),
+);
+assert.ok(
+  noisyCancelFixture.includes("execute_host_test_streaming_with_policy_or_cancel("),
+  "Windows noisy streaming cancellation must exercise the shared process core through the host test command",
+);
+const runtimeHostContract = readNormalizedSource(
+  "crates/deepanvil-runtime/tests/runtime_host.rs",
+);
+const generationApprovalFixture = runtimeHostContract.slice(
+  runtimeHostContract.indexOf(
+    "fn generation_scoped_approval_handler_controls_canonical_tool_execution()",
+  ),
+  runtimeHostContract.indexOf(
+    "fn request_scoped_approval_handler_remains_the_hosted_fallback()",
+  ),
+);
+assert.ok(
+  generationApprovalFixture.includes(
+    'HostedTurnRequest::new("edit notes.txt :: old => approved")',
+  ) &&
+    generationApprovalFixture.includes(
+      'event["payload"]["status"] == "completed"',
+    ),
+  "generation-scoped approval must use a portable successful write fixture and keep its completed terminal assertion",
+);
+const nativeLockBehaviorTests = [
+  "goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes",
+  "thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority",
+];
+for (const marker of nativeLockBehaviorTests) {
+  assert.ok(
+    windowsX64Job[1].includes(marker),
+    `Windows x64 CI must run the native lock behavior ${marker}`,
+  );
+  assert.ok(
+    windowsArm64Job[1].includes(marker),
+    `Windows ARM64 CI must run the native lock behavior ${marker}`,
+  );
+}
+for (const workflow of [windowsX64Job[1], windowsArm64Job[1], releaseWorkflow]) {
+  assert.doesNotMatch(workflow, /history_rename_search_and_compress_work_for_latest/,
+    "Windows behavior gates must not run the removed history filter");
+}
+const releaseWindowsX64Gate = releaseWorkflow.match(
+  /- name: Run native Windows x64 behavior gates[\s\S]*?(?=\n      - name:)/,
+);
+assert.ok(releaseWindowsX64Gate, "release workflow must define a native Windows x64 gate");
+const releaseWindowsArm64Gate = releaseWorkflow.match(
+  /- name: Run native Windows ARM64 behavior gates[\s\S]*?(?=\n      - name:)/,
+);
+assert.ok(
+  releaseWindowsArm64Gate,
+  "release workflow must define a native Windows ARM64 gate",
+);
+for (const gate of [releaseWindowsX64Gate[0], releaseWindowsArm64Gate[0]]) {
+  assert.ok(gate.includes("shell: pwsh"), "release Windows behavior gates must use PowerShell 7");
+  assert.ok(
+    gate.includes("github.event_name == 'workflow_dispatch'"),
+    "release Windows behavior gates must run only for explicit dry-run validation",
+  );
+  assert.ok(
+    gate.includes('$ErrorActionPreference = "Stop"') &&
+      gate.includes("$PSNativeCommandUseErrorActionPreference = $true"),
+    "release Windows behavior gates must fail on every native command error",
+  );
+  for (const marker of [
+    "cargo nextest list --workspace --all-targets --locked --color never",
+    "cargo build -p deepanvil-windows-runner --locked",
+    "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0",
+  ]) {
+    assert.ok(
+      gate.includes(marker),
+      `release Windows behavior gates must retain fail-closed inventory and the zero-retry full suite: ${marker}`,
+    );
+  }
+}
+for (const marker of [
+  "prompt_names_powershell_7_as_the_active_shell_dialect",
+  "altgr_char_is_normalized_to_text_input_on_windows_only",
+  "windows_standalone_update_uses_downloaded_powershell_installer",
+  "windows_npm_update_waits_for_running_deepanvil_before_replacing_package",
+  ...nativeLockBehaviorTests,
+]) {
+  assert.ok(
+    releaseWindowsX64Gate[0].includes(marker),
+    `release x64 gate must run the native Windows behavior contract ${marker}`,
+  );
+  assert.ok(
+    releaseWindowsArm64Gate[0].includes(marker),
+    `release ARM64 gate must run the native Windows behavior contract ${marker}`,
+  );
+}
+assert.ok(
+  releaseWorkflow.includes("- name: Verify tagged commit passed main gates") &&
+    releaseWorkflow.includes("checks: read") &&
+    releaseWorkflow.includes("actions: read") &&
+    releaseWorkflow.includes('test "$(git rev-parse origin/main)" = "$GITHUB_SHA"') &&
+    releaseWorkflow.includes("check-runs?per_page=100") &&
+    releaseWorkflow.includes("for name in linux-full native-x64 native-arm64") &&
+    releaseWorkflow.includes('.app.slug == "github-actions"') &&
+    releaseWorkflow.includes('-f head_sha="$GITHUB_SHA"') &&
+    releaseWorkflow.includes("-f event=push") &&
+    releaseWorkflow.includes("for workflow in Linux Windows") &&
+    releaseWorkflow.includes('.event == "push"'),
+  "tag releases must verify successful main checks for the exact tagged commit",
+);
+for (const marker of [
+  "deepanvil-windows-runner.exe",
+  "deepanvil-windows-sandbox-setup.exe",
+  "deepanvil-windows-runner.exe",
+  "deepanvil-windows-sandbox-setup.exe",
+  'Copy-Item "LICENSE"',
+  'Compress-Archive -Path "$stage/*"',
+]) {
+  assert.ok(releaseWorkflow.includes(marker), `release workflow must package ${marker}`);
+}
+const verifyReleaseWorkflow = readFileSync(path.join(repoRoot, ".github/workflows/verify-release.yml"), "utf8");
+for (const [source, label] of [[releaseWorkflow, "Release"], [verifyReleaseWorkflow, "Verify release"]]) {
+  for (const member of ["deepanvil.exe", "deepanvil-windows-runner.exe", "deepanvil-windows-sandbox-setup.exe", "deepanvil.exe", "deepanvil-windows-runner.exe", "deepanvil-windows-sandbox-setup.exe", "LICENSE"]) {
+    assert.ok(source.includes(`"${member}"`), `${label} must check Windows archive member ${member}`);
+  }
+}
+for (const marker of [
+  "deepanvil-windows-sandbox-setup.exe",
+  "$prefix-windows-runner.exe",
+  "deepanvil-windows-sandbox-setup.exe",
+  '"LICENSE"',
+  "SetupSandbox",
+  "RepairSandbox",
+  "RemoveSandbox",
+  "Chuanhui-Zheng/deepanvil",
+]) {
+  assert.ok(installerSource.includes(marker), `Windows installer must handle ${marker}`);
+}
+assert.ok(
+  installerSource.indexOf("if ($RemoveSandbox)") <
+    installerSource.indexOf("$target = Get-DeepAnvilTarget"),
+  "Windows sandbox removal must not require a release download",
+);
+for (const marker of ['operation = "remove"', '"repair"', '"provision"']) {
+  assert.ok(
+    installerSource.includes(marker),
+    `Windows installer must dispatch setup lifecycle operation ${marker}`,
+  );
+}
+console.log("windows platform boundary validator tests passed");
