@@ -2500,3 +2500,836 @@ function invariantRegistry() {
       "Goal generation identity is exact across Goal admission generation records replay and predecessor authorization",
       (manifest) => {
         assertContractKeys(
+          manifest.goal_generation_identity_contract,
+          ["fields", "attempts", "invariants", "outer_turn_origins"],
+          "goal_generation_identity_contract",
+        );
+        assertCondition(
+          manifest.goal_generation_identity_contract.invariants.length > 0,
+          "goal generation identity invariants are empty",
+        );
+      },
+    ],
+    [
+      "all revision boundaries use non-interchangeable typed wrappers",
+      (manifest) => {
+        assertUnique(manifest.revision_domain_variants, "revision_domain_variants");
+        assertCondition(
+          manifest.revision_domain_invariants.length === 5,
+          "revision domain invariants must have 5 checks",
+        );
+        assertContractText(
+          manifest.revision_domain_invariants,
+          ["never compared across domains", "generic Revision is forbidden"],
+          "revision domain invariants",
+        );
+      },
+    ],
+    [
+      "McpCatalogQuery Lookup miss is outer SurfaceReadResult NotFound and Entry is non-optional",
+      (manifest) => {
+        assertCondition(
+          manifest.mcp_catalog_query_contract.lookup_miss === "SurfaceReadResult.NotFound",
+          "MCP lookup miss must be outer NotFound",
+        );
+        assertCondition(
+          manifest.mcp_catalog_query_contract.page_value_variants.includes(
+            "Entry(SurfaceCatalogEntry)",
+          ),
+          "MCP catalog Entry must be non-optional",
+        );
+      },
+    ],
+    [
+      "JSONL runtimeWorkspaceRoots presence distinguishes omitted from explicit empty clear",
+      (manifest) =>
+        assertContractText(
+          manifest.runtime_settings_patch_contract.jsonl_presence_rules,
+          ["runtimeWorkspaceRoots", "omitted", "empty"],
+          "JSONL runtime settings presence rules",
+        ),
+    ],
+    [
+      "SurfaceDataValue preserves unsigned integers and sorted unique DisplayText object keys including empty",
+      (manifest) => {
+        assertCondition(
+          manifest.surface_data_value_variants.includes("Unsigned(u64)"),
+          "SurfaceDataValue must preserve unsigned integers",
+        );
+        assertCondition(
+          manifest.surface_data_value_variants.includes(
+            "Object(SortedUniqueDisplayTextKeysIncludingEmpty)",
+          ),
+          "SurfaceDataValue object keys must be sorted and unique",
+        );
+      },
+    ],
+    [
+      "released JSONL pagination filtering metadata and turn-control decoder behavior is exact",
+      (manifest) => {
+        assertContractKeys(
+          manifest.jsonl_pagination_filter_contract,
+          ["filter_rules", "cursor_binding", "client_bounds"],
+          "jsonl_pagination_filter_contract",
+        );
+        assertCondition(
+          manifest.jsonl_legacy_turn_control_vectors.length > 0 &&
+            manifest.jsonl_history_query_vectors.length > 0,
+          "JSONL pagination or control vectors are empty",
+        );
+      },
+    ],
+    [
+      "released JSONL has exactly 38 request spellings and 66 serialized event discriminators split into 41 runtime/history/error/turn and 25 service events",
+      (manifest) => {
+        assertCondition(manifest.jsonl_request_inventory.length === 38, "JSONL requests must be 38");
+        assertCondition(manifest.jsonl_event_inventory.length === 41, "JSONL events must be 41");
+        assertCondition(
+          manifest.jsonl_preserved_service_event_names.length === 25,
+          "JSONL service events must be 25",
+        );
+      },
+    ],
+    [
+      "SurfaceCommitBatch is the sole public linearization unit and every batch passes event/byte preflight before WAL/source mutation/receipt",
+      (manifest) => {
+        const limits = manifest.closed_inventory.surface_commit_batch_limits;
+        assertCondition(limits.event_limit === 1024, "surface batch event limit must be 1024");
+        assertCondition(
+          limits.canonical_encoded_byte_limit === 8_388_608,
+          "surface batch canonical byte limit must be 8388608",
+        );
+        assertContractText(
+          manifest.surface_snapshot_contract,
+          ["SurfaceCommitBatch", "precommit", "WAL"],
+          "surface snapshot contract",
+        );
+      },
+    ],
+    [
+      "cursor attach accepts only complete batch boundaries and replay/subscription items are complete batches or typed gaps/seals",
+      (manifest) => {
+        assertContractText(
+          manifest.attach_contract,
+          ["complete batch boundary", "SurfaceCommitBatch", "Gap", "Sealed"],
+          "attach contract",
+        );
+        assertExactArray(
+          manifest.closed_inventory.surface_commit_batch_variants,
+          ["Batch", "Gap", "Sealed"],
+          "surface commit batch variants",
+        );
+      },
+    ],
+    [
+      "Goal continuation Admit and Stop decisions are atomic with GenerationStopped and no stopped-without-successor/finalization state is recoverable",
+      (manifest) => {
+        assertContractKeys(
+          manifest.goal_stop_contract,
+          ["admit_batch", "stop_batch", "recovery", "terminal_rule"],
+          "goal_stop_contract",
+        );
+        assertContractText(
+          manifest.goal_stop_contract,
+          ["GenerationStopped"],
+          "goal stop contract",
+        );
+      },
+    ],
+    [
+      "Goal recovery closes stale run with exact closed-run receipt and current_run=None; no automatic admission",
+      (manifest) =>
+        assertContractText(
+          manifest.goal_stop_contract.recovery,
+          ["current_run=None", "never auto-admits"],
+          "goal recovery contract",
+        ),
+    ],
+    [
+      "every DeferredMutation carries one closed DeferredRepair variant with exact state/token equality and nonempty missing work",
+      (manifest) => {
+        assertCondition(
+          manifest.deferred_state_repair_matrix.length === 10,
+          "deferred repair matrix must have 10 rows",
+        );
+        assertCondition(
+          manifest.deferred_state_nonempty_invariants.length === 5,
+          "deferred nonempty invariants must have 5 rows",
+        );
+        assertContractText(
+          manifest.deferred_state_nonempty_invariants,
+          ["nonempty", "byte-for-byte"],
+          "deferred nonempty invariants",
+        );
+      },
+    ],
+    [
+      "FinalizingDegraded MissingFinalization accepts only RetryFinalization while TerminalProjectionPending accepts only local RetryProjection",
+      (manifest) => {
+        const text = JSON.stringify(manifest.deferred_state_repair_matrix);
+        assertCondition(
+          text.includes("MissingFinalization") &&
+            text.includes("RetryFinalization") &&
+            text.includes("TerminalProjectionPending") &&
+            text.includes("RetryProjection"),
+          "FinalizingDegraded repair routing is incomplete",
+        );
+      },
+    ],
+    [
+      "shutdown plan/output/ack values are a sorted exact bijection; recorded-only catalog receipts and final HostLifecycle ordering are enforced",
+      (manifest) => {
+        assertContractKeys(
+          manifest.shutdown_contract,
+          ["plan", "output_bijection", "close_receipts", "zero_thread_host"],
+          "shutdown_contract",
+        );
+        assertContractText(
+          manifest.shutdown_contract,
+          ["HostLifecycle", "recorded"],
+          "shutdown contract",
+        );
+      },
+    ],
+    [
+      "native interaction answers contain no authority; bound runtime injects route/grant/response/fingerprint and legacy JSONL policies are capability-bound",
+      (manifest) => {
+        assertContractKeys(
+          manifest.interaction_answer_contract,
+          ["client_type", "bound_type", "authority_injection", "policies"],
+          "interaction_answer_contract",
+        );
+        assertContractText(
+          manifest.interaction_answer_contract,
+          ["route", "grant", "response", "AuthorityFingerprint"],
+          "interaction answer contract",
+        );
+      },
+    ],
+    [
+      "JSONL permission/respond enters JsonlOpaquePermissionRouter; safe receipt tombstones replay only identical keyed identity and write failure retires routes",
+      (manifest) => {
+        assertContractText(
+          manifest.jsonl_permission_router_vectors,
+          ["safe_decision_scope", "same_id_same_digest", "write", "retire"],
+          "JSONL permission router vectors",
+        );
+        const route = manifest.jsonl_routing_matrix.find((row) => row[0] === "permission/respond");
+        assertCondition(route?.[1] === "OpaquePermissionRouter", "JSONL permission route owner drifted");
+      },
+    ],
+    [
+      "ACP ToolApproval projection is total only for exact AllowOnce/RejectOnce options and never fabricates Thread/Operation scope",
+      (manifest) => {
+        const row = manifest.acp_projection_matrix.find(
+          (candidate) => candidate[0] === "Interaction.ToolApproval",
+        );
+        assertContractText(
+          row,
+          ["AllowOnce", "RejectOnce", "no Thread/Operation"],
+          "ACP ToolApproval projection",
+        );
+      },
+    ],
+    [
+      "typed session/thread/MCP/input cursors use signed opaque authenticators; LegacyJsonl offset cursor is the sole compatibility exception",
+      (manifest) => {
+        assertContractText(
+          manifest.closed_inventory.surface_cursor_authenticator_domains,
+          ["Session", "Thread", "Mcp", "Input"],
+          "surface cursor domains",
+        );
+        assertContractKeys(
+          manifest.legacy_jsonl_offset_cursor_contract,
+          ["fields", "parse_rules", "page_rules"],
+          "legacy JSONL offset cursor contract",
+        );
+      },
+    ],
+    [
+      "MCP malformed descriptors have one explicit diagnostic/omission disposition and cannot become binding authority",
+      (manifest) =>
+        assertContractText(
+          manifest.mcp_catalog_query_contract.negative,
+          ["adapter-side miss encoding"],
+          "MCP malformed descriptor disposition",
+        ),
+    ],
+    [
+      "operation patch inventory has exactly 21 variants including input failure, suspension rebase, and finalization settlement",
+      (manifest) => {
+        const variants = manifest.closed_inventory.operation_patch_variants;
+        assertCondition(variants.length === 21, "operation patch inventory must have 21 variants");
+        for (const required of [
+          "InputBindingsFailed",
+          "SuspensionRebasedAfterUnstartedResume",
+          "FinalizationSettlementRecorded",
+        ]) {
+          assertCondition(variants.includes(required), `operation patch inventory is missing ${required}`);
+        }
+      },
+    ],
+    [
+      "operation transition inventory has exactly 11 legal edges including suspension rebase and terminal projection repair",
+      (manifest) => {
+        assertCondition(manifest.operation_transitions.length === 11, "operation transitions must have 11 edges");
+        assertContractText(
+          manifest.operation_transitions,
+          ["SuspensionRebasedAfterUnstartedResume", "RetryProjection"],
+          "operation transitions",
+        );
+      },
+    ],
+    [
+      "operation terminal mapping has exactly 66 exhaustive rows and contains no impossible Completed(Failed) or ExecutionFailed(Verification|Persistence) source",
+      (manifest) => {
+        assertCondition(
+          manifest.operation_terminal_mapping.length === 66,
+          "operation terminal mapping must contain 66 rows",
+        );
+        for (const row of manifest.operation_terminal_mapping) {
+          if (
+            row[0] === "Completed(Failed)" ||
+            row[0] === "ExecutionFailed(Verification)" ||
+            row[0] === "ExecutionFailed(Persistence)"
+          ) {
+            fail(`operation terminal mapping contains impossible source ${row[0]}`);
+          }
+        }
+      },
+    ],
+    [
+      "Task, Workflow run, Workflow phase, Workflow agent attempt, and Subagent transitions are closed and terminal states are absorbing",
+      (manifest) => {
+        for (const [table, terminals] of Object.entries(TERMINAL_TRANSITION_STATES)) {
+          assertCondition(
+            manifest[table].every((row) => !terminals.includes(row[0].split("(")[0])),
+            `${table} has a non-absorbing terminal state`,
+          );
+        }
+      },
+    ],
+    [
+      "ACP prompt binding states and transitions are closed; reservation and terminal cursor witnesses precede bound cancellation and response writing",
+      (manifest) => {
+        assertExactArray(
+          manifest.acp_prompt_binding_states,
+          [
+            "Decoded",
+            "Reserved",
+            "Bound",
+            "TerminalGated",
+            "ResponseWriting",
+            "Completed",
+            "TransportRetired",
+          ],
+          "ACP prompt binding states",
+        );
+        assertCondition(
+          manifest.acp_prompt_binding_transitions.length === 10,
+          "ACP prompt binding transitions must have 10 rows",
+        );
+        assertContractText(
+          manifest.acp_prompt_binding_transitions,
+          ["reservation", "terminal", "cursor", "response"],
+          "ACP prompt binding transitions",
+        );
+      },
+    ],
+    [
+      "ACP capability results pass a 4 MiB canonical construction limit below the 8 MiB surface batch limit",
+      (manifest) => {
+        const capability = manifest.acp_capability_result_size_contract.canonical_byte_limit;
+        const batch = manifest.closed_inventory.surface_commit_batch_limits.canonical_encoded_byte_limit;
+        assertCondition(capability === 4_194_304, "ACP capability limit must be 4 MiB");
+        assertCondition(batch === 8_388_608 && capability < batch, "ACP limit must remain below batch limit");
+      },
+    ],
+    [
+      "JSONL supervisor close, sole-owner routing, bounded live admission with typed rejection settlement, direct responder, runtime durable repair transfer, exact repair/fixed-service settlement coverage, single typed IO failure, and lookup/insertion tombstone machines are closed",
+      (manifest) => {
+        assertCondition(manifest.jsonl_supervisor_close_matrix.length === 6, "JSONL close matrix is open");
+        assertCondition(manifest.jsonl_routing_matrix.length === 10, "JSONL routing matrix is open");
+        for (const contract of [
+          "jsonl_live_request_contract",
+          "jsonl_direct_responder_contract",
+          "jsonl_runtime_durable_repair_contract",
+          "jsonl_committed_repair_contract",
+          "jsonl_service_settlement_contract",
+          "jsonl_supervisor_failure_identity_contract",
+          "jsonl_tombstone_contract",
+        ]) {
+          assertCondition(Object.keys(manifest[contract]).length > 0, `${contract} must not be empty`);
+        }
+      },
+    ],
+    [
+      "generic repair exact retries reconstruct the original typed value, receipts, and waiter without rerunning effects",
+      (manifest) => {
+        assertContractKeys(
+          manifest.generic_repair_replay_contract,
+          ["conflict", "effect_rule", "ordering", "success"],
+          "generic_repair_replay_contract",
+        );
+        assertContractText(
+          manifest.generic_repair_replay_contract,
+          ["original", "receipt", "waiter"],
+          "generic repair replay contract",
+        );
+      },
+    ],
+    [
+      "shutdown repair returns retained exact CloseThread or ShutdownHost output after surface sealing",
+      (manifest) => {
+        assertExactArray(
+          manifest.retained_shutdown_output_variants,
+          ["CloseThread(CloseThreadOutput)", "ShutdownHost(ShutdownHostOutput)"],
+          "retained shutdown output variants",
+        );
+        assertContractText(
+          manifest.shutdown_contract.repair,
+          ["retained", "never rescans"],
+          "shutdown repair contract",
+        );
+      },
+    ],
+  ]);
+}
+
+function validateNamedInvariants(manifest, reviewedManifest) {
+  const invariants = requireArray(
+    manifest.phase_0a_manifest_invariants,
+    "phase_0a_manifest_invariants",
+  );
+  assertUnique(invariants, "phase_0a_manifest_invariants");
+  const registry = invariantRegistry();
+  for (const invariant of invariants) {
+    if (!registry.has(invariant)) fail(`unknown phase_0a_manifest_invariant: ${invariant}`);
+  }
+  for (const invariant of registry.keys()) {
+    if (!invariants.includes(invariant)) fail(`missing phase_0a_manifest_invariant: ${invariant}`);
+  }
+  assertExactArray(invariants, [...registry.keys()], "phase_0a_manifest_invariants order");
+  assertCondition(registry.size === 61, "all 61 invariant handlers must be registered");
+  const bindings = [];
+  for (const invariant of invariants) {
+    const paths = new Set();
+    registry.get(invariant)(tracedManifest(manifest, paths));
+    assertCondition(paths.size > 0, `invariant has no reviewed path binding: ${invariant}`);
+    bindings.push([invariant, paths]);
+  }
+
+  const gate = requireObject(manifest.phase_0b_gate, "phase_0b_gate");
+  assertCondition(
+    gate.requires_written_review_of_this_exact_manifest === true,
+    "phase_0b_gate must require exact-manifest written review",
+  );
+  assertCondition(
+    gate.production_code_authorized === false,
+    "phase_0b_gate must keep production code unauthorized",
+  );
+  if (reviewedManifest) {
+    for (const [invariant, paths] of bindings) {
+      for (const pathName of paths) {
+        assertReviewedFragment(manifest, reviewedManifest, pathName, `invariant ${invariant}`);
+      }
+    }
+  }
+}
+
+export function validateManifestStructure(manifest, { reviewedManifest } = {}) {
+  requireObject(manifest, "manifest");
+  if (reviewedManifest !== undefined) requireObject(reviewedManifest, "reviewedManifest");
+  if (manifest.schema_version !== 1) fail("schema_version must be 1");
+  requireNonemptyString(manifest.contract_version, "contract_version");
+  requireNonemptyString(manifest.normative_document, "normative_document");
+  validateTables(manifest);
+  validateClosedInventories(manifest);
+  const privateCommands = requireArray(
+    manifest.closed_inventory.private_thread_command_additions,
+    "private_thread_command_additions",
+  );
+  assertCondition(privateCommands.length === 3, "private_thread_command_additions must contain 3 variants");
+  assertUnique(privateCommands, "private_thread_command_additions");
+  validateRuntimeSurfacePublicExportManifest(manifest);
+  validateCommands(manifest, "thread_commands", "surface_commands", "thread_command_dispositions");
+  validateCommands(manifest, "host_commands", "surface_host_commands", "host_dispositions");
+  validateAcpDispositions(manifest);
+  validateAcknowledgementForms(manifest);
+  validateTransitions(manifest);
+  validateTestGenerators(manifest);
+  validateNamedInvariants(manifest, reviewedManifest);
+  if (reviewedManifest && canonicalJson(manifest) !== canonicalJson(reviewedManifest)) {
+    fail("reviewed manifest whole-document drift outside invariant bindings");
+  }
+}
+
+function git(repoRoot, args, options = {}) {
+  return execFileSync("git", args, {
+    cwd: repoRoot,
+    encoding: options.encoding ?? "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function relativeRepoPath(repoRoot, absolutePath) {
+  const relative = path.relative(repoRoot, absolutePath).split(path.sep).join("/");
+  if (relative.startsWith("../") || relative === "..") {
+    fail(`${absolutePath} is outside repository root`);
+  }
+  return relative;
+}
+
+function checkedRepoFile(repoRoot, relativePath, label) {
+  requireNonemptyString(relativePath, label);
+  const absolutePath = path.resolve(repoRoot, relativePath);
+  if (relativeRepoPath(repoRoot, absolutePath).startsWith("../") || !existsSync(absolutePath)) {
+    fail(`${label} does not exist: ${relativePath}`);
+  }
+  return absolutePath;
+}
+
+export function validateArtifactBundle(manifest, { repoRoot }) {
+  const bundle = requireObject(manifest.artifact_bundle, "artifact_bundle");
+  const privatePath = checkedRepoFile(
+    repoRoot,
+    bundle.private_contract_path,
+    "private contract path",
+  );
+  if (manifest.normative_document !== bundle.private_contract_path) {
+    fail("normative_document does not match artifact_bundle.private_contract_path");
+  }
+  const privateHash = canonicalSha256(readFileSync(privatePath));
+  if (privateHash !== bundle.private_contract_sha256) {
+    fail("private contract SHA-256 mismatch");
+  }
+
+  const designPath = checkedRepoFile(repoRoot, bundle.parent_design_path, "parent design path");
+  if (manifest.baseline.design_commit !== bundle.parent_design_commit) {
+    fail("parent design commit backlink mismatch");
+  }
+  if (manifest.baseline.design_blob !== bundle.parent_design_blob) {
+    fail("parent design blob backlink mismatch");
+  }
+  const committedBlob = git(repoRoot, [
+    "rev-parse",
+    `${bundle.parent_design_commit}:${bundle.parent_design_path}`,
+  ]).trim();
+  if (committedBlob !== bundle.parent_design_blob) fail("parent design git blob mismatch");
+  const currentBlob = git(repoRoot, ["hash-object", designPath]).trim();
+  if (currentBlob !== bundle.parent_design_blob) fail("current parent design blob mismatch");
+  const currentDesignHash = canonicalSha256(readFileSync(designPath));
+  if (currentDesignHash !== bundle.parent_design_sha256) {
+    fail("parent design SHA-256 mismatch");
+  }
+  const committedDesign = git(
+    repoRoot,
+    ["show", `${bundle.parent_design_commit}:${bundle.parent_design_path}`],
+    { encoding: "buffer" },
+  );
+  if (canonicalSha256(committedDesign) !== bundle.parent_design_sha256) {
+    fail("parent design commit SHA-256 backlink mismatch");
+  }
+}
+
+export function validateArtifactDigest(digest, { repoRoot, sourceOverrides }) {
+  requireObject(digest, "artifact digest");
+  if (digest.schema_version !== 1) fail("artifact digest schema_version must be 1");
+  if (digest.algorithm !== "sha256") fail("artifact digest algorithm must be sha256");
+  const artifacts = requireArray(digest.artifacts, "artifact digest artifacts");
+  assertExactArray(
+    artifacts.map((artifact) => artifact.path),
+    REVIEWED_ARTIFACT_PATHS,
+    "artifact digest paths",
+  );
+  for (const [index, artifact] of artifacts.entries()) {
+    requireObject(artifact, `artifact digest row ${index}`);
+    const artifactPath = requireNonemptyString(
+      artifact.path,
+      `artifact digest row ${index} path`,
+    );
+    if (!/^[0-9a-f]{64}$/.test(artifact.sha256 ?? "")) {
+      fail(`artifact digest row ${index} must contain a lowercase SHA-256`);
+    }
+    const bytes = sourceOverrides?.has(artifactPath)
+      ? Buffer.from(sourceOverrides.get(artifactPath), "utf8")
+      : readFileSync(checkedRepoFile(repoRoot, artifactPath, `${artifactPath} digest source`));
+    if (canonicalSha256(bytes) !== artifact.sha256) {
+      fail(`artifact digest SHA-256 mismatch for ${artifactPath}`);
+    }
+  }
+}
+
+function rustCharLiteralEnd(source, start) {
+  if (source[start] !== "'") return undefined;
+  let index = start + 1;
+  if (source[index] === "\\") {
+    index += 1;
+    const escape = source[index];
+    if (["0", "n", "r", "t", "\\", "'", '"'].includes(escape)) {
+      index += 1;
+    } else if (escape === "x" && /^[0-9A-Fa-f]{2}/.test(source.slice(index + 1))) {
+      index += 3;
+    } else if (escape === "u" && source[index + 1] === "{") {
+      const close = source.indexOf("}", index + 2);
+      const digits = source.slice(index + 2, close).replaceAll("_", "");
+      if (close < 0 || !/^[0-9A-Fa-f]{1,6}$/.test(digits)) {
+        return undefined;
+      }
+      index = close + 1;
+    } else {
+      return undefined;
+    }
+  } else {
+    const codePoint = source.codePointAt(index);
+    if (codePoint === undefined) return undefined;
+    const character = String.fromCodePoint(codePoint);
+    if (["'", "\\", "\n", "\r", "\t"].includes(character)) return undefined;
+    index += character.length;
+  }
+  return source[index] === "'" ? index + 1 : undefined;
+}
+
+function stripRustComments(source) {
+  const cached = rustCommentStripCache.get(source);
+  if (cached !== undefined) return cached;
+  let output = "";
+  let state = "code";
+  let blockDepth = 0;
+  let escaped = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index];
+    const next = source[index + 1];
+    if (state === "line-comment") {
+      if (character === "\n") {
+        output += character;
+        state = "code";
+      }
+      continue;
+    }
+    if (state === "block-comment") {
+      if (character === "/" && next === "*") {
+        blockDepth += 1;
+        index += 1;
+      } else if (character === "*" && next === "/") {
+        blockDepth -= 1;
+        index += 1;
+        if (blockDepth === 0) state = "code";
+      } else if (character === "\n") {
+        output += character;
+      }
+      continue;
+    }
+    if (state === "string") {
+      output += character;
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === '"') state = "code";
+      continue;
+    }
+    if (character === "/" && next === "/") {
+      state = "line-comment";
+      index += 1;
+    } else if (character === "/" && next === "*") {
+      state = "block-comment";
+      blockDepth = 1;
+      index += 1;
+    } else {
+      output += character;
+      if (character === '"') state = "string";
+      else if (character === "'") {
+        const end = rustCharLiteralEnd(source, index);
+        if (end !== undefined) {
+          output += source.slice(index + 1, end);
+          index = end - 1;
+        }
+      }
+    }
+  }
+  rustCommentStripCache.set(source, output);
+  return output;
+}
+
+function variantName(chunk) {
+  let remaining = chunk.trim();
+  while (remaining.startsWith("#[")) {
+    let depth = 0;
+    let end = -1;
+    let quote;
+    let escaped = false;
+    for (let index = 1; index < remaining.length; index += 1) {
+      const character = remaining[index];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (character === "\\") escaped = true;
+        else if (character === quote) quote = undefined;
+        continue;
+      }
+      if (character === '"') {
+        quote = character;
+      } else if (character === "'") {
+        const charEnd = rustCharLiteralEnd(remaining, index);
+        if (charEnd !== undefined) index = charEnd - 1;
+      } else if (character === "[") depth += 1;
+      else if (character === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          end = index;
+          break;
+        }
+      }
+    }
+    if (end < 0) fail("unterminated Rust enum attribute");
+    remaining = remaining.slice(end + 1).trimStart();
+  }
+  return remaining.match(/^([A-Za-z][A-Za-z0-9_]*)/)?.[1];
+}
+
+export function parseRustEnum(source, declaration) {
+  let byDecl = rustEnumParseCache.get(source);
+  if (byDecl?.has(declaration)) return [...byDecl.get(declaration)];
+  const uncommented = stripRustComments(source);
+  const declarationIndex = uncommented.indexOf(declaration);
+  if (declarationIndex < 0) fail(`missing Rust enum declaration ${declaration}`);
+  const bodyStart = declarationIndex + declaration.length;
+  const variants = [];
+  let chunk = "";
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let stringDelimiter;
+  let escaped = false;
+  const pushChunk = () => {
+    const name = variantName(chunk);
+    if (name) variants.push(name);
+    chunk = "";
+  };
+  const body = uncommented.slice(bodyStart);
+  for (let index = 0; index < body.length; index += 1) {
+    const character = body[index];
+    if (stringDelimiter) {
+      chunk += character;
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === stringDelimiter) stringDelimiter = undefined;
+      continue;
+    }
+    if (character === '"') {
+      stringDelimiter = character;
+      chunk += character;
+      continue;
+    }
+    if (character === "'") {
+      const charEnd = rustCharLiteralEnd(body, index);
+      if (charEnd !== undefined) {
+        chunk += body.slice(index, charEnd);
+        index = charEnd - 1;
+        continue;
+      }
+    }
+    if (
+      character === "}" &&
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      bracketDepth === 0
+    ) {
+      pushChunk();
+      break;
+    }
+    if (character === "{") braceDepth += 1;
+    else if (character === "}" && braceDepth > 0) braceDepth -= 1;
+    else if (character === "(") parenDepth += 1;
+    else if (character === ")") parenDepth -= 1;
+    else if (character === "[") bracketDepth += 1;
+    else if (character === "]") bracketDepth -= 1;
+    if (
+      character === "," &&
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      bracketDepth === 0
+    ) {
+      pushChunk();
+    } else {
+      chunk += character;
+    }
+  }
+  if (!byDecl) {
+    byDecl = new Map();
+    rustEnumParseCache.set(source, byDecl);
+  }
+  byDecl.set(declaration, variants);
+  return [...variants];
+}
+
+export function parseRuntimeSurfacePublicExports(source) {
+  const code = maskRustNonCode(source);
+  const exportsByModule = {};
+  const declarations = [...code.matchAll(/\bpub\s+use\s+([a-z_][a-z0-9_]*)\s*::/g)];
+  for (const declaration of declarations) {
+    const moduleName = declaration[1];
+    const bodyStart = declaration.index + declaration[0].length;
+    const declarationEnd = code.indexOf(";", bodyStart);
+    if (declarationEnd < 0) fail(`unterminated public export for ${moduleName}`);
+    const body = code.slice(bodyStart, declarationEnd).trim();
+    if (body === "*") {
+      fail(`runtime-surface public exports must be explicit; found pub use ${moduleName}::*`);
+    }
+    if (exportsByModule[moduleName]) {
+      fail(`runtime-surface module ${moduleName} has more than one public export declaration`);
+    }
+    const names = (body.startsWith("{") && body.endsWith("}")
+      ? body.slice(1, -1)
+      : body
+    )
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean);
+    for (const name of names) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        fail(`runtime-surface public export ${moduleName}::${name} is not an exact identifier`);
+      }
+    }
+    assertUnique(names, `runtime-surface ${moduleName} public exports`);
+    exportsByModule[moduleName] = names.sort();
+  }
+  return exportsByModule;
+}
+
+export function parseSurfaceFacadeExports(source) {
+  const code = maskRustNonCode(source);
+  const declaration = /\bpub\s+use\s+crate::runtime_surface::\s*\{/.exec(code);
+  if (!declaration) {
+    if (/\bpub\s+use\s+crate::runtime_surface::\s*\*/.test(code)) {
+      fail("surface facade exports must be explicit");
+    }
+    fail("surface facade export declaration is missing");
+  }
+  const bodyStart = declaration.index + declaration[0].lastIndexOf("{");
+  const bodyEnd = matchingBraceEnd(code, bodyStart, "surface facade export");
+  const names = code
+    .slice(bodyStart + 1, bodyEnd - 1)
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  for (const name of names) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      fail(`surface facade export ${name} is not an exact identifier`);
+    }
+  }
+  assertUnique(names, "surface facade exports");
+  return names;
+}
+
+export function assertNoProductionRuntimeSurfaceSiblingGlobs(source, moduleName) {
+  const production = maskCfgTestItems(source);
+  for (const declaration of rustUseDeclarations(production)) {
+    if (declaration.path === "super::*") {
+      fail(`runtime-surface ${moduleName} production imports must be explicit; found use super::*`);
+    }
+  }
+}
+
+function readRepoSource(repoRoot, relativePath, sourceOverrides) {
+  const normalized = relativePath.split(path.sep).join("/");
+  if (sourceOverrides?.has(normalized)) return sourceOverrides.get(normalized);
+  const cacheKey = `${path.resolve(repoRoot)}\0${normalized}`;
