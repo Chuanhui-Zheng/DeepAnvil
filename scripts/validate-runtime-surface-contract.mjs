@@ -3333,3 +3333,836 @@ function readRepoSource(repoRoot, relativePath, sourceOverrides) {
   const normalized = relativePath.split(path.sep).join("/");
   if (sourceOverrides?.has(normalized)) return sourceOverrides.get(normalized);
   const cacheKey = `${path.resolve(repoRoot)}\0${normalized}`;
+  const cached = repoSourceDiskCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const content = readFileSync(
+    checkedRepoFile(repoRoot, normalized, `${normalized} source`),
+    "utf8",
+  );
+  repoSourceDiskCache.set(cacheKey, content);
+  return content;
+}
+
+function validateSourceReference(repoRoot, reference, label, sourceOverrides) {
+  const match = requireNonemptyString(reference, label).match(/^(.*):(\d+)(?:-(\d+))?$/);
+  if (!match) fail(`${label} is not a path:line reference: ${reference}`);
+  const relativePath = match[1].split(path.sep).join("/");
+  checkedRepoFile(repoRoot, relativePath, label);
+  const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+  const lines = sourceLines(rawSource);
+  const lineCount = lines.length;
+  const first = Number(match[2]);
+  const last = Number(match[3] ?? match[2]);
+  if (first < 1 || last < first || last > lineCount) {
+    fail(`${label} is outside ${match[1]}: ${reference}`);
+  }
+  return {
+    relativePath,
+    snippet: lines.slice(first - 1, last).join("\n"),
+    source: rawSource.includes("\r") ? lines.join("\n") : rawSource,
+  };
+}
+
+function rustSourcePaths(
+  repoRoot,
+  sourceRoots,
+  { excludedDirectoryNames = new Set() } = {},
+) {
+  const cacheKey = `${path.resolve(repoRoot)}\0${sourceRoots.join(",")}\0${[...excludedDirectoryNames].sort().join(",")}`;
+  const cached = repoFileListCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const paths = [];
+  const visit = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isDirectory() && !excludedDirectoryNames.has(entry.name)) {
+        visit(absolute);
+      }
+      else if (entry.isFile() && entry.name.endsWith(".rs")) {
+        paths.push(relativeRepoPath(repoRoot, absolute));
+      }
+    }
+  };
+  for (const sourceRoot of sourceRoots) visit(path.join(repoRoot, sourceRoot));
+  paths.sort();
+  repoFileListCache.set(cacheKey, paths);
+  return paths;
+}
+
+function tuiRustSourcePaths(repoRoot) {
+  return rustSourcePaths(repoRoot, ["crates/deepanvil-tui/src"]);
+}
+
+const TUI_OWNER_TYPES = [
+  "AttachedTuiEvent",
+  "ChatMessage",
+  "CopyNotice",
+  "GoalDraft",
+  "PendingInteractionSubmission",
+  "PendingTuiInput",
+  "PendingWorkflowNotification",
+  "SessionAttachmentId",
+  "SurfaceProjectionState",
+  "TuiEvent",
+  "TuiInteractionKey",
+  "TuiInteractionKind",
+  "TuiInteractionResponse",
+  "TuiMcpElicitationMode",
+  "TuiMemoryScope",
+  "TuiTaskLifecycle",
+  "UserAction",
+];
+
+const TUI_OWNER_TYPE_REF_REGEX = new RegExp(
+  `\\bcrate::types::(${TUI_OWNER_TYPES.join("|")})\\b`,
+  "g",
+);
+const TUI_OWNER_TYPE_NAME_REGEXES = TUI_OWNER_TYPES.map(
+  (typeName) => [typeName, new RegExp(`\\b${typeName}\\b`)],
+);
+
+export function assertNoTuiOwnerTypeImportsFromTypes({ repoRoot, sourceOverrides }) {
+  const fullKey = !sourceOverrides ? `tuiOwner:${path.resolve(repoRoot)}` : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return;
+  const violations = [];
+  for (const relativePath of tuiRustSourcePaths(repoRoot)) {
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileViolations = memoByFileContent(
+      tuiOwnerImportsCache,
+      relativePath,
+      rawSource,
+      () => {
+        const hits = [];
+        const source = maskRustNonCode(rawSource);
+        for (const declaration of rustUseDeclarations(source)) {
+          const importPath = declaration.path;
+          if (!/^crate::types(?:::|$)/.test(importPath)) continue;
+          const importedOwners = TUI_OWNER_TYPE_NAME_REGEXES
+            .filter(([, pattern]) => pattern.test(importPath))
+            .map(([typeName]) => typeName);
+          if (importPath.includes("*") || importedOwners.length > 0) {
+            const line = source.slice(0, declaration.start).split("\n").length;
+            const detail = importPath.includes("*")
+              ? "wildcard owner import"
+              : importedOwners.join(", ");
+            hits.push(`${relativePath}:${line} imports ${detail} from crate::types`);
+          }
+        }
+        for (const match of source.matchAll(TUI_OWNER_TYPE_REF_REGEX)) {
+          const line = source.slice(0, match.index).split("\n").length;
+          hits.push(`${relativePath}:${line} references ${match[0]}`);
+        }
+        return hits;
+      },
+    );
+    violations.push(...fileViolations);
+  }
+  if (violations.length > 0) {
+    fail(
+      `TUI owner types must be imported from their owner modules, not crate::types:\n${violations.join("\n")}`,
+    );
+  }
+  if (fullKey) fullRepoScanCache.set(fullKey, true);
+}
+
+export function unstableSurfaceReferenceLines(source) {
+  const code = maskRustNonCode(source);
+  const references = [];
+  for (const match of code.matchAll(/\bunstable_surface\b/g)) {
+    references.push(code.slice(0, match.index).split("\n").length);
+  }
+  return references;
+}
+
+function validateNoUnstableSurfaceReferences(repoRoot, sourceOverrides) {
+  const fullKey = !sourceOverrides ? `unstable:${path.resolve(repoRoot)}` : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return;
+  const references = [];
+  for (const relativePath of rustSourcePaths(repoRoot, UNSTABLE_SURFACE_SOURCE_ROOTS)) {
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const lines = memoByFileContent(
+      unstableSurfaceRefsCache,
+      relativePath,
+      rawSource,
+      () => unstableSurfaceReferenceLines(rawSource),
+    );
+    for (const line of lines) {
+      references.push(`${relativePath}:${line}`);
+    }
+  }
+  if (references.length > 0) {
+    fail(`unstable_surface references must be removed:\n${references.join("\n")}`);
+  }
+  if (fullKey) fullRepoScanCache.set(fullKey, true);
+}
+
+function checkedLegacyInteractionSourcePath(relativePath) {
+  const normalized = path.posix.normalize(relativePath.split(path.sep).join("/"));
+  const segments = normalized.split("/");
+  if (
+    !normalized.startsWith("crates/") ||
+    !normalized.endsWith(".rs") ||
+    segments.some((segment) => GENERATED_SOURCE_DIRECTORY_NAMES.has(segment))
+  ) {
+    fail(
+      `legacy interaction symbol deletion gate source must be checked-in Rust under crates/: ${relativePath}`,
+    );
+  }
+  return normalized;
+}
+
+// Function Intent Contract:
+// - Input: a repository root plus an explicit checked-in Rust source scope.
+// - Output: returns no violations, or throws with every legacy symbol file/line violation.
+// - Scope: never traverses build/generated directories or Flux design artifacts.
+const LEGACY_INTERACTION_PATTERNS = LEGACY_INTERACTION_SYMBOLS.map(
+  (symbol) => [symbol, new RegExp(`\\b${symbol}\\b`, "g")],
+);
+
+export function validateNoLegacyInteractionSymbols({
+  repoRoot,
+  sourceRoots = LEGACY_INTERACTION_SOURCE_ROOTS,
+  sourcePaths,
+  sourceOverrides,
+}) {
+  const checkedSourceRoots = sourceRoots.map((sourceRoot) => {
+    const normalized = path.posix.normalize(sourceRoot.split(path.sep).join("/"));
+    const segments = normalized.split("/");
+    if (
+      normalized !== "crates" &&
+      (!normalized.startsWith("crates/") ||
+        segments.some((segment) => GENERATED_SOURCE_DIRECTORY_NAMES.has(segment)))
+    ) {
+      fail(
+        `legacy interaction symbol deletion gate source root must stay under crates/: ${sourceRoot}`,
+      );
+    }
+    return normalized;
+  });
+  const paths = (
+    sourcePaths ??
+    rustSourcePaths(repoRoot, checkedSourceRoots, {
+      excludedDirectoryNames: GENERATED_SOURCE_DIRECTORY_NAMES,
+    })
+  ).map(checkedLegacyInteractionSourcePath);
+  const violations = [];
+  for (const relativePath of paths) {
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileViolations = memoByFileContent(
+      legacyInteractionCache,
+      relativePath,
+      rawSource,
+      () => {
+        const hits = [];
+        for (const [symbol, pattern] of LEGACY_INTERACTION_PATTERNS) {
+          for (const match of rawSource.matchAll(pattern)) {
+            const line = rawSource.slice(0, match.index).split("\n").length;
+            hits.push(`${relativePath}:${line}: ${symbol}`);
+          }
+        }
+        return hits;
+      },
+    );
+    violations.push(...fileViolations);
+  }
+  if (violations.length > 0) {
+    fail(`legacy interaction symbols must be removed:\n${violations.join("\n")}`);
+  }
+  return violations;
+}
+
+function cfgPredicateTokens(predicate) {
+  const tokens = [];
+  let index = 0;
+  while (index < predicate.length) {
+    const character = predicate[index];
+    if (/\s/.test(character)) {
+      index += 1;
+      continue;
+    }
+    if ("(),=".includes(character)) {
+      tokens.push(character);
+      index += 1;
+      continue;
+    }
+    if (character === '"') {
+      let end = index + 1;
+      let escaped = false;
+      while (end < predicate.length) {
+        const current = predicate[end];
+        if (!escaped && current === '"') break;
+        if (!escaped && current === "\\") escaped = true;
+        else escaped = false;
+        end += 1;
+      }
+      if (end >= predicate.length) return null;
+      tokens.push(predicate.slice(index, end + 1));
+      index = end + 1;
+      continue;
+    }
+    const atom = predicate.slice(index).match(/^[A-Za-z_][A-Za-z0-9_-]*/)?.[0];
+    if (!atom) return null;
+    tokens.push(atom);
+    index += atom.length;
+  }
+  return tokens;
+}
+
+function parseCfgPredicate(predicate) {
+  const tokens = cfgPredicateTokens(predicate);
+  if (!tokens) return null;
+  let index = 0;
+
+  const parseNode = () => {
+    const name = tokens[index];
+    if (!name || "(),=".includes(name)) return null;
+    index += 1;
+    if (["all", "any", "not"].includes(name) && tokens[index] === "(") {
+      index += 1;
+      const children = [];
+      if (tokens[index] !== ")") {
+        while (true) {
+          const child = parseNode();
+          if (!child) return null;
+          children.push(child);
+          if (tokens[index] === ")") break;
+          if (tokens[index] !== ",") return null;
+          index += 1;
+        }
+      }
+      index += 1;
+      if (name === "not" && children.length !== 1) return null;
+      return { kind: name, children };
+    }
+
+    const parts = [name];
+    while (index < tokens.length && ![",", ")"].includes(tokens[index])) {
+      parts.push(tokens[index]);
+      index += 1;
+    }
+    return { kind: "atom", name: parts.join("") };
+  };
+
+  const result = parseNode();
+  return result && index === tokens.length ? result : null;
+}
+
+function evaluateCfgPredicate(node, assignments) {
+  if (node.kind === "atom") return assignments.get(node.name);
+  const values = node.children.map((child) => evaluateCfgPredicate(child, assignments));
+  if (node.kind === "not") {
+    return values[0] === undefined ? undefined : !values[0];
+  }
+  if (node.kind === "all") {
+    if (values.includes(false)) return false;
+    return values.every((value) => value === true) ? true : undefined;
+  }
+  if (values.includes(true)) return true;
+  return values.every((value) => value === false) ? false : undefined;
+}
+
+function cfgPredicateImpliesTest(predicate) {
+  const node = parseCfgPredicate(predicate);
+  if (!node) return false;
+  const atoms = new Set();
+  const collectAtoms = (current) => {
+    if (current.kind === "atom") atoms.add(current.name);
+    else current.children.forEach(collectAtoms);
+  };
+  collectAtoms(node);
+  const assignments = new Map([["test", false]]);
+
+  const canBeTrueWithoutTest = () => {
+    const value = evaluateCfgPredicate(node, assignments);
+    if (value !== undefined) return value;
+    const atom = [...atoms].find((name) => !assignments.has(name));
+    if (!atom) return false;
+    assignments.set(atom, false);
+    if (canBeTrueWithoutTest()) {
+      assignments.delete(atom);
+      return true;
+    }
+    assignments.set(atom, true);
+    const result = canBeTrueWithoutTest();
+    assignments.delete(atom);
+    return result;
+  };
+
+  return !canBeTrueWithoutTest();
+}
+
+function cfgAttributes(source) {
+  const code = maskRustNonCode(source);
+  const attributes = [];
+  const startPattern = /#\s*\[\s*cfg\s*\(/g;
+  for (const match of code.matchAll(startPattern)) {
+    const predicateStart = match.index + match[0].length;
+    let depth = 1;
+    let index = predicateStart;
+    while (index < code.length && depth > 0) {
+      if (code[index] === "(") depth += 1;
+      else if (code[index] === ")") depth -= 1;
+      index += 1;
+    }
+    if (depth !== 0) continue;
+    let end = index;
+    while (/\s/.test(code[end] ?? "")) end += 1;
+    if (code[end] !== "]") continue;
+    attributes.push({
+      start: match.index,
+      end: end + 1,
+      predicate: source.slice(predicateStart, index - 1),
+    });
+  }
+  return attributes;
+}
+
+function rustFileModuleDirectory(relativePath) {
+  const directory = path.posix.dirname(relativePath);
+  const basename = path.posix.basename(relativePath);
+  if (["lib.rs", "main.rs", "mod.rs"].includes(basename)) return directory;
+  return path.posix.join(directory, basename.slice(0, -".rs".length));
+}
+
+function inlineModuleDirectoryAt(source, code, relativePath, targetIndex) {
+  const scopes = [];
+  for (let index = 0; index < targetIndex; index += 1) {
+    if (code[index] === "{") {
+      const boundary = Math.max(
+        code.lastIndexOf(";", index - 1),
+        code.lastIndexOf("{", index - 1),
+        code.lastIndexOf("}", index - 1),
+      );
+      const codeHeader = code.slice(boundary + 1, index);
+      const moduleName = codeHeader.match(
+        /(?:^|\s)(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z][A-Za-z0-9_]*)\s*$/,
+      )?.[1];
+      let moduleDirectory;
+      if (moduleName) {
+        const parentDirectory = scopes.findLast(Boolean);
+        const explicitPath = source
+          .slice(boundary + 1, index)
+          .match(/#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]/)?.[1];
+        const baseDirectory =
+          parentDirectory ??
+          (explicitPath === undefined
+            ? rustFileModuleDirectory(relativePath)
+            : path.posix.dirname(relativePath));
+        moduleDirectory = path.posix.normalize(
+          path.posix.join(baseDirectory, explicitPath ?? moduleName),
+        );
+      }
+      scopes.push(moduleDirectory);
+    } else if (code[index] === "}") {
+      scopes.pop();
+    }
+  }
+  return scopes.findLast(Boolean);
+}
+
+function cfgTestExternalModulePaths(repoRoot, sourcePaths, sourceOverrides) {
+  const excluded = new Set();
+  const available = new Set(sourcePaths);
+  for (const relativePath of sourcePaths) {
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const candidates = memoByFileContent(
+      cfgTestExternalModsCache,
+      relativePath,
+      rawSource,
+      () => {
+        const entries = [];
+        const source = stripRustComments(rawSource);
+        const code = maskRustNonCode(source);
+        for (const attribute of cfgAttributes(source)) {
+          if (!cfgPredicateImpliesTest(attribute.predicate)) continue;
+          const declaration = code
+            .slice(attribute.end)
+            .match(
+              /^\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z][A-Za-z0-9_]*)\s*;/,
+            );
+          if (!declaration) continue;
+          const declarationSource = source.slice(
+            attribute.end,
+            attribute.end + declaration.index + declaration[0].length,
+          );
+          const explicitPath = declarationSource.match(/#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]/)?.[1];
+          const moduleName = declaration[1];
+          const inlineDirectory = inlineModuleDirectoryAt(
+            source,
+            code,
+            relativePath,
+            attribute.start,
+          );
+          const implicitDirectory =
+            inlineDirectory ?? rustFileModuleDirectory(relativePath);
+          const explicitDirectory =
+            inlineDirectory ?? path.posix.dirname(relativePath);
+          const fileCandidate = path.posix.normalize(
+            path.posix.join(
+              explicitPath === undefined ? implicitDirectory : explicitDirectory,
+              explicitPath ?? `${moduleName}.rs`,
+            ),
+          );
+          const directoryCandidate = path.posix.join(
+            implicitDirectory,
+            moduleName,
+            "mod.rs",
+          );
+          entries.push([fileCandidate, explicitPath === undefined ? directoryCandidate : null]);
+        }
+        return entries;
+      },
+    );
+    for (const [fileCandidate, directoryCandidate] of candidates) {
+      if (available.has(fileCandidate)) excluded.add(fileCandidate);
+      else if (directoryCandidate !== null && available.has(directoryCandidate)) {
+        excluded.add(directoryCandidate);
+      }
+    }
+  }
+  return excluded;
+}
+
+// Masking keeps every line ending as it was, CR included: a CR blanked to a
+// space leaves " \n" where the source had "\r\n", and a hash taken over
+// masked text would then tell a CRLF checkout from an LF one.
+function lineEndingOrBlank(character) {
+  return character === "\n" || character === "\r" ? character : " ";
+}
+
+function maskRustNonCode(source) {
+  const cached = rustNonCodeMaskCache.get(source);
+  if (cached !== undefined) return cached;
+  let output = "";
+  let index = 0;
+  let state = "code";
+  let blockDepth = 0;
+  let escaped = false;
+  let rawTerminator = "";
+  const masked = (text) => text.replace(/[^\r\n]/g, " ");
+
+  while (index < source.length) {
+    const character = source[index];
+    const next = source[index + 1];
+    if (state === "code") {
+      if (character === "/" && next === "/") {
+        output += "  ";
+        index += 2;
+        state = "line-comment";
+        continue;
+      }
+      if (character === "/" && next === "*") {
+        output += "  ";
+        index += 2;
+        blockDepth = 1;
+        state = "block-comment";
+        continue;
+      }
+      const rawStart = source.slice(index).match(/^r(#+)?"/);
+      if (rawStart) {
+        output += masked(rawStart[0]);
+        index += rawStart[0].length;
+        rawTerminator = `"${rawStart[1] ?? ""}`;
+        state = "raw-string";
+        continue;
+      }
+      if (character === '"') {
+        output += " ";
+        index += 1;
+        escaped = false;
+        state = "string";
+        continue;
+      }
+      if (character === "'") {
+        const end = rustCharLiteralEnd(source, index);
+        if (end !== undefined) {
+          output += masked(source.slice(index, end));
+          index = end;
+          continue;
+        }
+      }
+      output += character;
+      index += 1;
+      continue;
+    }
+    if (state === "line-comment") {
+      output += lineEndingOrBlank(character);
+      index += 1;
+      if (character === "\n") state = "code";
+      continue;
+    }
+    if (state === "block-comment") {
+      if (character === "/" && next === "*") {
+        output += "  ";
+        index += 2;
+        blockDepth += 1;
+      } else if (character === "*" && next === "/") {
+        output += "  ";
+        index += 2;
+        blockDepth -= 1;
+        if (blockDepth === 0) state = "code";
+      } else {
+        output += lineEndingOrBlank(character);
+        index += 1;
+      }
+      continue;
+    }
+    if (state === "raw-string") {
+      if (source.startsWith(rawTerminator, index)) {
+        output += masked(rawTerminator);
+        index += rawTerminator.length;
+        state = "code";
+      } else {
+        output += lineEndingOrBlank(character);
+        index += 1;
+      }
+      continue;
+    }
+    output += lineEndingOrBlank(character);
+    index += 1;
+    if (escaped) escaped = false;
+    else if (character === "\\") escaped = true;
+    else if (character === '"') state = "code";
+  }
+  rustNonCodeMaskCache.set(source, output);
+  return output;
+}
+
+function matchingBraceEnd(source, bodyStart, label = "Rust item") {
+  let depth = 0;
+  for (let index = bodyStart; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    else if (source[index] === "}") {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  fail(`unterminated ${label} body`);
+}
+
+function itemBodyStart(source, itemStart) {
+  let parentheses = 0;
+  let brackets = 0;
+  for (let index = itemStart; index < source.length; index += 1) {
+    const character = source[index];
+    if (character === "(") parentheses += 1;
+    else if (character === ")") parentheses = Math.max(0, parentheses - 1);
+    else if (character === "[") brackets += 1;
+    else if (character === "]") brackets = Math.max(0, brackets - 1);
+    else if (parentheses === 0 && brackets === 0) {
+      if (character === ";") return undefined;
+      if (character === "{") return index;
+    }
+  }
+  return undefined;
+}
+
+function skipRustAttributes(source, start) {
+  let index = start;
+  while (index < source.length) {
+    while (/\s/.test(source[index] ?? "")) index += 1;
+    if (source[index] !== "#") return index;
+    let bracket = index + 1;
+    while (/\s/.test(source[bracket] ?? "")) bracket += 1;
+    if (source[bracket] !== "[") return index;
+    let depth = 1;
+    index = bracket + 1;
+    while (index < source.length && depth > 0) {
+      if (source[index] === "[") depth += 1;
+      else if (source[index] === "]") depth -= 1;
+      index += 1;
+    }
+    if (depth !== 0) return source.length;
+  }
+  return index;
+}
+
+function maskCfgTestItems(source) {
+  const cached = cfgTestMaskCache.get(source);
+  if (cached !== undefined) return cached;
+  const code = maskRustNonCode(source);
+  const ranges = [];
+  for (const attribute of cfgAttributes(source)) {
+    if (!cfgPredicateImpliesTest(attribute.predicate)) continue;
+    const itemStart = skipRustAttributes(code, attribute.end);
+    const declaration = code.slice(itemStart).match(
+      /^(?:(?:pub(?:\s*\([^)]*\))?|async|const|unsafe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|mod|impl)\b/,
+    );
+    if (!declaration) continue;
+    const bodyStart = itemBodyStart(code, itemStart);
+    if (bodyStart === undefined) continue;
+    ranges.push([attribute.start, matchingBraceEnd(code, bodyStart)]);
+  }
+  if (ranges.length === 0) {
+    cfgTestMaskCache.set(source, code);
+    return code;
+  }
+  const characters = code.split("");
+  for (const [start, end] of ranges) {
+    for (let index = start; index < end; index += 1) {
+      characters[index] = lineEndingOrBlank(characters[index]);
+    }
+  }
+  const result = characters.join("");
+  cfgTestMaskCache.set(source, result);
+  return result;
+}
+
+function rustUseDeclarations(source) {
+  const declarations = [];
+  for (const declaration of source.matchAll(/(?<![A-Za-z0-9_#'])use\b/g)) {
+    const end = source.indexOf(";", declaration.index + declaration[0].length);
+    if (end < 0) fail("unterminated Rust use declaration");
+    declarations.push({
+      start: declaration.index,
+      end: end + 1,
+      path: source.slice(declaration.index + declaration[0].length, end).trim(),
+    });
+  }
+  return declarations;
+}
+
+function rustUseAliases(source) {
+  const aliases = [];
+  for (const declaration of rustUseDeclarations(source)) {
+    const match = declaration.path.match(
+      /^([^{}]+?)\s+as\s+([A-Za-z][A-Za-z0-9_]*)$/s,
+    );
+    if (match) aliases.push({ path: match[1].trim(), alias: match[2] });
+  }
+  return aliases;
+}
+
+function maskRustUseDeclarations(source) {
+  const characters = source.split("");
+  for (const declaration of rustUseDeclarations(source)) {
+    for (let index = declaration.start; index < declaration.end; index += 1) {
+      characters[index] = lineEndingOrBlank(characters[index]);
+    }
+  }
+  return characters.join("");
+}
+
+function containingFunction(source, callIndex, relativePath) {
+  const prefix = source.slice(0, callIndex);
+  const functions = [
+    ...prefix.matchAll(/\bfn\s+([A-Za-z][A-Za-z0-9_]*)\s*(?:<[^>{}]*>)?\s*\(/g),
+  ];
+  const declaration = functions.at(-1);
+  if (!declaration) fail(`runtime mutation call in ${relativePath} is outside a function`);
+  const bodyStart = source.indexOf("{", declaration.index + declaration[0].length);
+  if (bodyStart < 0 || bodyStart >= callIndex) {
+    fail(`runtime mutation call in ${relativePath} is outside a function body`);
+  }
+  return {
+    name: declaration[1],
+    declarationStart: declaration.index,
+    bodyStart,
+    bodyEnd: matchingBraceEnd(source, bodyStart),
+  };
+}
+
+function receiverFamiliesForType(typeName) {
+  const families = new Set();
+  if (/\bRuntimeThreadHandle\b/.test(typeName)) families.add("thread");
+  if (/\bRuntimeHost(?:Handle)?\b/.test(typeName)) families.add("host");
+  if (/\bGoalRuntimeHandle\b/.test(typeName)) families.add("goal");
+  if (/\bScheduleStore\b/.test(typeName)) families.add("schedule_store");
+  if (/\bOperationHandle\b/.test(typeName)) families.add("operation");
+  if (/\b(?:Tui)?InteractionBroker\b/.test(typeName)) families.add("interaction_broker");
+  if (/\bTuiOperationController\b/.test(typeName)) families.add("operation_controller");
+  if (/\bTuiActionDispatcher\b/.test(typeName)) families.add("action_dispatcher");
+  if (/\bTuiAgentRuntime\b/.test(typeName)) families.add("agent_runtime");
+  if (/\bRuntimePendingInteractionStore\b/.test(typeName)) {
+    families.add("interaction_projection");
+  }
+  if (/\bTuiTurnControl\b/.test(typeName)) families.add("interaction_projection");
+  if (/\bMentionSearchManager\b/.test(typeName)) families.add("mention_search");
+  if (/\bAppState\b/.test(typeName)) families.add("app_state");
+  if (/\bTaskRegistry\b/.test(typeName)) families.add("task_registry");
+  return families;
+}
+
+function associatedTypeAliases(source) {
+  const aliases = new Map();
+  for (const match of source.matchAll(
+    /\btype\s+([A-Za-z][A-Za-z0-9_]*)\s*=\s*([^;]+);/g,
+  )) {
+    aliases.set(match[1], receiverFamiliesForType(match[2]));
+  }
+  for (const { path: importedPath, alias } of rustUseAliases(source)) {
+    aliases.set(alias, receiverFamiliesForType(importedPath));
+  }
+  return aliases;
+}
+
+function associatedQualifierFamilies(qualifier, aliases) {
+  const direct = receiverFamiliesForType(qualifier);
+  if (direct.size > 0) return direct;
+  const normalized = qualifier.replace(/\s/g, "");
+  const terminal = normalized.match(/(?:^|::)([A-Za-z][A-Za-z0-9_]*)$/)?.[1];
+  return new Set(aliases.get(normalized) ?? aliases.get(terminal) ?? []);
+}
+
+function unqualifiedAuthorityApi(name) {
+  return TUI_RUNTIME_ASSOCIATED_METHODS.get(name)?.find(
+    ([family]) => family === "*",
+  )?.[1];
+}
+
+function authorityFunctionImportAliases(source) {
+  const aliases = new Map();
+  for (const { path: importedPath, alias } of rustUseAliases(source)) {
+    const importedName = importedPath
+      .replace(/\s/g, "")
+      .match(/(?:^|::)([A-Za-z][A-Za-z0-9_]*)$/)?.[1];
+    const api = importedName ? unqualifiedAuthorityApi(importedName) : undefined;
+    if (api) aliases.set(alias, api);
+  }
+  return aliases;
+}
+
+function userActionAliases(source) {
+  const typeNames = new Set(["UserAction"]);
+  const variantNames = new Set();
+  for (const match of source.matchAll(
+    /\btype\s+([A-Za-z][A-Za-z0-9_]*)\s*=\s*([^;]+);/g,
+  )) {
+    if (/\bUserAction\b/.test(match[2])) typeNames.add(match[1]);
+  }
+  for (const { path: importedPath, alias } of rustUseAliases(source)) {
+    const segments = importedPath.replace(/\s/g, "").split("::");
+    const actionIndex = segments.lastIndexOf("UserAction");
+    if (actionIndex < 0) continue;
+    if (actionIndex === segments.length - 1) typeNames.add(alias);
+    else if (actionIndex === segments.length - 2) variantNames.add(alias);
+  }
+  return { typeNames, variantNames };
+}
+
+function typeNamesPattern(typeNames) {
+  return [...typeNames]
+    .sort((left, right) => right.length - left.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+}
+
+function typeIsUserActionValue(typeName, aliases) {
+  const normalized = typeName
+    .trim()
+    .replace(/^(?:&\s*(?:'\w+\s*)?(?:mut\s+)?)+/, "")
+    .replace(/\s/g, "");
+  const typePattern = typeNamesPattern(aliases.typeNames);
+  return new RegExp(
+    `^(?:(?:r#)?[A-Za-z][A-Za-z0-9_]*::)*(?:${typePattern})$`,
+  ).test(normalized);
+}
+
+function typeIsUserActionSender(typeName, aliases) {
+  const sender = typeName.match(/\bSender\s*<([\s\S]*)>/);
+  return sender ? typeIsUserActionValue(sender[1], aliases) : false;
+}
+
+function userActionExpressionState(expression, variables, aliases) {
+  const normalized = stripBalancedOuterParentheses(expression.trim()).replace(/\s/g, "");
+  if (aliases.variantNames.has(normalized)) return true;
