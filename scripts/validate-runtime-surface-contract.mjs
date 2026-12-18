@@ -4166,3 +4166,836 @@ function typeIsUserActionSender(typeName, aliases) {
 function userActionExpressionState(expression, variables, aliases) {
   const normalized = stripBalancedOuterParentheses(expression.trim()).replace(/\s/g, "");
   if (aliases.variantNames.has(normalized)) return true;
+  const typePattern = typeNamesPattern(aliases.typeNames);
+  if (
+    new RegExp(
+      `(?:^|[^A-Za-z0-9_])(?:(?:r#)?[A-Za-z][A-Za-z0-9_]*::)*(?:${typePattern})::[A-Za-z][A-Za-z0-9_]*(?:\\{|\\(|$)`,
+    ).test(normalized)
+  ) {
+    return true;
+  }
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(normalized)) {
+    return variables.get(normalized);
+  }
+  return undefined;
+}
+
+function simpleFlowVariables(source, functionInfo, beforeIndex, aliases) {
+  const variables = new Map();
+  const userActionSenders = new Set();
+  const signature = source.slice(functionInfo.declarationStart, functionInfo.bodyStart);
+  for (const parameter of signature.matchAll(
+    /\b([A-Za-z][A-Za-z0-9_]*)\s*:\s*([^,)]+)/g,
+  )) {
+    if (typeIsUserActionValue(parameter[2], aliases)) variables.set(parameter[1], true);
+    if (typeIsUserActionSender(parameter[2], aliases)) {
+      userActionSenders.add(parameter[1]);
+    }
+  }
+
+  const prefix = source.slice(functionInfo.bodyStart + 1, beforeIndex);
+  const lets = [...prefix.matchAll(
+    /\blet\s+(?:mut\s+)?([A-Za-z][A-Za-z0-9_]*)(?:\s*:\s*([^=;]+))?(?:\s*=\s*([^;]+))?\s*;/gs,
+  )].map((match) => ({ kind: "let", match }));
+  const assignments = [...prefix.matchAll(
+    /(?<![A-Za-z0-9_!=<>])([A-Za-z][A-Za-z0-9_]*)\s*=\s*(?![=>])([^;]+);/gs,
+  )]
+    .filter(({ index }) => !lets.some(({ match }) => index >= match.index && index < match.index + match[0].length))
+    .map((match) => ({ kind: "assign", match }));
+  for (const event of [...lets, ...assignments].sort(
+    (left, right) => left.match.index - right.match.index,
+  )) {
+    const name = event.match[1];
+    if (event.kind === "let") {
+      const [, , declaredType, initializer] = event.match;
+      const isAction =
+        (declaredType && typeIsUserActionValue(declaredType, aliases)) ||
+        (initializer && userActionExpressionState(initializer, variables, aliases));
+      if (isAction) variables.set(name, true);
+      if (declaredType && typeIsUserActionSender(declaredType, aliases)) {
+        userActionSenders.add(name);
+      }
+    } else if (userActionExpressionState(event.match[2], variables, aliases)) {
+      variables.set(name, true);
+    }
+  }
+  return { variables, userActionSenders };
+}
+
+function firstCallArgument(source, openParenthesis) {
+  let parentheses = 1;
+  let braces = 0;
+  let brackets = 0;
+  for (let index = openParenthesis + 1; index < source.length; index += 1) {
+    const character = source[index];
+    if (character === "(") parentheses += 1;
+    else if (character === ")") {
+      parentheses -= 1;
+      if (parentheses === 0) return source.slice(openParenthesis + 1, index).trim();
+    } else if (character === "{") braces += 1;
+    else if (character === "}") braces -= 1;
+    else if (character === "[") brackets += 1;
+    else if (character === "]") brackets -= 1;
+    else if (character === "," && parentheses === 1 && braces === 0 && brackets === 0) {
+      return source.slice(openParenthesis + 1, index).trim();
+    }
+  }
+  fail("unterminated Rust call argument");
+}
+
+function sourceFunctions(source) {
+  const functions = [];
+  for (const declaration of source.matchAll(
+    /\bfn\s+([A-Za-z][A-Za-z0-9_]*)\s*(?:<[^>{}]*>)?\s*\(/g,
+  )) {
+    const bodyStart = itemBodyStart(source, declaration.index);
+    if (bodyStart === undefined) continue;
+    functions.push({
+      name: declaration[1],
+      declarationStart: declaration.index,
+      bodyStart,
+      bodyEnd: matchingBraceEnd(
+        source,
+        bodyStart,
+        `function ${declaration[1]} at line ${source.slice(0, declaration.index).split("\n").length}`,
+      ),
+    });
+  }
+  return functions;
+}
+
+function authorityApiForExpression(expression, aliases) {
+  const normalized = stripBalancedOuterParentheses(expression.trim()).replace(/\s/g, "");
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(normalized)) return aliases.get(normalized);
+  const name = normalized.match(/(?:^|::)([A-Za-z][A-Za-z0-9_]*)$/)?.[1];
+  return name ? unqualifiedAuthorityApi(name) : undefined;
+}
+
+function scanAuthorityFunctionAliasFlow(source, importedAliases, recordSite, relativePath) {
+  let functions;
+  try {
+    functions = sourceFunctions(source);
+  } catch (error) {
+    fail(`${relativePath}: ${error.message}`);
+  }
+  for (const functionInfo of functions) {
+    const aliases = new Map(importedAliases);
+    const body = source.slice(functionInfo.bodyStart + 1, functionInfo.bodyEnd - 1);
+    for (const statement of body.matchAll(/[^;]*;/gs)) {
+      for (const call of statement[0].matchAll(
+        /\b([A-Za-z][A-Za-z0-9_]*)\s*\(/g,
+      )) {
+        const api = aliases.get(call[1]);
+        if (api) recordSite(functionInfo.name, api);
+      }
+      const binding = statement[0].match(
+        /\blet\s+(?:mut\s+)?([A-Za-z][A-Za-z0-9_]*)(?:\s*:\s*[^=;]+)?\s*=\s*([^;]+);/s,
+      );
+      const assignment = binding ?? statement[0].match(
+        /(?<![A-Za-z0-9_!=<>])([A-Za-z][A-Za-z0-9_]*)\s*=\s*(?![=>])([^;]+);/s,
+      );
+      if (!assignment) continue;
+      const api = authorityApiForExpression(assignment[2], aliases);
+      if (!api) continue;
+      if (/^[A-Za-z][A-Za-z0-9_]*$/.test(assignment[2].trim())) {
+        recordSite(functionInfo.name, api);
+      }
+      aliases.set(assignment[1], api);
+    }
+  }
+}
+
+function possibleUserActionSender(receiver, userActionSenders) {
+  const normalized = normalizeReceiverExpression(receiver).replace(/\s/g, "");
+  if (userActionSenders.has(normalized)) return true;
+  if (/^(?:self\.)?action_tx$/.test(normalized)) return true;
+  const root = normalized.match(/^([A-Za-z][A-Za-z0-9_]*)\./)?.[1];
+  return root ? userActionSenders.has(root) : false;
+}
+
+function rootReceiverFamilies(expression) {
+  const normalized = expression.replace(/\s/g, "");
+  const families = new Set();
+  if (["runtime_thread", "thread", "resumed", "previous", "self.thread"].includes(normalized)) {
+    families.add("thread");
+  }
+  if (["host", "runtime", "runtime_host", "self.host"].includes(normalized)) {
+    families.add("host");
+  }
+  if (["runtime", "goal_runtime"].includes(normalized)) families.add("goal");
+  if (["broker", "self.broker", "controller.broker()"].includes(normalized)) {
+    families.add("interaction_broker");
+  }
+  if (/(?:^|\.)broker\(\)$/.test(normalized)) families.add("interaction_broker");
+  if (["controller", "self.controller"].includes(normalized)) {
+    families.add("operation_controller");
+  }
+  if (["dispatcher", "self.dispatcher"].includes(normalized)) {
+    families.add("action_dispatcher");
+  }
+  if (["agent_runtime", "self.agent_runtime"].includes(normalized)) {
+    families.add("agent_runtime");
+  }
+  if (normalized === "self.lock_state()") families.add("interaction_broker");
+  if (normalized === "task_registry") families.add("task_registry");
+  if (["approval_allowlist", "state.approval_allowlist"].includes(normalized)) {
+    families.add("approval_allowlist");
+  }
+  return families;
+}
+
+function receiverExpressionBefore(source, methodDotIndex) {
+  let index = methodDotIndex - 1;
+  while (/\s/.test(source[index] ?? "")) index -= 1;
+  const end = index + 1;
+  let parentheses = 0;
+  let brackets = 0;
+  while (index >= 0) {
+    const character = source[index];
+    if (parentheses === 0 && brackets === 0 && /\s/.test(character)) {
+      let left = index - 1;
+      let right = index + 1;
+      while (/\s/.test(source[left] ?? "")) left -= 1;
+      while (/\s/.test(source[right] ?? "")) right += 1;
+      if (source[left] !== "." && source[right] !== ".") break;
+      index -= 1;
+      continue;
+    }
+    if (character === ")") parentheses += 1;
+    else if (character === "]") brackets += 1;
+    else if (character === "(") {
+      if (parentheses === 0) break;
+      parentheses -= 1;
+    } else if (character === "[") {
+      if (brackets === 0) break;
+      brackets -= 1;
+    } else if (
+      parentheses === 0 &&
+      brackets === 0 &&
+      /[;={},!|+\-/%?]/.test(character)
+    ) {
+      break;
+    }
+    index -= 1;
+  }
+  return source.slice(index + 1, end).trim();
+}
+
+function stripBalancedOuterParentheses(expression) {
+  if (!expression.startsWith("(") || !expression.endsWith(")")) return expression;
+  let depth = 0;
+  for (let index = 0; index < expression.length; index += 1) {
+    if (expression[index] === "(") depth += 1;
+    else if (expression[index] === ")") depth -= 1;
+    if (depth === 0 && index < expression.length - 1) return expression;
+  }
+  return depth === 0 ? expression.slice(1, -1).trim() : expression;
+}
+
+function normalizeReceiverExpression(rawExpression) {
+  let expression = rawExpression.trim();
+  while (true) {
+    const before = expression;
+    expression = stripBalancedOuterParentheses(expression);
+    expression = expression.replace(/^(?:&\s*(?:mut\s+)?|\*\s*)+/, "").trim();
+    expression = expression
+      .replace(/\.\s*(?:clone|as_ref|as_mut)\s*\(\s*\)\s*$/, "")
+      .trim();
+    const staticClone = expression.match(/^(?:Arc|Rc|Clone)\s*::\s*clone\s*\((.*)\)$/s);
+    if (staticClone) expression = staticClone[1].trim();
+    if (expression === before) return expression;
+  }
+}
+
+function enclosingImplFamilies(source, functionInfo) {
+  const families = new Set();
+  const prefix = source.slice(0, functionInfo.declarationStart);
+  for (const declaration of prefix.matchAll(/\bimpl\b/g)) {
+    const bodyStart = source.indexOf("{", declaration.index + declaration[0].length);
+    if (bodyStart < 0 || bodyStart >= functionInfo.declarationStart) continue;
+    const bodyEnd = matchingBraceEnd(source, bodyStart);
+    if (bodyEnd <= functionInfo.declarationStart) continue;
+    const header = source.slice(declaration.index, bodyStart);
+    for (const family of receiverFamiliesForType(header)) families.add(family);
+  }
+  return families;
+}
+
+function receiverFamiliesAtCall(source, callIndex, receiver, relativePath) {
+  const functionInfo = containingFunction(source, callIndex, relativePath);
+  const scopes = [new Map()];
+  scopes[0].set("self", enclosingImplFamilies(source, functionInfo));
+  const signature = source.slice(functionInfo.declarationStart, functionInfo.bodyStart);
+  for (const parameter of signature.matchAll(/\b([A-Za-z][A-Za-z0-9_]*)\s*:\s*([^,)]+)/g)) {
+    scopes[0].set(parameter[1], receiverFamiliesForType(parameter[2]));
+  }
+
+  const lookup = (name) => {
+    for (let index = scopes.length - 1; index >= 0; index -= 1) {
+      if (scopes[index].has(name)) return scopes[index].get(name);
+    }
+    return undefined;
+  };
+  const resolve = (rawExpression) => {
+    const expression = normalizeReceiverExpression(rawExpression);
+    if (/^[A-Za-z][A-Za-z0-9_]*$/.test(expression)) {
+      const alias = lookup(expression);
+      if (alias !== undefined) return new Set(alias);
+    }
+    const roots = rootReceiverFamilies(expression);
+    if (roots.size > 0) return roots;
+    const rootAlias = expression.match(/^([A-Za-z][A-Za-z0-9_]*)\s*\./);
+    if (rootAlias) {
+      const alias = lookup(rootAlias[1]);
+      if (alias !== undefined) return new Set(alias);
+    }
+    return roots;
+  };
+
+  let index = functionInfo.bodyStart + 1;
+  while (index < callIndex) {
+    if (source.startsWith("if let Some(", index)) {
+      const binding = source.slice(index).match(
+        /^if let Some\((\w+)\)\s*=\s*[^{};]+?\.or\(\s*(\w+\.as_ref\(\))\s*\)\s*(?:&&[^{};]+)?\{/,
+      );
+      if (binding) {
+        // Either operand of Option::or supplies the same type to Some.
+        scopes.push(new Map([[binding[1], resolve(binding[2])]]));
+        index += binding[0].length;
+        continue;
+      }
+    }
+    if (source[index] === "{") {
+      scopes.push(new Map());
+      index += 1;
+      continue;
+    }
+    if (source[index] === "}") {
+      if (scopes.length > 1) scopes.pop();
+      index += 1;
+      continue;
+    }
+    if (/\blet\b/.test(source.slice(Math.max(functionInfo.bodyStart, index - 1), index + 4))) {
+      const binding = source
+        .slice(index)
+        .match(
+          /^let\s+(?:mut\s+)?([A-Za-z][A-Za-z0-9_]*)(?:\s*:\s*([^=;]+))?\s*=\s*([^;]+);/s,
+        );
+      if (binding) {
+        const fromExpression = resolve(binding[3]);
+        const fromType = binding[2] ? receiverFamiliesForType(binding[2]) : new Set();
+        const fromName = rootReceiverFamilies(binding[1]);
+        const families =
+          [fromExpression, fromType, fromName].find((candidate) => candidate.size > 0) ?? new Set();
+        scopes.at(-1).set(binding[1], families);
+        index += binding[0].length;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return {
+    families: resolve(receiver),
+    functionName: functionInfo.name,
+    functionSha256: canonicalSourceSha256(
+      source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
+    ),
+  };
+}
+
+function isFunctionDeclaration(source, callIndex) {
+  return /\bfn\s*$/.test(source.slice(Math.max(0, callIndex - 32), callIndex));
+}
+
+const TUI_ASSOCIATED_METHOD_NAMES = [...TUI_RUNTIME_ASSOCIATED_METHODS.keys()]
+  .sort((left, right) => right.length - left.length)
+  .join("|");
+const TUI_ASSOCIATED_ITEM_REGEX = new RegExp(
+  `(?<![A-Za-z0-9_])((?:[A-Za-z][A-Za-z0-9_]*\\s*::\\s*)+|<[^;{}()]+>\\s*::\\s*)(${TUI_ASSOCIATED_METHOD_NAMES})\\b`,
+  "g",
+);
+const TUI_RECEIVER_METHOD_NAMES = [...TUI_RUNTIME_RECEIVER_METHODS.keys()]
+  .sort((left, right) => right.length - left.length)
+  .join("|");
+const TUI_RECEIVER_CALL_REGEX = new RegExp(`\\.\\s*(${TUI_RECEIVER_METHOD_NAMES})\\s*\\(`, "g");
+
+function scanSingleTuiMutationFile(relativePath, rawSource) {
+  const sites = [];
+  const harmlessSameNameSites = [];
+  const harmlessSameNameFunctionHashes = [];
+  const harmlessAssociatedSites = [];
+  const harmlessAssociatedFunctionHashes = [];
+  const unresolvedUserActionSendSites = [];
+  const unresolvedUserActionSendFunctionHashes = [];
+  const source = maskCfgTestItems(rawSource);
+  const typeAliases = associatedTypeAliases(source);
+  const associatedSource = maskRustUseDeclarations(source);
+  const recordSite = (functionName, api) => {
+    sites.push(`${relativePath}:${functionName}:${api}`);
+  };
+  scanAuthorityFunctionAliasFlow(
+    source,
+    authorityFunctionImportAliases(source),
+    recordSite,
+    relativePath,
+  );
+  for (const [api, patterns] of TUI_RUNTIME_MUTATION_APIS) {
+    for (const pattern of patterns) {
+      for (const match of source.matchAll(pattern)) {
+        if (isFunctionDeclaration(source, match.index)) continue;
+        recordSite(containingFunction(source, match.index, relativePath).name, api);
+      }
+    }
+  }
+  for (const match of associatedSource.matchAll(TUI_ASSOCIATED_ITEM_REGEX)) {
+    const qualifier = match[1].replace(/\s*::\s*$/, "").trim();
+    const families = associatedQualifierFamilies(qualifier, typeAliases);
+    const functionInfo = containingFunction(source, match.index, relativePath);
+    let classified = false;
+    for (const [family, api] of TUI_RUNTIME_ASSOCIATED_METHODS.get(match[2])) {
+      if (family === "*" || families.has(family)) {
+        recordSite(functionInfo.name, api);
+        classified = true;
+      }
+    }
+    if (!classified) {
+      const item = `${qualifier.replace(/\s/g, "")}::${match[2]}`;
+      harmlessAssociatedSites.push(`${relativePath}:${functionInfo.name}:${item}`);
+      harmlessAssociatedFunctionHashes.push([
+        `${relativePath}:${functionInfo.name}`,
+        canonicalSourceSha256(
+          source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
+        ),
+      ]);
+    }
+  }
+  const actionAliases = userActionAliases(source);
+  // `try_send` routes a UserAction just as `send` does. Only a `try_send`
+  // whose argument is plainly a UserAction is recorded; one the scan can't
+  // resolve (a dispatcher forwarding queued actions) stays out, as before.
+  for (const match of source.matchAll(/\.\s*(try_)?send\s*\(/g)) {
+    const receiver = receiverExpressionBefore(source, match.index);
+    const functionInfo = containingFunction(source, match.index, relativePath);
+    const flow = simpleFlowVariables(source, functionInfo, match.index, actionAliases);
+    const openParenthesis = match.index + match[0].lastIndexOf("(");
+    const argument = firstCallArgument(source, openParenthesis);
+    if (userActionExpressionState(argument, flow.variables, actionAliases)) {
+      recordSite(functionInfo.name, "user_action.route");
+    } else if (!match[1] && possibleUserActionSender(receiver, flow.userActionSenders)) {
+      const key = `${relativePath}:${functionInfo.name}:${receiver.replace(/\s/g, "")}.send`;
+      unresolvedUserActionSendSites.push(key);
+      unresolvedUserActionSendFunctionHashes.push([
+        `${relativePath}:${functionInfo.name}`,
+        canonicalSourceSha256(
+          source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
+        ),
+      ]);
+    }
+  }
+  for (const match of source.matchAll(TUI_RECEIVER_CALL_REGEX)) {
+    const receiver = receiverExpressionBefore(source, match.index);
+    const { families, functionName, functionSha256 } = receiverFamiliesAtCall(
+      source,
+      match.index,
+      receiver,
+      relativePath,
+    );
+    let classified = false;
+    for (const [family, api] of TUI_RUNTIME_RECEIVER_METHODS.get(match[1])) {
+      if (families.has(family)) {
+        recordSite(functionName, api);
+        classified = true;
+      }
+    }
+    const callText = source.slice(match.index, source.indexOf(")", match.index) + 1);
+    if (match[1] === "interrupt" && /\.\s*interrupt\s*\(\s*\)/.test(callText)) {
+      classified = true;
+    }
+    if (!classified) {
+      const receiverMethod = `${receiver.replace(/\s/g, "")}.${match[1]}`;
+      harmlessSameNameSites.push(`${relativePath}:${functionName}:${receiverMethod}`);
+      harmlessSameNameFunctionHashes.push([
+        `${relativePath}:${functionName}`,
+        functionSha256,
+      ]);
+    }
+  }
+  return {
+    sites,
+    harmlessSameNameSites,
+    harmlessSameNameFunctionHashes,
+    harmlessAssociatedSites,
+    harmlessAssociatedFunctionHashes,
+    unresolvedUserActionSendSites,
+    unresolvedUserActionSendFunctionHashes,
+  };
+}
+
+function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppliedSourcePaths }) {
+  const fullKey =
+    !sourceOverrides && !suppliedSourcePaths
+      ? `tuiMutation:${path.resolve(repoRoot)}`
+      : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return fullRepoScanCache.get(fullKey);
+  const sites = new Map();
+  const harmlessSameNameSites = new Map();
+  const harmlessSameNameFunctionHashes = new Map();
+  const harmlessAssociatedSites = new Map();
+  const harmlessAssociatedFunctionHashes = new Map();
+  const unresolvedUserActionSendSites = new Map();
+  const unresolvedUserActionSendFunctionHashes = new Map();
+  const sourcePaths = suppliedSourcePaths ?? tuiRustSourcePaths(repoRoot);
+  const cfgTestModules = cfgTestExternalModulePaths(repoRoot, sourcePaths, sourceOverrides);
+  for (const relativePath of sourcePaths) {
+    if (cfgTestModules.has(relativePath)) continue;
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileResult = memoByFileContent(
+      tuiMutationFileCache,
+      relativePath,
+      rawSource,
+      () => scanSingleTuiMutationFile(relativePath, rawSource),
+    );
+    for (const key of fileResult.sites) {
+      sites.set(key, (sites.get(key) ?? 0) + 1);
+    }
+    for (const key of fileResult.harmlessSameNameSites) {
+      harmlessSameNameSites.set(key, (harmlessSameNameSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.harmlessSameNameFunctionHashes) {
+      harmlessSameNameFunctionHashes.set(k, v);
+    }
+    for (const key of fileResult.harmlessAssociatedSites) {
+      harmlessAssociatedSites.set(key, (harmlessAssociatedSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.harmlessAssociatedFunctionHashes) {
+      harmlessAssociatedFunctionHashes.set(k, v);
+    }
+    for (const key of fileResult.unresolvedUserActionSendSites) {
+      unresolvedUserActionSendSites.set(key, (unresolvedUserActionSendSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.unresolvedUserActionSendFunctionHashes) {
+      unresolvedUserActionSendFunctionHashes.set(k, v);
+    }
+  }
+  const result = {
+    sites,
+    harmlessSameNameSites,
+    harmlessSameNameFunctionHashes,
+    harmlessAssociatedSites,
+    harmlessAssociatedFunctionHashes,
+    unresolvedUserActionSendSites,
+    unresolvedUserActionSendFunctionHashes,
+  };
+  if (fullKey) fullRepoScanCache.set(fullKey, result);
+  return result;
+}
+
+export function scanTuiMutationEntrypoints(options) {
+  return scanTuiMutationSurface(options).sites;
+}
+
+export function scanTuiHarmlessSameNameEntrypoints(options) {
+  return scanTuiMutationSurface(options).harmlessSameNameSites;
+}
+
+export function scanTuiHarmlessSameNameFunctionHashes(options) {
+  return scanTuiMutationSurface(options).harmlessSameNameFunctionHashes;
+}
+
+export function scanTuiHarmlessAssociatedFunctionItems(options) {
+  return scanTuiMutationSurface(options).harmlessAssociatedSites;
+}
+
+export function scanTuiHarmlessAssociatedFunctionHashes(options) {
+  return scanTuiMutationSurface(options).harmlessAssociatedFunctionHashes;
+}
+
+function validateTuiMutationScan(repoRoot, sourceOverrides) {
+  const {
+    sites: actual,
+    harmlessSameNameSites,
+    harmlessSameNameFunctionHashes,
+    harmlessAssociatedSites,
+    harmlessAssociatedFunctionHashes,
+    unresolvedUserActionSendSites,
+    unresolvedUserActionSendFunctionHashes,
+  } = scanTuiMutationSurface({ repoRoot, sourceOverrides });
+  for (const [site, count] of actual) {
+    if (!BASELINE_DIRECT_TUI_MUTATION_SITES.has(site)) {
+      fail(`unlisted mutation-capable TUI entrypoint ${site.split(":").at(-2)}`);
+    }
+    const expected = BASELINE_DIRECT_TUI_MUTATION_SITES.get(site);
+    const maximum = RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS.get(site) ?? expected;
+    if (
+      count > maximum ||
+      (!RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS.has(site) && count !== expected)
+    ) {
+      fail(`TUI mutation call count drifted for ${site}`);
+    }
+  }
+  for (const [site, count] of BASELINE_DIRECT_TUI_MUTATION_SITES) {
+    if (RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS.has(site)) {
+      const actualCount = actual.get(site) ?? 0;
+      if (actualCount > RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS.get(site)) {
+        fail(`TUI mutation call count drifted for ${site}`);
+      }
+    } else if (actual.get(site) !== count) {
+      fail(`missing mutation-capable TUI entrypoint ${site}`);
+    }
+  }
+  for (const [site, count] of harmlessSameNameSites) {
+    if (!BASELINE_HARMLESS_SAME_NAME_METHOD_SITES.has(site)) {
+      fail(`unclassified same-name TUI method ${site.split(":").at(-2)}`);
+    }
+    if (BASELINE_HARMLESS_SAME_NAME_METHOD_SITES.get(site) !== count) {
+      fail(`harmless same-name TUI method count drifted for ${site}`);
+    }
+  }
+  for (const [site, count] of BASELINE_HARMLESS_SAME_NAME_METHOD_SITES) {
+    if (harmlessSameNameSites.get(site) !== count) {
+      fail(`missing harmless same-name TUI method classification ${site}`);
+    }
+  }
+  for (const [site, count] of harmlessAssociatedSites) {
+    if (!BASELINE_HARMLESS_ASSOCIATED_FUNCTION_ITEM_SITES.has(site)) {
+      fail(`unclassified associated TUI function item ${site.split(":", 2)[1]}`);
+    }
+    if (BASELINE_HARMLESS_ASSOCIATED_FUNCTION_ITEM_SITES.get(site) !== count) {
+      fail(`harmless associated TUI function item count drifted for ${site}`);
+    }
+  }
+  for (const [site, count] of BASELINE_HARMLESS_ASSOCIATED_FUNCTION_ITEM_SITES) {
+    if (harmlessAssociatedSites.get(site) !== count) {
+      fail(`missing harmless associated TUI function item classification ${site}`);
+    }
+  }
+  for (const [functionSite, hash] of harmlessAssociatedFunctionHashes) {
+    if (BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256.get(functionSite) !== hash) {
+      fail(`harmless associated TUI function drifted for ${functionSite}`);
+    }
+  }
+  for (const functionSite of BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256.keys()) {
+    if (!harmlessAssociatedFunctionHashes.has(functionSite)) {
+      fail(`missing harmless associated TUI function classification ${functionSite}`);
+    }
+  }
+  for (const [site, count] of unresolvedUserActionSendSites) {
+    if (!BASELINE_UNRESOLVED_USER_ACTION_SEND_SITES.has(site)) {
+      fail(`unresolved possible UserAction send ${site.split(":").at(-2)}`);
+    }
+    if (BASELINE_UNRESOLVED_USER_ACTION_SEND_SITES.get(site) !== count) {
+      fail(`unresolved possible UserAction send count drifted for ${site}`);
+    }
+  }
+  for (const [site, count] of BASELINE_UNRESOLVED_USER_ACTION_SEND_SITES) {
+    if (unresolvedUserActionSendSites.get(site) !== count) {
+      fail(`missing unresolved possible UserAction send classification ${site}`);
+    }
+  }
+  for (const [functionSite, hash] of unresolvedUserActionSendFunctionHashes) {
+    if (BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256.get(functionSite) !== hash) {
+      fail(`unresolved possible UserAction send function drifted for ${functionSite}`);
+    }
+  }
+  for (const functionSite of BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256.keys()) {
+    if (!unresolvedUserActionSendFunctionHashes.has(functionSite)) {
+      fail(`missing unresolved possible UserAction send function classification ${functionSite}`);
+    }
+  }
+}
+
+export function validateCurrentInventories(manifest, { repoRoot, sourceOverrides }) {
+  validateNoUnstableSurfaceReferences(repoRoot, sourceOverrides);
+  assertNoTuiOwnerTypeImportsFromTypes({ repoRoot, sourceOverrides });
+
+  const host = readRepoSource(repoRoot, "crates/deepanvil-runtime/src/runtime_host.rs", sourceOverrides);
+  const actorCommands = parseRustEnum(host, "enum ThreadCommand {");
+  for (const command of manifest.closed_inventory.private_thread_command_additions) {
+    assertCondition(actorCommands.includes(command), `ThreadCommand is missing ${command}`);
+    assertCondition(!manifest.closed_inventory.surface_commands.includes(command),
+      `${command} belongs to the private thread actor`);
+  }
+  const queueFollow = stripRustComments(host).match(/pub struct QueueSurfaceFollow \{([^}]*)\}/)?.[1];
+  for (const field of manifest.closed_inventory.queue_surface_follow_field_additions) {
+    assertCondition(queueFollow?.split("\n").some((line) => line.trim() === `pub ${field},`),
+      `QueueSurfaceFollow is missing ${field}`);
+  }
+
+  assertExactArray(
+    parseSurfaceFacadeExports(
+      readRepoSource(repoRoot, "crates/deepanvil-runtime/src/lib.rs", sourceOverrides),
+    ),
+    RUNTIME_SURFACE_MODULES.flatMap(
+      (moduleName) => manifest.runtime_surface_public_exports[moduleName],
+    ).sort(),
+    "current surface facade exports",
+  );
+
+  const runtimeSurfaceModulePath = "crates/deepanvil-runtime/src/runtime_surface/mod.rs";
+  const runtimeSurfaceExports = parseRuntimeSurfacePublicExports(
+    readRepoSource(repoRoot, runtimeSurfaceModulePath, sourceOverrides),
+  );
+  assertExactArray(
+    Object.keys(runtimeSurfaceExports),
+    RUNTIME_SURFACE_MODULES,
+    "current runtime-surface public export modules",
+  );
+  for (const moduleName of RUNTIME_SURFACE_MODULES) {
+    assertExactArray(
+      runtimeSurfaceExports[moduleName],
+      manifest.runtime_surface_public_exports[moduleName],
+      `current runtime-surface ${moduleName} public exports`,
+    );
+    assertNoProductionRuntimeSurfaceSiblingGlobs(
+      readRepoSource(
+        repoRoot,
+        `crates/deepanvil-runtime/src/runtime_surface/${moduleName}.rs`,
+        sourceOverrides,
+      ),
+      moduleName,
+    );
+  }
+
+  const eventSchemaPath = checkedRepoFile(
+    repoRoot,
+    "crates/deepanvil-core/src/event_schema.rs",
+    "EventType source",
+  );
+  const eventSchema = readRepoSource(
+    repoRoot,
+    relativeRepoPath(repoRoot, eventSchemaPath),
+    sourceOverrides,
+  );
+  // Retry reports go directly to live output and have no surface source fact.
+  const eventTypes = parseRustEnum(eventSchema, "pub enum EventType {")
+    .filter((variant) => variant !== "ProviderRetry");
+  const sourceFacts = manifest.source_facts.map((row) => row[0]);
+  assertExactArray(sourceFacts, eventTypes, "source_facts current EventType");
+  manifest.source_facts.forEach((row) => {
+    const line = eventSchema.split(/\r?\n/)[row[1] - 1] ?? "";
+    if (!line.includes(row[0])) fail(`${row[0]} source line ${row[1]} has drifted`);
+  });
+
+  const userActionPath = checkedRepoFile(repoRoot, "crates/deepanvil-tui/src/protocol.rs", "UserAction source");
+  const userActions = parseRustEnum(
+    readRepoSource(repoRoot, relativeRepoPath(repoRoot, userActionPath), sourceOverrides),
+    "pub enum UserAction {",
+  );
+  assertExactArray(
+    manifest.closed_inventory.current_tui_user_actions,
+    userActions,
+    "current_tui_user_actions current UserAction",
+  );
+  const currentRows = manifest.tui_actions.filter((row) => row[1] === "current");
+  const futureRows = manifest.tui_actions.filter((row) => row[1] === "required_addition");
+  assertExactArray(
+    currentRows.map((row) => row[0]),
+    manifest.closed_inventory.current_tui_user_actions,
+    "current tui_actions",
+  );
+  assertExactArray(
+    futureRows.map((row) => row[0]),
+    manifest.closed_inventory.required_tui_user_action_additions,
+    "future tui_actions",
+  );
+  assertExactArray(
+    manifest.tui_entrypoints.map((row) => row[0]),
+    [...TUI_ENTRYPOINT_ANCHORS.keys()],
+    "tui_entrypoints",
+  );
+  for (const row of manifest.tui_entrypoints) {
+    for (const reference of requireArray(row[1], `${row[0]} sources`)) {
+      const source = validateSourceReference(
+        repoRoot,
+        reference,
+        `${row[0]} source`,
+        sourceOverrides,
+      );
+      if (!source.relativePath.startsWith("crates/deepanvil-tui/src/")) {
+        fail(`${row[0]} source is outside crates/deepanvil-tui/src/: ${reference}`);
+      }
+      if (!tuiEntrypointAnchor(row[0], source.relativePath).test(source.source)) {
+        fail(`${row[0]} source does not contain its reviewed entrypoint anchor: ${reference}`);
+      }
+    }
+    if (!row[4] || !row[6] || !row[7]) fail(`${row[0]} has an incomplete target boundary`);
+  }
+  for (const row of manifest.tui_actions) {
+    for (const reference of requireArray(row[2], `${row[0]} sources`)) {
+      const source = validateSourceReference(
+        repoRoot,
+        reference,
+        `${row[0]} source`,
+        sourceOverrides,
+      );
+      const anchor = tuiActionSourceAnchor(row[0], source.relativePath);
+      if (anchor && !anchor.test(source.source)) {
+        fail(`${row[0]} source does not contain its reviewed action anchor: ${reference}`);
+      }
+    }
+  }
+  for (const [id, sourcePath, sourceLine] of manifest.non_event_sources) {
+    const rawSource = readRepoSource(repoRoot, sourcePath, sourceOverrides);
+    const lineCount = rawSource.split(/\r?\n/).length;
+    if (!Number.isInteger(sourceLine) || sourceLine < 1 || sourceLine > lineCount) {
+      fail(`${id} source line ${sourceLine} has drifted`);
+    }
+    const reviewed = NON_EVENT_SOURCE_ANCHORS.get(id);
+    if (reviewed) {
+      if (sourcePath !== reviewed.relativePath) {
+        fail(`${id} source path has drifted: ${sourcePath}`);
+      }
+      const source = maskCfgTestItems(rawSource);
+      if (!reviewed.anchor.test(source)) {
+        fail(`${id} source does not contain its reviewed production anchor: ${sourcePath}`);
+      }
+    }
+  }
+  validateTuiMutationScan(repoRoot, sourceOverrides);
+}
+
+export function validateRuntimeSurfaceContract({
+  repoRoot,
+  manifestPath = path.join(repoRoot, DEFAULT_MANIFEST),
+  digestPath = path.join(repoRoot, DEFAULT_DIGEST),
+  emitSuccess = true,
+}) {
+  const absoluteManifestPath = path.resolve(manifestPath);
+  const manifest = parseManifestText(readFileSync(absoluteManifestPath, "utf8"));
+  validateNoLegacyInteractionSymbols({ repoRoot });
+  validateManifestStructure(manifest);
+  validateArtifactBundle(manifest, { repoRoot });
+  validateArtifactDigest(JSON.parse(readFileSync(path.resolve(digestPath), "utf8")), {
+    repoRoot,
+  });
+  validateCurrentInventories(manifest, { repoRoot });
+  if (emitSuccess) console.log("runtime surface contract validated");
+  return manifest;
+}
+
+function parseArguments(argv) {
+  let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  let manifestPath;
+  let digestPath;
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--repo-root") repoRoot = path.resolve(argv[++index]);
+    else if (argument === "--manifest") manifestPath = path.resolve(argv[++index]);
+    else if (argument === "--digest") digestPath = path.resolve(argv[++index]);
+    else fail(`unknown argument ${argument}`);
+  }
+  return {
+    repoRoot,
+    manifestPath: manifestPath ?? path.join(repoRoot, DEFAULT_MANIFEST),
+    digestPath: digestPath ?? path.join(repoRoot, DEFAULT_DIGEST),
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    validateRuntimeSurfaceContract(parseArguments(process.argv.slice(2)));
+  } catch (error) {
+    console.error(`runtime surface contract validation failed: ${error.message}`);
+    process.exitCode = 1;
+  }
+}
