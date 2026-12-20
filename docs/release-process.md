@@ -1,0 +1,227 @@
+# Release Process
+
+## Checklist
+
+Every release must complete these steps in order.
+
+### 1. Integrate code changes
+
+Develop and verify changes on a branch. Merge through a reviewed pull request;
+do not version or tag from an unintegrated branch. Before tagging, local
+`main`, `origin/main`, and the intended release commit must match.
+
+### 2. Bump versions
+
+Update the version in **all package and lockfile locations** — they must match:
+
+- `Cargo.toml` — `version = "x.y.z"`
+- `npm/deepanvil/package.json` — `"version": "x.y.z"` and the same version prefix on each platform dependency
+- `npm/deepanvil/package.json` — `"version": "x.y.z"` and an exact `@deepanvil-agent/deepanvil` dependency at that version
+- `Cargo.lock` — updated automatically by `cargo build` or `cargo check`
+
+Commit these files together:
+
+```sh
+cargo check  # updates Cargo.lock
+git add Cargo.toml npm/deepanvil/package.json npm/deepanvil/package.json Cargo.lock
+git commit -m "release: prepare vX.Y.Z"
+```
+
+### 3. Write release notes
+
+Create `docs/releases/vX.Y.Z.md` following the format of an existing release note.
+Include: summary sentence, Changes, Compatibility, Verification commands, Upgrade commands.
+
+```sh
+git add docs/releases/vX.Y.Z.md
+git commit -m "docs: add vX.Y.Z release notes"  # or include in step 2 commit
+```
+
+### 4. Run pre-release checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -j 1
+node --test scripts/test-validate-runtime-surface-contract.mjs
+node scripts/validate-runtime-surface-contract.mjs
+node --test scripts/test-validate-windows-platform-boundaries.mjs
+node scripts/validate-windows-platform-boundaries.mjs
+cargo nextest run -p deepanvil-tui --lib --locked --profile ci-serial --retries 0
+cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
+node scripts/release/test-verify-version-sync.mjs
+node scripts/release/test-stage-npm.mjs
+node scripts/release/test-verify-published.mjs
+npm --prefix site run build
+npm --prefix site run check:seo
+git diff --check
+```
+
+Run this matrix before and after the version commit. Focused latency,
+durability, dependency, and Windows behavior gates remain required even when a
+broad workspace run passes. Clippy warnings are tracked separately from release
+failures; do not hide them with a global allow, and do not turn a patch release
+into an unrelated public-API cleanup merely to satisfy a newer toolchain lint.
+
+For a tag-triggered release, `release.yml` verifies that the tagged commit is
+the current `origin/main` commit and that the Linux `linux-full` check plus the
+Windows `native-x64` and `native-arm64` checks already succeeded for that exact
+SHA. These PR/main checks retain the complete runtime, subprocess, SQLite,
+filesystem, and platform coverage with framework retries disabled. The tag
+workflow reuses that evidence instead of rerunning the same full suites. A
+manual `workflow_dispatch` remains the full release dry-run path and executes
+every gate above with framework retries disabled.
+
+Check the built-in prices before each release: compare `FLASH_RATES`,
+`PRO_RATES`, and the peak hours in `crates/deepanvil-runtime/src/pricing/rates.rs`
+with https://api-docs.deepseek.com/quick_start/pricing, and move
+`builtin_as_of` to the day you checked. After the State Council publishes the
+next year's holiday schedule (usually in November), add that year's weekday
+days off to `WEEKDAY_HOLIDAYS`.
+
+### 5. Update the website
+
+- In `site/src/shared.ts`, set `releaseVersion` to `"vX.Y.Z"`. Add the entry
+  at the top of `releases`, or update it if it already exists, and set its
+  `date` to the actual release date during release prep (the v0.6.0 entry for
+  this release).
+- In `site/src/changelog/Changelog.tsx`, add or update the `"vX.Y.Z": "..."`
+  entry in both the English and Chinese `summaries` objects.
+- Update the release metadata in these files.
+  - In `site/public/sitemap.xml`, set all seven `<lastmod>` values to the
+    release date. The entries cover `/`, `/docs/`, `/changelog/`, and the four
+    intent pages `/terminal-coding-agent/`, `/deepseek-coding-agent/`,
+    `/github/`, and `/mcp/`.
+  - In `site/index.html`, set `SoftwareApplication.softwareVersion` to `X.Y.Z`.
+
+Verify the site builds:
+
+```sh
+npm --prefix site run build
+npm --prefix site run check:seo
+```
+
+Commit:
+
+```sh
+git add site/src/shared.ts site/src/changelog/Changelog.tsx site/public/sitemap.xml site/index.html
+git commit -m "chore(site): add vX.Y.Z to changelog and release list"
+```
+
+### 6. Push, merge, and tag
+
+```sh
+git push -u origin <release-branch>
+# open the pull request, wait for required Linux and Windows checks, then merge
+git switch main
+git pull --ff-only origin main
+```
+
+#### Run the live DeepSeek checks manually before tagging
+
+Run these commands from the release checkout on macOS or Linux with Node.js,
+Cargo, Python 3 for the TUI PTY, and a DeepSeek API key with credit. The harnesses
+look for `DEEPANVIL_API_KEY`, `DEEPANVIL_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
+`DEEPSEEK_API_KEY` in the resolved DeepAnvil home's `auth.json`. Use a live credential
+and clear `DEEPANVIL_RELEASE_FAKE_SCENARIO` before running the checks.
+
+Build the release binary once. Each harness uses that binary and makes billed
+requests. The e2e harness also runs
+`cargo run -p deepanvil-provider --example summary_render_realapi`,
+`cargo run -p deepanvil-provider --example vision_realapi`, and
+`cargo run -p deepanvil-runtime --example goal_mode_realapi -- --max-budget 0.02`
+in temporary homes. The e2e run covers all three, so skip separate runs. If you
+run one on its own, create a directory with `mktemp -d`, set `DEEPANVIL_HOME` and
+`DEEPANVIL_HOME` to that directory for the command, and pass the key as an environment
+variable such as `DEEPANVIL_API_KEY`.
+
+```sh
+cargo build --release --locked --bin deepanvil
+deepanvil_bin="$PWD/target/release/deepanvil"
+node scripts/release/real-api-e2e.mjs --skip-build --deepanvil-bin "$deepanvil_bin"
+node scripts/release/real-api-acp-daemon.mjs "$deepanvil_bin"
+node scripts/release/real-api-acp-surface.mjs --bin "$deepanvil_bin"
+node scripts/release/real-api-custom-agent.mjs "$deepanvil_bin"
+node scripts/release/real-api-server-approval-recovery.mjs --bin "$deepanvil_bin"
+node scripts/release/real-api-tui-approval-recovery.mjs --bin "$deepanvil_bin"
+```
+
+`real-api-e2e.mjs` bounds each non-Goal command with `--timeout-ms` (default
+180000) and the Goal Mode matrix with `--goal-mode-timeout-ms` (default
+960000); `--timeout-ms` does not shorten the Goal matrix.
+
+Record the results for the release SHA and resolve any failures before creating
+the tag. Run the published-artifact checks in step 8 after CI publishes.
+
+#### Create and push the release tag
+
+```sh
+git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
+git push origin vX.Y.Z
+```
+
+For a release candidate, use the base version's notes for the tag message.
+
+```sh
+git tag -a vX.Y.Z-rc.N --cleanup=verbatim -F docs/releases/vX.Y.Z.md
+git push origin vX.Y.Z-rc.N
+```
+
+**Never force-push `main`, delete a published tag, or recreate an existing
+tag.** Resolve the tag and remote target before creating it. If the intended
+version already exists or points elsewhere, stop and choose a new version.
+
+### 7. CI publishes automatically
+
+The `release.yml` workflow is the sole publisher. It triggers on the tag push
+and:
+1. Verifies the tagged SHA already passed the required `main` checks. The `version` job also checks for `docs/releases/<tag>.md`, then `docs/releases/vX.Y.Z.md` for a prerelease. If both paths are missing, the workflow fails before building or publishing.
+2. Proves npm trusted publishing works for this workflow (`npm-trust`)
+3. Builds binaries for all six targets, including native Windows x64 and ARM64
+4. Creates a GitHub Release and sets its body from the notes file selected by `version`, with GitHub-generated notes appended. This replaces the manual release-day body update. It attaches `deepanvil-<target>` and legacy `deepanvil-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
+5. Stages, smoke-tests, and publishes the `@deepanvil-agent/deepanvil` platform builds, the main package, and the `@deepanvil-agent/deepanvil` bridge
+
+npm publishing uses trusted publishing (OIDC); there is no `NPM_TOKEN`
+secret. On npmjs.com, both `@deepanvil-agent/deepanvil` and `@deepanvil-agent/deepanvil` must list a trusted publisher for
+GitHub Actions with repository `Chuanhui-Zheng/deepanvil` and workflow `release.yml`.
+`npm-trust` performs the same token exchange as `npm publish` before any public
+asset exists, so a missing or wrong trusted publisher fails the run cleanly.
+Fix the configuration on npmjs.com, then re-run the failed jobs
+(`gh run rerun <run-id> --failed`); never re-tag.
+
+Monitor progress:
+
+```sh
+gh run list --repo Chuanhui-Zheng/deepanvil --limit 5
+```
+
+### 8. Post-publish verification
+
+```sh
+node scripts/release/verify-published.mjs \
+  --version X.Y.Z \
+  --repo Chuanhui-Zheng/deepanvil
+```
+
+The script checks both npm names, `@deepanvil-agent/deepanvil` and `@deepanvil-agent/deepanvil`.
+Run `node scripts/release/verify-public-real-api.mjs --version X.Y.Z` against
+the published build as the post-publish real-API check. It uses the same
+credential lookup described above.
+
+npm can take over ten minutes to serve a new version everywhere, so the
+checks retry for up to 15 minutes. To rerun the release's checks without
+re-tagging, including the Windows smokes, dispatch
+`gh workflow run verify-release.yml -f version=X.Y.Z`. Once a release is
+public, a rerun of its own workflow still uses the tagged commit's scripts.
+
+The Pages workflow serves `install.sh` and `install.ps1` at [chuanhui-zheng.github.io/DeepAnvil](https://chuanhui-zheng.github.io/DeepAnvil/). The redirect from `deepanvilagent.dev` preserves the path and query so existing install and update URLs can still reach the scripts.
+
+## Common mistakes
+
+| Mistake | Fix |
+|---|---|
+| Forgot `Cargo.lock` | `cargo check && git add Cargo.lock && git commit --amend` |
+| Forgot site update | Push a follow-up commit to `site/src/` — pages workflow re-deploys automatically |
+| Local main differs from origin/main | Stop and reconcile with a non-destructive fast-forward or reviewed PR |
+| Version tag already exists or points elsewhere | Do not move it; select a new patch version |
+| `npm-trust` fails | Add or correct the trusted publisher on npmjs.com, then re-run the failed jobs |
+| `summaries` missing new version in Changelog.tsx | TypeScript build fails — add entry to both EN and ZH summaries objects |
