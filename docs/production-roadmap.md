@@ -1538,3 +1538,772 @@ presentation metadata stay grouped with the submitted turn instead of crossing
 the loop as parallel ad hoc fields. Earlier v0.1.191 makes
 `RuntimeProviderResponseStep` consume the
 named `RuntimeProviderResponseInput` directly and carries child-agent executors
+through `RuntimeProviderResponseExecutors`. Provider final-message handling and
+tool-turn dispatch now keep one response handoff instead of re-expanding the
+kernel-assembled response input into a long argument list. Earlier v0.1.190
+carries provider-turn execution through a named `RuntimeProviderTurnInput` and
+groups provider-call I/O refs behind `RuntimeProviderTurnIo`.
+`RuntimeProviderTurnStep` now receives actor, provider, runtime system messages,
+hook/cancel refs, budget policy, steering handle, and the grouped
+conversation/history/event/sink/cost refs as one call-boundary object, while
+provider behavior remains unchanged. Earlier v0.1.189 carries provider-response
+I/O refs through a named `RuntimeProviderResponseIo` bundle.
+`RuntimeTurnKernel` now assembles events, sink, conversation, history writer,
+cost tracker, and background workflow refs as one response handoff, while
+provider response handling destructures that bundle only at the execution
+boundary before dispatching final-message or tool turn work. This continues the
+same direction seen in Codex turn/step contexts and Claude Code query/tool
+contexts: wide execution state is handed across named runtime boundaries rather
+than expanded at every call site. Earlier v0.1.188 carries provider-cycle capability refs through the
+same `RuntimeStepCapabilitySnapshot` used by step context. `RuntimeProviderCycleInput`
+keeps provider-cycle execution fields separate from the request capability
+bundle, `runtime_turn_iteration` assembles that bundle once from turn input, and
+`provider_turn` passes it into `RuntimeStepContext` without expanding the flat
+instructions, memory, MCP, hook, cancellation, task, workflow IPC, or interaction
+handler refs. Earlier v0.1.187 moved request-scoped capability refs inside a named
+`RuntimeStepCapabilitySnapshot`. `RuntimeStepSnapshot` now keeps the immediate
+request execution fields while routing instructions, memory, MCP registry,
+hooks, cancellation, task registry, workflow IPC, and turn interaction handlers
+through that capability bundle; `tool_turn` consumes the bundle through
+`RuntimeStepSnapshot::capabilities()` before dispatching readonly, subagent, and
+normal tool turns. Earlier v0.1.186 routes `request_user_input` through the same
+turn-scoped interaction boundary as permission requests. `RuntimeTurnInteractionState`
+now carries both the permission handler and the runtime user-input handler,
+`ThreadTurnRequest` can install a user-input handler for a turn, and
+`runtime_turn_iteration`, `RuntimeStepSnapshot`, `ToolExecutionContext`, and
+`RuntimeToolRouter` pass that handler to the point where `request_user_input`
+is dispatched as a runtime special tool instead of a normal-tool fallback.
+Earlier v0.1.185 grouped turn-scoped interaction handlers behind a named
+`RuntimeTurnInteractionState`. `AgentLoopContext`, `runtime_turn_loop`, and
+`runtime_turn_iteration` carry the permission-request handler through that
+grouped turn interaction boundary before provider/tool dispatch needs it,
+leaving the existing approval and permission behavior unchanged while making
+room for later elicitation and dynamic-tool waiters to share the same
+turn-owned interaction surface. Earlier v0.1.184 gave provider and
+tool-dispatch steps a named request-scoped runtime snapshot.
+`RuntimeStepSnapshot` now owns the stable per-request runtime inputs that had
+been spread across `RuntimeStepContext`, while `RuntimeStepContext` carries that
+snapshot plus the kernel-bound extension context. Provider final-response
+handling reads settings through the snapshot, and tool dispatch splits the step
+context into snapshot plus extension binding before routing normal, readonly,
+workflow, and subagent tool turns. Earlier v0.1.183 gave runtime capability
+changes a named snapshot contract.
+`RuntimeCapabilityPatch` and `RuntimeCapabilitySnapshot` own model overrides,
+allowed-tool replacements, runtime system-message injection, and transition
+reasons behind directive state, while `RuntimeDirectiveState` applies patches
+and exposes that shared snapshot for future skill, hook, MCP, and tool-policy
+paths. Earlier v0.1.182 moved turn-loop state assembly onto a
+`RuntimeTurnKernel` instance. `RuntimeTurnState` creates the kernel from the
+thread and turn extension stores, then asks that instance to assemble
+`RuntimeTurnLoopState`; the loop state keeps shared scoped extension stores so
+the kernel can borrow the same state it hands forward. Earlier v0.1.181 let
+`RuntimeTurnKernel` assemble the lifecycle-owned `RuntimeTurnLoopState` that
+carries directive state, mutable runtime refs, and scoped extension state into
+the turn loop. `RuntimeTurnState` no longer expands loop runtime and
+extension-state fields itself, preserving behavior while moving the Codex-style
+turn-state handoff through the named kernel boundary. Earlier v0.1.180 let
+`RuntimeTurnKernel` assemble the
+provider-response input object that carries the bound `RuntimeStepContext`,
+kernel-owned sampling state, event/sink refs, conversation/history refs, cost
+tracker, and background workflow handles. Provider response handling no longer
+exposes kernel-owned sampling state or step-context binding as separate fields,
+preserving behavior while tightening the Codex-style turn-state handoff. Earlier
+v0.1.179 let `RuntimeTurnKernel` retain the runtime extension stores used by its
+reducer and bind provider-response `RuntimeStepContext` extensions through the
+same kernel. Provider response handling no longer wires step-context extension
+stores directly, preserving behavior while tightening the Codex-style
+turn-state boundary around sampling state, reducer state, and extension context.
+Earlier v0.1.178 introduced a `RuntimeTurnKernel` that owns the per-sampling
+request state together with the runtime turn reducer. Provider response handling
+now constructs tool-dispatch state through that kernel before passing it into
+tool turns, preserving behavior while giving the next Codex-style turn state
+consolidation a named runtime boundary. Earlier v0.1.177
+enriches server-mode `command/exec/list` snapshots with the backing `shellId`,
+`taskId`, requested terminal mode, and effective terminal mode, so reconnecting
+app-server clients can recover the same task identity and PTY/pipe semantics
+exposed by `shell/list`. Earlier v0.1.176 added
+server-mode `command/exec/list` so app-server clients can recover active
+`command/exec` process handles by listing `processId`, original command argv,
+`cwd`, running status, stream-output settings, output cap, and stdout/stderr
+sent-byte counters; completed processes are drained before the next list
+response and disappear from the active snapshot. Earlier v0.1.175 let
+server-mode `command/exec/read` requests apply an `outputBytesCap` byte budget
+to active streaming `command/exec` processes, tightening the process output cap
+before the server's normal pre-dispatch drain and returning UTF-8-safe
+`command_exec_output_delta` events with `capReached` metadata. Earlier v0.1.174 added server-mode
+`command/exec/read` so app-server clients can actively drain long-running
+streaming `command/exec` process handles by `processId`, receive a
+`command_exec_read` acknowledgment, and reuse the existing
+`command_exec_output_delta` / `command_exec_completed` stream. Earlier v0.1.173 let server-mode `shell/read` requests apply an
+`outputBytesCap` byte budget to incremental shell stdout/stderr, returning
+truncated UTF-8-safe deltas plus `capReached` metadata on
+`shell_output_delta`, `shell_updated`, and `shell_completed` events. Earlier
+v0.1.172 exposed a server-mode `shell/capabilities` operation so app-server
+clients can query the current platform, native PTY and PTY resize availability,
+accepted terminal modes, pipe fallback behavior, and the `processId`
+requirement for streaming `command/exec` sessions before launching terminal
+work. Earlier v0.1.171 fixed two sandbox/task-state rough edges:
+pathless macOS sandbox denials such as GitHub HTTPS credential prompts can now
+escalate through runtime, JSONL `command/exec`, and TUI approval flows to
+re-run the command without the filesystem sandbox, while shell task session
+state now lives under `DEEPANVIL_HOME/task-sessions` (or `~/.deepanvil/task-sessions`)
+with migration from legacy project `.deepanvil/task-sessions` directories. Earlier v0.1.170 let
+`RuntimeSamplingRequestState` record normal tool results and own the
+approval-required plus subagent-failure terminal folding for single-tool turns.
+Normal tool execution now borrows its permission overlay and records its result
+through the same request state, leaving `tool_turn` to delegate the
+per-sampling state boundary. Earlier v0.1.169 let
+`RuntimeSamplingRequestState` produce clamped `RuntimeToolDispatchWindow` values
+for readonly and subagent batch dispatch. Tool turns no longer read raw cursor
+positions or slice batch windows directly, and the dispatch-window API
+guarantees forward progress over the current request even if a batch collector
+returns the current cursor. Earlier v0.1.168 let
+`RuntimeSamplingRequestState` own the tool-dispatch cursor as well as the
+per-sampling permission overlay. Tool turns now read and advance the current
+request through sampling state instead of keeping a separate `ToolRequestCursor`,
+so the Codex-style request-scoped runtime state boundary has one clearer owner.
+Earlier v0.1.167 introduced
+`RuntimeSamplingRequestState` as the first per-sampling request-state home and
+routes normal tool turns through its permission overlay instead of allocating
+local permission state inside `tool_turn`. Provider response handling now
+creates that sampling state before tool dispatch, giving later Codex-style
+request snapshots a concrete runtime boundary. Earlier v0.1.166 moved direct
+`RuntimeTurnLoopInput` construction out of `agent_loop` and behind the focused
+`run_agent_turn_loop` entrypoint. `agent_loop` passes a
+`RuntimeAgentTurnLoopInput` launch object while `runtime_turn_loop` owns the
+internal wide handoff to the iteration boundary. Earlier v0.1.165 let
+`RuntimeTurnLoopState` own the directive-resolved loop policy surface:
+`agent_loop` no longer destructures loop state or reads directive accessors
+directly; lifecycle resolves tool policy, runtime system messages, model
+override, cost/cancel/task refs, and grouped extension context for each
+turn-loop iteration. Earlier v0.1.164 let
+`RuntimeTurnState` hand `agent_loop` a lifecycle-owned `RuntimeTurnLoopState`
+and moved extension context derivation to the iteration boundary, v0.1.163 moved
+grouped runtime extension-context composition into the state boundary, v0.1.162 moved grouped
+runtime extension routing up to the turn-loop, turn-iteration, and provider-cycle inputs,
+v0.1.161 moved the grouped context into `RuntimeStepContext` and
+`RuntimeNormalToolTurnContext`, v0.1.160 moved grouped extension-store routing up
+to `ToolExecutionContext`, v0.1.159 grouped permission-sensitive turn/thread
+extension references behind `RuntimeExtensionStores`, v0.1.158 made permission
+reduction consistently instance-owned by `RuntimeTurnReducer`, v0.1.157 routed
+permission overlay mutation through the reducer, v0.1.156 routed runtime
+directive application through the reducer, and v0.1.155 introduced the reducer
+for completed-tool goal progress.
+
+---
+
+## Current State
+
+DeepAnvil has moved beyond the original MVP roadmap. The table below is the current
+working baseline used to prioritize the next patch releases.
+
+| Area | Current DeepAnvil State | Codex/Claude Reference | Status |
+|------|--------------------|------------------------|--------|
+| Tool registry | Built-ins, MCP tools, and TOML external tools share `ToolSpec` metadata; runtime argument validation covers common object keywords plus `oneOf` / `anyOf` composition | Codex-style spec/capability registry | Implemented |
+| Tool approval | Action kind is derived from tool capabilities, with TOML allow/deny rules | Capability/policy driven approvals | Implemented |
+| File discovery | `glob` remains model-facing; interactive discovery now uses multi-root streaming `deepanvil-file-search` with browse/fuzzy modes, exclude/Git-ignore controls, owned cancellation, million-path acceptance gates, and Codex-compatible app-server sessions | Claude `Glob`, Codex file search | Implemented |
+| Mention system | Files, Skills, Plugins, MCP Resources, and Resource Templates share one typed candidate model in TUI and thread-bound app-server search; visible tokens carry hidden atomic targets that survive preceding edits, invalidate on overlap, and expand against the selected root/registry | Codex atomic structured input and unified mentions; Claude resource/file typeahead | Implemented |
+| Shell execution | `bash` is the only model-facing command launcher and every command is a runtime-owned task. `yield_time_ms` bounds one call without killing the command; `timeout_ms` is the caller execution deadline. `task_read_output`, `task_send_input`, `task_wait`, and `task_stop` use one task id across pipe and PTY commands. The bounded-mailbox `TerminalService` supervisor reaps natural exits and stops without polling and retains output for cursor reads | Codex `exec_command` streaming/exit watcher; Grok Build exit watcher and completion notification | Implemented |
+| Context management | BPE estimates, cache-aware suffix reduction, bounded hierarchical DeepSeek summaries, image admission budgets, complete-turn retention and atomic durable snapshot recovery; unchanged leading instructions are preserved | Multi-level local/remote compaction | Implemented, unpublished; estimated prefix reuse and actual API usage are reported separately |
+| Tool output control | Bounded UTF-8 memory tails plus session-scoped disk output archives, explicit caller-owned cursors through `task_read_output`, omission metadata, process-restart reads, and bounded per-task/session/chunk retention | Codex bounded exec replay plus disk-backed task output and offset polling | Implemented; original shell/process state is not resumed |
+| Custom agents | User/trusted-project Markdown and parsed YAML definitions, model-visible catalog, inherited tool intersection, immutable definition/delegation snapshots, and one queued task protocol across direct, nested, Workflow, hosted, continued, and recovered execution. Built-in read-only roles have runtime-enforced tool and evidence ceilings | Claude/Grok declarative agents | Implemented; parent-restart recovery and real-model parallel investigation verified |
+| Shared ACP sessions | Opt-in workspace-bound Unix daemon, standard stdio bridge, headless/TUI attach, connection-scoped permissions, single active mutation, observer replay and reconnect without prompt resubmission | ACP-native shared runtime | Implemented, unpublished; TUI and real-provider acceptance passed; no Windows daemon yet |
+| Model metadata | `ModelSelection`, canonical `deepseek-flash` plus retired-name normalization, typed direct-vs-analysis image routing, direct Flash image input, and Flash visual preprocessing for `auto`/Pro | Codex `models-manager` with model capability metadata | Partial |
+| MCP | stdio/SSE config surface, tool routing, read-only resource list/read/template tools, unified Mention discovery, same-registry Resource expansion, and v0.2.24 timeout/cancel/error/drop cleanup with bounded stdio response framing and process reaping | Codex MCP client/server ecosystem | Partial; resource/tool/Mention integration and lifecycle hardening seeded |
+| Hooks | Lifecycle hooks with JSON stdout actions; structured outputs that declare `action` now validate supported actions and required string fields | Codex hooks runtime and schema validation | Implemented; schema docs/validation improved |
+| Project instructions | User/project/rules files with includes | `AGENTS.md` style layered instructions | Implemented |
+| Memory | Manual `/remember` plus optional project extraction | Codex memories extension | Partial |
+| Execution budget | One `BudgetController` per operation owns independently optional `[budget]` dimensions (`max_turns`, `max_tool_calls`, `max_cost_usd_micros`, `max_wall_time_ms`); unlimited by default with no implicit 128-turn ceiling. Journal schema v2 durably records the immutable spec and cumulative `budget.usage`, so restart and provider-suspension settlement restore the same wall deadline and exactly-once provider accounting. A typed `OperationTerminal` (Completed/Stopped/Failed/Cancelled) is the one terminal fact every surface consumes; budget stops settle the current tool, create a checkpoint, and exit 4. Concurrent child agents atomically split the parent's actual remaining additive capacity under `BudgetLease`s, share one wall-clock deadline, and report complete consumed usage; the journal orders `tool.completed` → `checkpoint.created` → `operation.terminal` durably and restores unmatched tool starts as indeterminate. Goals own a cumulative token budget; exhausted Goal budgets disable automatic continuation | Codex/Grok explicit budgets, Claude Code checkpoints | Implemented |
+| Persistent goals | Runtime-owned `GoalActor` and composite `GoalRun` with SQLite state, run/turn ledgers, verified terminal intents, recovery, cancellation, usage, semantic continuation admission, cumulative timing, and goal-scoped `get_goal`, `create_goal`, and narrow `update_goal`. There is no fixed turn ceiling; continuation count is observability data only | Codex goal extension plus explicit call context patterns in Claude Code and Grok Build | Implemented |
+| Workflows | JavaScript workflow DSL, generated drafts, edit/save/run controls, reusable workflow commands, task state, notifications, runtime status events, evidence-bound reports, and worktree-isolated/recoverable agent runs. Workflow children share the root task tree's execution scope, queue, deadline, and persistent budget settlement | Codex/Claude workflow orchestration concepts | Implemented |
+| Runtime lifecycle | Headless, server-mode, and TUI runs use one runtime-owned task lifecycle. `ExecutionScope` serializes durable admission across processes, limits one root task tree to 32 active child leases by default, queues accepted overflow, lets safely waiting parents yield capacity, and recovers unstarted launch intents without replaying indeterminate side effects. `RuntimeThread` and focused controllers retain operation, interaction, Goal, task, and workflow ownership; external processes and search workers keep explicit cleanup ownership | Codex `Session -> Task -> Turn`, app-server request processors; Grok queued agent admission | Implemented |
+| TUI | Markdown-ish rendering, themes, Vim mode, bounded committed diff previews, slash commands, atomic unified mentions and `[Image #N]` attachments, background clipboard image reads, dragged/pasted image paths, composer previews, message-area image thumbnails, a zoomable/pannable true-color viewer, image-only and queued multimodal turns, workflow panel, per-turn timers plus cumulative active-Goal timing, truthful interrupted/indeterminate tool rows, mouse text selection with OSC 52 clipboard copy, double-click word copy, edge auto-scroll, and a jump-to-bottom control | Codex/Claude richer terminal UX | Partial |
+| History | JSONL transcripts, resume/fork/search/archive/compress with a dedicated `SessionStore` boundary; resume normalization drops legacy reasoning-only assistant turns before provider replay | Codex thread store with queryable metadata | Partial |
+| Release | GitHub release + npm alias distribution scripts, retrying post-publish GitHub/npm/npm-exec verification, and a reusable real API e2e release gate | Codex npm/native release model | Implemented |
+| Skills | Markdown discovery, `list_skills`/`read_skill`, explicit `$skill` injection, and atomic unified Mention candidates across runtime workspace roots | Codex skills and plugin-provided skill bundles | Implemented for discovery/injection; plugin tool bundles remain open |
+
+---
+
+## Patch Release Plan
+
+The next work should land as independent patch releases. Each release must be
+verified before the next phase starts.
+
+### Current Refactor Priorities
+
+#### Evidence-Based Roadmap Reconsideration (2026-08-10)
+
+This is the current planning baseline. It is based on a fresh inspection of the
+source tree, git history, roadmap, and the 2026-08-03 architecture review. It
+supersedes the ordering in the historical inventory below; completed work is
+recorded as evidence, not repeated as future work.
+
+#### Evidence: What Is Already Done
+
+The first review tier is complete: `GoalActor::request` has a bounded
+`recv_timeout` (`crates/deepanvil-runtime/src/goal_actor.rs:1636`), supervisor store
+access is moved behind `spawn_blocking`, streaming reduction appends with
+`push_str` (`crates/deepanvil-runtime/src/runtime_surface/reducer.rs:3678`), the
+unused `deepanvil-provider` dependency is gone from `deepanvil-tui`, and usage projection
+assigns values by event ordinal (`crates/deepanvil-runtime/src/runtime_surface/commit.rs:3722`).
+
+The v0.3.1 defect tier is also closed: the session lifecycle contract was
+fixed (`959adeedf`), and the runtime-surface validator is executed by
+`.github/workflows/runtime-contract.yml`. The larger architecture tier is
+mostly closed: production `lib.rs` files no longer use source-layout
+`include_str!` assertions (the remaining embeddings are workflow/host assets
+and surface-manifest fixtures), `unstable_surface` is closed behind curated
+exports, provider no longer depends on tools, and MCP registry ownership is in
+runtime (`b81c4d413`).
+
+ThreadActor has started the intended split. The four existing controllers under
+`crates/deepanvil-runtime/src/runtime_actor/` (`background`, `capability`, `commit`,
+and `goal`) total 2,834 lines. This is meaningful progress, but it is not the
+end state.
+
+#### Evidence: What Is Still Open
+
+1. **ThreadActor split completed on 2026-08-21.** The main
+   `impl ThreadActor` is now below the approximately 8,000-line structural
+   target. Goal, generation/provider, interaction, operation-recovery, and
+   task/workflow implementations compile in separate modules. Dedicated
+   controllers own generation context and compaction decisions, durable
+   interaction and cold-recovery maps, operation retry state, task ownership,
+   capabilities, commits, background work, and Goal state. `ThreadActor`
+   retains mailbox dispatch, controller lifecycle, and cross-controller
+   transaction coordination.
+2. **P1.4 task supervision is implemented in the current slice.** Persistent
+   `TaskRegistry` records now carry an owner lease, monotonically increasing
+   fencing epoch, expiry, durable stop request, and publication revision.
+   Lease acquisition, renewal, and worker terminal writes reload the indexed
+   session under `ExclusiveFileLock`; stale owners are fenced after takeover.
+   Async workers renew their lease while active, reapers only refresh local
+   state, and persistent `list()` refreshes the complete session snapshot.
+   The focused task lifecycle and recovered-worker tests cover these claims;
+   the cross-process PTY and full workspace gates remain release evidence.
+3. **TUI/runtime protocol drift is being sliced.** The `codex/tui-convergence`
+   stream has established forty-four focused owners/boundaries so far (insert-escape, presentation,
+   input-wake, workspace-config, scrollback, exit-policy, hosted-side,
+   workflow-panel, transcript-search-orchestration, input-history,
+   queued-submission, edit-highlight, surface-metrics, Goal projection,
+   session-identity projection, workflow-task projection, hosted Goal
+   orchestration, hosted session projection, hosted session lifecycle, hosted
+   settings, hosted submission, hosted latest-active Goal recovery, hosted
+   Goal action ownership, hosted session action ownership, hosted Side action
+   ownership, hosted context action ownership, hosted workflow action
+   ownership, hosted operation recovery ownership, hosted plan implementation
+   ownership, hosted task action ownership, pending interaction input
+   admission, interaction response acknowledgement, hosted controller
+   ownership, renderer runtime-event ownership, renderer frame ownership,
+   terminal session startup ownership, renderer input-wake ownership,
+   renderer input-routing ownership, renderer interaction-acknowledgement
+   ownership, renderer runtime-inbox ownership, renderer iteration-event
+   routing ownership, foreground renderer-loop ownership, active terminal
+   lifecycle ownership, and terminal bootstrap ownership); `app.rs` is currently
+   7,692 lines,
+   `renderer_loop.rs` 438 lines,
+   `renderer_event_router.rs` 273 lines, `renderer_runtime_inbox.rs` 104 lines,
+   `renderer_interaction_acks.rs` 182 lines,
+   `renderer_input_router.rs` 461 lines, `renderer_input_wake.rs` 298 lines,
+   `terminal_session.rs` 460 lines, `presentation.rs` 203 lines,
+   `tui_run_lifecycle.rs` 69 lines, `renderer_frame.rs` 525 lines,
+   `renderer_runtime.rs` 395 lines, and `hosted_controller.rs` 683 lines,
+   `hosted_plan.rs` 247 lines, `hosted_operation.rs` 132 lines,
+   `hosted_workflow.rs` 132 lines,
+   `hosted_context.rs` 252 lines, `hosted_side.rs` 495 lines,
+   `hosted_session_lifecycle.rs` 852 lines, `hosted_goal.rs` 404 lines,
+   `background_tasks.rs` 239 lines, `idle_submit_actions.rs` 470 lines,
+   `action_dispatcher.rs` 815 lines, `agent_runtime.rs` 262 lines,
+   `runtime_event_actions.rs` 1,248 lines, and `types.rs` 8,936 lines. The
+   activated terminal session now uniquely retains terminal, presentation,
+   input runtime, and input-wake lifetime; it enforces initial pending title,
+   first-frame draw, renderer body, and total cleanup in one consuming method.
+   Reset failure cannot skip terminal retirement or input finish, and renderer,
+   inbox, and agent shutdown run after every terminal outcome with explicit
+   error precedence. The cold legacy registry boundary now imports immutable
+   MainSession Completed/Stopped/Cancelled history and adopts safe Running
+   MainSession rows under separate locked receipts and dedicated coordinator
+   authorities. When the recovered surface has no prior operation lineage, a
+   Running adoption receives a canonical non-replayable
+   operation/generation/background fence, then existing cold recovery records
+   restart abort and terminal reconciliation stops the task. Existing typed
+   operation lineage makes an unlinked legacy row ambiguous and skips adoption.
+   Queued, paused,
+   stopping, approval, failed/retryable, workflow, subagent, shell, and monitor
+   rows still require durable phase, interaction, ownership, graph, and rollback
+   semantics before they can become visible or actionable. Live
+   task/operation projection duplication has been removed from the TUI event
+   boundary (`surface_projection.rs`, 3,280 lines).
+4. **P2.4 context/cache identity is not a release slice.** DeepSeek usage
+   already parses `prompt_cache_hit_tokens` (`crates/deepanvil-provider/src/deepseek_http.rs:192`),
+   but deterministic cache-critical prefixes (stable system prompt, tool
+   schema, and conversation-prefix ordering), fork isolation, and explicit
+   checkpoints are not yet specified as one independently verifiable change.
+5. **The pending-store deletion gate passed on 2026-08-18.**
+   The four interaction types pass on all four surfaces with exact fail-closed
+   selectors and durable cold recovery. `RuntimePendingInteractionStore`, its
+   crate export, and the no-op builder are deleted, and production/test source
+   contains zero old symbols. Validator, runtime all-targets, and TUI checks
+   pass; downstream Rust callers must migrate from the removed compatibility
+   API.
+6. **Repository cleanup (round 19, done).** The five linked cleanup
+   candidates (`codex/auto-memory-governance`, `codex/headless-trajectory-truth`,
+   `codex/mcp-sse-elicitation`, `codex/network-ask-on-block`,
+   `feat/side-conversation`) no longer exist as refs, local or remote, and
+   their replay commits (`97fa233c4`, `565b4be92`, `fd75c85bc`,
+   `c69a8a263`, `8a7ae4584`) are all ancestors of `main` — the work is
+   replayed, nothing to delete. Ten fully-merged slice worktrees and their
+   branches (`compaction-remote-eval`, `integrate-reliability-slices`,
+   `mcp-wire-elicitation`, `p1-4-task-supervision`, `p2-4-cache-identity`,
+   `pending-store-retirement`, `threadactor-split`, `tui-runtime-convergence`,
+   `tui-terminal-wait-cancellation`, `v0.3.14-review-fixes`) were
+   provenance-checked (ahead=0, clean trees) and removed; the two active
+   worktrees (`parallel-test-isolation`, `threadactor-capability-extraction`)
+   remain.
+
+#### Reordered Release Slices
+
+Each row is an independent, behaviorally verifiable patch release. The order
+follows the project decision priority: lifecycle and ownership, TUI reliability,
+architecture boundaries, DeepSeek-native value, compatibility migration, slice
+size, then short-term implementation cost.
+
+| Order | Slice | Priority class | User value | Acceptance evidence |
+|------:|-------|----------------|------------|---------------------|
+| 1 | **P1.4 task supervision completion**: add `TaskRegistry` lease/fencing/stale-owner takeover and task-wide publication | Lifecycle / ownership | Background subagents can be stopped, reaped, reattached, and recovered after process failure without a detached owner | Cross-process PTY contract, crash-recovery test, stale-commit rejection, and focused/full task-lifecycle gates |
+| 2 | **ThreadActor split completion (completed 2026-08-21)**: controller state has one owner and the main impl is below ~8k lines | Architecture boundary | Future runtime features are isolated from unrelated lifecycle state | Runtime controller traces, runtime-host integration suite, surface contract, and full workspace gates |
+| 3 | **TUI/runtime protocol convergence**: extract renderer-owned orchestration and make runtime surface state the single projection source | Architecture boundary | Fewer TUI regressions and one authoritative rendering/lifecycle state | Real TUI PTY contracts plus the runtime-surface contract validator in CI |
+| 4 | **P2.4 context/cache identity**: deterministic cache-critical prefixes, fork-state isolation, and explicit checkpoints | DeepSeek-native | Stable long sessions can realize prompt-cache savings instead of invalidating the prefix on incidental reorderings | Two real DeepSeek API requests with the same prefix and observed `prompt_cache_hit_tokens`, plus fork/checkpoint behavior tests |
+| 5 | **Pending-store deletion gate (completed 2026-08-18)**: the compatibility shim and legacy pending-store API are removed | Compatibility migration | The durable broker is the only interaction fact source across all four surfaces | 4×4 interaction matrix, exact fail-closed selector and cold-recovery coverage, zero old symbols, validator, runtime all-targets, and TUI checks pass |
+| 6 | **Compaction completion and remote-compaction evaluation**: finish `RuntimeCompactionPolicy`, then drive remote work from real waiting behavior | DeepSeek-native | Long conversations retain usable context without silently dropping state | Long-context real-API smoke, interruption/recovery checks, and focused/full compaction gates |
+| 7 | **Repository cleanup**: remove the five superseded linked branches and integration residue | Hygiene | One clear source of truth for maintainers and release automation | `git merge-base`, patch/provenance checks, clean worktrees, and branch/worktree verification |
+
+#### Why This Differs From the Previous Roadmap
+
+- ThreadActor moves from the old third tier to the front because the evidence
+  calls it Critical and every additional feature is still paying its cost.
+- P2.4 cache identity moves into the first four slices because it is the rare
+  DeepSeek-native capability with direct user cost impact and a concrete real
+  API verifier.
+- Pending-store retirement becomes an explicit acceptance slice rather than a
+  vague later cleanup; a defined deletion gate is only useful when the roadmap
+  schedules its verification.
+- Worktree cleanup is now explicit and provenance-first: no branch is deleted
+  merely because it is not an ancestor, and no unrelated user work is reset or
+  merged into the release path.
+
+Slice 1 is implemented from a freshly fetched `main` in
+`.worktrees/p1-4-task-supervision` after its Spec Gate and implementation plan.
+Its remaining release evidence is recorded in that plan before the next slice
+starts.
+
+The 2026-08-10 compaction evaluation closes slice 6 without adding a second
+agent loop: the production remote-summary compactor passed a real DeepSeek
+long-context smoke (34 messages to 9 and 4,992 to 1,216 wire tokens), while
+focused runtime/provider gates cover waiting, cancellation, persistence, and
+recovery. The reproducible evidence is in
+`docs/reports/2026-08-10-compaction-remote-evaluation.md`.
+
+These reliability slices shipped together in v0.3.14. That release included the
+cross-process task lease/fencing boundary, ThreadActor state ownership
+extraction, centralized TUI attachment routing, DeepSeek cache-prefix identity,
+and the remote-compaction verifier. At that historical release point,
+pending-store API removal was deliberately excluded; the gate later completed
+on 2026-08-18.
+
+#### Historical Refactor Inventory (Superseded)
+
+The July 2026 Codex and package 3 reference pass ranks the remaining
+architecture work as follows. Codex is the stronger reference for ownership:
+core thread/session code runs turns against a frozen `TurnContext` plus
+request-scoped `StepContext`, with dedicated owners for thread management,
+compaction, exec policy, MCP runtime, skills, connectors, and protocol item
+projection. Package 3 is useful for product surface and pending-request UX:
+its task panel, bridge activity summaries, permission update destinations, and
+MCP elicitation queue are good interaction references, but its broad
+`ToolUseContext` and app-state-coupled orchestration should not be copied into
+DeepAnvil.
+
+At the time, the July 11 ownership and recovery pass superseded the older
+priority labels below. The full evidence and dependency graph are recorded in
+[`docs/reports/2026-07-11-codex-package3-runtime-refactor.md`](reports/2026-07-11-codex-package3-runtime-refactor.md).
+The immediate sequence is:
+
+1. close every tool invocation with exactly one terminal result, including
+   cancelled and crash-indeterminate turns;
+2. replace resettable shared cancellation with one-shot operation scopes and
+   typed terminal outcomes plus stable operation identities;
+3. finish the seeded runtime host and thread actors by migrating a surface,
+   then move one canonical turn executor under that owner;
+4. run the async provider directly from that host, then delete the temporary
+   synchronous provider worker;
+5. migrate server, headless, and TUI surfaces onto runtime command/event
+   handles before declaring the executor canonical;
+6. add a semantic execution journal with stable item ids and one thread event
+   sequencer, then add the interaction broker, tool runtime, and fenced task
+   supervisor before attempting true workflow/subagent/goal resume.
+
+The detailed inventory that follows remains useful implementation history. New
+releases now use the evidence-based sequence above rather than counting
+additional call-surface bundles.
+
+The deeper July 9 reference pass recorded the following refactor order at that
+checkpoint:
+
+1. **P0: Stop treating call-surface grouping as the main work once the current
+   tool-turn context family is finished.** The normal, subagent batch, and
+   readonly tool-turn contexts now follow the request/I/O/services/runtime
+   grouping pattern. Further mechanical grouping should only happen when it
+   unlocks a real owner boundary.
+2. **P1: Promote compaction into a first-class runtime policy/task boundary.**
+   Codex separates context-window accounting, token-budget reminders, pre/post
+   compaction hooks, initial-context injection, retry metadata, and compaction
+   telemetry. DeepAnvil currently has a lifecycle-owned `RuntimeCompactionStep`, but
+   compaction remains a mostly synchronous summary-and-persist operation. The
+   first slice is now seeded: `RuntimeCompactionPolicy` maps context pressure to
+   explicit soft/hard triggers, and `RuntimeCompactionTask` records trigger plus
+   before/after message counts before summary-state persistence. The task now
+   finishes into `RuntimeCompactionOutcome`, which records local truncation vs
+   remote-summary strategy plus structured reason/details data for later status
+   and telemetry projection. Package 3 reinforces the next shape: prompt-too-long
+   recovery should advance through named transitions such as collapse-drain retry
+   and reactive compact retry, but DeepAnvil should keep those decisions inside the
+   runtime compaction boundary instead of coupling them to the broad query loop.
+   The retry decision slice is now seeded: provider and child-agent
+   prompt-too-long recovery both carry `RuntimeCompactionRetryState` and ask
+   `RuntimeCompactionPolicy` whether to compact and retry or surface the error,
+   leaving provider code to execute a decision instead of reclassifying context
+   errors. The event/TUI projection slice is also seeded: successful runtime
+   compactions emit `context.compacted` from `RuntimeCompactionOutcome` details,
+   and the TUI runtime event adapter maps that event into the existing compacted
+   context notice/status path. The pre-status slice is now complete as well:
+   automatic compaction emits typed `context.compaction.started` before hooks
+   or summary work, and manual `/compact` enters the same TUI compacting state
+   before its synchronous call. Completion now follows persistence and
+   post-compact hooks, and TUI interrupt controls cancel the streaming DeepSeek
+   summary path instead of becoming inert while `Compacting` is visible. Keep
+   later lifecycle additions driven by real user-visible waits rather than
+   adding speculative phases.
+3. **P1: Move exec/permission evaluation toward a dedicated policy manager.**
+   Codex keeps mutable exec policy in an `ExecPolicyManager` with parsed rules,
+   command-origin lowering, prompt rejection reasons, and serialized updates.
+   DeepAnvil already has permission profiles, turn/session grants, network proxy
+   enforcement, and glob-based permission rules; the next architecture gain is
+   to put rule matching, stricter rejection reasons, and future automatic
+   network-block prompts behind a runtime policy owner instead of continuing to
+   spread that logic across bash, command/exec, approval, and protocol paths.
+   The first slice is now seeded with `RuntimeToolApprovalPolicy`, which owns
+   preapproved tool-call consumption, permission-rule resolution, and strict
+   auto-review downgrades before the tool execution gate handles events and
+   interactive prompts. `RuntimeBashPermissionPolicy` now also owns bash-side
+   escalation decisions: converting network proxy blocks into requestable
+   network permission prompts while preserving denylist blocks as final
+   diagnostics, converting sandbox write denials into filesystem grants, and
+   converting pathless sandbox denials into unsandboxed shell retry prompts.
+   `CommandExecPermissionPolicy` now starts the same cleanup for command/exec:
+   streaming drains route filesystem retry decisions through the policy, and
+   non-streaming command/exec network, filesystem, and pathless sandbox retry
+   prompts now get their permission profile and reason text from that same
+   policy before the server registers the pending request. The shared request
+   construction is now promoted into `RuntimePermissionPolicy`, so bash and
+   command/exec use one actor-scoped owner for network block, filesystem write,
+   and pathless unsandboxed retry permission requests. The prompt-decision
+   slice is also seeded: `RuntimePermissionPolicy` now decides whether
+   `request_permissions` should auto-allow, prompt via a runtime handler, or
+   reject with an explicit reason, preventing non-full-auto runtime paths from
+   silently granting permissions when no handler exists. The command-origin
+   metadata slice is now started as well: runtime permission construction can
+   return a structured decision carrying origin plus request kind, and
+   both bash and command/exec preserve that metadata when adapting retry
+   prompts. The TUI bash path now consumes the same `RuntimePermissionPolicy`
+   decision constructors for network, filesystem, and pathless unsandboxed
+   retries instead of hand-building separate permission requests. The
+   user-visible projection slice is now complete for TUI approvals: pending
+   permission interactions preserve network/filesystem/unsandboxed request
+   kinds, and approval dialogs show specific titles for those risks. Next mirror
+   Codex more directly by using the same decision shape for future exec-policy
+   rule evaluation instead of returning only prompt text.
+4. **P2: Turn MCP elicitation and dynamic waits into pending interactions.**
+   Package 3's MCP elicitation queue is the useful reference here: request id,
+   server name, mode, abort signal, completion notification, and hook-driven
+   auto-response are all explicit. DeepAnvil's typed runtime interaction boundary
+   already covers approvals, `request_permissions`, and `request_user_input`;
+   adding MCP elicitation or other dynamic waiters must use that typed surface
+   and durable broker owner rather than creating a process-local queue. The
+   compatibility record types still describe display fields, but
+   `RuntimePendingInteractionStore` is no longer a production runtime owner.
+   The first runtime boundary slice is now seeded: `RuntimePendingInteractionRecord`
+   has an `McpElicitation` kind, carries server/request/mode/url/schema details,
+   and builds stable server-scoped ids so duplicate MCP waits are rejected
+   before a TUI or server surface can create an unrouteable second prompt. The
+   typed runtime surface can project MCP elicitation records into a visible
+   waiting-input state, preserve URL/form metadata, resolve only the matching
+   runtime id, and clean up the pending record on answer or cancel. The stdio
+   MCP transport and runtime tool path route real `elicitation/create` requests
+   through that owner, write accept/decline responses back to the server, and
+   continue the original tool call once the user answers. Server-mode now mirrors
+   the same id
+   discipline through `mcp_elicitation_request`, `mcp_elicitation/respond`, and
+   `mcp_elicitation_resolved`, so remote and bridge clients can drive the same
+   waiting interaction without a TUI-local queue. SSE tool calls now consume
+   bounded response streams message-by-message, route `elicitation/create`
+   through that same typed handler, POST the matching JSON-RPC accept/decline
+   response, and only then return the terminal tool result. Cancellation still
+   closes and joins the request worker, while JSON response bodies remain
+   compatible. Transport accept/decline/malformed/timeout/cancellation tests
+   and runtime MCP interaction contracts cover the parity boundary. A
+   long-lived GET subscription remains out of scope until a user-visible
+   server-push need justifies its additional connection owner.
+5. **P2: Make skills/plugins a manifest-backed capability source only after
+   policy and protocol owners are stable.** Codex's skills, connectors, and
+   plugin managers are valuable, but adopting them before compaction, exec
+   policy, MCP waits, and item projection settle would widen the surface too
+   early. Keep Markdown skills stable; add manifests when plugin-provided
+   tools can flow through the same policy, pending-interaction, and projection
+   paths as built-ins, MCP, and TOML tools.
+6. **P3: Borrow package-3 UX polish through runtime summaries, not app-state
+   coupling.** Activity summaries, tool verbs, selected task details,
+   permission destinations, and bridge-style remote status are worth copying
+   only when the source of truth is DeepAnvil runtime task/thread/protocol state.
+
+1. **P0: Runtime-owned background approval continuation execution.** Done on
+   current main: the TUI now resumes approved background turns by converting the
+   stored provider response into a typed runtime continuation and running a
+   `ThreadTurnRequest` through the runtime bridge. The renderer-owned
+   preapproved provider/tool loop has been removed, and the TUI only projects
+   runtime events plus final task status.
+2. **P1: Pending interactive request boundary.** Seeded: runtime now owns a
+   focused `RuntimePendingInteractionRecord` shape for tool approvals,
+   `request_permissions`, and `request_user_input`, and the TUI interaction
+   adapter projects those runtime records into existing dialogs/prompts instead
+   of hand-building separate payloads. Runtime also owns the shared pending
+   interaction store, and the TUI session passes that store through tool
+   approvals, `request_permissions`, `request_user_input`, and child-agent tool
+   paths. TUI approval and user-input responses now carry the runtime
+   interaction id back through the action channel, so handlers resolve only the
+   matching pending request. The server protocol now also rejects
+   `permission/respond` submissions that omit `requestId`, keeping cross-surface
+   permission responses tied to a concrete pending request. Runtime and server
+   pending-request maps now reject duplicate ids instead of silently replacing
+   an existing waiter, and TUI interaction adapters now fail before prompting
+   when a duplicate pending id would otherwise create an unrouteable second
+   dialog. Server-mode `request_user_input` now follows the same Codex/package
+   3-style pending map: the runtime emits `user_input_request`, clients answer
+   with `user_input/respond` plus `requestId`, and the server resolves only the
+   matching waiter with `user_input_resolved`. The v0.2.1 server processor
+   slice keeps that response resolution owned by `server/processors/user_input.rs`
+   and keeps `permission/respond` resolution owned by
+   `server/processors/permission.rs`, so the generic server module no longer
+   owns interactive response handling. Background main-session approval
+   actions now also carry the pending tool approval request id through the TUI
+   action channel; the runtime task registry validates that id, rejects
+   duplicate responses, and returns the owning task id only after the request
+   has been matched. Workflow terminal notifications now carry a stable
+   notification id derived from runtime workflow ids through the TUI queues, so
+   batch-boundary reconciliation no longer identifies pending continuations by
+   prompt text; both AppState and batch-boundary queues now reject duplicate
+   notification ids before creating duplicate model continuations or user-visible
+   notices. The cross-thread TUI notification queue is now a focused
+   `PendingWorkflowNotificationQueue` boundary instead of an exposed
+   `Arc<Mutex<VecDeque<_>>>`, so queue insert/drain/pop behavior stays behind
+   named methods. Queued workflow continuations also keep their notification id
+   when they cross the TUI action channel or return from a turn-result
+   continuation; human prompts remain plain `Submit` actions, while workflow
+   follow-ups use a typed notification action/result. The workflow-notification
+   action channel now carries `PendingWorkflowNotification` directly instead of
+   splitting the id and prompt into separate action fields, and workflow
+   notifications enter `SubmittedTurn` through the same typed notification
+   boundary. The TUI agent loop now applies prompt preprocessing through a named
+   submitted-turn source boundary, so `@file` mention expansion remains
+   user-input behavior and workflow notifications are not dropped because
+   generated notification text happens to look like a local file mention. That
+   source boundary also carries the TUI task description for workflow follow-up
+   turns, keeping the workflows panel focused on a stable notification label
+   instead of raw XML/diagnostic payload text. The same submitted-turn boundary
+   now also gives first-turn workflow notification sessions a stable title seed,
+   so recorded history/search does not name the thread after raw notification
+   XML. Workflow follow-up turns remain model-visible user-role context, but are
+   no longer treated as the user's last backtrack target. That submitted-turn
+   value now enters the TUI goal-turn loop as one boundary object, with
+   `SubmittedTurnPresentation` owning the task label and backtrack policy that
+   had been passed as parallel fields. `SubmittedTurnKind` now owns the prompt
+   and source-specific workflow notification state, leaving presentation metadata
+   as a display/backtrack policy layer instead of a third parallel source of
+   turn identity; the goal loop now reads that policy through submitted-turn
+   accessors instead of reaching into presentation fields. That boundary now
+   lives in a focused `submitted_turn` module instead of the app event loop
+   file, and its presentation metadata type is private behind the submitted-turn
+   accessors. Turn results now expose a typed `TuiAgentTurnContinuation`
+   boundary instead of a workflow-notification-specific result field, so
+   workflow follow-ups are one continuation variant and future continuation
+   kinds do not need more parallel ad hoc result slots. Approved background
+   turns also cross from the TUI approval handler into the continuation runner
+   as a typed `TuiBackgroundTurnContinuationRequest`, so the runner no longer
+   exposes a naked task id as its continuation boundary and denied approvals do
+   not manufacture continuation requests. The TUI background approval response
+   submission path now also lives in a focused module, keeping request-id
+   matching, denied-task finishing, task-list refreshes, and typed continuation
+   request creation behind one named boundary instead of embedding that state
+   transition in the app event loop. Workflow terminal notification queueing,
+   cross-thread pending notification draining, pending notification submission,
+   and by-id removal now also live in a focused TUI workflow notification
+   module, so the app event loop coordinates notification turn boundaries
+   without owning the pending-continuation queue mechanics. Foreground and
+   background approval option resolution now also lives in a focused TUI
+   approval action module, keeping session allowlist updates and request-id
+   action dispatch out of the app event loop while preserving the runtime
+   pending-interaction ids. Next, move the same id discipline into
+   remaining turn/item continuation ownership so continuations stop depending on
+   separate ad hoc task fields plus TUI-local queues.
+3. **P2: Frozen per-turn context boundary.** Continue shrinking wide call
+   surfaces into `RuntimeTurnContext`, `RuntimeTurnDeps`,
+   `RuntimeTurnState`, and request snapshots. Runtime turn continuations now
+   live with the other immutable turn inputs inside `RuntimeTurnContext`, and
+   runtime steering handles now enter the turn through the same config
+   boundary, so `AgentLoopContext` no longer carries either as a separate ad
+   hoc field. Turn-scoped permission and user-input handlers now live with the
+   other injected services in `RuntimeTurnDeps`, keeping TUI interaction
+   routing on the same dependency boundary as server/headless turns. Turn-loop
+   workflow refs now pass through `RuntimeTurnWorkflowContext` instead of
+   parallel background-workflow and workflow-IPC fields, and event output refs
+   now pass through `RuntimeTurnOutputContext` instead of parallel
+   `EventFactory`/`EventSink` fields. Turn-loop provider/model refs now pass
+   through `RuntimeTurnProviderContext` instead of parallel provider,
+   provider-config, model, and budget fields, and immutable request inputs now
+   enter the turn loop as the lifecycle-owned `RuntimeTurnContext` wrapped by
+   `RuntimeTurnRequestContext` instead of re-expanding cwd, prompt,
+   continuation, steering, and subagent fields. `RuntimeAgentTurnLoopInput`
+   now enters the loop through those same provider/request contexts instead of
+   rebuilding parallel fields at the loop boundary, and turn-loop stages now
+   pass injected services through `RuntimeTurnDeps` instead of repeating hooks,
+   instruction, memory, MCP, and interaction fields. Turn-loop policy/config
+   refs now pass through `RuntimeTurnPolicyContext` instead of repeating run
+   config, directive-resolved tool policy, and approval policy fields.
+   `RuntimeStepSnapshot` now also keeps those immutable turn inputs behind the
+   same lifecycle-owned `RuntimeTurnContext`, so provider-response and tool-turn
+   paths no longer read cwd, depth, or delta flags from a second flattened
+   snapshot shape. `RuntimeProviderCycleInput` now follows the same boundary,
+   handing provider-cycle steps cwd, delta emission, and steering through
+   `RuntimeTurnContext` instead of duplicating those turn-entry refs.
+   `RuntimeProviderTurnInput` now also consumes that turn context directly, so
+   provider-call hook, streaming-delta, and steering setup no longer receive a
+   second flattened copy of the same turn-entry data. `RuntimeTurnOpeningInput`
+   now also consumes the lifecycle-owned `RuntimeTurnContext`, keeping
+   compaction, turn-start, model-route, and steering setup on the same immutable
+   turn-entry boundary. `RuntimeModelRouteInput` now also routes through that
+   context, so model routing no longer duplicates the turn's subagent type or
+   delta-emission flag. `RuntimeTurnStartInput` now follows the same boundary,
+   so turn-start prompt selection and start-event emission read prompt and
+   delta policy from `RuntimeTurnContext`. `RuntimeCompactionStep` now also
+   carries `RuntimeTurnContext`, so budget-warning hooks, compaction events, and
+   compaction history persistence no longer receive a second flattened cwd/delta
+   copy. `RuntimeSteerInput` now also carries `RuntimeTurnContext`, so steer
+   draining no longer receives a separate steer-handle copy. `RuntimeToolTurnsContext`
+   now carries tool-turn I/O refs through `RuntimeToolTurnsIo`, keeping tool
+   dispatch state distinct from event, transcript, cost, and workflow mutation
+   refs. `RuntimeToolTurnsContext` now also carries child-agent dispatch
+   executors through `RuntimeToolTurnsExecutors`, keeping normal, workflow, and
+   batch child execution handles distinct from dispatch state and I/O.
+   `RuntimeNormalToolTurnContext` now also carries normal tool execution I/O refs
+   through `RuntimeNormalToolTurnIo`, keeping its execution snapshot distinct
+   from event, transcript, cost, and workflow mutation refs.
+   `RuntimeNormalToolTurnContext` now carries normal and workflow child-agent
+   executors through `RuntimeNormalToolTurnExecutors`, so executor handles no
+   longer sit beside snapshot and policy refs as flat fields.
+   `RuntimeNormalToolTurnContext` now carries instructions, memory, MCP
+   registry, and hooks through `RuntimeNormalToolTurnServices`, matching the
+   downstream tool-execution services boundary.
+   `RuntimeNormalToolTurnContext` now carries cancel, task registry, and
+   workflow IPC refs through `RuntimeNormalToolTurnRuntime`, matching the
+   downstream tool-execution runtime boundary.
+   `RuntimeNormalToolTurnContext` now carries permission and user-input
+   handlers through `RuntimeNormalToolTurnInteractions`, keeping lifecycle
+   interaction hooks distinct from execution snapshot, services, runtime refs,
+   and executors.
+   `RuntimeNormalToolTurnContext` now carries config, cwd, tool request,
+   subagent depth, delta policy, and approval policy through
+   `RuntimeNormalToolTurnRequest`, leaving the context to compose named request,
+   I/O, service, runtime, interaction, extension, and executor surfaces.
+   Subagent batch tool-turn execution now enters
+   `run_subagent_batch_tool_turn` through `RuntimeSubagentBatchToolTurnContext`
+   and its request, I/O, service, and runtime groups, so the TUI-shared
+   subagent batch path no longer exposes a long runner argument list.
+   Readonly tool-turn execution now carries its request, I/O, and service refs
+   through `RuntimeReadonlyToolTurnRequest`, `RuntimeReadonlyToolTurnIo`, and
+   `RuntimeReadonlyToolTurnServices`, matching the normal and subagent batch
+   context pattern on the TUI-shared dispatch path.
+   Iteration stages now keep lifecycle-owned `RuntimeTurnLoopIterationState`
+   grouped instead of unpacking runtime system messages, model overrides,
+   cost/cancel/task refs, and extension refs into the iteration input. Keep
+   borrowing package 3's explicit loop-local `State` idea, but avoid a single
+   giant context object.
+4. **P3: Protocolized task/thread/interactive status.** Push background task,
+   approval-needed, needs-input, foregrounded/backgrounded, and completed
+   status through runtime protocol events so TUI, server, and future app
+   clients stop inferring state from surface-specific structs. The runtime
+   event schema now has a single-task `task.status.updated` event, and TUI
+   main-session task start/background/finish and background provider-completion
+   updates, plus approved background-turn continuation refreshes, route through
+   it instead of borrowing the workflow task-list event for each one-task status
+   change. TUI subagent task creation, progress, and terminal status updates
+   now use the same single-task event path. Workflow launch/startup terminal
+   updates and background terminal updates now also use that single-task event
+   path when a concrete workflow task id is known, while workflow progress
+   polling keeps the aggregate workflow task-list event for full-list progress
+   refreshes.
+   Server protocol event mapping also preserves that single-task status event
+   as `task_status_updated` for non-TUI clients. The TUI projection now keeps
+   that path as a single-task update and merges it into the panel by task id, so
+   one status event cannot drop unrelated visible tasks. Task activity is now
+   derived through one `TaskActivitySummary`: a completed foreground turn can
+   return the composer to its idle/interactive state while the activity line
+   continues to show active background work and approval-required task counts.
+   Runtime completion publishes the complete task registry before
+   `session.completed`, so that derivation cannot briefly converge on an empty
+   or stale task set.
+5. **P4: Persistence policy for pending background continuations.** Seeded:
+   approval-required background main-session tasks now persist a compact
+   provider-response continuation record through `TaskRegistry`, so a restarted
+   TUI session can recover the pending tool approval, accept the approval
+   response, and resume through the runtime-owned continuation path instead of
+   losing the provider response. TUI session initialization now also refreshes
+   recovered approval-required background tasks and emits a user-visible notice
+   naming the pending tool. Invalid or future-incompatible continuation records
+   now fail closed at task-registry load time: the affected background task is
+   marked failed, pending approval state is cleared, and the sanitized record is
+   written back instead of blocking the whole session restore.
+6. **P5: Package-3-style task UX polish.** Borrow the visible task panel ideas:
+   sorted task list, detail view, foreground/stop actions, and notifications.
+   Keep implementation behind DeepAnvil runtime task/protocol types rather than
+   importing package 3's UI-state coupling. Seeded: the TUI task panel can now
+   request a stop for the selected non-terminal task through the runtime
+   `TaskRegistry`, refreshing the panel after the status changes. Stop,
+   foreground, and recovered-background-approval task actions now live in a
+   focused TUI background task module, keeping package 3-style task controls
+   behind DeepAnvil runtime task summaries instead of app-loop state mutation. The
+   workflows panel key handler now also lives in a focused TUI panel action
+   module, so task selection, approval opening, stop dispatch, and foreground
+   dispatch are grouped with the panel UX instead of the app event loop.
+   Running-state shortcuts now also execute through a focused TUI running
+   action module, keeping background-current-turn, interrupt, and live-scroll
+   behavior grouped with the running UX instead of the app event loop.
+   Composer textarea construction, prefilled text restoration, text extraction,
+   setup input masking, and paste insertion now live in a focused TUI composer
+   module, giving slash/mention/menu input flows one shared input boundary.
+   Mention candidate refresh and mention menu key handling now live in a
+   focused TUI mention action module, keeping @file completion state changes out
+   of the app event loop.
+   Slash command execution now lives in a focused TUI slash command action
+   module, so direct command submission and menu completion share one
+   configuration/state mutation boundary.
+   Slash menu candidate refresh, menu key handling, selected command dispatch,
+   and model/reasoning submenu flow now live in a focused TUI slash menu action
+   module, leaving the app loop to route input events rather than own menu
+   mechanics.
+   Composer input editing now lives in a focused TUI composer input action
+   module, covering slash/mention refresh after edits, newline handling,
+   history recall, Tab file mention completion, and plain key input.
+   Idle submit handling now also lives in a focused TUI idle submit action
+   module, covering slash-command short-circuit submission, pending
+   user-input answers, normal prompt submission, prompt-history recording, and
+   composer reset after accepted submissions.
