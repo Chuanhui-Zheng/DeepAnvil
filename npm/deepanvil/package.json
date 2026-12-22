@@ -1,0 +1,43 @@
+{
+  "name": "@deepanvil-agent/deepanvil",
+  "version": "1.0.0",
+  "description": "DeepAnvil: a DeepSeek-native terminal coding agent.",
+  "keywords": [
+    "deepanvil",
+    "deepanvil-agent",
+    "deepseek",
+    "deepseek-agent",
+    "coding-agent",
+    "cli",
+    "terminal",
+    "ai-agent"
+  ],
+  "homepage": "https://chuanhui-zheng.github.io/DeepAnvil/",
+  "license": "MIT",
+  "bin": {
+    "deepanvil": "bin/deepanvil.js"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=16"
+  },
+  "files": [
+    "bin/deepanvil.js",
+    "bin/signals.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Chuanhui-Zheng/deepanvil.git",
+    "directory": "npm/deepanvil"
+  },
+  "optionalDependencies": {
+    "@deepanvil-agent/deepanvil-darwin-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-darwin-arm64",
+    "@deepanvil-agent/deepanvil-darwin-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-darwin-x64",
+    "@deepanvil-agent/deepanvil-linux-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-linux-arm64",
+    "@deepanvil-agent/deepanvil-linux-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-linux-x64",
+    "@deepanvil-agent/deepanvil-win32-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-win32-arm64",
+    "@deepanvil-agent/deepanvil-win32-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-win32-x64"
+  }
+}
