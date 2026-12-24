@@ -1,0 +1,16 @@
+{
+  "license": "MIT",
+  "homepage": "https://chuanhui-zheng.github.io/DeepAnvil/",
+  "files": [
+    "vendor",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Chuanhui-Zheng/deepanvil.git"
+  },
+  "engines": {
+    "node": ">=16"
+  }
+}
