@@ -1,0 +1,622 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepAnvil Agent — DeepSeek-native terminal coding agent</title>
+  <meta name="description" content="DeepAnvil Agent is a DeepSeek-native local terminal coding agent for long-context coding, multi-turn tool use, prefix-cache friendly prompts, persistent goals, resumable history, and approval-aware automation.">
+  <meta name="theme-color" content="#080a10">
+  <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DeepAnvil Agent — DeepSeek-native terminal coding agent">
+  <meta property="og:description" content="A 1M-token context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history in one Rust binary.">
+  <meta property="og:url" content="https://chuanhui-zheng.github.io/DeepAnvil/">
+  <meta property="og:image" content="https://chuanhui-zheng.github.io/DeepAnvil/assets/social-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DeepAnvil Agent — DeepSeek-native terminal coding agent">
+  <meta name="twitter:description" content="A DeepSeek-native local terminal coding agent. 1M context, prefix-cache friendly prompts, persistent goals, sandboxed tools.">
+  <meta name="twitter:image" content="https://chuanhui-zheng.github.io/DeepAnvil/assets/social-card.png">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-native terminal coding agent with a 1M-token context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.0.0"}
+  </script>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container nav">
+    <a class="brand" href="#top" aria-label="DeepAnvil Agent home">
+      <img src="assets/deepanvil-mark.svg" alt="" width="30" height="30">
+      <span>DeepAnvil <b>Agent</b></span>
+    </a>
+    <nav class="nav-links" id="navLinks" aria-label="Main navigation">
+      <a href="#features">Features</a>
+      <a href="#demo">Demo</a>
+      <a href="#workflow">Workflow</a>
+      <a href="#tools">Tools</a>
+      <a href="#faq">FAQ</a>
+      <a href="docs/">Docs</a>
+      <a href="changelog/">Changelog</a>
+      <a href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn btn-ghost btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+      <a class="btn btn-primary btn-small" href="#install">Install</a>
+      <button class="nav-toggle" id="navToggle" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ============ HERO ============ -->
+  <section class="hero">
+    <div class="container">
+      <div class="hero-grid">
+        <div class="hero-left">
+          <span class="pill"><span class="dot"></span> v1.0.0 · Rust-native · MIT</span>
+          <h1>DeepAnvil Agent —<br><span class="grad">DeepSeek-native</span><br>terminal coding agent</h1>
+          <p class="hero-copy">
+            DeepAnvil is a local terminal coding agent built around DeepSeek: <strong>long-context coding</strong>,
+            multi-turn tool use, prefix-cache friendly prompts, resumable history, persistent goals, and
+            approval-aware automation in one Rust binary.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">Get started <span aria-hidden="true">→</span></a>
+            <a class="btn btn-ghost" href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+              View on GitHub
+            </a>
+          </div>
+          <div class="hero-meta">
+            <span><i></i> Trust the workspace, paste one API key, start coding</span>
+            <span><i></i> macOS · Linux · Windows · arm64 / x64</span>
+          </div>
+        </div>
+
+        <div class="hero-right">
+          <div class="term" role="img" aria-label="DeepAnvil Agent TUI preview: first run shows the welcome trust dialog, the API key setup screen, and the main prompt">
+            <div class="term-bar">
+              <span class="traffic"><i></i><i></i><i></i></span>
+              <span class="term-title">deepanvil — ~/src/app</span>
+              <span class="term-badge">● DeepSeek · max</span>
+            </div>
+            <div class="term-body" id="heroTerm">
+<span class="t-prompt">$</span> <span class="t-cmd">deepanvil</span>
+<span class="t-box"><span class="t-blue">Welcome</span>
+<span class="t-muted">Workspace:</span> ~/src/app   <span class="t-muted">Folder trust:</span> <span class="t-green">untrusted</span>
+<span class="t-sel">▸ Trust workspace</span>    Continue untrusted    Exit
+Generated tools remain sandboxed and may request explicit access.</span>
+<span class="t-box"><span class="t-blue">Setup</span> · Step 1: API Key
+DeepAnvil needs a DeepSeek API key to function.
+<span class="t-teal">https://platform.deepseek.com/api_keys</span>
+Paste below and press Enter:  <span class="t-ember">sk-************************</span>▌</span>
+<span class="t-box green"><span class="t-green">✓ API key saved successfully!</span>
+Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
+<span class="t-prompt">›</span> fix the failing auth test<span class="caret"></span>
+            </div>
+            <div class="term-foot">
+              <span><b>⇧Tab</b> full-auto</span>
+              <span>deepseek-flash · max · ctx 99%</span>
+              <span><b>?</b> help</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats reveal">
+        <div class="stat"><b>1M</b><span>context window, auto-compacted past 80%</span></div>
+        <div class="stat"><b>99%</b><span>prefix-cache hit after compaction</span></div>
+        <div class="stat"><b>∞</b><span>default turn cap; set budgets when needed</span></div>
+        <div class="stat"><b>37<em>+</em></b><span>built-in tools in one spec-driven registry</span></div>
+        <div class="stat"><b>100<em>%</em></b><span>Rust, single local binary, MIT licensed</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ FEATURES ============ -->
+  <section id="features">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">What you'll notice</span>
+        <h2>Built around DeepSeek, not around a generic agent shell.</h2>
+        <p>Every layer — the prompt wire format, the tool loop, the context manager, and the approval
+          kernel — is tuned for how DeepSeek models reason and call tools.</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="card wide reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l2.8 2.8M16.2 16.2 19 19M19 5l-2.8 2.8M7.8 16.2 5 19"/><circle cx="12" cy="12" r="3.2"/></svg></div>
+          <em class="tag">DeepSeek-native</em>
+          <h3>DeepSeek reasoning, first-class</h3>
+          <p>Built around DeepSeek Chat Completions: SSE streaming, explicit reasoning effort with
+            <code class="inline-code">max</code> as the default, full <code class="inline-code">reasoning_content</code> replay across
+            tool turns, and prefix-cache-aware prompt construction. One binary, zero glue services.</p>
+          <div class="card-metrics">
+            <span>reasoning_effort = <b>low · high · max</b></span>
+            <span>models <b>deepseek-flash · deepseek-v4-pro</b></span>
+            <span>SSE <b>streaming</b></span>
+          </div>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h10M4 18h13"/></svg></div>
+          <em class="tag">1M context</em>
+          <h3>Long tasks keep their context</h3>
+          <p>A 1M-token window with automatic compaction past 80%, preserving the system prompt,
+            tool catalog, and recent turns. Repo-scale work stops falling off a cliff.</p>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg></div>
+          <em class="tag">Persistent goals</em>
+          <h3>Objectives that survive turns and restarts</h3>
+          <p>Set a long-running objective with <code class="inline-code">/goal</code>. DeepAnvil auto-continues after each
+            successful turn, survives restarts, and only marks the goal complete or blocked after an audit.</p>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 4 6v6c0 4.4 3.4 7.6 8 9 4.6-1.4 8-4.6 8-9V6l-8-3Z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg></div>
+          <em class="tag">Permissions</em>
+          <h3>Approval modes and real OS sandboxes</h3>
+          <p>Tool specs declare capabilities. Reads run directly; writes, shell, network, and agent
+            actions follow your mode, rules, and OS sandbox. Plan mode is a hard read-only ceiling.</p>
+          <div class="card-metrics"><span><b>suggest</b></span><span><b>auto-edit</b></span><span><b>full-auto</b></span><span><b>plan</b></span></div>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7V4h3M20 7V4h-3M4 17v3h3M20 17v3h-3"/><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></div>
+          <em class="tag">Prefix cache</em>
+          <h3>Append-only wire prompt</h3>
+          <p>System prompt, tool catalog, history, and summary baseline stay byte-stable across turns,
+            compaction, and resume, so DeepSeek's prefix cache keeps hitting.</p>
+          <div class="card-metrics"><span><b>99%</b> post-compaction hit</span><span><b>0</b> duplicate summary calls</span></div>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16v12H4z"/><path d="M8 10h8M8 14h5"/></svg></div>
+          <em class="tag">Skills &amp; input</em>
+          <h3>Structured questions, skills, and mentions</h3>
+          <p>Markdown skills inject with <code class="inline-code">$skill</code>; <code class="inline-code">@</code> mentions files,
+            plugins, and MCP resources; <code class="inline-code">ask_user_question</code> answers one to four structured
+            questions without ending the turn.</p>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg></div>
+          <em class="tag">Rewind &amp; resume</em>
+          <h3>Branch, replay, restore</h3>
+          <p>Local JSONL transcripts with <code class="inline-code">--resume</code> and <code class="inline-code">--fork</code>;
+            <code class="inline-code">/rewind</code> restores files and conversation to any earlier turn using
+            content-addressed checkpoints.</p>
+        </article>
+
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 4h10l3 3v13H4V4z"/><path d="M8 11h8M8 15h6"/></svg></div>
+          <em class="tag">Contracts</em>
+          <h3>Built for scripts and CI</h3>
+          <p><code class="inline-code">deepanvil exec</code> emits a versioned JSONL event stream with typed exit codes,
+            verifier gates, and resumable sessions. ACP, app-server, and a shared daemon cover editors.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ DEMO ============ -->
+  <section id="demo">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">First run</span>
+        <h2>Trust the workspace. Paste your DeepSeek API key. Go.</h2>
+        <p>DeepAnvil's first launch in a folder walks through the security boundary, then asks for a
+          DeepSeek API key. The whole setup takes about ten seconds — the animation below shows it.</p>
+      </div>
+
+      <div class="demo-grid">
+        <div class="demo-frame reveal">
+          <div class="term-bar">
+            <span class="traffic"><i></i><i></i><i></i></span>
+            <span class="term-title">deepanvil — first run on macOS · recorded terminal</span>
+            <span class="term-badge">docs/demo.gif</span>
+          </div>
+          <img src="assets/demo.gif" width="1100" height="680" loading="lazy" alt="An animated recording of DeepAnvil's first run: the user launches deepanvil, trusts the workspace, pastes a masked DeepSeek API key, sees API key saved successfully, and lands in the main DeepAnvil prompt.">
+          <div class="demo-caption">
+            <span>First run: trust workspace → API key (masked) → ready</span>
+            <span>12.9s · loop</span>
+          </div>
+        </div>
+
+        <div class="demo-side">
+          <ol class="steps reveal">
+            <li>
+              <span class="n">01</span>
+              <div>
+                <h3>Start DeepAnvil in your project</h3>
+                <p><code>cd ~/src/app &amp;&amp; deepanvil</code>. The Welcome dialog shows the workspace path,
+                  the auth file (<code>~/.deepanvil/auth.json</code>), folder trust, and local doctor results.</p>
+              </div>
+            </li>
+            <li>
+              <span class="n">02</span>
+              <div>
+                <h3>Trust the workspace</h3>
+                <p>Select <strong>Trust workspace</strong> and press <code>Enter</code>. Trust lets DeepAnvil load
+                  <code>.deepanvil/</code> config, instructions, skills, and workflows — it never weakens the OS sandbox.</p>
+              </div>
+            </li>
+            <li>
+              <span class="n">03</span>
+              <div>
+                <h3>Paste your DeepSeek API key</h3>
+                <p>Create a key at <a class="inline-code" href="https://platform.deepseek.com/api_keys" rel="noopener">platform.deepseek.com/api_keys</a>,
+                  paste it into <strong>Step 1: API Key</strong>, and press <code>Enter</code>. Input is masked with
+                  <code>*</code> and saved with <code>0600</code> permissions.</p>
+              </div>
+            </li>
+            <li>
+              <span class="n">04</span>
+              <div>
+                <h3>Confirm and start coding</h3>
+                <p>After <strong>✓ API key saved successfully!</strong>, press <code>Enter</code> to enter the TUI.
+                  For scripts, set <code>DEEPSEEK_API_KEY</code> instead and skip the dialog.</p>
+              </div>
+            </li>
+          </ol>
+          <div class="note reveal">
+            <strong>Recording a demo?</strong> Use a throwaway key you have revoked afterward — never paste a
+            real personal secret into a screen recording or terminal cast.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ WORKFLOW ============ -->
+  <section id="workflow">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Common dev tasks</span>
+        <h2>The loops you already run, with more memory and fewer handoffs.</h2>
+        <p>Give DeepAnvil a task and it reads code, edits files, runs commands, verifies the result, and keeps
+          working until the task is done or it needs you.</p>
+      </div>
+      <div class="task-grid">
+        <article class="task reveal"><span class="k">01 · debug</span><h3>Fix failing tests</h3><p>Trace the failure, edit the right files, run the verifier, and keep the transcript for review.</p></article>
+        <article class="task reveal"><span class="k">02 · refactor</span><h3>Long refactors</h3><p>Use persistent goals and automatic continuation when one turn is not enough to land the change.</p></article>
+        <article class="task reveal"><span class="k">03 · explore</span><h3>Codebase archaeology</h3><p>Search, read, and summarize a repo without losing the path from evidence to conclusion.</p></article>
+        <article class="task reveal"><span class="k">04 · CI</span><h3>Release checks</h3><p>Combine command execution, JSONL events, and release notes into an auditable final pass.</p></article>
+        <article class="task reveal"><span class="k">05 · automate</span><h3>Reusable workflows</h3><p>Run project or user workflows from <code>.deepanvil/workflows/</code> when a process deserves a repeatable shape.</p></article>
+        <article class="task reveal"><span class="k">06 · delegate</span><h3>Subagents and schedules</h3><p>Fan out research to resumable child agents, or set alarms and recurring tasks for follow-ups.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ CONTROL SURFACE ============ -->
+  <section id="tools">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Control surface</span>
+        <h2>Inspect, resume, and gate every turn.</h2>
+        <p>From prompt to tool call to result, DeepAnvil keeps coding runs readable, verifiable, and resumable
+          instead of hiding them behind a black box.</p>
+      </div>
+
+      <div class="surface-grid">
+        <article class="card reveal">
+          <h3>Sessions &amp; resume</h3>
+          <p>Local JSONL transcripts under <code class="inline-code">~/.deepanvil/sessions/</code>, with
+            <code class="inline-code">--resume</code> to continue and <code class="inline-code">--fork</code> to branch a new run.</p>
+        </article>
+        <article class="card reveal">
+          <h3>Verifier loop</h3>
+          <p>Pass <code class="inline-code">--verifier "cargo test"</code> to gate a run on a real command;
+            pass/fail is reported with exit code 2 on failure.</p>
+        </article>
+        <article class="card reveal">
+          <h3>Sandbox &amp; hooks</h3>
+          <p>Permission profiles scope filesystem and network access, while lifecycle hooks return
+            structured JSON to deny, modify, or inject context.</p>
+        </article>
+        <article class="card reveal">
+          <h3>Structured event stream</h3>
+          <p><code class="inline-code">--output-format jsonl</code> emits session, reasoning, approval, tool,
+            workflow, and completion events for automation or audit trails.</p>
+        </article>
+      </div>
+
+      <div class="tool-cloud reveal" aria-label="Built-in tools">
+        <span class="warm">read_file</span><span class="warm">write_file</span><span class="warm">edit</span><span class="warm">apply_patch</span>
+        <span>glob</span><span>grep</span><span>list_files</span><span>read_document</span><span>git_status</span>
+        <span class="hot">bash</span><span>task_read_output</span><span>task_send_input</span><span>task_wait</span><span>task_stop</span><span>task_list</span>
+        <span>web_search</span><span>web_fetch</span><span>deepseek_web</span>
+        <span class="hot">subagent</span><span>subagent_message</span><span class="hot">workflow</span>
+        <span>update_plan</span><span>create_goal</span><span>get_goal</span><span>update_goal</span>
+        <span>memory_read</span><span>memory_write</span><span>history_search</span>
+        <span>ask_user_question</span><span>report_blocker</span><span>alarm</span><span>schedule</span>
+        <span>computer</span><span>run_script</span><span>skills</span><span class="mcp">mcp__*</span><span class="mcp">external tools</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ WHY ============ -->
+  <section id="why">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Why DeepAnvil</span>
+        <h2>A local DeepSeek workflow, not another chat window.</h2>
+      </div>
+      <div class="compare reveal">
+        <table>
+          <thead>
+            <tr><th></th><th>Regular AI chat</th><th>Generic coding agents</th><th class="hl">DeepAnvil Agent</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Context</td><td>Disappears between tasks.</td><td>One window size for every model.</td><td class="hl">1M-token window, auto-compacted past 80% with stable prefix.</td></tr>
+            <tr><td>DeepSeek</td><td>Reasoning settings detached from edits.</td><td>Treated as a generic OpenAI-compatible backend.</td><td class="hl">DeepSeek routing, max reasoning effort, reasoning replay, and prefix-cache-friendly prompts are first-class.</td></tr>
+            <tr><td>Long tasks</td><td>Manual copy-paste between turns.</td><td>Turn caps and lost state interrupt work.</td><td class="hl">Persistent goals, workflows, subagents, and verifier gates keep long tasks moving.</td></tr>
+            <tr><td>Control</td><td>No filesystem or shell contract.</td><td>Resume, audit, and approval contracts vary by surface.</td><td class="hl">Approval modes, OS sandboxing, hooks, JSONL transcripts, and a capability kernel you can inspect.</td></tr>
+            <tr><td>State</td><td>Session lives in the vendor's cloud.</td><td>Opaque project state.</td><td class="hl">Local JSONL transcripts, SQLite index, content-addressed checkpoints, <code>--resume</code> / <code>--fork</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ COMMANDS ============ -->
+  <section id="commands">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Command surface</span>
+        <h2>One set of verbs across the real dev loop.</h2>
+      </div>
+      <div class="cmd-grid">
+        <div class="command-card reveal">
+          <div class="command-head">
+            <span>deepanvil — terminal &amp; headless workflows</span>
+            <button class="copy-btn" data-copy-target="cmdBlock">Copy</button>
+          </div>
+          <pre id="cmdBlock"><span class="c"># Hand it a task in the interactive TUI</span>
+deepanvil
+
+<span class="c"># Refactor in full-auto (explicitly opt in)</span>
+deepanvil exec --mode full-auto <span class="s">"refactor the auth module"</span>
+
+<span class="c"># Pick a model + gate on a verifier command</span>
+deepanvil exec --model deepseek-v4-pro --verifier <span class="s">"cargo test"</span> \
+  <span class="s">"fix the failing test"</span>
+
+<span class="c"># Structured events for CI and audit trails</span>
+deepanvil exec --output-format jsonl <span class="s">"audit the auth flow"</span>
+
+<span class="c"># Resume or branch a saved conversation</span>
+deepanvil --resume <span class="f">&lt;SESSION_ID&gt;</span>
+deepanvil --fork <span class="f">&lt;SESSION_ID&gt;</span>
+
+<span class="c"># Check key, trust, and sandbox locally</span>
+deepanvil doctor --online</pre>
+        </div>
+        <div class="cmd-side">
+          <div class="mini reveal"><b><code>deepanvil exec</code></b><span>Headless runs with text or JSONL output, verifier gates, resumable sessions, and typed exit codes.</span></div>
+          <div class="mini reveal"><b><code>/goal</code></b><span>Persistent objective that auto-continues successful turns and survives restarts.</span></div>
+          <div class="mini reveal"><b><code>/rewind</code></b><span>Restore files and conversation to any earlier turn from content-addressed checkpoints.</span></div>
+          <div class="mini reveal"><b><code>@</code> and <code>/</code></b><span>Mention files, skills, and MCP resources; open commands, sessions, MCP, and config surfaces.</span></div>
+          <div class="mini reveal"><b><code>deepanvil mcp add</code></b><span>Attach stdio or HTTP MCP servers; their tools share the same approval-aware registry.</span></div>
+          <div class="mini reveal"><b><code>deepanvil acp</code> · <code>deepanvil app-server</code></b><span>Drive DeepAnvil from an editor, harness, or another agent over stable protocols.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ SPECS ============ -->
+  <section id="specs">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Technical specs</span>
+        <h2>Small surface, serious depth.</h2>
+      </div>
+      <div class="spec-grid">
+        <div class="spec reveal"><b>1<em>M</em></b><span>Context window with auto-compaction past the 80% threshold.</span></div>
+        <div class="spec reveal"><b>6<em>×</em></b><span>Native target triples: macOS, Linux, and Windows on arm64 and x64.</span></div>
+        <div class="spec reveal"><b>37<em>+</em></b><span>Built-in, MCP, and external tools share one spec-driven registry.</span></div>
+        <div class="spec reveal"><b>100<em>%</em></b><span>Written in Rust, running as a single local binary under the MIT license.</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ FAQ ============ -->
+  <section id="faq">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">FAQ</span>
+        <h2>Answers before you install.</h2>
+      </div>
+      <div class="faq">
+        <details class="reveal" open>
+          <summary>Does DeepAnvil Agent only work with DeepSeek?</summary>
+          <div class="a">DeepAnvil is tuned for DeepSeek V4 and gives the best experience there — reasoning effort, reasoning replay, prefix caching, and pricing all target DeepSeek models. The config can point at another OpenAI-compatible endpoint with <code>--base-url</code> when your team needs that.</div>
+        </details>
+        <details class="reveal">
+          <summary>How do I enter my API key on first run?</summary>
+          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then paste your key into <strong>Step 1: API Key</strong> and press Enter. Input is masked and saved to <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>. Create keys at <code>https://platform.deepseek.com/api_keys</code>. For scripts, set <code>DEEPSEEK_API_KEY</code> instead.</div>
+        </details>
+        <details class="reveal">
+          <summary>Will my session history be lost?</summary>
+          <div class="a">No. DeepAnvil stores local JSONL transcripts under <code>~/.deepanvil/sessions/</code> and a SQLite index, and supports <code>--resume</code> and <code>--fork</code>. Headless runs resume with <code>deepanvil exec resume &lt;SESSION_ID&gt;</code>.</div>
+        </details>
+        <details class="reveal">
+          <summary>Can I keep control over edits and shell commands?</summary>
+          <div class="a">Yes. Built-in, MCP, and external tools declare capabilities, and approval modes plus sandbox profiles decide what can run automatically. Choose <code>plan</code> for a hard read-only ceiling, <code>suggest</code> to approve each change, <code>auto-edit</code> for sandboxed edits, or opt in to <code>full-auto</code>.</div>
+        </details>
+        <details class="reveal">
+          <summary>What makes persistent goals different from a long prompt?</summary>
+          <div class="a">A <code>/goal</code> survives restarts, auto-continues successful turns, and requires an explicit complete or blocked audit before DeepAnvil stops. A cumulative Goal token budget can disable automatic continuation when exhausted.</div>
+        </details>
+        <details class="reveal">
+          <summary>Which platforms does DeepAnvil Agent support?</summary>
+          <div class="a">DeepAnvil targets macOS, Linux, and Windows on arm64 and x64. The sandbox backend is Seatbelt on macOS, Landlock + seccomp (bubblewrap preferred) on Linux, and AppContainer + ConPTY on Windows.</div>
+        </details>
+        <details class="reveal">
+          <summary>How does the sandbox protect my machine?</summary>
+          <div class="a">Shell commands run inside a sandbox scoped to the workspace. macOS uses Seatbelt, Linux requires a fully enforced Landlock + seccomp ruleset, and Windows uses AppContainer. If OS enforcement is unavailable, DeepAnvil advertises the degradation and removes shell tools from the catalog — it never silently falls back to a plain host shell. Network and writes outside trusted folders need approval.</div>
+        </details>
+        <details class="reveal">
+          <summary>What are approval modes?</summary>
+          <div class="a"><code>plan</code> is read-only. <code>suggest</code> asks before writes, shell, and network. <code>auto-edit</code> allows sandboxed edits but still asks for shell and network. <code>full-auto</code> runs within policy; Full Access (host shell execution) requires explicit confirmation or <code>--yolo</code>. You can also allow a tool once, for the exact call, for the session, or as a saved rule.</div>
+        </details>
+        <details class="reveal">
+          <summary>Can DeepAnvil Agent use MCP tools?</summary>
+          <div class="a">Yes. DeepAnvil supports the Model Context Protocol: add stdio or HTTP servers with <code>deepanvil mcp add</code>, and their tools appear in the same approval-aware registry as built-in tools. Each MCP prompt is available as <code>/mcp__&lt;server&gt;__&lt;prompt&gt;</code>.</div>
+        </details>
+        <details class="reveal">
+          <summary>Is DeepAnvil Agent a clean-room rewrite?</summary>
+          <div class="a">DeepAnvil is an independent DeepSeek-native terminal coding agent. Its architecture is an independent product, with new branding, onboarding, documentation, homepage, demo, and releases. It is not affiliated with other projects that use those names.</div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ INSTALL ============ -->
+  <section id="install">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Install</span>
+        <h2>Install once, then just run <code class="inline-code">deepanvil</code>.</h2>
+        <p>DeepAnvil currently ships as source: build the single Rust binary with Cargo, or use the installer
+          script. Source archives for every release are on GitHub Releases.</p>
+      </div>
+
+      <div class="install-grid">
+        <div class="install-card reveal">
+          <h3>Option A — build from source</h3>
+          <p>Requires Rust 1.88+ and Git. Builds and installs <code class="inline-code">deepanvil</code> into your Cargo bin directory.</p>
+          <pre><button class="copy-inline" data-copy-text="git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
+cd DeepAnvil
+cargo install --path . --locked">Copy</button><span class="c"># clone, build, install</span>
+git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
+cd DeepAnvil
+cargo install --path . --locked</pre>
+          <div class="install-meta"><span>Rust 2024 edition</span><span>locked dependencies</span><span>single binary</span></div>
+        </div>
+
+        <div class="install-card reveal">
+          <h3>Option B — installer script</h3>
+          <p>Clones the latest <code class="inline-code">main</code>, builds with Cargo, and installs to <code class="inline-code">~/.local/bin/deepanvil</code>.</p>
+          <pre><button class="copy-inline" data-copy-text="curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh">Copy</button>curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</pre>
+          <div class="install-meta"><span>macOS</span><span>Linux</span><span>Windows (build in WSL or from source)</span></div>
+        </div>
+
+        <div class="install-card reveal">
+          <h3>After installing</h3>
+          <p>Verify the binary, check your local setup, then launch the TUI.</p>
+          <pre><button class="copy-inline" data-copy-text="deepanvil --version
+deepanvil doctor
+cd ~/src/app
+deepanvil">Copy</button>deepanvil --version
+deepanvil doctor
+cd ~/src/app
+deepanvil</pre>
+          <p style="margin-bottom:0">On first launch: trust the workspace, paste your DeepSeek API key
+            (from <a class="inline-code" href="https://platform.deepseek.com/api_keys" rel="noopener">platform.deepseek.com/api_keys</a>),
+            and press Enter. See the <a class="inline-code" href="#demo">demo</a> above.</p>
+        </div>
+
+        <div class="install-card reveal">
+          <h3>Releases</h3>
+          <p>Every component landed with its own tagged release. Browse the notes, changelog, and
+            source archives.</p>
+          <div class="install-meta" style="margin-bottom:16px">
+            <span>v0.1.0 → v1.0.0</span><span>20 releases</span><span>Sep 12 – Dec 28, 2026</span>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <a class="btn btn-primary btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a>
+            <a class="btn btn-ghost btn-small" href="changelog/">Full changelog</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ CHANGELOG PREVIEW ============ -->
+  <section id="changelog">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="eyebrow">Latest releases</span>
+        <h2>Twenty releases, one per component.</h2>
+        <p>From the first workspace scaffold in September to DeepAnvil 1.0 in December.</p>
+      </div>
+      <div class="releases">
+        <a class="release reveal" href="changelog/#v1.0.0"><span class="ver">v1.0.0</span><span class="title">DeepAnvil 1.0: homepage, demo, docs, and release readiness</span><span class="date">2026-12-28</span></a>
+        <a class="release reveal" href="changelog/#v0.7.1"><span class="ver">v0.7.1</span><span class="title">Reliability, security fixes, and Windows parity</span><span class="date">2026-12-17</span></a>
+        <a class="release reveal" href="changelog/#v0.7.0"><span class="ver">v0.7.0</span><span class="title">Image input, pricing, and provider resilience</span><span class="date">2026-12-10</span></a>
+        <a class="release reveal" href="changelog/#v0.6.2"><span class="ver">v0.6.2</span><span class="title">Prefix-cache tuning and context compaction</span><span class="date">2026-12-04</span></a>
+        <a class="release reveal" href="changelog/#v0.6.1"><span class="ver">v0.6.1</span><span class="title">Runtime contract hardening and diagnostics</span><span class="date">2026-11-28</span></a>
+        <a class="release reveal" href="changelog/#v0.6.0"><span class="ver">v0.6.0</span><span class="title">TUI polish, sessions console, and theming</span><span class="date">2026-11-23</span></a>
+      </div>
+      <div style="margin-top:22px" class="reveal">
+        <a class="btn btn-ghost" href="changelog/">View all 20 releases <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ CTA ============ -->
+  <section style="padding-top:20px">
+    <div class="container">
+      <div class="cta-band reveal">
+        <div>
+          <h2>Give DeepAnvil a task. Keep the terminal.</h2>
+          <p>One Rust binary, local state, DeepSeek-native. Trust the workspace and paste your key.</p>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <a class="btn btn-primary" href="#install">Install DeepAnvil</a>
+          <a class="btn btn-ghost" href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">Star on GitHub</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top"><img src="assets/deepanvil-mark.svg" alt="" width="30" height="30"><span>DeepAnvil <b>Agent</b></span></a>
+        <p>A DeepSeek-native terminal coding agent. Built in Rust, running locally, MIT licensed.</p>
+      </div>
+      <div class="footer-cols">
+        <div>
+          <h4>Product</h4>
+          <a href="#features">Features</a>
+          <a href="#demo">First-run demo</a>
+          <a href="#tools">Tools</a>
+          <a href="#faq">FAQ</a>
+          <a href="changelog/">Changelog</a>
+        </div>
+        <div>
+          <h4>Developers</h4>
+          <a href="docs/">Documentation</a>
+          <a href="docs/#harness">Harness contract</a>
+          <a href="docs/#architecture">Architecture</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">Releases</a>
+        </div>
+        <div>
+          <h4>Project</h4>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/LICENSE" rel="noopener">MIT License</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/NOTICE" rel="noopener">Acknowledgements</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/CHANGELOG.md" rel="noopener">Changelog (Markdown)</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/issues" rel="noopener">Issues</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 DeepAnvil Agent · MIT License</span>
+      <span>Built with Rust · DeepSeek-native · Architecture lineage: MIT-licensed independent product</span>
+    </div>
+  </div>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
