@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changelog — DeepAnvil Agent</title>
+  <meta name="description" content="DeepAnvil Agent release history: 20 releases from v0.1.0 in September 2026 through v1.0.0 on December 28, 2026.">
+  <meta name="theme-color" content="#080a10">
+  <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    .page-head { padding: 66px 0 34px; }
+    .page-head h1 { font-size: clamp(34px, 5vw, 54px); margin-bottom: 14px; }
+    .page-head p { color: var(--muted); max-width: 680px; font-size: 17px; }
+    .rel-layout { display: grid; grid-template-columns: 230px 1fr; gap: 34px; padding: 12px 0 80px; align-items: start; }
+    .toc { position: sticky; top: 88px; border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: rgba(15,19,29,.72); max-height: calc(100vh - 120px); overflow: auto; }
+    .toc h4 { margin: 4px 8px 8px; font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); font-weight: 500; }
+    .toc a { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+    .toc a:hover { background: rgba(255,255,255,.05); color: var(--text); }
+    .toc small { color: var(--dim); font-size: 11px; }
+    .rel-list { display: grid; gap: 18px; }
+    .rel-card { border: 1px solid var(--line); border-radius: 16px; padding: 26px 28px; background: rgba(15,19,29,.72); scroll-margin-top: 88px; }
+    .rel-card:target { border-color: rgba(255,140,66,.55); box-shadow: 0 0 0 3px rgba(255,140,66,.08); }
+    .rel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .rel-head .ver { font-family: var(--mono); font-size: 13px; color: var(--ember-soft); border: 1px solid rgba(255,140,66,.35); background: rgba(255,140,66,.08); padding: 3px 10px; border-radius: 999px; }
+    .rel-head .date { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+    .rel-card h2 { font-size: 23px; letter-spacing: -.02em; margin: 0 0 6px; }
+    .rel-card p { color: var(--muted); margin: 0 0 14px; font-size: 14.5px; }
+    .rel-card ul { margin: 0 0 16px; padding-left: 20px; color: #c8d0e2; font-size: 14.5px; display: grid; gap: 5px; }
+    .rel-card li::marker { color: var(--ember); }
+    .rel-links { display: flex; gap: 18px; flex-wrap: wrap; font-family: var(--mono); font-size: 12.5px; }
+    .rel-links a { color: var(--blue-soft); }
+    .rel-links a:hover { color: var(--ember-soft); }
+    @media (max-width: 900px) { .rel-layout { grid-template-columns: 1fr; } .toc { display: none; } }
+  </style>
+</head>
+<body>
+<header class="site-header">
+  <div class="container nav">
+    <a class="brand" href="../" aria-label="DeepAnvil Agent home"><img src="../assets/deepanvil-mark.svg" alt="" width="30" height="30"><span>DeepAnvil <b>Agent</b></span></a>
+    <nav class="nav-links" id="navLinks" aria-label="Main navigation">
+      <a href="../#features">Features</a><a href="../#demo">Demo</a><a href="../#tools">Tools</a><a href="../#faq">FAQ</a>
+      <a href="../docs/">Docs</a><a href="./">Changelog</a><a href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn btn-ghost btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+      <a class="btn btn-primary btn-small" href="../#install">Install</a>
+      <button class="nav-toggle" id="navToggle" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="container page-head">
+    <span class="eyebrow">Changelog</span>
+    <h1>Twenty releases. One per component.</h1>
+    <p>DeepAnvil's history runs from the first workspace scaffold on September 14, 2026,
+      to DeepAnvil 1.0 on December 28, 2026. Every release below is tagged in the
+      repository and published on GitHub Releases.</p>
+  </div>
+  <div class="container rel-layout">
+    <aside class="toc" aria-label="Release index">
+      <h4>Releases</h4>
+        <a href="#v1.0.0"><span>v1.0.0</span><small>2026-12-28</small></a>
+        <a href="#v0.7.1"><span>v0.7.1</span><small>2026-12-17</small></a>
+        <a href="#v0.7.0"><span>v0.7.0</span><small>2026-12-10</small></a>
+        <a href="#v0.6.2"><span>v0.6.2</span><small>2026-12-04</small></a>
+        <a href="#v0.6.1"><span>v0.6.1</span><small>2026-11-28</small></a>
+        <a href="#v0.6.0"><span>v0.6.0</span><small>2026-11-23</small></a>
+        <a href="#v0.5.3"><span>v0.5.3</span><small>2026-11-18</small></a>
+        <a href="#v0.5.2"><span>v0.5.2</span><small>2026-11-13</small></a>
+        <a href="#v0.5.1"><span>v0.5.1</span><small>2026-11-08</small></a>
+        <a href="#v0.5.0"><span>v0.5.0</span><small>2026-11-03</small></a>
+        <a href="#v0.4.2"><span>v0.4.2</span><small>2026-10-29</small></a>
+        <a href="#v0.4.1"><span>v0.4.1</span><small>2026-10-24</small></a>
+        <a href="#v0.4.0"><span>v0.4.0</span><small>2026-10-19</small></a>
+        <a href="#v0.3.2"><span>v0.3.2</span><small>2026-10-14</small></a>
+        <a href="#v0.3.1"><span>v0.3.1</span><small>2026-10-09</small></a>
+        <a href="#v0.3.0"><span>v0.3.0</span><small>2026-10-04</small></a>
+        <a href="#v0.2.1"><span>v0.2.1</span><small>2026-09-29</small></a>
+        <a href="#v0.2.0"><span>v0.2.0</span><small>2026-09-24</small></a>
+        <a href="#v0.1.1"><span>v0.1.1</span><small>2026-09-19</small></a>
+        <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
+    </aside>
+    <div class="rel-list">
+      <article class="rel-card" id="v1.0.0">
+        <div class="rel-head">
+          <span class="ver">v1.0.0</span>
+          <span class="date">2026-12-28</span>
+        </div>
+        <h2>DeepAnvil 1.0: homepage, demo, docs, and release readiness</h2>
+        <p>The first stable DeepAnvil release: an English product homepage, a first-run demo animation, and complete documentation.</p>
+        <ul>
+        <li>English product homepage at https://chuanhui-zheng.github.io/DeepAnvil/</li>
+        <li>`docs/demo.gif`: trust workspace -&gt; paste DeepSeek API key -&gt; ready</li>
+        <li>Architecture documentation covering context, state, tools, runtime, and sandbox</li>
+        <li>Version aligned to 1.0.0; README and changelog rewritten for DeepAnvil</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.0.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.0.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.7.1">
+        <div class="rel-head">
+          <span class="ver">v0.7.1</span>
+          <span class="date">2026-12-17</span>
+        </div>
+        <h2>Reliability, security fixes, and Windows parity</h2>
+        <p>Fixes for edge cases found in real-world use, plus Windows sandbox parity.</p>
+        <ul>
+        <li>Write tools refuse to follow links out of the workspace</li>
+        <li>Signals map to 128 + signal across TUI and exec; duplicate stops count once</li>
+        <li>Windows AppContainer, ConPTY, argv passthrough, and ASCII-folded permission matching</li>
+        <li>Bounded background completion notifications injected before the next model turn</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.7.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.7.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.7.0">
+        <div class="rel-head">
+          <span class="ver">v0.7.0</span>
+          <span class="date">2026-12-10</span>
+        </div>
+        <h2>Image input, pricing, and provider resilience</h2>
+        <p>Multimodal inputs and accurate cost tracking round out the provider layer.</p>
+        <ul>
+        <li>Clipboard (`Ctrl+V`) and path image attachments as atomic `[Image #N]` items</li>
+        <li>Inline previews via Kitty/iTerm2/WezTerm protocols with true-color fallback</li>
+        <li>DeepSeek peak/off-peak price estimates with optional 24h refresh from models.dev</li>
+        <li>Flash handles images directly; Pro uses Flash for task-aware visual analysis</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.7.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.7.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.6.2">
+        <div class="rel-head">
+          <span class="ver">v0.6.2</span>
+          <span class="date">2026-12-04</span>
+        </div>
+        <h2>Prefix-cache tuning and context compaction</h2>
+        <p>DeepSeek prefix caching becomes a first-class design constraint.</p>
+        <ul>
+        <li>Wire prompt stays append-only at the byte level: system, tools, history, summary baseline</li>
+        <li>Automatic compaction past the 80% threshold preserves system prompt and recent turns</li>
+        <li>Hashed summary cache removes duplicate remote summary calls</li>
+        <li>Prefix-cache diagnostics and 1M-token context accounting</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.6.2" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.6.2.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.6.1">
+        <div class="rel-head">
+          <span class="ver">v0.6.1</span>
+          <span class="date">2026-11-28</span>
+        </div>
+        <h2>Runtime contract hardening and diagnostics</h2>
+        <p>Stability work across every surface, with diagnostics that explain what is enforced.</p>
+        <ul>
+        <li>Runtime surface and platform contract suites expanded and run in CI</li>
+        <li>`deepanvil doctor` reports key, trust, sandbox backend, home, and endpoint readiness</li>
+        <li>Capability context surfaced in JSONL permission events</li>
+        <li>Session switch, rename, fork, archive, and delete hardened against stale events</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.6.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.6.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.6.0">
+        <div class="rel-head">
+          <span class="ver">v0.6.0</span>
+          <span class="date">2026-11-23</span>
+        </div>
+        <h2>TUI polish, sessions console, and theming</h2>
+        <p>The day-to-day terminal workspace gets its full console and session lifecycle.</p>
+        <ul>
+        <li>Console (`Ctrl+T` / `/console`) with thread, session, goal, workflow, MCP, and config pages</li>
+        <li>`Ctrl+S` search in Threads or Sessions; archive, restore, fork, rename, delete, copy ID</li>
+        <li>Queued input, background turn handoff (`Ctrl+B`), and clearer task dock</li>
+        <li>Refined diff highlighting, editor highlights, and golden frame tests</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.6.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.6.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.5.3">
+        <div class="rel-head">
+          <span class="ver">v0.5.3</span>
+          <span class="date">2026-11-18</span>
+        </div>
+        <h2>Computer use, file search, and mention search</h2>
+        <p>Visual desktop control on macOS and much faster workspace discovery.</p>
+        <ul>
+        <li>macOS computer-use driver with accessibility and screen control</li>
+        <li>Explicit per-app grants, window confirmation, and whole-tool rules</li>
+        <li>Streaming fuzzy file search with multiple roots and progress</li>
+        <li>Unified mention search across files, skills, plugins, and MCP resources</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.5.3" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.5.3.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.5.2">
+        <div class="rel-head">
+          <span class="ver">v0.5.2</span>
+          <span class="date">2026-11-13</span>
+        </div>
+        <h2>ACP, app-server, daemon, and attach</h2>
+        <p>DeepAnvil becomes a harness that editors and other agents can drive.</p>
+        <ul>
+        <li>Agent Client Protocol over stdio (`deepanvil acp`)</li>
+        <li>JSON-RPC app protocol (`deepanvil app-server`) with streaming request ids</li>
+        <li>Shared ACP sessions over a restricted local socket: `daemon`, `attach`, `acp-bridge`</li>
+        <li>Versioned JSONL event contract documented in `docs/harness-contract.md`</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.5.2" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.5.2.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.5.1">
+        <div class="rel-head">
+          <span class="ver">v0.5.1</span>
+          <span class="date">2026-11-08</span>
+        </div>
+        <h2>Subagents, workflows, and scheduling</h2>
+        <p>Delegation, scripting, and time-based automation share the same durable runtime.</p>
+        <ul>
+        <li>Synchronous, asynchronous, and resumable child agents with continuation ids</li>
+        <li>QuickJS JavaScript workflows with child agents, pause/resume, and durable run state</li>
+        <li>Per-root execution scopes with fair lease queuing (default ceiling 32 leases)</li>
+        <li>Alarms and recurring tasks surfaced in `/schedule`, `/agents`, and the tasks dock</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.5.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.5.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.5.0">
+        <div class="rel-head">
+          <span class="ver">v0.5.0</span>
+          <span class="date">2026-11-03</span>
+        </div>
+        <h2>Rewind checkpoints, durable memory, and goals</h2>
+        <p>Long-running work gets durability: checkpoints, memory, and persistent objectives.</p>
+        <ul>
+        <li>Pre-image checkpoints for every `edit` and `write_file`, content-addressed and bounded</li>
+        <li>`/rewind` and `deepanvil rewind --at MID` with journaled, rollback-safe restores</li>
+        <li>`memory_write` / `memory_read` plus `/memory` and `/remember`</li>
+        <li>Persistent `/goal` that auto-continues successful turns and requires an audit to complete</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.5.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.5.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.4.2">
+        <div class="rel-head">
+          <span class="ver">v0.4.2</span>
+          <span class="date">2026-10-29</span>
+        </div>
+        <h2>MCP client, hooks, skills, and project instructions</h2>
+        <p>DeepAnvil speaks Model Context Protocol and loads project knowledge after trust.</p>
+        <ul>
+        <li>Stdio, streamable HTTP, and legacy SSE MCP servers with OAuth or bearer auth</li>
+        <li>MCP tools join the same approval-aware registry; prompts exposed as slash commands</li>
+        <li>Lifecycle hooks and external tools declared in user configuration</li>
+        <li>Markdown skills, `AGENTS.md` discovery, and `.deepanvil/config.toml`</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.4.2" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.4.2.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.4.1">
+        <div class="rel-head">
+          <span class="ver">v0.4.1</span>
+          <span class="date">2026-10-24</span>
+        </div>
+        <h2>Capability kernel and OS sandbox backends</h2>
+        <p>Every security-sensitive launch becomes a capability decision enforced by an execution broker.</p>
+        <ul>
+        <li>Immutable capability requests resolved against the parent ceiling and approval mode</li>
+        <li>macOS Seatbelt profiles, Linux Landlock + seccomp (bubblewrap preferred), Windows AppContainer + ConPTY</li>
+        <li>Denial receipts from the kernel/backend only; no retry based on stderr text</li>
+        <li>Explicit degradation when enforcement is unavailable: shell tools removed, never host fallback</li>
+        <li>Capability receipts included on every broker launch</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.4.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.4.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.4.0">
+        <div class="rel-head">
+          <span class="ver">v0.4.0</span>
+          <span class="date">2026-10-19</span>
+        </div>
+        <h2>Managed shell, background tasks, and exec JSONL</h2>
+        <p>Shell commands become task-owned sessions, and `deepanvil exec` exposes the machine-readable harness contract.</p>
+        <ul>
+        <li>`bash` is the only command entry point; commands belong to the task, not the tool call</li>
+        <li>Persistent PTY/process sessions with `task_read_output`, `task_send_input`, `task_wait`, and `task_stop`</li>
+        <li>`yield_time_ms` bounds waits; `timeout_ms` is the caller-side deadline</li>
+        <li>`deepanvil exec --output-format jsonl` stream, verifier loop, and exit codes</li>
+        <li>`plan` mode and `ask_user_question` structured multi-question prompts</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.4.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.4.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.3.2">
+        <div class="rel-head">
+          <span class="ver">v0.3.2</span>
+          <span class="date">2026-10-14</span>
+        </div>
+        <h2>Interactive surfaces: mention menu, approvals, and console</h2>
+        <p>The TUI becomes steerable: approvals, mentions, commands, and the console.</p>
+        <ul>
+        <li>Approval panel: allow once, exact call, tool for session, or deny</li>
+        <li>`@` mention menu, `/` command menu, and `?` help surface</li>
+        <li>Console surfaces for model, reasoning effort, mode, MCP, sessions, and config</li>
+        <li>`Shift+Tab` approval-mode cycling with confirmation for Full Access</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.3.2" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.3.2.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.3.1">
+        <div class="rel-head">
+          <span class="ver">v0.3.1</span>
+          <span class="date">2026-10-09</span>
+        </div>
+        <h2>Terminal UI shell, composer, and status bar</h2>
+        <p>The interactive terminal experience takes shape on ratatui and crossterm.</p>
+        <ul>
+        <li>Responsive renderer with dark and light themes</li>
+        <li>Streaming message area, collapsible reasoning, and `│` tool output rail</li>
+        <li>Multi-line composer with history, cursor handling, and atomic image items</li>
+        <li>Status bar with approval mode, model, reasoning effort, context left, and usage</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.3.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.3.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.3.0">
+        <div class="rel-head">
+          <span class="ver">v0.3.0</span>
+          <span class="date">2026-10-04</span>
+        </div>
+        <h2>Runtime actor, sessions, and durable thread store</h2>
+        <p>The runtime host becomes the single owner of turns across every surface.</p>
+        <ul>
+        <li>Runtime actor owns turn lifecycle, cancellation, and terminal results</li>
+        <li>SQLite thread store with JSONL transcripts and projection for resume</li>
+        <li>`--resume`, `--fork`, and session indexing</li>
+        <li>Revision-checked, durable thread mutations</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.3.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.3.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.2.1">
+        <div class="rel-head">
+          <span class="ver">v0.2.1</span>
+          <span class="date">2026-09-29</span>
+        </div>
+        <h2>Spec-driven tool registry and workspace file tools</h2>
+        <p>A single spec-driven registry for every tool, starting with safe workspace file operations.</p>
+        <ul>
+        <li>Typed `ToolSpec` with schema validation and capability declarations</li>
+        <li>`read_file`, `write_file`, `edit`, `glob`, `grep`, and `list_files`</li>
+        <li>Workspace containment guards, symlink checks, and atomic writes</li>
+        <li>Bounded tool output with truncation, spilling, and structured results</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.2.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.2.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.2.0">
+        <div class="rel-head">
+          <span class="ver">v0.2.0</span>
+          <span class="date">2026-09-24</span>
+        </div>
+        <h2>DeepSeek provider with streaming and reasoning replay</h2>
+        <p>First real model loop: native DeepSeek Chat Completions transport with SSE streaming.</p>
+        <ul>
+        <li>Streaming SSE client with incremental reasoning, text, and tool-call deltas</li>
+        <li>Explicit reasoning effort (`low`, `high`, `max`; default `max`)</li>
+        <li>Full `reasoning_content` replay across tool-call turns</li>
+        <li>Model normalization for `deepseek-flash` (default) and `deepseek-v4-pro`</li>
+        <li>Retry and error taxonomy for transient transport failures</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.2.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.2.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.1.1">
+        <div class="rel-head">
+          <span class="ver">v0.1.1</span>
+          <span class="date">2026-09-19</span>
+        </div>
+        <h2>Core types, approvals, and folder trust</h2>
+        <p>Shared types and the first security boundary: approval modes, permission rules, and folder trust.</p>
+        <ul>
+        <li>Message, tool, approval, and provider primitives in the core crate</li>
+        <li>Approval modes `suggest`, `auto-edit`, `full-auto`, and hard read-only `plan`</li>
+        <li>Permission rules with strict most-restrictive-wins evaluation and deny precedence</li>
+        <li>Folder trust storage; untrusted workspaces run read-only without network</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.1.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.1.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+      <article class="rel-card" id="v0.1.0">
+        <div class="rel-head">
+          <span class="ver">v0.1.0</span>
+          <span class="date">2026-09-14</span>
+        </div>
+        <h2>Foundation: workspace, CLI, and configuration</h2>
+        <p>The first DeepAnvil workspace lands: a root CLI binary, shared configuration loading, and the home directory layout.</p>
+        <ul>
+        <li>Cargo workspace with a single `deepanvil` binary and shared dependency policy</li>
+        <li>Configuration loader with CLI &gt; environment &gt; trusted project &gt; user &gt; default precedence</li>
+        <li>`deepanvil --help`, `--version`, `-C/--cwd`, and `--api-key` entry points</li>
+        <li>`deepanvil doctor` scaffolding for offline local diagnostics</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v0.1.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v0.1.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
+    </div>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="container footer-bottom" style="margin-top:0;border-top:0;padding-top:0">
+    <span>© 2026 DeepAnvil Agent · MIT License</span>
+    <span><a href="../">Home</a> · <a href="../docs/">Docs</a> · <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a></span>
+  </div>
+</footer>
+<script src="../app.js"></script>
+</body>
+</html>
