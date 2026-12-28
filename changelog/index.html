@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 22 releases from v0.1.0 in September 2026 through v1.2.0 on December 28, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 23 releases from v0.1.0 in September 2026 through v1.3.0 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,14 +53,15 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty-two releases. One per milestone.</h1>
+    <h1>Twenty-three releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
-      through the Forge identity and Blueprint releases on December 28, 2026. Every
-      release below is tagged in the repository and published on GitHub Releases.</p>
+      through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
+      Every release below is tagged in the repository and published on GitHub Releases.</p>
   </div>
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.3.0"><span>v1.3.0</span><small>2026-12-29</small></a>
         <a href="#v1.2.0"><span>v1.2.0</span><small>2026-12-28</small></a>
         <a href="#v1.1.0"><span>v1.1.0</span><small>2026-12-28</small></a>
         <a href="#v1.0.0"><span>v1.0.0</span><small>2026-12-28</small></a>
@@ -85,6 +86,24 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.3.0">
+        <div class="rel-head">
+          <span class="ver">v1.3.0</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>OpenCode Console, OpenAI-compatible providers, and /provider</h2>
+        <p>Stage 1 multi-provider support: connect DeepSeek, OpenCode Console (pay-as-you-go or Go), or any OpenAI Chat Completions compatible endpoint.</p>
+        <ul>
+        <li>New provider presets: <code>opencode-console</code>, <code>opencode-console-go</code>, and <code>openai-compatible</code> via <code>--provider</code>, <code>DEEPANVIL_PROVIDER</code>, or <code>provider</code> in <code>config.toml</code></li>
+        <li>OpenCode Console uses the documented <code>/openai/v1/chat/completions</code> gateway path and a stable <code>x-opencode-session: ses_...</code> header</li>
+        <li>Generic endpoints send standard Chat Completions fields without DeepSeek-only <code>thinking</code>, <code>reasoning_effort</code>, or <code>reasoning_content</code>; local keyless endpoints are supported</li>
+        <li>Provider-aware <code>doctor</code>, <code>blueprint</code>, TUI first-run copy, <code>/provider</code> status, and <code>/base-url</code> details; non-DeepSeek context defaults to 128K</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.2.0">
         <div class="rel-head">
           <span class="ver">v1.2.0</span>
