@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — DeepAnvil Agent</title>
+  <meta name="description" content="DeepAnvil Agent documentation: install, first run and API key setup, terminal UI guide, tools, approval modes, sandbox, harness contract, and architecture.">
+  <meta name="theme-color" content="#080a10">
+  <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/docs/">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    .doc-head { padding: 62px 0 26px; }
+    .doc-head h1 { font-size: clamp(34px, 5vw, 52px); margin-bottom: 14px; }
+    .doc-head p { color: var(--muted); max-width: 700px; font-size: 17px; }
+    .doc-layout { display: grid; grid-template-columns: 230px 1fr; gap: 38px; align-items: start; padding: 10px 0 84px; }
+    .doc-toc { position: sticky; top: 88px; border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: rgba(15,19,29,.72); max-height: calc(100vh - 120px); overflow: auto; }
+    .doc-toc h4 { margin: 4px 8px 8px; font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); font-weight: 500; }
+    .doc-toc a { display: block; padding: 6px 8px; border-radius: 8px; font-size: 13px; color: var(--muted); }
+    .doc-toc a:hover { background: rgba(255,255,255,.05); color: var(--text); }
+    .doc-toc a.sub { padding-left: 20px; font-size: 12.5px; color: var(--dim); }
+    .doc-body { min-width: 0; }
+    .doc-body section { padding: 0 0 44px; margin-bottom: 40px; border-bottom: 1px solid var(--line-soft); }
+    .doc-body section:last-child { border-bottom: 0; }
+    .doc-body h2 { font-size: 28px; scroll-margin-top: 88px; }
+    .doc-body h3 { font-size: 18px; margin: 26px 0 8px; scroll-margin-top: 88px; }
+    .doc-body p, .doc-body li { color: #c1c9dc; font-size: 15px; }
+    .doc-body p { margin: 0 0 12px; }
+    .doc-body ul, .doc-body ol { padding-left: 22px; margin: 0 0 14px; }
+    .doc-body li { margin-bottom: 5px; }
+    .doc-body li::marker { color: var(--ember); }
+    .doc-body code { font-family: var(--mono); font-size: .88em; color: var(--ember-soft); background: rgba(255,140,66,.08); border: 1px solid rgba(255,140,66,.16); padding: 1px 5px; border-radius: 5px; }
+    .doc-body pre { margin: 14px 0 18px; padding: 16px 18px; border-radius: 12px; background: #0a0d15; border: 1px solid var(--line-soft); overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.8; color: #d6ddee; }
+    .doc-body pre code { background: none; border: 0; padding: 0; color: inherit; }
+    .doc-body table { width: 100%; border-collapse: collapse; font-size: 14px; margin: 12px 0 18px; }
+    .doc-body th, .doc-body td { border: 1px solid var(--line); padding: 10px 12px; text-align: left; vertical-align: top; color: #c1c9dc; }
+    .doc-body th { background: rgba(255,255,255,.03); color: var(--text); font-weight: 600; }
+    .doc-callout { border: 1px solid rgba(77,107,254,.32); background: rgba(77,107,254,.07); border-radius: 12px; padding: 14px 16px; margin: 14px 0 18px; color: #cbd5f5; font-size: 14px; }
+    .doc-callout.warn { border-color: rgba(217,164,65,.3); background: rgba(217,164,65,.07); color: #ddcfae; }
+    @media (max-width: 900px) { .doc-layout { grid-template-columns: 1fr; } .doc-toc { display: none; } }
+  </style>
+</head>
+<body>
+<header class="site-header">
+  <div class="container nav">
+    <a class="brand" href="../" aria-label="DeepAnvil Agent home"><img src="../assets/deepanvil-mark.svg" alt="" width="30" height="30"><span>DeepAnvil <b>Agent</b></span></a>
+    <nav class="nav-links" id="navLinks" aria-label="Main navigation">
+      <a href="../#features">Features</a><a href="../#demo">Demo</a><a href="../#tools">Tools</a><a href="../#faq">FAQ</a>
+      <a href="./">Docs</a><a href="../changelog/">Changelog</a><a href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn btn-ghost btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a>
+      <a class="btn btn-primary btn-small" href="#quickstart">Install</a>
+      <button class="nav-toggle" id="navToggle" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="container doc-head">
+    <span class="eyebrow">Documentation</span>
+    <h1>DeepAnvil Agent docs</h1>
+    <p>Everything you need to install DeepAnvil, save your DeepSeek API key, drive the terminal UI,
+      and understand the harness, runtime, and sandbox underneath.</p>
+  </div>
+
+  <div class="container doc-layout">
+    <aside class="doc-toc" aria-label="Documentation index">
+      <h4>On this page</h4>
+      <a href="#quickstart">Quickstart</a>
+      <a href="#api-key">First run &amp; API key</a>
+      <a href="#terminal-ui">Terminal UI</a>
+      <a class="sub" href="#tui-keys">Keys &amp; modes</a>
+      <a class="sub" href="#tui-sessions">Sessions &amp; rewind</a>
+      <a class="sub" href="#tui-goals">Goals, memory &amp; tasks</a>
+      <a href="#commands">CLI commands</a>
+      <a href="#tools">Tools</a>
+      <a href="#approvals">Approval modes</a>
+      <a href="#sandbox">Sandbox</a>
+      <a href="#harness">Harness contract</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#more">More documentation</a>
+    </aside>
+
+    <div class="doc-body">
+      <section id="quickstart">
+        <h2>Quickstart</h2>
+        <p>DeepAnvil is a single Rust binary. Build it from source with Cargo (Rust 1.88+):</p>
+        <pre><code>git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
+cd DeepAnvil
+cargo install --path . --locked</code></pre>
+        <p>Or run the installer, which clones <code>main</code>, builds, and installs to <code>~/.local/bin/deepanvil</code>:</p>
+        <pre><code>curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</code></pre>
+        <p>Then verify and launch:</p>
+        <pre><code>deepanvil --version
+deepanvil doctor
+cd ~/src/app
+deepanvil</code></pre>
+        <p>DeepAnvil targets macOS, Linux, and Windows on arm64 and x64. Source archives for every release
+          are on <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a>.</p>
+      </section>
+
+      <section id="api-key">
+        <h2>First run &amp; API key</h2>
+        <p>The first time you launch <code>deepanvil</code> in a workspace it walks through two screens.
+          The <a href="../#demo">animated demo</a> shows the exact flow.</p>
+        <h3>1. Welcome — folder trust</h3>
+        <p>Review the workspace path, the auth file location (<code>~/.deepanvil/auth.json</code>), the
+          current folder-trust state, and the local doctor summary. Choose <strong>Trust workspace</strong>
+          (<code>T</code> or <code>Enter</code>) to load project configuration, instructions
+          (<code>AGENTS.md</code>), skills, agents, and workflows from <code>.deepanvil/</code>. Trust never
+          weakens the OS sandbox. <strong>Continue untrusted</strong> (<code>U</code>) runs read-only with no
+          network; <strong>Exit</strong> (<code>E</code>) quits.</p>
+        <h3>2. Setup — Step 1: API Key</h3>
+        <ol>
+          <li>Open <a href="https://platform.deepseek.com/api_keys" rel="noopener">platform.deepseek.com/api_keys</a>
+            and create an API key.</li>
+          <li>Paste it into the <strong>Step 1: API Key</strong> field and press <code>Enter</code>.</li>
+          <li>Input is masked with <code>*</code> characters. After saving, DeepAnvil shows
+            <strong>✓ API key saved successfully!</strong> and the path it was written to.</li>
+          <li>Press <code>Enter</code> to start the TUI.</li>
+        </ol>
+        <div class="doc-callout">The key is stored in <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>.
+          For scripts and CI, set <code>DEEPSEEK_API_KEY</code> (or <code>DEEPANVIL_API_KEY</code>) in the environment,
+          or pass <code>--api-key</code>. An explicit <code>--api-key</code> is visible in process arguments,
+          so prefer the environment or stdin in shared environments.</div>
+        <div class="doc-callout warn"><strong>Recording a demo?</strong> Use a throwaway key you revoke
+          afterward. Never paste a real secret into a screen recording or terminal cast.</div>
+        <h3>Models and reasoning</h3>
+        <ul>
+          <li><code>deepseek-flash</code> (DeepSeek-V4.1-Flash) is the default when the model is unset or <code>auto</code>.</li>
+          <li><code>deepseek-v4-pro</code> is available with <code>/model</code>, <code>--model</code>, or <code>model = "deepseek-v4-pro"</code>.</li>
+          <li>Both use a 1M-token context window and allow up to 384K output tokens. The default TUI uses the ember-on-graphite forge palette and an animated pixel forge welcome mark.</li>
+          <li><code>reasoning_effort</code> accepts <code>low</code>, <code>high</code>, or <code>max</code> (default).</li>
+          <li><code>--base-url</code> points the OpenAI-compatible transport at another endpoint if needed.</li>
+        </ul>
+      </section>
+
+      <section id="terminal-ui">
+        <h2>Terminal UI guide</h2>
+        <p>Run <code>deepanvil</code> in a project. New TUI sessions default to Full Access (<code>full-auto</code>)
+          when no mode is configured; an explicit <code>--mode</code>, <code>DEEPANVIL_MODE</code>, or user config mode
+          takes precedence. Headless <code>exec</code> and shared daemons default to <code>auto-edit</code>.</p>
+        <h3 id="tui-keys">Keys and modes</h3>
+        <table>
+          <tr><th>Input</th><th>Action</th></tr>
+          <tr><td><code>Enter</code></td><td>Submit the prompt; while a turn runs, queue a follow-up for the next turn.</td></tr>
+          <tr><td><code>Ctrl+Enter</code></td><td>Steer the running turn (terminals with the kitty keyboard protocol).</td></tr>
+          <tr><td><code>Esc</code></td><td>Close an open menu first; otherwise interrupt the turn.</td></tr>
+          <tr><td><code>Shift+Tab</code></td><td>Cycle <code>suggest → auto-edit → full-auto → plan</code>; confirm Full Access explicitly.</td></tr>
+          <tr><td><code>Ctrl+T</code> / <code>/console</code></td><td>Open and close the console (threads, sessions, goals, workflows, MCP, config).</td></tr>
+          <tr><td><code>Ctrl+O</code> / <code>Ctrl+Shift+O</code></td><td>Expand the latest collapsed tool output / expand all.</td></tr>
+          <tr><td><code>Ctrl+B</code></td><td>Move the running turn to the background.</td></tr>
+          <tr><td><code>Ctrl+V</code></td><td>Attach a clipboard image (where bracketed paste is supported).</td></tr>
+          <tr><td><code>@</code> / <code>$</code> / <code>/</code> / <code>?</code></td><td>Mention files and resources / insert a skill / command menu / help.</td></tr>
+        </table>
+        <p>Replies are marked <code>●</code>; reasoning collapses to one <code>⋯ thinking</code> line; tool
+          output sits under a <code>│</code> rail. The status bar shows approval mode, model, reasoning effort,
+          context left, and usage.</p>
+
+        <h3 id="tui-sessions">Sessions and rewind</h3>
+        <ul>
+          <li><strong>Resume and fork.</strong> <code>deepanvil --resume [SESSION_ID]</code> continues a saved conversation;
+            <code>deepanvil --fork SESSION_ID</code> branches one. <code>/resume</code> opens Sessions for the current
+            project with fork, rename, archive, delete, and copy ID. <code>Ctrl+A</code> shows all projects.</li>
+          <li><strong>Rewind.</strong> <code>/rewind</code> (alias <code>/checkpoint</code>, or <code>deepanvil rewind --at MID</code>)
+            lists user turns and can restore files, rewind conversation only, do both, or replace one side with a
+            model-written summary. Pre-images are stored in content-addressed checkpoints before every
+            <code>edit</code> and <code>write_file</code>; the most recent 100 stay file-restorable. Edits made by
+            bash or other processes are reported as untracked and never restored.</li>
+          <li><strong>Transcripts.</strong> Local JSONL transcripts live under <code>~/.deepanvil/sessions/</code>
+            with a SQLite index; archived conversations can be reopened by ID even when compressed.</li>
+        </ul>
+
+        <h3 id="tui-goals">Goals, memory, and background work</h3>
+        <ul>
+          <li><strong>Plan and goals.</strong> <code>/plan</code> investigates read-only and ends with a plan to approve.
+            <code>/goal</code> sets a persistent objective that auto-continues after each successful turn,
+            survives restarts, and requires an explicit complete or blocked audit before DeepAnvil stops.</li>
+          <li><strong>Memory.</strong> <code>memory_write</code> saves bounded project facts and preferences after
+            committed turns; every conversation starts with an index of relevant entries. <code>/memory</code> lists,
+            opens, and deletes entries; <code>/remember</code> saves one yourself.</li>
+          <li><strong>Subagents and workflows.</strong> <code>/agents</code> opens live subagent conversations; you can
+            queue or steer messages and stop a running agent with <code>s</code>. <code>/workflows</code> keeps the
+            workflow run tree. Child agents get a runtime-owned continuation id and can be resumed.</li>
+          <li><strong>Tasks, alarms, schedules.</strong> <code>/tasks</code> shows the dock for background turns,
+            subagents, commands, monitors, and workflow children. <code>alarm</code> sets one-time reminders
+            (1 minute to 7 days); <code>schedule</code> proposes recurring tasks confirmed on a card showing
+            timetable, next three runs, mode, and prompt. <code>/schedule</code> lists and manages both.</li>
+          <li><strong>Side conversations and recap.</strong> <code>/side</code> opens a quick side conversation;
+            <code>/recap</code> summarizes the session.</li>
+        </ul>
+      </section>
+
+      <section id="commands">
+        <h2>CLI commands</h2>
+        <table>
+          <tr><th>Command</th><th>Purpose</th></tr>
+          <tr><td><code>deepanvil</code></td><td>Open the interactive TUI in the current directory.</td></tr>
+          <tr><td><code>deepanvil --plan</code></td><td>Start in read-only plan mode for this session.</td></tr>
+          <tr><td><code>deepanvil --mode auto-edit</code></td><td>Start with sandboxed edits; shell and network need approval.</td></tr>
+          <tr><td><code>deepanvil --yolo</code></td><td>Start in Full Access (<code>full-auto</code>) explicitly.</td></tr>
+          <tr><td><code>deepanvil --resume [ID]</code> / <code>--fork ID</code></td><td>Resume or branch a saved conversation.</td></tr>
+          <tr><td><code>deepanvil exec [opts] "prompt"</code></td><td>Headless run with text or JSONL output, verifier gates, and budgets.</td></tr>
+          <tr><td><code>printf '%s' "$P" | deepanvil exec -</code></td><td>Read the prompt from stdin so it never appears in argv.</td></tr>
+          <tr><td><code>deepanvil exec resume &lt;ID&gt; "continue"</code></td><td>Resume a headless session with a fresh budget scope.</td></tr>
+          <tr><td><code>deepanvil rewind --at MID [--dry-run]</code></td><td>Preview or restore files and/or conversation to an earlier turn.</td></tr>
+          <tr><td><code>deepanvil doctor [--online]</code></td><td>Inspect key, trust, home, sandbox readiness; optionally probe the endpoint.</td></tr>
+          <tr><td><code>deepanvil blueprint [--json]</code></td><td>Print the read-only DeepSeek contract: routed model, context watermarks, tool catalog, and sandbox decision.</td></tr>
+          <tr><td><code>deepanvil mcp add|list|get|remove|login|logout</code></td><td>Manage stdio, streamable HTTP, and SSE MCP servers.</td></tr>
+          <tr><td><code>deepanvil acp</code> / <code>deepanvil app-server</code></td><td>Serve Agent Client Protocol or the JSON-RPC app protocol over stdio.</td></tr>
+          <tr><td><code>deepanvil daemon</code> / <code>attach</code> / <code>acp-bridge</code></td><td>Shared ACP sessions on a restricted local socket (Unix).</td></tr>
+          <tr><td><code>deepanvil workflow</code> / <code>deepanvil trust</code> / <code>deepanvil storage</code></td><td>Run and inspect workflows, folder trust, and disk usage.</td></tr>
+        </table>
+        <p><strong>Blueprint.</strong> <code>deepanvil blueprint</code> is a local, read-only report of the
+          kernel decisions that shape a workspace before any token is spent. It prints the requested and
+          routed DeepSeek model, reasoning effort, 1M-token window, reply reserve, all three compaction
+          watermarks, the append-only prompt-cache and reasoning-replay contract, the alphabetical tool
+          catalog with action kinds, and the OS sandbox enforcement decision. Add <code>--json</code>
+          for a stable camelCase document with <code>schemaVersion: 1</code>.</p>
+        <pre><code>$ deepanvil blueprint --json
+{
+  "schemaVersion": 1,
+  "model": { "requested": "auto", "routed": "deepseek-flash", "reasoningEffort": "max" },
+  "context": { "softCompactionLimitTokens": 768928, "hardCompactionLimitTokens": 768928, "targetAfterCompactionTokens": 48000, "protectedSegments": ["system prompt", "tool catalog", "recent turns"] },
+  "tools": { "catalogSize": 45, "readOnly": 23, "sideEffecting": 22 },
+  "sandbox": { "enforcement": "enforced", "noSilentHostFallback": true }
+}</code></pre>
+      </section>
+
+      <section id="tools">
+        <h2>Tools</h2>
+        <p>Every built-in, MCP, and external tool enters one spec-driven registry with typed schemas,
+          validation, and capability declarations.</p>
+        <ul>
+          <li><strong>Workspace files:</strong> <code>read_file</code>, <code>write_file</code>, <code>edit</code>,
+            <code>apply_patch</code> (enable with <code>apply_patch = true</code> under <code>[tools]</code>), <code>glob</code>,
+            <code>grep</code>, <code>list_files</code>, <code>read_document</code>, <code>git_status</code>.</li>
+          <li><strong>Shell and tasks:</strong> <code>bash</code> is the only command entry point. Every command belongs
+            to the task rather than the tool call, so long builds, CI watches, and interactive PTY sessions keep
+            running after the call returns. <code>yield_time_ms</code> bounds only the wait; <code>timeout_ms</code> is the
+            caller-side deadline. <code>task_read_output</code>, <code>task_send_input</code>, <code>task_wait</code>,
+            <code>task_stop</code>, and <code>task_list</code> manage sessions by <code>task_id</code>.</li>
+          <li><strong>Web and research:</strong> <code>web_search</code>, <code>web_fetch</code>, <code>deepseek_web</code>.</li>
+          <li><strong>Agents and automation:</strong> <code>subagent</code>, <code>subagent_message</code>,
+            <code>workflow</code>, <code>run_script</code> (QuickJS), <code>ask_user_question</code>,
+            <code>report_blocker</code>, <code>alarm</code>, <code>schedule</code>.</li>
+          <li><strong>Planning and memory:</strong> <code>update_plan</code>, <code>create_goal</code>,
+            <code>get_goal</code>, <code>update_goal</code>, <code>memory_read</code>, <code>memory_write</code>,
+            <code>history_search</code>.</li>
+          <li><strong>MCP and skills:</strong> <code>mcp__&lt;server&gt;__&lt;tool&gt;</code> namespaced tools, MCP resource
+            listing/reading, skills listing and reading; external tools declared in user config.</li>
+        </ul>
+        <p>Large MCP, external, and web results stay recorded in the session so the model can page through
+          them with <code>read_file</code> or search them with <code>grep</code>.</p>
+      </section>
+
+      <section id="approvals">
+        <h2>Approval modes &amp; permissions</h2>
+        <table>
+          <tr><th>Mode</th><th>Reads</th><th>Edits</th><th>Shell</th><th>Network</th></tr>
+          <tr><td><code>plan</code></td><td>yes</td><td>no (hard ceiling)</td><td>no</td><td>no</td></tr>
+          <tr><td><code>suggest</code></td><td>yes</td><td>ask</td><td>ask</td><td>ask</td></tr>
+          <tr><td><code>auto-edit</code></td><td>yes</td><td>policy</td><td>ask / sandboxed</td><td>ask / sandboxed</td></tr>
+          <tr><td><code>full-auto</code></td><td>yes</td><td>policy</td><td>policy (explicit Full Access)</td><td>policy</td></tr>
+        </table>
+        <p>Permission rules are evaluated strictly: when several rules match the same tool/target, the most
+          restrictive decision wins (<code>deny</code> over <code>prompt</code> over <code>allow</code>), regardless of
+          declaration order. Approval options in the panel are: allow once, allow this exact call, allow the
+          tool for the session, or deny. MCP tools can also be always-allowed alone or with the whole server,
+          saved to your config. Project configuration files are stripped of mode, permission rules, MCP
+          servers, hooks, external tools, budgets, and subagent/workflow definitions before merge; the
+          user-owned config is authoritative for execution.</p>
+      </section>
+
+      <section id="sandbox">
+        <h2>Sandbox &amp; capability kernel</h2>
+        <p>Every security-sensitive process launch is a capability decision followed by an execution-broker
+          launch. The model, project files, MCP messages, workflow scripts, and hook output can propose
+          intent, but none can mint a capability.</p>
+        <ul>
+          <li><strong>Resolution.</strong> An immutable <code>CapabilityRequest</code> is intersected with the parent
+            ceiling and the approval-mode ceiling. Boolean capabilities, filesystem roots, denied roots, and
+            network targets are intersected; relative and <code>ParentDir</code> paths are rejected. Child agents
+            must pass a subset check before they can start.</li>
+          <li><strong>Enforcement backends.</strong> macOS uses Seatbelt workspace-write profiles (no global read);
+            Linux requires a fully enforced Landlock + seccomp ruleset, with bubblewrap preferred where
+            available; Windows uses AppContainer and ConPTY native adapters. The broker returns a
+            <code>CapabilityReceipt</code> for every launch.</li>
+          <li><strong>No silent fallback.</strong> If no enforcing backend is available, the runtime advertises the
+            degradation once at startup, removes new-process shell tools from the model catalog, and rejects
+            stale shell calls. It never runs a plain host shell as a compatibility fallback.</li>
+          <li><strong>Denials.</strong> Sandbox stderr is diagnostic only and cannot authorize an unsandboxed retry.
+            Retry authority is fingerprinted from the effective runtime settings and tool catalog; changing
+            mode, rules, roots, network policy, or profile invalidates an older grant.</li>
+          <li><strong>Full Access.</strong> Danger-full-access is an explicit user-trusted integration, surfaced as
+            an advisory receipt and never described as sandboxed.</li>
+        </ul>
+        <p>Read the full specification in
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/architecture/capability-kernel.md" rel="noopener">docs/architecture/capability-kernel.md</a>.</p>
+      </section>
+
+      <section id="harness">
+        <h2>Harness contract</h2>
+        <p><code>deepanvil exec [options] &lt;prompt&gt;</code> runs a headless session and emits a versioned JSONL event
+          stream with deterministic exit codes.</p>
+        <pre><code>deepanvil exec --output-format jsonl \
+  --approval-mode auto-edit \
+  --verifier "cargo test" \
+  --model deepseek-v4-pro \
+  "fix the failing test"</code></pre>
+        <table>
+          <tr><th>Option</th><th>Meaning</th></tr>
+          <tr><td><code>--output-format text|jsonl</code></td><td>Human text (default) or structured JSONL events.</td></tr>
+          <tr><td><code>--cwd &lt;path&gt;</code></td><td>Workspace directory for the run.</td></tr>
+          <tr><td><code>--approval-mode suggest|auto-edit|full-auto</code></td><td>Approval policy (default <code>auto-edit</code>).</td></tr>
+          <tr><td><code>--verifier &lt;command&gt;</code></td><td>Post-completion verification command; failure exits 2.</td></tr>
+          <tr><td><code>--model &lt;name&gt;</code> / <code>--base-url &lt;url&gt;</code></td><td>Override model or endpoint.</td></tr>
+        </table>
+        <p>Events include <code>turn_started</code>, <code>reasoning_delta</code>, <code>tool_requested</code>,
+          <code>tool_completed</code>, <code>message_delta</code>, permission events carrying the command, cwd, and
+          capability context, and <code>turn_completed</code>. Budget limits (<code>--max-turns</code>,
+          <code>--max-tool-calls</code>, <code>--max-cost-usd</code>, <code>--max-wall-time-secs</code>) bound a run
+          explicitly; a budget stop settles the current tool, checkpoints, and exits 4 with a typed terminal event.
+          Signals exit 128 + signal.</p>
+        <p>Full contract: <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/harness-contract.md" rel="noopener">docs/harness-contract.md</a>.</p>
+      </section>
+
+      <section id="architecture">
+        <h2>Architecture</h2>
+        <p>DeepAnvil is a Cargo workspace with a thin CLI binary and focused crates:</p>
+        <ul>
+          <li><strong>CLI (root <code>src/</code>)</strong> — command parsing and dispatch to TUI, exec, servers, daemon, or maintenance commands.</li>
+          <li><strong>Core</strong> — shared config, approval, tool, provider, and protocol types.</li>
+          <li><strong>Provider</strong> — DeepSeek SSE transport, retries, reasoning replay, token accounting, and compaction.</li>
+          <li><strong>Runtime</strong> — runtime actor, turn engine, thread store, sessions, goals, memory, workflows, subagents, alarms, schedules, and protocol surfaces.</li>
+          <li><strong>TUI</strong> — ratatui/crossterm renderer, composer, approval and command surfaces, console, themes, and golden frame tests.</li>
+          <li><strong>Tools / Platform / Sandbox</strong> — built-in tool executors, workspace guards, platform adapters, capability kernel, and OS sandbox backends.</li>
+        </ul>
+        <h3>Context</h3>
+        <p>The wire prompt stays append-only at the byte level: system prompt, tool catalog, history, and
+          summary baseline keep a stable prefix so DeepSeek's prefix cache hits across multi-turn tool loops,
+          compaction, and resume. Past 80% of the 1M-token window, automatic compaction summarizes older turns
+          while preserving the system prompt and recent turns. Summaries are hashed so identical prefixes never
+          trigger duplicate remote summary calls. <code>reasoning_content</code> is replayed on every tool turn.</p>
+        <h3>State</h3>
+        <p>A SQLite thread store owns sessions, turns, messages, goals, memory index, tasks, and tasks' output;
+          JSONL transcripts under <code>~/.deepanvil/sessions/</code> remain the readable source of conversation
+          history. File pre-images live in content-addressed checkpoints with journaled restores. Config
+          precedence is CLI &gt; environment &gt; trusted project config &gt; user config &gt; defaults, with
+          authority checks applied before merge.</p>
+        <h3>Runtime and surfaces</h3>
+        <p>One runtime host owns turn lifecycle, cancellation, persistence, and terminal results for TUI,
+          headless exec, ACP, and app-server. Background workers never hold the terminal open. The embedded
+          server protocol accepts JSON objects per line over stdin/stdout; ACP and daemon modes share the same
+          core events.</p>
+        <p>For an in-depth walkthrough of context, state, tool calls, runtime, and sandbox design, see the
+          architecture notes in <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/ARCHITECTURE.md" rel="noopener">docs/ARCHITECTURE.md</a>
+          and the design docs under <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/tree/main/docs" rel="noopener">docs/</a>.</p>
+      </section>
+
+      <section id="more">
+        <h2>More documentation</h2>
+        <ul>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/goal-mode.md" rel="noopener">Persistent goal mode</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/memory.md" rel="noopener">Memory</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/subagents.md" rel="noopener">Subagents</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/acp-daemon.md" rel="noopener">ACP daemon, attach, and bridge</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/tree/main/docs/architecture" rel="noopener">Architecture decision records</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/design/rewind-file-checkpoints.md" rel="noopener">Rewind file checkpoints</a></li>
+          <li><a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/CHANGELOG.md" rel="noopener">Changelog</a></li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-bottom" style="margin-top:0;border-top:0;padding-top:0">
+    <span>© 2026 DeepAnvil Agent · MIT License</span>
+    <span><a href="../">Home</a> · <a href="../changelog/">Changelog</a> · <a href="https://github.com/Chuanhui-Zheng/DeepAnvil" rel="noopener">GitHub</a></span>
+  </div>
+</footer>
+<script src="../app.js"></script>
+</body>
+</html>
