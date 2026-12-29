@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 23 releases from v0.1.0 in September 2026 through v1.3.0 on December 29, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 24 releases from v0.1.0 in September 2026 through v1.3.1 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,7 +53,7 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty-three releases. One per milestone.</h1>
+    <h1>Twenty-four releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
       through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
       Every release below is tagged in the repository and published on GitHub Releases.</p>
@@ -61,6 +61,7 @@
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.3.1"><span>v1.3.1</span><small>2026-12-29</small></a>
         <a href="#v1.3.0"><span>v1.3.0</span><small>2026-12-29</small></a>
         <a href="#v1.2.0"><span>v1.2.0</span><small>2026-12-28</small></a>
         <a href="#v1.1.0"><span>v1.1.0</span><small>2026-12-28</small></a>
@@ -86,6 +87,24 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.3.1">
+        <div class="rel-head">
+          <span class="ver">v1.3.1</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>Shared API key setup and 1M context for every provider</h2>
+        <p>Every provider now uses the same Step 1 API key screen and input box, and every provider defaults to the same 1M-token context window.</p>
+        <ul>
+        <li>Removed the OpenCode-specific API key prompt copy; all providers share one setup page, prompt, input box, and <code>~/.deepanvil/auth.json</code> credential slot</li>
+        <li>Keyless local <code>openai-compatible</code> endpoints can submit the shared empty input once; the key screen is not shown again after the trust disclosure</li>
+        <li>All providers default to a 1,000,000-token context window; explicit model runtime overrides still apply</li>
+        <li>Updated first-run copy across the app, README, site, docs, and Chinese desktop guide</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.3.0">
         <div class="rel-head">
           <span class="ver">v1.3.0</span>

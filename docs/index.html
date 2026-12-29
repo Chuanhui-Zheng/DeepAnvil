@@ -115,9 +115,8 @@ deepanvil</code></pre>
           network; <strong>Exit</strong> (<code>E</code>) quits.</p>
         <h3>2. Setup — Step 1: API Key</h3>
         <ol>
-          <li>Open <a href="https://platform.deepseek.com/api_keys" rel="noopener">platform.deepseek.com/api_keys</a>
-            and create an API key.</li>
-          <li>Paste it into the <strong>Step 1: API Key</strong> field and press <code>Enter</code>.</li>
+          <li>Create an API key with your configured provider (DeepSeek by default; set the provider first for OpenCode Console or a compatible endpoint).</li>
+          <li>Paste it into the shared <strong>Step 1: API Key</strong> field and press <code>Enter</code>.</li>
           <li>Input is masked with <code>*</code> characters. After saving, DeepAnvil shows
             <strong>✓ API key saved successfully!</strong> and the path it was written to.</li>
           <li>Press <code>Enter</code> to start the TUI.</li>
@@ -141,8 +140,9 @@ deepanvil</code></pre>
 
       <section id="providers">
         <h2>Providers</h2>
-        <p>DeepAnvil supports three provider families. The first run still asks for the API key of the configured
-          provider; a keyless local <code>openai-compatible</code> endpoint skips the key screen. <code>/provider</code>
+        <p>DeepAnvil supports three provider families. Every provider uses the same first-run
+          <strong>Step 1: API Key</strong> screen, input box, and <code>~/.deepanvil/auth.json</code> credential slot;
+          a keyless local <code>openai-compatible</code> endpoint can leave the field empty. <code>/provider</code>
           in the TUI reports the active provider, resolved model, endpoint, and key state.</p>
         <table>
           <tr><th>Provider</th><th><code>--provider</code></th><th>Endpoint</th><th>Model</th></tr>
@@ -182,8 +182,8 @@ provider = "opencode-console"      # or opencode-console-go, openai-compatible, 
 # api_key = "..."                   # prefer DEEPANVIL_API_KEY or auth.json</code></pre>
         <p>Environment overrides are <code>DEEPANVIL_PROVIDER</code>, <code>DEEPANVIL_API_KEY</code>,
           <code>DEEPANVIL_MODEL</code>, <code>DEEPANVIL_BASE_URL</code>, <code>DEEPANVIL_MODE</code>, and
-          <code>DEEPANVIL_REASONING_EFFORT</code>. Non-DeepSeek providers default to a 128K context window unless
-          configured per model or in <code>[model_runtime]</code>. <code>deepanvil doctor</code> shows the provider,
+          <code>DEEPANVIL_REASONING_EFFORT</code>. Every provider defaults to the same 1M-token context window
+          unless configured per model or in <code>[model_runtime]</code>. <code>deepanvil doctor</code> shows the provider,
           resolved model, and endpoint; <code>--online</code> probes <code>GET /models</code> (DeepSeek/generic) or
           <code>GET /v1/models</code> (Console).</p>
       </section>

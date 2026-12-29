@@ -104,8 +104,8 @@
       // 3. Setup: API key
       var setup = makeLine(
         '<div class="t-box"><span class="t-ember">Setup</span> · Step 1: API Key\n' +
-        'DeepAnvil needs a DeepSeek API key to function.\n' +
-        '<span class="t-teal">https://platform.deepseek.com/api_keys</span>\n' +
+        'DeepAnvil needs an API key for your configured provider.\n' +
+        '<span class="t-teal">Stored locally in ~/.deepanvil/auth.json.</span>\n' +
         'Paste below and press Enter: <span class="t-ember" data-key></span><span class="caret" data-keycaret></span></div>'
       );
       var keySpan = setup.querySelector("[data-key]");
