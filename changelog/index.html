@@ -95,6 +95,7 @@
         <li>Forge identity: ember-on-graphite themes, pixel forge welcome mark, and the DeepAnvil workbench header; <code>deepanvil blueprint [-C DIR] [--json]</code> reports the workspace, model, context, tool, and sandbox contract</li>
         <li>Providers: DeepSeek, OpenCode Console (pay-as-you-go and Go), and any OpenAI-compatible endpoint; shared API key + URL setup, 1M context defaults, provider <code>/models</code> fetching, and no price labels</li>
         <li><code>/provider</code> manages multiple connections with add/remove, <code>Ctrl+R</code> model fetching, <strong>Search models</strong> filtering, <code>Space</code> toggles for models or whole providers, and <code>auto</code> kind detection from the API URL; <code>/model</code> lists enabled <code>provider/model</code> entries and switches credentials automatically</li>
+        <li>DeepSeek-only model lists: fetched IDs are filtered case-insensitively for <code>deepseek</code>; non-DeepSeek models are hidden from <code>/provider</code> and <code>/model</code> and pruned from saved lists</li>
         <li>System proxy support follows the OS proxy for third-party endpoints; the site offers npm, curl, and PowerShell install tabs; tests, README, docs, site, and Chinese desktop guide updated</li>
         </ul>
         <div class="rel-links">
