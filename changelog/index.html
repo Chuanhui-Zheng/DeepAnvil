@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 28 releases from v0.1.0 in September 2026 through v1.4.2 on December 29, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 29 releases from v0.1.0 in September 2026 through v1.4.3 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,7 +53,7 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty-eight releases. One per milestone.</h1>
+    <h1>Twenty-nine releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
       through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
       Every release below is tagged in the repository and published on GitHub Releases.</p>
@@ -61,6 +61,7 @@
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.4.3"><span>v1.4.3</span><small>2026-12-29</small></a>
         <a href="#v1.4.2"><span>v1.4.2</span><small>2026-12-29</small></a>
         <a href="#v1.4.1"><span>v1.4.1</span><small>2026-12-29</small></a>
         <a href="#v1.4.0"><span>v1.4.0</span><small>2026-12-29</small></a>
@@ -91,6 +92,23 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.4.3">
+        <div class="rel-head">
+          <span class="ver">v1.4.3</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>Disable providers with Space, hide their models, and filter model lists</h2>
+        <p>Press <code>Space</code> on a provider in <code>/provider</code> to toggle it enabled or disabled. Disabled providers keep their key and saved model list, show a gray marker, and are hidden from <code>/model</code>.</p>
+        <ul>
+        <li>Provider rows show a green marker when enabled and gray when disabled; <code>Space</code> toggles the state and persists <code>enabled = false</code> in <code>providers.toml</code></li>
+        <li><code>/model</code> skips disabled providers entirely, while older provider files without an <code>enabled</code> field default to enabled</li>
+        <li>In the model checklist, type in <strong>Search models</strong> to filter fetched models by substring; <code>Space</code> toggles the selected model, <code>Ctrl+A</code> selects all/none, and <code>Enter</code> saves</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.3" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.3.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.4.2">
         <div class="rel-head">
           <span class="ver">v1.4.2</span>

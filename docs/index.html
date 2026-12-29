@@ -150,9 +150,12 @@ deepanvil</code></pre>
           <strong>Step 1: API Key &amp; URL</strong> screen and <code>~/.deepanvil/auth.json</code> /
           <code>~/.deepanvil/providers.toml</code> stores. In the TUI, <code>/provider</code> opens the provider
           manager: <code>Ctrl+A</code> or <code>+ Add provider</code> adds a connection (in the form, <code>Enter</code> or <code>Tab</code> moves through Name → Kind → API URL → API Key; <code>Enter</code> on API Key saves), <code>Ctrl+R</code>
-          fetches its models from the provider, <code>Space</code> toggles which models to enable, and
-          <code>Ctrl+D</code> removes a connection. <code>/model</code> lists enabled models from every
-          connection as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>),
+          fetches its models from the provider, and <code>Ctrl+D</code> removes a connection. In the provider
+          list, <code>Space</code> enables or disables the selected provider (green marker = enabled, gray = disabled);
+          disabled providers keep their key and saved models but are hidden from <code>/model</code>. In the fetched
+          model checklist, type in <strong>Search models</strong> to filter by substring, press <code>Space</code> to toggle
+          the selected model, <code>Ctrl+A</code> to select all/none, and <code>Enter</code> to save. <code>/model</code> lists enabled models from every
+          enabled connection as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>),
           and selecting one switches the active connection automatically. Model lists never display prices.</p>
         <table>
           <tr><th>Provider</th><th><code>--provider</code></th><th>Endpoint</th><th>Model</th></tr>
@@ -191,7 +194,7 @@ provider = "opencode-console"      # or opencode-console-go, openai-compatible, 
 # base_url = "https://example.test/v1"  # required for openai-compatible
 # enabled_models = ["deepseek-v4.1-flash"]  # models enabled for the model window
 # api_key = "..."                   # prefer DEEPANVIL_API_KEY or auth.json</code></pre>
-        <p>HTTP requests honor the macOS/Windows system proxy configuration and proxy environment variables. Multiple connections live in <code>~/.deepanvil/providers.toml</code>; keys stay in
+        <p>HTTP requests honor the macOS/Windows system proxy configuration and proxy environment variables. Multiple connections live in <code>~/.deepanvil/providers.toml</code> (including an optional <code>enabled = false</code> flag); keys stay in
           <code>~/.deepanvil/auth.json</code> under <code>provider:&lt;id&gt;</code>. A model ID with the
           <code>provider-id/model-id</code> prefix selects that connection and sends only the model ID on the wire.</p>
         <p>Environment overrides are <code>DEEPANVIL_PROVIDER</code>, <code>DEEPANVIL_API_KEY</code>,
