@@ -20,7 +20,7 @@
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
   <script type="application/ld+json">
-  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.3.2"}
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.4.0"}
   </script>
 </head>
 <body>
@@ -56,7 +56,7 @@
     <div class="container">
       <div class="hero-grid">
         <div class="hero-left">
-          <span class="pill"><span class="dot"></span> v1.3.2 · Rust-native · MIT</span>
+          <span class="pill"><span class="dot"></span> v1.4.0 · Rust-native · MIT</span>
           <h1>DeepAnvil Agent —<br><span class="grad">DeepSeek-first</span><br>terminal coding agent</h1>
           <p class="hero-copy">
             DeepAnvil is a local terminal coding agent built around DeepSeek, with <strong>OpenCode Console</strong>
@@ -147,7 +147,8 @@ Saved to: ~/.deepanvil/auth.json  ·  API URL: https://api.deepseek.com</span>
             local Ollama, vLLM, and LM Studio models.</p>
           <div class="card-metrics">
             <span>reasoning_effort = <b>low · high · max</b></span>
-            <span>models <b>fetched from the provider /models list</b></span>
+            <span>providers <b>multiple connections in /provider</b></span>
+            <span>models <b>prefixed provider/model from every connection</b></span>
             <span>providers <b>deepseek · opencode-console · opencode-console-go · openai-compatible</b></span>
           </div>
         </article>
@@ -448,11 +449,11 @@ deepanvil doctor --online</pre>
       <div class="faq">
         <details class="reveal" open>
           <summary>Does DeepAnvil Agent only work with DeepSeek?</summary>
-          <div class="a">DeepSeek is the default and gives the best experience — reasoning effort, reasoning replay, prefix caching, and pricing target DeepSeek models. You can also use <code>--provider opencode-console</code> or <code>--provider opencode-console-go</code> with an OpenCode Console key, or <code>--provider openai-compatible</code> with any base URL, model ID, and optional API key. See <a class="inline-code" href="docs/#providers">Providers</a>.</div>
+          <div class="a">DeepSeek is the default and gives the best experience — reasoning effort, reasoning replay, prefix caching, and pricing target DeepSeek models. You can also connect OpenCode Console, OpenCode Console Go, DeepSeek, or any OpenAI-compatible endpoint. Manage multiple connections in <code>/provider</code>, fetch each provider's models, and choose any enabled <code>provider/model</code> from <code>/model</code>. See <a class="inline-code" href="docs/#providers">Providers</a>.</div>
         </details>
         <details class="reveal">
           <summary>How do I enter my API key on first run?</summary>
-          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then fill in <strong>Step 1: API Key &amp; URL</strong> and press Enter. Every provider uses the same key and URL screen. Press <code>Ctrl+R</code> to fetch the provider's models, then pick the ones to enable in <strong>Step 2: Select Models</strong>; the model window uses that list and shows no prices. The key is saved to <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>; the URL and enabled models go to <code>~/.deepanvil/config.toml</code>. Keyless local OpenAI-compatible endpoints can leave the key empty but still need the API URL.</div>
+          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then fill in <strong>Step 1: API Key &amp; URL</strong> and press Enter. Every provider uses the same key and URL screen. Press <code>Ctrl+R</code> to fetch the provider's models, then pick the ones to enable in <strong>Step 2: Select Models</strong>; the model window uses that list and shows no prices. Later, <code>/provider</code> lets you add or remove multiple provider connections and fetch their model checklists, and <code>/model</code> lists every enabled model as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>).</div>
         </details>
         <details class="reveal">
           <summary>Will my session history be lost?</summary>
@@ -501,8 +502,41 @@ deepanvil doctor --online</pre>
       </div>
 
       <div class="install-grid">
+        <div class="install-card install-methods reveal">
+          <h3>Install DeepAnvil</h3>
+          <p>Choose npm, curl, or PowerShell. Supports macOS, Linux, and Windows on arm64 and x64.
+            Binary releases are published on GitHub Releases; source installs build with Cargo.</p>
+          <div class="install-tabs" role="tablist" aria-label="Installation methods">
+            <button class="install-tab active" type="button" role="tab" aria-selected="true" data-install-tab="npm">npm</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="curl">curl</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="powershell">PowerShell</button>
+          </div>
+          <div class="install-panel active" role="tabpanel" data-install-panel="npm">
+            <div class="install-command">
+              <code id="installNpm">npm i -g github:Chuanhui-Zheng/DeepAnvil</code>
+              <button class="copy-inline install-copy" data-copy-text="npm i -g github:Chuanhui-Zheng/DeepAnvil">Copy</button>
+            </div>
+            <div class="install-meta"><span>Node.js</span><span>builds with Cargo on install</span><span>single binary</span></div>
+          </div>
+          <div class="install-panel" role="tabpanel" data-install-panel="curl">
+            <div class="install-command">
+              <code id="installCurl">curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</code>
+              <button class="copy-inline install-copy" data-copy-text="curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh">Copy</button>
+            </div>
+            <div class="install-meta"><span>macOS</span><span>Linux</span><span>installs to ~/.local/bin/deepanvil</span></div>
+          </div>
+          <div class="install-panel" role="tabpanel" data-install-panel="powershell">
+            <div class="install-command">
+              <code id="installPowerShell">irm https://chuanhui-zheng.github.io/DeepAnvil/install.ps1 | iex</code>
+              <button class="copy-inline install-copy" data-copy-text="irm https://chuanhui-zheng.github.io/DeepAnvil/install.ps1 | iex">Copy</button>
+            </div>
+            <div class="install-meta"><span>Windows PowerShell</span><span>arm64</span><span>x64</span></div>
+          </div>
+          <div class="install-meta install-platforms"><span>macOS</span><span>Linux</span><span>Windows arm64/x64</span><span>MIT licensed</span></div>
+        </div>
+
         <div class="install-card reveal">
-          <h3>Option A — build from source</h3>
+          <h3>Build from source</h3>
           <p>Requires Rust 1.88+ and Git. Builds and installs <code class="inline-code">deepanvil</code> into your Cargo bin directory.</p>
           <pre><button class="copy-inline" data-copy-text="git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
 cd DeepAnvil
@@ -511,13 +545,6 @@ git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
 cd DeepAnvil
 cargo install --path . --locked</pre>
           <div class="install-meta"><span>Rust 2024 edition</span><span>locked dependencies</span><span>single binary</span></div>
-        </div>
-
-        <div class="install-card reveal">
-          <h3>Option B — installer script</h3>
-          <p>Clones the latest <code class="inline-code">main</code>, builds with Cargo, and installs to <code class="inline-code">~/.local/bin/deepanvil</code>.</p>
-          <pre><button class="copy-inline" data-copy-text="curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh">Copy</button>curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</pre>
-          <div class="install-meta"><span>macOS</span><span>Linux</span><span>Windows (build in WSL or from source)</span></div>
         </div>
 
         <div class="install-card reveal">
@@ -531,8 +558,9 @@ deepanvil doctor
 cd ~/src/app
 deepanvil</pre>
           <p style="margin-bottom:0">On first launch: trust the workspace, enter your provider API key and
-            API URL, fetch the provider's models with Ctrl+R, and pick which ones to enable. Every provider
-            uses the same setup screens. See the <a class="inline-code" href="#demo">demo</a> above.</p>
+            API URL, fetch the provider's models with Ctrl+R, and pick which ones to enable. Use
+            <code>/provider</code> to add or remove providers and <code>/model</code> to choose any enabled
+            model with its <code>provider/model</code> prefix.</p>
         </div>
 
         <div class="install-card reveal">
@@ -540,7 +568,7 @@ deepanvil</pre>
           <p>Every component landed with its own tagged release. Browse the notes, changelog, and
             source archives.</p>
           <div class="install-meta" style="margin-bottom:16px">
-            <span>v0.1.0 → v1.3.2</span><span>25 releases</span><span>Sep 12 – Dec 29, 2026</span>
+            <span>v0.1.0 → v1.4.0</span><span>26 releases</span><span>Sep 12 – Dec 29, 2026</span>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn btn-primary btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a>
@@ -556,10 +584,11 @@ deepanvil</pre>
     <div class="container">
       <div class="section-head reveal">
         <span class="eyebrow">Latest releases</span>
-        <h2>Twenty-five releases, one per milestone.</h2>
-        <p>From the first workspace scaffold in September to provider-fetched model selection in December.</p>
+        <h2>Twenty-six releases, one per milestone.</h2>
+        <p>From the first workspace scaffold in September to multi-provider management in December.</p>
       </div>
       <div class="releases">
+        <a class="release reveal" href="changelog/#v1.4.0"><span class="ver">v1.4.0</span><span class="title">Multiple providers in /provider and prefixed models in /model</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.3.2"><span class="ver">v1.3.2</span><span class="title">API key + URL setup, provider-fetched models, no prices</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.3.1"><span class="ver">v1.3.1</span><span class="title">Shared API key setup and 1M context for every provider</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.3.0"><span class="ver">v1.3.0</span><span class="title">OpenCode Console, OpenAI-compatible providers, and /provider</span><span class="date">2026-12-29</span></a>
@@ -573,7 +602,7 @@ deepanvil</pre>
         <a class="release reveal" href="changelog/#v0.6.0"><span class="ver">v0.6.0</span><span class="title">TUI polish, sessions console, and theming</span><span class="date">2026-11-23</span></a>
       </div>
       <div style="margin-top:22px" class="reveal">
-        <a class="btn btn-ghost" href="changelog/">View all 25 releases <span aria-hidden="true">→</span></a>
+        <a class="btn btn-ghost" href="changelog/">View all 26 releases <span aria-hidden="true">→</span></a>
       </div>
     </div>
   </section>

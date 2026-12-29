@@ -91,8 +91,12 @@
         <pre><code>git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
 cd DeepAnvil
 cargo install --path . --locked</code></pre>
-        <p>Or run the installer, which clones <code>main</code>, builds, and installs to <code>~/.local/bin/deepanvil</code>:</p>
-        <pre><code>curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</code></pre>
+        <p>Or install with npm, the shell installer (macOS/Linux), or PowerShell (Windows):</p>
+        <pre><code>npm i -g github:Chuanhui-Zheng/DeepAnvil
+
+curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh
+
+irm https://chuanhui-zheng.github.io/DeepAnvil/install.ps1 | iex</code></pre>
         <p>Then verify and launch:</p>
         <pre><code>deepanvil --version
 deepanvil doctor
@@ -121,7 +125,7 @@ deepanvil</code></pre>
           <li>In <strong>Step 2: Select Models</strong>, press <code>R</code> if needed, then use <code>Space</code> to toggle models and <code>A</code> to toggle all. Press <code>Enter</code> to save.</li>
           <li>DeepAnvil confirms with <strong>✓ API key and API URL saved successfully!</strong>; press <code>Enter</code> to enter the TUI.</li>
         </ol>
-        <div class="doc-callout">The key is stored in <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>; the provider, API URL, and enabled models are saved to <code>~/.deepanvil/config.toml</code>.
+        <div class="doc-callout">The key is stored in <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>; the provider connection and enabled models are saved to <code>~/.deepanvil/providers.toml</code> (with legacy fields in <code>~/.deepanvil/config.toml</code>).
           For scripts and CI, set <code>DEEPSEEK_API_KEY</code> (or <code>DEEPANVIL_API_KEY</code>) in the environment,
           or pass <code>--api-key</code>. An explicit <code>--api-key</code> is visible in process arguments,
           so prefer the environment or stdin in shared environments.</div>
@@ -141,12 +145,15 @@ deepanvil</code></pre>
 
       <section id="providers">
         <h2>Providers</h2>
-        <p>DeepAnvil supports three provider families. Every provider uses the same first-run
-          <strong>Step 1: API Key &amp; URL</strong> screen, input fields, and <code>~/.deepanvil/auth.json</code>
-          credential slot; a keyless local <code>openai-compatible</code> endpoint can leave the key empty but
-          still needs its API URL. <code>Ctrl+R</code> fetches the provider's models so you can enable which
-          models appear in the model window; no prices are displayed. <code>/provider</code>
-          in the TUI reports the active provider, resolved model, endpoint, and key state.</p>
+        <p>DeepAnvil supports multiple provider connections at once: DeepSeek, OpenCode Console,
+          OpenCode Console Go, and any OpenAI-compatible endpoint. Every provider uses the same first-run
+          <strong>Step 1: API Key &amp; URL</strong> screen and <code>~/.deepanvil/auth.json</code> /
+          <code>~/.deepanvil/providers.toml</code> stores. In the TUI, <code>/provider</code> opens the provider
+          manager: <code>Ctrl+A</code> or <code>+ Add provider</code> adds a connection, <code>Ctrl+R</code>
+          fetches its models from the provider, <code>Space</code> toggles which models to enable, and
+          <code>Ctrl+D</code> removes a connection. <code>/model</code> lists enabled models from every
+          connection as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>),
+          and selecting one switches the active connection automatically. Model lists never display prices.</p>
         <table>
           <tr><th>Provider</th><th><code>--provider</code></th><th>Endpoint</th><th>Model</th></tr>
           <tr><td>DeepSeek (default)</td><td><code>deepseek</code></td><td><code>https://api.deepseek.com</code> or <code>--base-url</code></td><td><code>auto</code> / <code>deepseek-flash</code> / <code>deepseek-v4-pro</code></td></tr>
@@ -184,6 +191,9 @@ provider = "opencode-console"      # or opencode-console-go, openai-compatible, 
 # base_url = "https://example.test/v1"  # required for openai-compatible
 # enabled_models = ["deepseek-v4.1-flash"]  # models enabled for the model window
 # api_key = "..."                   # prefer DEEPANVIL_API_KEY or auth.json</code></pre>
+        <p>Multiple connections live in <code>~/.deepanvil/providers.toml</code>; keys stay in
+          <code>~/.deepanvil/auth.json</code> under <code>provider:&lt;id&gt;</code>. A model ID with the
+          <code>provider-id/model-id</code> prefix selects that connection and sends only the model ID on the wire.</p>
         <p>Environment overrides are <code>DEEPANVIL_PROVIDER</code>, <code>DEEPANVIL_API_KEY</code>,
           <code>DEEPANVIL_MODEL</code>, <code>DEEPANVIL_BASE_URL</code>, <code>DEEPANVIL_MODE</code>, and
           <code>DEEPANVIL_REASONING_EFFORT</code>. Every provider defaults to the same 1M-token context window

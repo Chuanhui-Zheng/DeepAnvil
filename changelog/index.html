@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 25 releases from v0.1.0 in September 2026 through v1.3.2 on December 29, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 26 releases from v0.1.0 in September 2026 through v1.4.0 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,7 +53,7 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty-five releases. One per milestone.</h1>
+    <h1>Twenty-six releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
       through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
       Every release below is tagged in the repository and published on GitHub Releases.</p>
@@ -61,6 +61,7 @@
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.4.0"><span>v1.4.0</span><small>2026-12-29</small></a>
         <a href="#v1.3.2"><span>v1.3.2</span><small>2026-12-29</small></a>
         <a href="#v1.3.1"><span>v1.3.1</span><small>2026-12-29</small></a>
         <a href="#v1.3.0"><span>v1.3.0</span><small>2026-12-29</small></a>
@@ -88,6 +89,24 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.4.0">
+        <div class="rel-head">
+          <span class="ver">v1.4.0</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>Multiple providers in /provider and prefixed models in /model</h2>
+        <p>DeepAnvil now manages multiple provider connections, fetches every connection's models, and lists them as <code>provider/model</code> in the model window.</p>
+        <ul>
+        <li><code>/provider</code> opens a provider manager with add, remove, and model-fetch actions; connections are saved in <code>providers.toml</code> with keys in <code>auth.json</code></li>
+        <li>All models returned by each provider can be fetched and toggled with <code>Space</code>; enabled models appear in the model picker as <code>provider/model</code></li>
+        <li>Selecting a prefixed model switches the active provider, URL, and API key automatically, and strips the prefix before sending the request</li>
+        <li>Install section now offers npm, curl, and PowerShell tabs with a Windows installer script; model lists still show no prices</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.0" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.0.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.3.2">
         <div class="rel-head">
           <span class="ver">v1.3.2</span>

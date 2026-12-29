@@ -37,6 +37,21 @@
     });
   });
 
+  // Install method tabs
+  document.querySelectorAll("[data-install-tab]").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var target = tab.getAttribute("data-install-tab");
+      document.querySelectorAll("[data-install-tab]").forEach(function (other) {
+        var active = other === tab;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.querySelectorAll("[data-install-panel]").forEach(function (panel) {
+        panel.classList.toggle("active", panel.getAttribute("data-install-panel") === target);
+      });
+    });
+  });
+
   // Scroll reveal
   var revealEls = document.querySelectorAll(".reveal");
   if ("IntersectionObserver" in window && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
