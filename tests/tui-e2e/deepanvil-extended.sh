@@ -22,33 +22,21 @@ esac
 # startup migration offer before the test sends any keystrokes.
 # UI-only runs use a temporary home unless a home is supplied.
 resolve_live_home() {
-  local account_home=$1 override=${DEEPANVIL_HOME-${DEEPANVIL_HOME-}}
-  local current="$account_home/.deepanvil" legacy="$account_home/.deepanvil"
+  local account_home=$1 override=${DEEPANVIL_HOME-}
   if [[ "$override" = *[![:space:]]* ]]; then
     printf '%s\n' "$override"
-  elif [ -d "$current" ] && { [ -f "$current/.deepanvil-home" ] || [ -f "$current/migrated-from-deepanvil.json" ]; }; then
-    printf '%s\n' "$current"
-  elif [ -d "$legacy" ]; then
-    local legacy_target current_target
-    legacy_target=$(realpath "$legacy" 2>/dev/null || true)
-    current_target=$(realpath "$current" 2>/dev/null || true)
-    if [ ! -L "$legacy" ] || { [ -n "$legacy_target" ] && [ "$legacy_target" != "$current_target" ]; }; then
-      printf '%s\n' "$legacy"
-    else
-      printf '%s\n' "$current"
-    fi
   else
-    printf '%s\n' "$current"
+    printf '%s\n' "$account_home/.deepanvil"
   fi
 }
 
 if [ "${LIVE:-0}" = "1" ]; then
   live_home=$(resolve_live_home "$HOME")
-  if [[ "${DEEPANVIL_HOME-${DEEPANVIL_HOME-}}" != *[![:space:]]* ]]; then
+  if [[ "${DEEPANVIL_HOME-}" != *[![:space:]]* ]]; then
     unset DEEPANVIL_HOME
     export DEEPANVIL_HOME="$live_home"
   fi
-elif [[ "${DEEPANVIL_HOME-${DEEPANVIL_HOME-}}" != *[![:space:]]* ]]; then
+elif [[ "${DEEPANVIL_HOME-}" != *[![:space:]]* ]]; then
   unset DEEPANVIL_HOME
   DEEPANVIL_HOME=$(mktemp -d "${TMPDIR:-/tmp}/deepanvil-e2e-home.XXXXXX")
   export DEEPANVIL_HOME

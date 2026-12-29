@@ -18,9 +18,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::Utc;
 use deepanvil_core::conversation::{IMAGE_ANALYSIS_MESSAGE_PREFIX, Message};
 use deepanvil_core::thread_identity::TurnId;
+use chrono::Utc;
 
 use super::writer::read_transcript;
 use super::{

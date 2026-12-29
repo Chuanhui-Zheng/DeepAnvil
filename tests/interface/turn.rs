@@ -789,7 +789,7 @@ fn turn_i_011_the_completion_reports_workspace_changes_without_contents() {
     excluded.sort_unstable();
     assert_eq!(
         excluded,
-        [".git", ".deepanvil", ".deepanvil", "node_modules", "target"],
+        [".git", ".deepanvil", "node_modules", "target"],
         "{observation:#}"
     );
     // Hashes, never the contents.

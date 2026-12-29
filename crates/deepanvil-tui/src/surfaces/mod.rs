@@ -3,6 +3,7 @@ pub(crate) mod help;
 pub(crate) mod mcp;
 pub(crate) mod memory;
 pub(crate) mod model_mode;
+pub(crate) mod providers;
 pub(crate) mod rewind;
 pub(crate) mod schedule;
 pub(crate) mod sessions;
@@ -35,6 +36,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::Memory => &[('d', "delete")],
         SurfaceKind::Schedule => schedule::SHORTCUTS,
         SurfaceKind::WorkLocation => work_location::SHORTCUTS,
+        SurfaceKind::Providers => providers::SHORTCUTS,
     }
 }
 
@@ -51,6 +53,7 @@ pub(crate) fn view_with_theme(
     let mut view = match &surface.data {
         SurfaceData::Memory(data) => return memory::view(surface, data),
         SurfaceData::ModelMode(data) => model_mode::view(surface, data),
+        SurfaceData::Providers(data) => providers::view(surface, data),
         SurfaceData::UsageStatus(data) => usage_status::view(state, surface, data),
         SurfaceData::Skills(data) => skills::view(surface, data),
         SurfaceData::Mcp(data) => mcp::view(state, surface, data),
@@ -97,6 +100,7 @@ pub(crate) fn view_with_theme(
                 | SurfaceKind::GoalsWorkflows
                 | SurfaceKind::Schedule
                 | SurfaceKind::WorkLocation
+                | SurfaceKind::Providers
         )
     {
         view.hints.extend(
@@ -158,6 +162,7 @@ pub(crate) fn on_command(
     match &surface.data {
         SurfaceData::Memory(_) => memory::on_command(state, surface, command),
         SurfaceData::ModelMode(_) => model_mode::on_command(state, surface, command),
+        SurfaceData::Providers(_) => providers::on_command(state, surface, command),
         SurfaceData::UsageStatus(data) => usage_status::on_command(state, surface, data, command),
         SurfaceData::Skills(data) => skills::on_command(state, surface, data, command),
         SurfaceData::Mcp(_) => mcp::on_command(state, surface, command),

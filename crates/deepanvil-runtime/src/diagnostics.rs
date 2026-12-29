@@ -15,19 +15,14 @@ use std::time::Duration;
 use deepanvil_core::brand::launched_command_name;
 #[cfg(not(windows))]
 use deepanvil_core::capability::{EnforcementState, SandboxEnforcementDecision};
+use deepanvil_core::config::ProviderKind;
 use deepanvil_core::config::file::{self, ConfigOverrides, FileConfig};
 use deepanvil_core::config::folder_trust::{self, TrustLevel};
 use deepanvil_core::config::toml_text::crlf_to_lf;
-use deepanvil_core::home::{default_home_in, home_override_with};
 use deepanvil_platform::host::HostPlatform;
 use deepanvil_provider::key_check::{self, KeyCheck};
+use deepanvil_provider::profile;
 use serde::Serialize;
-
-use crate::command::migrate::{
-    clash_lines, conflict_message, default_paths, display_error, display_path, incomplete_guidance,
-    legacy_link_in_place, migration_date, plural_suffix,
-};
-use crate::home_migration::{self, MARKER_FILE, MigrationStatus, PendingShape};
 
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
 pub const CANONICAL_PACKAGE: &str = "@deepanvil-agent/deepanvil";
@@ -195,16 +190,17 @@ pub fn collect_doctor_with_version(
     let mut checks = Vec::new();
     let config_check = check_config(effective_cwd);
     let config_is_usable = config_check.status != DiagnosticStatus::Fail;
+    let allow_no_key = config_is_usable
+        && file::load_effective_config(effective_cwd, ConfigOverrides::default())
+            .is_ok_and(|config| config.provider == Some(ProviderKind::OpenAiCompatible));
     checks.push(config_check);
-    checks.push(check_credentials(config_is_usable));
+    checks.push(check_credentials(config_is_usable, allow_no_key));
     if options.online {
         checks.push(check_credentials_online(effective_cwd, config_is_usable));
     }
     checks.push(check_model(effective_cwd, config_is_usable));
     checks.push(check_pricing(effective_cwd, config_is_usable));
     checks.push(check_folder_trust(effective_cwd));
-    #[cfg(not(test))]
-    checks.push(check_home_migration());
     checks.push(check_sandbox(effective_cwd));
 
     DiagnosticReport {
@@ -256,15 +252,26 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
     }
 }
 
-fn check_credentials(config_is_usable: bool) -> DiagnosticCheck {
-    check_credentials_with(config_is_usable, |name| std::env::var_os(name))
+fn check_credentials(config_is_usable: bool, allow_no_key: bool) -> DiagnosticCheck {
+    check_credentials_with_options(config_is_usable, allow_no_key, |name| {
+        std::env::var_os(name)
+    })
 }
 
+#[cfg(test)]
 fn check_credentials_with(
     config_is_usable: bool,
     get_env: impl Fn(&str) -> Option<OsString>,
 ) -> DiagnosticCheck {
-    for name in ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"] {
+    check_credentials_with_options(config_is_usable, false, get_env)
+}
+
+fn check_credentials_with_options(
+    config_is_usable: bool,
+    allow_no_key: bool,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> DiagnosticCheck {
+    for name in ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"] {
         if let Some(value) = get_env(name).and_then(|value| value.into_string().ok()) {
             if value.trim().is_empty() {
                 return fail_check(
@@ -279,30 +286,37 @@ fn check_credentials_with(
     if let Some(path) = file::auth_path()
         && path.exists()
     {
-        let has_key = fs::read_to_string(&path)
+        let has_legacy_key = fs::read_to_string(&path)
             .ok()
             .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-            .and_then(|value| {
-                value
-                    .get("DEEPSEEK_API_KEY")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|value| !value.trim().is_empty())
-            })
-            .unwrap_or(false);
+            .is_some_and(|value| {
+                ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"]
+                    .into_iter()
+                    .any(|name| {
+                        value
+                            .get(name)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| !value.trim().is_empty())
+                    })
+            });
+        let has_provider_key = path.parent().is_some_and(|dir| {
+            file::load_provider_connections_from_dir(dir)
+                .iter()
+                .any(|provider| provider.key_configured())
+        });
+        let has_key = has_legacy_key || has_provider_key;
         match has_key {
             true => {
                 return pass_check("credentials", format!("configured via {}", path.display()));
             }
-            false => {
+            false if !allow_no_key => {
                 return fail_check(
                     "credentials",
-                    format!(
-                        "{} exists but has no usable DEEPSEEK_API_KEY",
-                        path.display()
-                    ),
-                    Some("set DEEPANVIL_API_KEY or add DEEPSEEK_API_KEY to auth.json"),
+                    format!("{} exists but has no usable API key", path.display()),
+                    Some("set DEEPANVIL_API_KEY or paste a key in first-run setup"),
                 );
             }
+            false => {}
         }
     }
     if config_is_usable
@@ -313,10 +327,16 @@ fn check_credentials_with(
     {
         return pass_check("credentials", format!("configured via {}", path.display()));
     }
+    if allow_no_key {
+        return pass_check(
+            "credentials",
+            "no API key configured (the openai-compatible provider can use a local or keyless endpoint)",
+        );
+    }
     fail_check(
         "credentials",
         "no API key configured",
-        Some("set DEEPANVIL_API_KEY or DEEPSEEK_API_KEY"),
+        Some("set DEEPANVIL_API_KEY, DEEPSEEK_API_KEY, or paste a key in first-run setup"),
     )
 }
 
@@ -363,10 +383,23 @@ fn credentials_online_check_for(config: &FileConfig) -> DiagnosticCheck {
             )),
         );
     };
+    let provider = config.provider.unwrap_or(ProviderKind::DeepSeek);
     let base_url = config.base_url.as_deref();
+    if provider == ProviderKind::OpenAiCompatible
+        && profile::effective_base_url(provider, base_url).is_none()
+    {
+        return warn_check(
+            CREDENTIALS_ONLINE,
+            "skipped: no base URL configured for the openai-compatible provider",
+            Some(&format!(
+                "set --base-url or base_url in config.toml, then rerun `{} doctor --online`",
+                launched_command_name()
+            )),
+        );
+    }
     key_check_result(
-        &key_check::models_url(base_url),
-        key_check::check_api_key(base_url, api_key, ONLINE_CHECK_TIMEOUT),
+        &key_check::models_url_for(provider, base_url),
+        key_check::check_api_key_for(provider, base_url, api_key, ONLINE_CHECK_TIMEOUT),
         launched_command_name(),
     )
 }
@@ -389,7 +422,7 @@ fn key_check_result(url: &str, outcome: KeyCheck, command: &str) -> DiagnosticCh
             CREDENTIALS_ONLINE,
             format!("{url} rejected the API key (HTTP {status})"),
             Some(&format!(
-                "replace the key (DEEPANVIL_API_KEY, DEEPANVIL_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `{command} doctor --online`"
+                "replace the key (DEEPANVIL_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `{command} doctor --online`"
             )),
         ),
         KeyCheck::Unexpected(status) => warn_check(
@@ -422,21 +455,39 @@ fn check_model(cwd: &Path, config_is_usable: bool) -> DiagnosticCheck {
     }
     match file::load_effective_config(cwd, ConfigOverrides::default()) {
         Ok(config) => {
-            let model = config.model.as_deref().unwrap_or("auto");
-            let configured_base_url = config
-                .base_url
+            let provider = config.provider.unwrap_or(ProviderKind::DeepSeek);
+            let raw_model = config
+                .model
                 .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty());
-            let base_url = configured_base_url.unwrap_or("https://api.deepseek.com");
-            let detail = if configured_base_url.is_some() {
-                format!(
-                    "{model}; endpoint {base_url} (custom; third-party endpoints usually do not support /beta strict tools)"
-                )
-            } else {
-                format!("{model}; endpoint {base_url}")
+                .map(|model| config.resolve_model_id(model));
+            let model = match profile::effective_model(provider, raw_model.as_deref()) {
+                Ok(model) => model,
+                Err(error) => {
+                    return fail_check(
+                        "model",
+                        error,
+                        Some("set --model, DEEPANVIL_MODEL, or model in config.toml"),
+                    );
+                }
             };
-            pass_check("model", detail)
+            let endpoint = match profile::chat_completions_url(provider, config.base_url.as_deref())
+            {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    return fail_check(
+                        "model",
+                        error,
+                        Some("set --base-url, DEEPANVIL_BASE_URL, or base_url in config.toml"),
+                    );
+                }
+            };
+            pass_check(
+                "model",
+                format!(
+                    "{model}; provider {}; endpoint {endpoint}",
+                    provider.as_str()
+                ),
+            )
         }
         Err(error) => fail_check(
             "model",
@@ -511,161 +562,6 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
                 launched_command_name()
             )),
         ),
-    }
-}
-
-const HOME_MIGRATION: &str = "home-migration";
-
-#[cfg(not(test))]
-fn check_home_migration() -> DiagnosticCheck {
-    let env = |name: &str| std::env::var_os(name);
-    if let Some(account_home) = dirs::home_dir() {
-        check_home_migration_in(&account_home, &env, launched_command_name())
-    } else if let Some((name, home)) = home_override_with(env) {
-        pass_check(
-            HOME_MIGRATION,
-            format!("home {} (set by {name})", home.display()),
-        )
-    } else {
-        warn_check(HOME_MIGRATION, "cannot resolve the account home", None)
-    }
-}
-
-pub fn check_home_migration_in(
-    account_home: &Path,
-    env: &dyn Fn(&str) -> Option<OsString>,
-    command: &str,
-) -> DiagnosticCheck {
-    if let Some((name, home)) = home_override_with(env) {
-        let home = display_path(account_home, &home);
-        return pass_check(HOME_MIGRATION, format!("home {home} (set by {name})"));
-    }
-    let home = default_home_in(account_home);
-    let paths = default_paths(account_home);
-    let mut check = match home_migration::migration_status_in(account_home, env) {
-        MigrationStatus::Pending(_, shape) | MigrationStatus::Dismissed(_, shape) => {
-            let action = match shape {
-                PendingShape::Absent | PendingShape::Empty => "DeepAnvil data is still in ~/.deepanvil",
-                PendingShape::Stray => {
-                    "Merge files from ~/.deepanvil into the DeepAnvil home before it moves to ~/.deepanvil"
-                }
-                PendingShape::DeepAnvilHome => {
-                    "Merge data left by an older DeepAnvil into the DeepAnvil home at ~/.deepanvil"
-                }
-            };
-            warn_check(
-                HOME_MIGRATION,
-                format!("{action}; run `{command} migrate`"),
-                None,
-            )
-        }
-        MigrationStatus::Incomplete { paths, direction } => fail_check(
-            HOME_MIGRATION,
-            format!(
-                "A migration stopped part-way. {}",
-                incomplete_guidance(command, &paths, direction)
-            ),
-            None,
-        ),
-        MigrationStatus::Conflict(paths) => {
-            warn_check(HOME_MIGRATION, conflict_message(command, &paths), None)
-        }
-        MigrationStatus::NotNeeded
-            if home == paths.from
-                && deepanvil_core::home::is_external_legacy_home(&paths.from, &paths.to) =>
-        {
-            let target = paths
-                .from
-                .canonicalize()
-                .map(|path| display_path(account_home, &path))
-                .unwrap_or_else(|_| display_path(account_home, &paths.from));
-            pass_check(
-                HOME_MIGRATION,
-                format!(
-                    "~/.deepanvil links to {target}. DeepAnvil keeps using it. Set DEEPANVIL_HOME or move the folder to switch."
-                ),
-            )
-        }
-        MigrationStatus::NotNeeded if home.join(MARKER_FILE).is_file() => {
-            check_completed_migration(account_home, &paths, &home, command)
-        }
-        MigrationStatus::NotNeeded => pass_check(
-            HOME_MIGRATION,
-            format!("home {}", display_path(account_home, &home)),
-        ),
-    };
-    if let Ok(clashes) = home_migration::completed_clashes(&home) {
-        for line in clash_lines(account_home, &clashes, 20) {
-            check.detail.push('\n');
-            check.detail.push_str(&line);
-        }
-    }
-    check
-}
-
-fn check_completed_migration(
-    account_home: &Path,
-    paths: &home_migration::MigrationPaths,
-    home: &Path,
-    command: &str,
-) -> DiagnosticCheck {
-    if !legacy_link_in_place(paths) {
-        return warn_check(
-            HOME_MIGRATION,
-            format!(
-                "~/.deepanvil link is missing; DeepAnvil 0.5.x will not find your data. Run `{command} migrate` to recreate it"
-            ),
-            None,
-        );
-    }
-    let mut check = match migration_date(home) {
-        Ok(date) => pass_check(HOME_MIGRATION, format!("migrated from ~/.deepanvil on {date}")),
-        Err(_) => warn_check(
-            HOME_MIGRATION,
-            "cannot read the migration date from the home marker",
-            None,
-        ),
-    };
-    match home_migration::plan(paths) {
-        Ok(plan) if plan.sessions_to_rewrite > 0 => warn_check(
-            HOME_MIGRATION,
-            format!(
-                "{} session{} {} recorded through ~/.deepanvil by an older DeepAnvil; run `{command} migrate` to update the recorded paths",
-                plan.sessions_to_rewrite,
-                plural_suffix(plan.sessions_to_rewrite),
-                if plan.sessions_to_rewrite == 1 {
-                    "was"
-                } else {
-                    "were"
-                }
-            ),
-            None,
-        ),
-        Ok(plan) => {
-            for warning in &plan.warnings {
-                check.detail.push_str(&format!(
-                    "\nWarning: {}",
-                    display_error(account_home, warning)
-                ));
-            }
-            if !plan.warnings.is_empty() {
-                check.detail.push_str(&format!("\nFix the task files named above, then run `{command} migrate` if their paths need updating."));
-            }
-            check
-        }
-        Err(error) => {
-            let (path, cause) =
-                home_migration::path_error_details(&error).unwrap_or((home, &error));
-            warn_check(
-                HOME_MIGRATION,
-                format!(
-                    "cannot read the migration plan at {}: {}",
-                    display_path(account_home, path),
-                    display_error(account_home, cause)
-                ),
-                None,
-            )
-        }
     }
 }
 
@@ -757,9 +653,7 @@ fn sandbox_check_from_decision(decision: SandboxEnforcementDecision) -> Diagnost
                 &decision.backend,
                 &decision.probes,
             ),
-            Some(&deepanvil_tools::sandbox::enforcement_unavailable_remediation(
-                &decision.probes,
-            )),
+            Some(&deepanvil_tools::sandbox::enforcement_unavailable_remediation(&decision.probes)),
         ),
     }
 }
@@ -806,199 +700,13 @@ fn fail_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
-    use crate::home_migration::{DISMISSED_FILE, MARKER_FILE, MigrationPaths, migrate};
-
-    fn no_home_env(_: &str) -> Option<OsString> {
-        None
-    }
-
-    #[test]
-    fn check_home_migration_defaults_to_deepanvil_or_reports_an_override() {
-        let home = account();
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-        assert_eq!(check.id, "home-migration");
-        assert_eq!(check.status, DiagnosticStatus::Pass);
-        assert_eq!(check.detail, "home ~/.deepanvil");
-
-        let legacy = home.path().join(".deepanvil");
-        fs::create_dir(&legacy).unwrap();
-        let outside = account();
-        for (name, path, expected) in [
-            (
-                "DEEPANVIL_HOME",
-                home.path().join("custom"),
-                "home ~/custom (set by DEEPANVIL_HOME)".to_string(),
-            ),
-            (
-                "DEEPANVIL_HOME",
-                outside.path().join("custom"),
-                format!(
-                    "home {} (set by DEEPANVIL_HOME)",
-                    outside.path().join("custom").display()
-                ),
-            ),
-        ] {
-            let check = check_home_migration_in(
-                home.path(),
-                &|candidate| (candidate == name).then(|| path.clone().into_os_string()),
-                "deepanvil",
-            );
-            assert_eq!(check.status, DiagnosticStatus::Pass);
-            assert_eq!(check.detail, expected);
-            assert!(!path.exists());
-        }
-    }
-
-    #[test]
-    fn blank_deepanvil_home_does_not_activate_the_legacy_override() {
-        let home = account();
-        fs::create_dir(home.path().join(".deepanvil")).unwrap();
-        for blank in ["", "  "] {
-            let env = |name: &str| match name {
-                "DEEPANVIL_HOME" => Some(blank.into()),
-                "DEEPANVIL_HOME" => Some("/x".into()),
-                _ => None,
-            };
-            let check = check_home_migration_in(home.path(), &env, "deepanvil");
-            assert_eq!(check.status, DiagnosticStatus::Warn);
-            assert!(check.detail.contains("`deepanvil migrate`"));
-        }
-    }
-
-    #[test]
-    fn check_home_migration_reports_pending_dismissed_and_conflict() {
-        let home = account();
-        let legacy = home.path().join(".deepanvil");
-        fs::create_dir(&legacy).unwrap();
-        let detail = format!("DeepAnvil data is still in ~/.deepanvil; run `{} migrate`", "deepanvil");
-        for dismissed in [false, true] {
-            if dismissed {
-                fs::write(legacy.join(DISMISSED_FILE), b"").unwrap();
-            }
-            let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-            assert_eq!(check.status, DiagnosticStatus::Warn);
-            assert_eq!(check.detail, detail);
-        }
-        let deepanvil = home.path().join(".deepanvil");
-        fs::write(&deepanvil, b"obstruction").unwrap();
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-        assert_eq!(check.status, DiagnosticStatus::Warn);
-        assert_eq!(
-            check.detail,
-            conflict_message("deepanvil", &default_paths(home.path()))
-        );
-    }
-
-    #[test]
-    fn check_home_migration_reports_both_incomplete_directions_as_errors() {
-        for rollback in [false, true] {
-            let home = account();
-            write_journal(home.path(), rollback);
-            let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-            assert_eq!(check.status, DiagnosticStatus::Fail);
-            let expected = match rollback {
-                false => "Run `deepanvil migrate` to finish.",
-                true => "Run `deepanvil migrate --rollback` to finish the rollback.",
-            };
-            assert_eq!(
-                check.detail,
-                format!("A migration stopped part-way. {expected}")
-            );
-        }
-    }
-
-    #[test]
-    fn check_home_migration_reports_marker_date_legacy_rows_and_missing_link() {
-        let home = account();
-        let paths = MigrationPaths {
-            from: home.path().join(".deepanvil"),
-            to: home.path().join(".deepanvil"),
-        };
-        fs::create_dir(&paths.from).unwrap();
-        migrate(&paths, no_processes, &mut |_| {}).unwrap();
-        let marker = paths.to.join(MARKER_FILE);
-        let time = chrono::DateTime::parse_from_rfc3339("2026-12-06T23:30:00Z").unwrap();
-        fs::write(
-            &marker,
-            format!(r#"{{"migratedAtMs":{}}}"#, time.timestamp_millis()),
-        )
-        .unwrap();
-        let before = fs::read(&marker).unwrap();
-
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-        assert_eq!(check.status, DiagnosticStatus::Pass);
-        assert_eq!(
-            check.detail,
-            format!(
-                "migrated from ~/.deepanvil on {}",
-                time.with_timezone(&chrono::Local).format("%Y-%m-%d")
-            )
-        );
-
-        add_session(&paths.from);
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-        assert_eq!(check.status, DiagnosticStatus::Warn);
-        assert_eq!(
-            check.detail,
-            format!(
-                "1 session was recorded through ~/.deepanvil by an older DeepAnvil; run `{} migrate` to update the recorded paths",
-                "deepanvil"
-            )
-        );
-
-        #[cfg(unix)]
-        fs::remove_file(&paths.from).unwrap();
-        #[cfg(windows)]
-        fs::remove_dir(&paths.from).unwrap();
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-        assert_eq!(check.status, DiagnosticStatus::Warn);
-        assert_eq!(
-            check.detail,
-            "~/.deepanvil link is missing; DeepAnvil 0.5.x will not find your data. Run `deepanvil migrate` to recreate it"
-        );
-        assert!(!paths.from.exists());
-        assert_eq!(fs::read(marker).unwrap(), before);
-    }
-
-    #[test]
-    fn check_home_migration_names_the_index_path_when_its_plan_cannot_be_read() {
-        let home = account();
-        let paths = MigrationPaths {
-            from: home.path().join(".deepanvil"),
-            to: home.path().join(".deepanvil"),
-        };
-        fs::create_dir(&paths.from).unwrap();
-        migrate(&paths, no_processes, &mut |_| {}).unwrap();
-        let index = paths
-            .to
-            .join(crate::thread_store::session_index::DATABASE_FILENAME);
-        fs::write(&index, b"not a sqlite database").unwrap();
-
-        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
-
-        assert_eq!(check.status, DiagnosticStatus::Warn);
-        assert!(
-            check
-                .detail
-                .contains("cannot read the migration plan at ~/.deepanvil/sessions-index.sqlite3"),
-            "{}",
-            check.detail
-        );
-    }
-
     #[test]
     fn credentials_report_an_empty_environment_key_that_takes_precedence() {
-        let names = ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
+        let names = ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
         for (values, expected, empty) in [
-            (
-                [Some("new"), Some("old"), Some("provider")],
-                names[0],
-                false,
-            ),
-            ([Some(""), Some("old"), Some("provider")], names[0], true),
-            ([None, Some(""), Some("provider")], names[1], true),
-            ([None, None, Some("provider")], names[2], false),
+            ([Some("new"), Some("provider")], names[0], false),
+            ([Some(""), Some("provider")], names[0], true),
+            ([None, Some("provider")], names[1], false),
         ] {
             let check = check_credentials_with(false, |name| {
                 names
@@ -1264,6 +972,57 @@ mod tests {
                 .contains("\r\nauthorization: bearer sk-test\r\n"),
             "{request}"
         );
+    }
+
+    #[test]
+    fn console_online_check_uses_the_inference_models_path() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0_u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let body = r#"{"object":"list","data":[]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let config = FileConfig {
+            provider: Some(ProviderKind::OpenCodeConsole),
+            api_key: Some("oc_sk_test".to_string()),
+            base_url: Some(base_url.clone()),
+            ..FileConfig::default()
+        };
+
+        let check = credentials_online_check_for(&config);
+
+        assert_eq!(check.status, DiagnosticStatus::Pass, "{}", check.detail);
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/models HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn generic_online_check_skips_without_a_base_url() {
+        let config = FileConfig {
+            provider: Some(ProviderKind::OpenAiCompatible),
+            api_key: Some("sk-test".to_string()),
+            ..FileConfig::default()
+        };
+        let check = credentials_online_check_for(&config);
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert!(check.detail.contains("base URL"), "{}", check.detail);
     }
 
     #[test]

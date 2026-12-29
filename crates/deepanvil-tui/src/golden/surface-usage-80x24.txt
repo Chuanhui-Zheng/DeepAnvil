@@ -1,5 +1,5 @@
 
-                                 DeepAnvil  v0.4.32
+                     DEEPANVIL  DeepSeek workbench  v0.4.32
 
                         deepseek-flash · max · auto-edit
                                  /work/demo-app

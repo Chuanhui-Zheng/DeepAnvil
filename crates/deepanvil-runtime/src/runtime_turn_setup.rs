@@ -31,7 +31,8 @@ impl<'a> RuntimeTurnSetupStep<'a> {
         tool_policy: AgentToolPolicyContext<'_>,
         mcp_registry: &McpRegistry,
     ) -> RuntimeTurnSetup {
-        let context_config = context::ContextConfig::for_selection(
+        let context_config = context::ContextConfig::for_provider_selection(
+            config.provider,
             &config.model,
             &config.model_runtime,
             config.reasoning_effort,

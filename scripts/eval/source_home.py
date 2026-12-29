@@ -8,24 +8,14 @@ from pathlib import Path
 
 
 def source_home() -> Path:
-    override = os.environ.get("DEEPANVIL_HOME", os.environ.get("DEEPANVIL_HOME", ""))
+    override = os.environ.get("DEEPANVIL_HOME", "")
     if override.strip():
         return Path(override)
-    current = Path.home() / ".deepanvil"
-    legacy = current.with_name(".deepanvil")
-    if current.is_dir() and any(
-        (current / marker).is_file() for marker in (".deepanvil-home", "migrated-from-deepanvil.json")
-    ):
-        return current
-    if legacy.is_dir() and (
-        not legacy.is_symlink() or os.path.realpath(legacy) != os.path.realpath(current)
-    ):
-        return legacy
-    return current
+    return Path.home() / ".deepanvil"
 
 
 def env_api_key() -> str | None:
-    for name in ("DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"):
+    for name in ("DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"):
         if (value := os.environ.get(name)) and value.strip():
             return value
     return None
@@ -48,7 +38,7 @@ def isolated_env() -> dict[str, str]:
     return {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("DEEPANVIL_", "DEEPANVIL_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_"))
+        if not key.startswith(("DEEPANVIL_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_"))
         and key != "NODE_OPTIONS"
     }
 

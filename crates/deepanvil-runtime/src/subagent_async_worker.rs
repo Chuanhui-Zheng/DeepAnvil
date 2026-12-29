@@ -1763,7 +1763,6 @@ fn spawn_async_subagent_worker(
             .stderr(Stdio::null())
             .args(&worker_args)
             .env_remove("DEEPANVIL_API_KEY")
-            .env_remove("DEEPANVIL_API_KEY")
             .env_remove("DEEPSEEK_API_KEY");
         let broker = ExecutionBroker::with_backend(
             deepanvil_core::capability::EnforcementState::Advisory,
@@ -1829,7 +1828,6 @@ fn spawn_async_subagent_worker_via_runner(
     let mut command = ProcessCommand::new(runner);
     command
         .current_dir(cwd)
-        .env_remove("DEEPANVIL_API_KEY")
         .env_remove("DEEPANVIL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     let broker = ExecutionBroker::with_backend(
@@ -2421,7 +2419,6 @@ mod tests {
             ])
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .env("DEEPANVIL_CUSTOM_AGENT_WORKER_FIXTURE", &fixture)
@@ -3039,10 +3036,12 @@ mod tests {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(None).unwrap(),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),

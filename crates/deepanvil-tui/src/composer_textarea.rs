@@ -400,15 +400,26 @@ pub(crate) fn locate_pending_pastes(
 }
 
 pub(crate) fn make_setup_textarea<'a>(theme: &Theme) -> TextArea<'a> {
-    let mut textarea = TextArea::default();
-    textarea.set_placeholder_text("sk-...");
+    make_setup_field_textarea(theme, 0, "")
+}
+
+/// The first-run credential input. `focus` 0 is the API key (masked, title
+/// `API Key`); `focus` 1 is the API URL (visible, title `API URL`).
+pub(crate) fn make_setup_field_textarea<'a>(theme: &Theme, focus: u8, value: &str) -> TextArea<'a> {
+    let mut textarea = TextArea::from([value.to_string()]);
     textarea.set_cursor_line_style(ratatui::style::Style::default());
-    textarea.set_mask_char('*');
+    let (title, placeholder) = if focus == 0 {
+        textarea.set_mask_char('*');
+        (" API Key ", "sk-...")
+    } else {
+        (" API URL ", "https://api.example.com/v1")
+    };
+    textarea.set_placeholder_text(placeholder);
     textarea.set_block(
         ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
             .border_type(crate::chrome::BORDER)
-            .title(" API Key ")
+            .title(title)
             .border_style(ratatui::style::Style::default().fg(theme.border)),
     );
     textarea

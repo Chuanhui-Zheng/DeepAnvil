@@ -28,7 +28,7 @@ pub struct ProtocolLaunchRequest {
     pub has_command: bool,
     pub prompt: Vec<String>,
     pub cwd: Option<PathBuf>,
-    pub provider: ProviderKind,
+    pub provider: Option<ProviderKind>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
@@ -46,7 +46,7 @@ pub struct InteractiveLaunchRequest {
     pub mode: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
-    pub provider: ProviderKind,
+    pub provider: Option<ProviderKind>,
     pub prompt: Vec<String>,
 }
 
@@ -120,6 +120,7 @@ fn prepare_interactive_with_default(
     config_request.overrides = ConfigOverrides {
         model: request.model,
         mode,
+        provider: None,
         api_key: request.api_key,
         base_url: request.base_url,
         reasoning_effort: None,
@@ -147,6 +148,7 @@ pub fn run_protocol(request: ProtocolLaunchRequest) -> i32 {
     config_request.overrides = ConfigOverrides {
         model: request.model,
         mode: None,
+        provider: None,
         api_key: request.api_key,
         base_url: request.base_url,
         reasoning_effort: None,
@@ -232,12 +234,13 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
     let mut config_request = RunConfigRequest::new(request.app_version, request.cwd.clone());
     config_request.runtime_cwd = Some(request.cwd.clone());
     config_request.output_format = OutputFormat::Jsonl;
-    config_request.provider = request.provider;
+    config_request.provider = Some(request.provider);
     config_request.history_mode = HistoryMode::Disabled;
     config_request.desktop_notifications = DesktopNotifications::Disabled;
     config_request.overrides = ConfigOverrides {
         model: request.model,
         mode: None,
+        provider: None,
         api_key,
         base_url: request.base_url,
         reasoning_effort: None,
@@ -327,7 +330,7 @@ mod tests {
             has_command: true,
             prompt: Vec::new(),
             cwd: None,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             model: None,
             api_key: None,
             base_url: None,
@@ -351,7 +354,7 @@ mod tests {
             mode: None,
             api_key: None,
             base_url: None,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             prompt: Vec::new(),
         };
         assert_eq!(
@@ -376,7 +379,7 @@ mod tests {
             mode: None,
             api_key: Some("test-key".into()),
             base_url: None,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             prompt: Vec::new(),
         };
         let daemon = prepare_daemon(request.clone()).expect("daemon config");
@@ -446,7 +449,7 @@ mod tests {
             mode: None,
             api_key: Some("test-key".to_string()),
             base_url: None,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             prompt: vec!["hello".to_string()],
         };
 
@@ -470,7 +473,7 @@ mod tests {
             mode: None,
             api_key: Some("test-key".to_string()),
             base_url: None,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             prompt: vec!["hello".to_string()],
         };
 

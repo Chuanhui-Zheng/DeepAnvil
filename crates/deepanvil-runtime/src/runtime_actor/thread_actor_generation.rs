@@ -97,8 +97,6 @@ fn settled_subagent_batch(
                         Some(
                             crate::tasks::SUBAGENT_STOPPED_BY_PERSON
                                 | crate::tasks::SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
-                                | crate::tasks::LEGACY_SUBAGENT_STOPPED_BY_PERSON
-                                | crate::tasks::LEGACY_SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
                         )
                     ),
                 }
@@ -474,7 +472,9 @@ fn surface_task_transcript_item(
         } => surface::TaskTranscriptItem::ToolResult {
             id: surface::SurfaceHistoryId::try_new(id).map_err(|_| ())?,
             // The child read external text marked as data; people see it as it came.
-            content: surface_persisted_display_text(&deepanvil_core::external_content::unmark(&content)),
+            content: surface_persisted_display_text(&deepanvil_core::external_content::unmark(
+                &content,
+            )),
             status: match status {
                 // A tool call that returned while its side effect is still
                 // running is presented like any other returned call; the

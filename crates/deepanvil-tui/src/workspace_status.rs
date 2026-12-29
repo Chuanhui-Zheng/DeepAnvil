@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(compact_cwd(cwd, 40), cwd);
         assert_eq!(compact_cwd(cwd, 22), "~/…/Chuanhui Zheng");
         assert_eq!(compact_cwd(cwd, 14), "Chuanhui Zheng");
-        assert_eq!(compact_cwd(cwd, 10), "blade-dee…");
+        assert_eq!(compact_cwd(cwd, 10), "Chuanhui …");
         assert_eq!(compact_cwd(cwd, 0), "");
 
         let unicode = "~/项目/👍🏽-workspace";

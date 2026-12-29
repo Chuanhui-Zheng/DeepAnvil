@@ -621,7 +621,9 @@ fn route_action(
         } => {
             if deepanvil_runtime::tasks::TaskRecord::is_scheduled_run_id(&task_id) {
                 let runtime = match origin {
-                    deepanvil_runtime::surface::StopOrigin::AgentsPanel => Ok(controller.main_runtime()),
+                    deepanvil_runtime::surface::StopOrigin::AgentsPanel => {
+                        Ok(controller.main_runtime())
+                    }
                     deepanvil_runtime::surface::StopOrigin::AgentConversation => controller
                         .view()
                         .zip(target.as_ref())
@@ -1436,8 +1438,6 @@ pub(crate) mod tests {
     use std::io::Cursor;
     use std::time::Duration;
 
-    use crossbeam_channel as mpsc;
-    use image::ImageEncoder as _;
     use deepanvil_core::cancel::OperationIdAllocator;
     use deepanvil_core::config::HistoryMode;
     use deepanvil_runtime::runtime_host::RuntimeHost;
@@ -1445,6 +1445,8 @@ pub(crate) mod tests {
         AttachResult, DetachRequest, FreshAttachRequest, SurfaceAttachmentRole, SurfaceCapability,
         SurfaceOperationId, SurfaceRequestId,
     };
+    use crossbeam_channel as mpsc;
+    use image::ImageEncoder as _;
 
     use super::{InteractionResponseAck, TuiActionDispatcher, interaction_response_ack};
     use crate::operation_controller::TuiSurfaceTaskControl;
@@ -2175,7 +2177,6 @@ pub(crate) mod tests {
                 ])
                 .env(CHILD_ENV, "1")
                 .env("DEEPANVIL_HOME", home.path())
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_INVOKED_AS")
                 .env_remove("DEEPANVIL_NPM_BRIDGE")
                 .output()

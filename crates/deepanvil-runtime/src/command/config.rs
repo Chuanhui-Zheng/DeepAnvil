@@ -20,7 +20,9 @@ pub struct RunConfigRequest {
     pub runtime_cwd: Option<PathBuf>,
     pub prompt: String,
     pub output_format: OutputFormat,
-    pub provider: ProviderKind,
+    /// Explicit launch override; when absent the configured provider (or
+    /// DeepSeek) is used.
+    pub provider: Option<ProviderKind>,
     pub verifier: Option<String>,
     pub history_mode: HistoryMode,
     pub show_session_picker: bool,
@@ -39,7 +41,7 @@ impl RunConfigRequest {
             runtime_cwd: None,
             prompt: String::new(),
             output_format: OutputFormat::Text,
-            provider: ProviderKind::DeepSeek,
+            provider: None,
             verifier: None,
             history_mode: HistoryMode::Record,
             show_session_picker: false,
@@ -155,13 +157,33 @@ pub fn assemble_run_config(
     file: FileConfig,
 ) -> Result<RunConfig, String> {
     let approval_mode = file.mode.unwrap_or(request.default_approval_mode);
-    let model = ModelSelection::parse_with_models(file.model.clone(), file.models.clone())?;
+    let provider = request
+        .provider
+        .or(file.provider)
+        .unwrap_or(ProviderKind::DeepSeek);
+    let mut model = ModelSelection::parse_with_models(file.model.clone(), file.models.clone())?;
+    if matches!(
+        provider,
+        ProviderKind::OpenCodeConsole | ProviderKind::OpenCodeConsoleGo
+    ) {
+        // Console has its own DeepSeek model ID. Keep the session routed to
+        // that concrete ID instead of the DeepSeek-native auto default.
+        let resolved = match model.as_option().as_deref() {
+            None | Some(deepanvil_core::model::FLASH_MODEL) => {
+                Some(deepanvil_provider::profile::OPENCODE_CONSOLE_DEFAULT_MODEL.to_string())
+            }
+            Some(other) => Some(other.to_string()),
+        };
+        if let Some(resolved) = resolved {
+            model = model.with_value(Some(resolved))?;
+        }
+    }
     let desktop_notifications = match request.desktop_notifications {
         DesktopNotifications::FromConfig => file.desktop_notifications,
         DesktopNotifications::Disabled => false,
     };
 
-    Ok(RunConfig {
+    let mut config = RunConfig {
         app_version: request.app_version,
         prompt: request.prompt,
         cwd: request.runtime_cwd.map(absolute_runtime_cwd),
@@ -171,13 +193,15 @@ pub fn assemble_run_config(
         execution_profile: deepanvil_core::capability::ExecutionProfile::for_approval_mode(
             approval_mode,
         ),
-        provider: request.provider,
+        provider,
         verifier: request.verifier,
         model,
+        providers: file.providers,
         model_runtime: file.model_runtime,
         reasoning_effort: file.reasoning_effort,
         api_key: file.api_key,
         base_url: file.base_url,
+        enabled_models: file.enabled_models,
         history_mode: request.history_mode,
         show_session_picker: request.show_session_picker,
         active_permission_profile: None,
@@ -226,7 +250,11 @@ pub fn assemble_run_config(
         terminal_notifications: file.terminal_notifications,
         auto_memory: file.auto_memory,
         agent_memory: file.agent_memory,
-    })
+    };
+    if let Some(selected) = config.model.as_option() {
+        config.apply_provider_for_model(&selected);
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -240,6 +268,28 @@ mod tests {
     use deepanvil_core::model::ModelDefinition;
 
     use super::*;
+
+    #[test]
+    fn configured_provider_is_used_and_launch_override_wins() {
+        let file = FileConfig {
+            provider: Some(ProviderKind::OpenCodeConsole),
+            ..FileConfig::default()
+        };
+        let mut request = RunConfigRequest::new("0.0.0", PathBuf::from("/workspace"));
+        let config = assemble_run_config(request.clone(), file.clone()).unwrap();
+        assert_eq!(config.provider, ProviderKind::OpenCodeConsole);
+
+        request.provider = Some(ProviderKind::OpenAiCompatible);
+        let config = assemble_run_config(request.clone(), file.clone()).unwrap();
+        assert_eq!(config.provider, ProviderKind::OpenAiCompatible);
+
+        request.provider = None;
+        let console = assemble_run_config(request, file).unwrap();
+        assert_eq!(
+            console.model.as_option().as_deref(),
+            Some(deepanvil_provider::profile::OPENCODE_CONSOLE_DEFAULT_MODEL)
+        );
+    }
 
     #[test]
     fn build_run_config_installs_latest_user_prices_for_every_tracker() {
@@ -351,8 +401,15 @@ output = 2.0
         )
         .expect("assemble config");
 
-        assert_eq!(config.model.as_deref(), Some(deepanvil_core::model::FLASH_MODEL));
-        assert!(config.model.supports_images(deepanvil_core::model::FLASH_MODEL));
+        assert_eq!(
+            config.model.as_deref(),
+            Some(deepanvil_core::model::FLASH_MODEL)
+        );
+        assert!(
+            config
+                .model
+                .supports_images(deepanvil_core::model::FLASH_MODEL)
+        );
     }
 
     #[test]
@@ -374,7 +431,7 @@ output = 2.0
             runtime_cwd: Some(std::env::temp_dir().join("runtime-root")),
             prompt: "inspect".to_string(),
             output_format: OutputFormat::Jsonl,
-            provider: ProviderKind::Mock,
+            provider: Some(ProviderKind::Mock),
             verifier: Some("cargo test".to_string()),
             history_mode: HistoryMode::Resume("latest".to_string()),
             show_session_picker: true,

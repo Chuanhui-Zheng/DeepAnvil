@@ -13238,7 +13238,8 @@ fn hydrate_session_pinned_context_from_surface(
 /// The context meter's ceiling: the line where automatic compaction starts,
 /// so "ctx 100%" means compaction is due rather than that requests will fail.
 fn surface_context_limit_tokens(config: &RunConfig) -> u64 {
-    deepanvil_provider::context::ContextConfig::for_selection(
+    deepanvil_provider::context::ContextConfig::for_provider_selection(
+        config.provider,
         &config.model,
         &config.model_runtime,
         config.reasoning_effort,
@@ -13653,6 +13654,10 @@ fn apply_runtime_settings_patch(
                 deepanvil_core::model::canonical_model_name(model.as_str()).to_string(),
             )
             .expect("canonical model names remain non-empty");
+            deepanvil_core::config::file::apply_provider_for_model_from_store(
+                config,
+                model.as_str(),
+            );
             config.model = config
                 .model
                 .with_value_unchecked(Some(model.as_str().to_string()));
@@ -17817,12 +17822,16 @@ fn verify_goal_surface_intent(
         .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
     request.active_workflow = active_workflow;
     request.last_model_response = last_model_response;
+    let verifier_model = config
+        .model
+        .as_option()
+        .map(|model| config.resolve_model_id(&model));
     let verdict = if config.provider == deepanvil_core::config::ProviderKind::DeepSeek {
         DeepSeekGoalVerifier::new(
             deepanvil_provider::ProviderConfig {
                 api_key: config.api_key,
                 base_url: config.base_url,
-                model: config.model.as_option(),
+                model: verifier_model,
                 reasoning_effort: config.reasoning_effort,
                 tools_override: Some(Vec::new()),
                 mcp_registry: None,
@@ -21806,10 +21815,15 @@ impl ThreadActor {
         self.recap_inflight_keys
             .insert(dedupe_key.clone(), request.request_id);
         let provider_kind = self.config.provider;
+        let recap_model = self
+            .config
+            .model
+            .as_option()
+            .map(|model| self.config.resolve_model_id(&model));
         let provider_config = deepanvil_provider::ProviderConfig {
             api_key: self.config.api_key.clone(),
             base_url: self.config.base_url.clone(),
-            model: self.config.model.as_option(),
+            model: recap_model,
             reasoning_effort: self.config.reasoning_effort,
             tools_override: Some(Vec::new()),
             mcp_registry: None,

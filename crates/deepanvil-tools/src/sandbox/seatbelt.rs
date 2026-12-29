@@ -670,7 +670,7 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let command = bash_command("true", workspace.path());
 
-        for name in ["DEEPANVIL_SANDBOX", "DEEPANVIL_SANDBOX"] {
+        for name in ["DEEPANVIL_SANDBOX"] {
             assert!(command.get_envs().any(|(key, value)| {
                 key == OsStr::new(name) && value == Some(OsStr::new("seatbelt"))
             }));
@@ -921,48 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_write_sandbox_denies_reads_through_legacy_home_symlink() {
-        if !available() {
-            return;
-        }
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let deepanvil = root.join("deepanvil");
-        let deepanvil = root.join("deepanvil");
-        std::fs::create_dir(&deepanvil).unwrap();
-        std::fs::write(deepanvil.join("secret.txt"), "private\n").unwrap();
-        std::os::unix::fs::symlink("deepanvil", &deepanvil).unwrap();
-
-        for path in [deepanvil.join("secret.txt"), deepanvil.join("secret.txt")] {
-            let command = format!("/bin/cat '{}'", path.display());
-            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
-                command: &command,
-                cwd: &root,
-                readable_roots: &[],
-                additional_roots: &[],
-                metadata_writable_roots: &[],
-                metadata_read_only_paths: &[],
-                denied_roots: std::slice::from_ref(&deepanvil),
-                network_access: true,
-                exclude_tmpdir_env_var: false,
-                exclude_slash_tmp: false,
-                allowed_unix_socket_roots: &[],
-            })
-            .env("LC_ALL", "C")
-            .output()
-            .unwrap();
-
-            assert!(!output.status.success(), "read {}", path.display());
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("Operation not permitted"),
-                "{}: {stderr}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
     fn workspace_write_sandbox_denies_merge_backup_credentials_inside_deepanvil_home() {
         let account = tempfile::tempdir().unwrap();
         let deepanvil = account.path().join(".deepanvil");
@@ -1177,7 +1135,7 @@ mod tests {
             exclude_slash_tmp: false,
             allowed_unix_socket_roots: &[],
         });
-        for name in [".ssh", ".deepanvil", ".deepanvil"] {
+        for name in [".ssh", ".deepanvil"] {
             assert!(
                 profile.lines().any(
                     |line| line.contains("(deny file-read* file-write* (subpath")

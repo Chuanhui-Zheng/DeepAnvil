@@ -528,6 +528,7 @@ impl std::fmt::Display for RequestFailure {
 /// (no CA certificates) keeps the reason, which every caller gets.
 static CLIENT: LazyLock<Result<BlockingClient, String>> = LazyLock::new(|| {
     deepanvil_mcp::http::blocking_client_builder()
+        .user_agent(concat!("DeepAnvil/", env!("CARGO_PKG_VERSION")))
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -543,6 +544,7 @@ static CLIENT: LazyLock<Result<BlockingClient, String>> = LazyLock::new(|| {
 
 pub(crate) fn streaming_client() -> Result<Client, String> {
     deepanvil_mcp::http::client_builder()
+        .user_agent(concat!("DeepAnvil/", env!("CARGO_PKG_VERSION")))
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))

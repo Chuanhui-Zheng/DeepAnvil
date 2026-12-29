@@ -83,7 +83,7 @@ grant before any side effect is resumed.
 
 ## Configuration authority
 
-Project `.deepanvil/config.toml` (or a legacy `.deepanvil/config.toml`) is useful for model and presentation defaults, but
+Project `.deepanvil/config.toml` is useful for model and presentation defaults, but
 the user-owned configuration is authoritative for execution. Project files are
 stripped of mode, permission rules/profiles, MCP servers, hooks, external tools,
 subagents, workflows, tools, and budget settings before merge.

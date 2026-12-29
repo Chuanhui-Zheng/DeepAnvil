@@ -1,12 +1,14 @@
 {
   "name": "@deepanvil-agent/deepanvil",
-  "version": "1.0.0",
-  "description": "DeepAnvil: a DeepSeek-native terminal coding agent.",
+  "version": "1.0.1",
+  "description": "DeepAnvil: a DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers.",
   "keywords": [
     "deepanvil",
     "deepanvil-agent",
     "deepseek",
     "deepseek-agent",
+    "opencode",
+    "openai-compatible",
     "coding-agent",
     "cli",
     "terminal",
@@ -33,11 +35,11 @@
     "directory": "npm/deepanvil"
   },
   "optionalDependencies": {
-    "@deepanvil-agent/deepanvil-darwin-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-darwin-arm64",
-    "@deepanvil-agent/deepanvil-darwin-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-darwin-x64",
-    "@deepanvil-agent/deepanvil-linux-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-linux-arm64",
-    "@deepanvil-agent/deepanvil-linux-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-linux-x64",
-    "@deepanvil-agent/deepanvil-win32-arm64": "npm:@deepanvil-agent/deepanvil@0.6.8-win32-arm64",
-    "@deepanvil-agent/deepanvil-win32-x64": "npm:@deepanvil-agent/deepanvil@0.6.8-win32-x64"
+    "@deepanvil-agent/deepanvil-darwin-arm64": "npm:@deepanvil-agent/deepanvil@1.0.1-darwin-arm64",
+    "@deepanvil-agent/deepanvil-darwin-x64": "npm:@deepanvil-agent/deepanvil@1.0.1-darwin-x64",
+    "@deepanvil-agent/deepanvil-linux-arm64": "npm:@deepanvil-agent/deepanvil@1.0.1-linux-arm64",
+    "@deepanvil-agent/deepanvil-linux-x64": "npm:@deepanvil-agent/deepanvil@1.0.1-linux-x64",
+    "@deepanvil-agent/deepanvil-win32-arm64": "npm:@deepanvil-agent/deepanvil@1.0.1-win32-arm64",
+    "@deepanvil-agent/deepanvil-win32-x64": "npm:@deepanvil-agent/deepanvil@1.0.1-win32-x64"
   }
 }

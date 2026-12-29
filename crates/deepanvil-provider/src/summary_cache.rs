@@ -144,7 +144,7 @@ mod tests {
                 Some("baseline"),
                 "delta body",
             ),
-            "8e8e0bd22fa98c325e5aca4473143b3849c95c9bc1fdf77e8ccf4786d386f455"
+            "ec8a8074213a08b7fbd65e11a31dff0f952d2b845c90fd06ce58bdd8db529673"
         );
         assert_eq!(
             summary_key(
@@ -153,7 +153,7 @@ mod tests {
                 None,
                 "delta body",
             ),
-            "fd51ab8c8854d7540999c6445d561f754229573b73d3a0c7e6a59529f2a408a8"
+            "fdbce98abb3da08de6028f8d5142c3d3b1a114b7bce5b1b77e1ac69427c9279e"
         );
     }
 

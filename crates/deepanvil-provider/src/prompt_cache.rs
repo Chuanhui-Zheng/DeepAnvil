@@ -182,7 +182,7 @@ mod tests {
         // prompt.
         assert_eq!(
             hash_json(b"deepanvil-pin", &serde_json::json!({ "a": 1 })).unwrap(),
-            "5b5a63a4f0a8a47718b0896af14eb3b21d4a1d8bb42669f8d87f9a4d8e1a7cc9"
+            "4a101e9b7908a819ebdf2288c5d9200f6e3b3be2622b71895ec9580e097b1895"
         );
     }
 }

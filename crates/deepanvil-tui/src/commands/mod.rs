@@ -3,6 +3,7 @@ pub enum SlashCommand {
     New,
     Console,
     Model(Option<String>),
+    Provider,
     BaseUrl(Option<String>),
     Compact,
     Recap,
@@ -176,6 +177,7 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
         "console" => no_arguments(parts).then_some(SlashCommand::Console),
         "model" => optional_single_argument(parts)
             .map(|model| SlashCommand::Model(model.map(str::to_string))),
+        "provider" => no_arguments(parts).then_some(SlashCommand::Provider),
         "base-url" => optional_single_argument(parts)
             .map(|url| SlashCommand::BaseUrl(url.map(str::to_string))),
         "compact" => no_arguments(parts).then_some(SlashCommand::Compact),
@@ -258,6 +260,10 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
         ("/worktree", "Choose where the next conversation works"),
         ("/branch", "Switch or create a local git branch"),
         ("/model", "Switch model and reasoning effort"),
+        (
+            "/provider",
+            "Show provider, model, and endpoint configuration",
+        ),
         ("/base-url", "Show or change the provider base URL"),
         ("/compact", "Compress conversation context"),
         ("/recap", "Recap what this conversation has done so far"),
@@ -309,7 +315,7 @@ pub(crate) fn command_group(name: &str) -> &'static str {
     match name.strip_prefix('/').unwrap_or(name) {
         "new" | "resume" | "console" | "fork" | "rename" | "rewind" | "compact" | "recap"
         | "clear" | "worktree" | "branch" => "Session",
-        "model" | "mode" | "config" | "base-url" | "plan" => "Model",
+        "model" | "mode" | "config" | "provider" | "base-url" | "plan" => "Model",
         "agents" | "stop" | "tasks" | "schedule" | "queue" | "side" | "cancel-operation" => "Tasks",
         "status" | "cost" | "copy" | "memory" | "remember" | "trust" => "Info",
         _ => "Tools",
@@ -619,6 +625,17 @@ mod tests {
         assert_eq!(
             invalid_slash_command_message("/rewind now"),
             "/rewind takes no arguments."
+        );
+    }
+
+    #[test]
+    fn parses_provider_command() {
+        assert_eq!(parse("/provider"), Some(SlashCommand::Provider));
+        assert_eq!(parse("/provider extra"), None);
+        assert!(
+            all_commands()
+                .iter()
+                .any(|(command, _)| *command == "/provider")
         );
     }
 
@@ -965,7 +982,7 @@ mod tests {
             .filter(|(_, scope)| *scope == "project")
             .map(|(name, _)| name.as_str())
             .collect();
-        assert_eq!(project, ["plan", "review", "audit"]);
+        assert_eq!(project, ["audit", "plan", "review"]);
     }
 
     #[test]

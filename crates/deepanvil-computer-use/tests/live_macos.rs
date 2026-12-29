@@ -7346,7 +7346,6 @@ fn native_runtime_preview_and_provider_schema_use_canonical_ids_before_approval(
             ])
             .env_remove("NODE_OPTIONS")
             .env("DEEPANVIL_HOME", live.directory.path().join("native-deepanvil-home"))
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .env(

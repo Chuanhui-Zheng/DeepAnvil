@@ -494,15 +494,25 @@ fn execute_summarize(
         return Ok(report);
     }
     let config = summary_run_config(transcript)?;
-    let context_config = deepanvil_provider::context::ContextConfig::for_selection(
+    let context_config = deepanvil_provider::context::ContextConfig::for_provider_selection(
+        config.provider,
         &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );
+    let raw_model = config
+        .model
+        .as_option()
+        .map(|model| config.resolve_model_id(&model));
     let provider_config = deepanvil_provider::ProviderConfig {
         api_key: config.api_key.clone(),
         base_url: config.base_url.clone(),
-        model: config.model.as_option(),
+        model: deepanvil_provider::profile::effective_model(
+            config.provider,
+            raw_model.as_deref(),
+        )
+        .ok()
+        .or(raw_model),
         reasoning_effort: config.reasoning_effort,
         tools_override: Some(Vec::new()),
         mcp_registry: None,
@@ -569,15 +579,11 @@ fn summary_run_config(
     transcript: &crate::thread_store::SessionTranscript,
 ) -> io::Result<RunConfig> {
     let cwd = normalize_root(Path::new(&transcript.meta.cwd));
-    let provider = match transcript.meta.provider.as_str() {
-        "mock" => ProviderKind::Mock,
-        "deepseek-fixture" => ProviderKind::DeepSeekFixture,
-        _ => ProviderKind::DeepSeek,
-    };
+    let provider = ProviderKind::parse(&transcript.meta.provider).unwrap_or(ProviderKind::DeepSeek);
     let mut request = RunConfigRequest::new(env!("CARGO_PKG_VERSION"), cwd);
     request.history_mode = HistoryMode::Disabled;
     request.output_format = OutputFormat::Text;
-    request.provider = provider;
+    request.provider = Some(provider);
     request.overrides.model = transcript.meta.model.clone();
     build_run_config(request).map_err(io::Error::other)
 }

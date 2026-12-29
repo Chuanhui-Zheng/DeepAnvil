@@ -389,7 +389,7 @@ fn startup_warnings_are_announced_once_per_session() {
     state.update(TuiEvent::StartupWarning(warning.clone()));
 
     let frame = crate::test_support::frame_string(&mut state, 100, 40);
-    assert!(frame.contains("DeepAnvil  v"), "{frame}");
+    assert!(frame.contains("DEEPANVIL  DeepSeek workbench  v"), "{frame}");
     assert!(frame.contains(&format!("ℹ {warning}")), "{frame}");
 
     assert_eq!(

@@ -758,7 +758,6 @@ mod tests {
             ])
             .env(MARKER_ENV, &marker)
             .env_remove("DEEPANVIL_HOME")
-            .env_remove("DEEPANVIL_HOME")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -811,7 +810,6 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(ROLE_ENV, temp.path())
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_HOME")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone().unwrap()))

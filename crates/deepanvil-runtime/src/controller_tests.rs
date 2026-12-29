@@ -273,10 +273,12 @@ fn config(subagents: SubagentConfig) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::parse(None).unwrap(),
+        providers: Vec::new(),
         model_runtime: Default::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: None,
         base_url: None,
+        enabled_models: None,
         history_mode: HistoryMode::Disabled,
         show_session_picker: false,
         active_permission_profile: None,
@@ -4426,7 +4428,6 @@ fn in_a_process_of_its_own(test: &str) -> bool {
         .env(CHILD_ENV, "1")
         .env("DEEPANVIL_HOME", home.path())
         .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-        .env_remove("DEEPANVIL_HOME")
         .env_remove("DEEPANVIL_INVOKED_AS")
         .env_remove("DEEPANVIL_NPM_BRIDGE")
         .output()

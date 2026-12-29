@@ -43,7 +43,10 @@ pub(crate) fn open(state: &mut AppState, config: &RunConfig, tab: usize) {
         Err(error) => format!("unavailable ({error})"),
     };
     let data = UsageStatusState {
-        endpoint: crate::diagnostics::base_url_summary(config.base_url.as_deref()),
+        endpoint: crate::diagnostics::base_url_summary_for(
+            config.provider,
+            config.base_url.as_deref(),
+        ),
         folder_trust: if TuiHostActions::folder_is_trusted(cwd) {
             "trusted"
         } else {

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 20 releases from v0.1.0 in September 2026 through v1.0.0 on December 28, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 21 releases from v0.1.0 in September 2026 through v1.0.1 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,14 +53,15 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty releases. One per component.</h1>
-    <p>DeepAnvil's history runs from the first workspace scaffold on September 14, 2026,
-      to DeepAnvil 1.0 on December 28, 2026. Every release below is tagged in the
-      repository and published on GitHub Releases.</p>
+    <h1>Twenty-one releases. One per milestone.</h1>
+    <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
+      through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
+      Every release below is tagged in the repository and published on GitHub Releases.</p>
   </div>
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.0.1"><span>v1.0.1</span><small>2026-12-29</small></a>
         <a href="#v1.0.0"><span>v1.0.0</span><small>2026-12-28</small></a>
         <a href="#v0.7.1"><span>v0.7.1</span><small>2026-12-17</small></a>
         <a href="#v0.7.0"><span>v0.7.0</span><small>2026-12-10</small></a>
@@ -83,6 +84,25 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.0.1">
+        <div class="rel-head">
+          <span class="ver">v1.0.1</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>Consolidated release: Forge identity, Blueprint, multi-provider support, and install methods</h2>
+        <p>All work after v1.0.0 now ships as one release: ember forge visual identity, the read-only Blueprint report, multiple provider connections, provider-fetched model lists, system proxy support, and npm/curl/PowerShell installation.</p>
+        <ul>
+        <li>Forge identity: ember-on-graphite themes, pixel forge welcome mark, and the DeepAnvil workbench header; <code>deepanvil blueprint [-C DIR] [--json]</code> reports the workspace, model, context, tool, and sandbox contract</li>
+        <li>Providers: DeepSeek, OpenCode Console (pay-as-you-go and Go), and any OpenAI-compatible endpoint; shared API key + URL setup, 1M context defaults, provider <code>/models</code> fetching, and no price labels</li>
+        <li><code>/provider</code> manages multiple connections with add/remove, <code>Ctrl+R</code> model fetching, <strong>Search models</strong> filtering, <code>Space</code> toggles for models or whole providers, and <code>auto</code> kind detection from the API URL; <code>/model</code> lists enabled <code>provider/model</code> entries and switches credentials automatically</li>
+        <li>DeepSeek-only model lists: fetched IDs are filtered case-insensitively for <code>deepseek</code>; non-DeepSeek models are hidden from <code>/provider</code> and <code>/model</code> and pruned from saved lists</li>
+        <li>System proxy support follows the OS proxy for third-party endpoints; the site offers npm, curl, and PowerShell install tabs; tests, README, docs, site, and Chinese desktop guide updated</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.0.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.0.1.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.0.0">
         <div class="rel-head">
           <span class="ver">v1.0.0</span>

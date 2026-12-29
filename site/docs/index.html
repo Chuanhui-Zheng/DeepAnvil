@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Documentation — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent documentation: install, first run and API key setup, terminal UI guide, tools, approval modes, sandbox, harness contract, and architecture.">
+  <meta name="description" content="DeepAnvil Agent documentation: install, first run, providers (DeepSeek, OpenCode Console, OpenAI-compatible), terminal UI guide, tools, approval modes, sandbox, harness contract, and architecture.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/docs/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -60,8 +60,9 @@
   <div class="container doc-head">
     <span class="eyebrow">Documentation</span>
     <h1>DeepAnvil Agent docs</h1>
-    <p>Everything you need to install DeepAnvil, save your DeepSeek API key, drive the terminal UI,
-      and understand the harness, runtime, and sandbox underneath.</p>
+    <p>Everything you need to install DeepAnvil, connect DeepSeek, OpenCode Console, or any
+      OpenAI-compatible provider, drive the terminal UI, and understand the harness, runtime, and
+      sandbox underneath.</p>
   </div>
 
   <div class="container doc-layout">
@@ -69,6 +70,7 @@
       <h4>On this page</h4>
       <a href="#quickstart">Quickstart</a>
       <a href="#api-key">First run &amp; API key</a>
+      <a href="#providers">Providers</a>
       <a href="#terminal-ui">Terminal UI</a>
       <a class="sub" href="#tui-keys">Keys &amp; modes</a>
       <a class="sub" href="#tui-sessions">Sessions &amp; rewind</a>
@@ -89,8 +91,12 @@
         <pre><code>git clone https://github.com/Chuanhui-Zheng/DeepAnvil.git
 cd DeepAnvil
 cargo install --path . --locked</code></pre>
-        <p>Or run the installer, which clones <code>main</code>, builds, and installs to <code>~/.local/bin/deepanvil</code>:</p>
-        <pre><code>curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh</code></pre>
+        <p>Or install with npm, the shell installer (macOS/Linux), or PowerShell (Windows):</p>
+        <pre><code>npm i -g github:Chuanhui-Zheng/DeepAnvil
+
+curl -fsSL https://chuanhui-zheng.github.io/DeepAnvil/install.sh | sh
+
+irm https://chuanhui-zheng.github.io/DeepAnvil/install.ps1 | iex</code></pre>
         <p>Then verify and launch:</p>
         <pre><code>deepanvil --version
 deepanvil doctor
@@ -102,8 +108,8 @@ deepanvil</code></pre>
 
       <section id="api-key">
         <h2>First run &amp; API key</h2>
-        <p>The first time you launch <code>deepanvil</code> in a workspace it walks through two screens.
-          The <a href="../#demo">animated demo</a> shows the exact flow.</p>
+        <p>The first time you launch <code>deepanvil</code> in a workspace it walks through the welcome,
+          API key + URL, provider model selection, and completion screens.</p>
         <h3>1. Welcome — folder trust</h3>
         <p>Review the workspace path, the auth file location (<code>~/.deepanvil/auth.json</code>), the
           current folder-trust state, and the local doctor summary. Choose <strong>Trust workspace</strong>
@@ -111,16 +117,15 @@ deepanvil</code></pre>
           (<code>AGENTS.md</code>), skills, agents, and workflows from <code>.deepanvil/</code>. Trust never
           weakens the OS sandbox. <strong>Continue untrusted</strong> (<code>U</code>) runs read-only with no
           network; <strong>Exit</strong> (<code>E</code>) quits.</p>
-        <h3>2. Setup — Step 1: API Key</h3>
+        <h3>2. Setup — Step 1: API Key &amp; URL</h3>
         <ol>
-          <li>Open <a href="https://platform.deepseek.com/api_keys" rel="noopener">platform.deepseek.com/api_keys</a>
-            and create an API key.</li>
-          <li>Paste it into the <strong>Step 1: API Key</strong> field and press <code>Enter</code>.</li>
-          <li>Input is masked with <code>*</code> characters. After saving, DeepAnvil shows
-            <strong>✓ API key saved successfully!</strong> and the path it was written to.</li>
-          <li>Press <code>Enter</code> to start the TUI.</li>
+          <li>Create an API key with your configured provider (DeepSeek by default; set the provider first for OpenCode Console or a compatible endpoint).</li>
+          <li>Paste it into <strong>Step 1: API Key &amp; URL</strong> (masked with <code>*</code>). Use <code>Tab</code> to switch to the <strong>API URL</strong> field; it is prefilled with the provider's default endpoint.</li>
+          <li>Press <code>Ctrl+R</code> to fetch the models from the provider using that key and URL, or <code>Enter</code> to save and continue.</li>
+          <li>In <strong>Step 2: Select Models</strong>, press <code>R</code> if needed, then use <code>Space</code> to toggle models and <code>A</code> to toggle all. Press <code>Enter</code> to save.</li>
+          <li>DeepAnvil confirms with <strong>✓ API key and API URL saved successfully!</strong>; press <code>Enter</code> to enter the TUI.</li>
         </ol>
-        <div class="doc-callout">The key is stored in <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>.
+        <div class="doc-callout">The key is stored in <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>; the provider connection and enabled models are saved to <code>~/.deepanvil/providers.toml</code> (with legacy fields in <code>~/.deepanvil/config.toml</code>).
           For scripts and CI, set <code>DEEPSEEK_API_KEY</code> (or <code>DEEPANVIL_API_KEY</code>) in the environment,
           or pass <code>--api-key</code>. An explicit <code>--api-key</code> is visible in process arguments,
           so prefer the environment or stdin in shared environments.</div>
@@ -128,12 +133,76 @@ deepanvil</code></pre>
           afterward. Never paste a real secret into a screen recording or terminal cast.</div>
         <h3>Models and reasoning</h3>
         <ul>
-          <li><code>deepseek-flash</code> (DeepSeek-V4.1-Flash) is the default when the model is unset or <code>auto</code>.</li>
-          <li><code>deepseek-v4-pro</code> is available with <code>/model</code>, <code>--model</code>, or <code>model = "deepseek-v4-pro"</code>.</li>
-          <li>Both use a 1M-token context window and allow up to 384K output tokens.</li>
+          <li>The model window (<code>/model</code> or <code>Ctrl+T</code>) lists the provider models you enabled during setup; if none were saved yet it fetches the provider's <code>/models</code> list.</li>
+          <li>Model lists show no prices. <code>↑</code>/<code>↓</code>/<code>←</code>/<code>→</code> all choose a model; <code>Tab</code> moves to effort and mode.</li>
+          <li><code>deepseek-flash</code> (DeepSeek-V4.1-Flash) is the default when the model is unset or <code>auto</code>; any provider-returned model ID can be selected.</li>
+          <li>Every model uses a 1M-token context window and allows up to 384K output tokens. The default TUI uses the ember-on-graphite forge palette and an animated pixel forge welcome mark.</li>
           <li><code>reasoning_effort</code> accepts <code>low</code>, <code>high</code>, or <code>max</code> (default).</li>
           <li><code>--base-url</code> points the OpenAI-compatible transport at another endpoint if needed.</li>
+          <li>The default provider is <code>deepseek</code>; set <code>--provider</code>, <code>DEEPANVIL_PROVIDER</code>, or <code>provider = "..."</code> in <code>config.toml</code> to use OpenCode Console or a generic endpoint.</li>
         </ul>
+      </section>
+
+      <section id="providers">
+        <h2>Providers</h2>
+        <p>DeepAnvil supports multiple provider connections at once: DeepSeek, OpenCode Console,
+          OpenCode Console Go, and any OpenAI-compatible endpoint. Every provider uses the same first-run
+          <strong>Step 1: API Key &amp; URL</strong> screen and <code>~/.deepanvil/auth.json</code> /
+          <code>~/.deepanvil/providers.toml</code> stores. In the TUI, <code>/provider</code> opens the provider
+          manager: <code>Ctrl+A</code> or <code>+ Add provider</code> adds a connection (in the form, <code>Enter</code> or <code>Tab</code> moves through Name → Kind → API URL → API Key; <code>Enter</code> on API Key saves). Kind defaults to <code>auto</code>, which detects DeepSeek, OpenCode Console, OpenCode Console Go, or a generic OpenAI-compatible endpoint from the API URL; <code>Ctrl+R</code>
+          fetches its models from the provider, and <code>Ctrl+D</code> removes a connection. In the provider
+          list, <code>Space</code> enables or disables the selected provider (green marker = enabled, gray = disabled);
+          disabled providers keep their key and saved models but are hidden from <code>/model</code>. In the fetched
+          model checklist, type in <strong>Search models</strong> to filter by substring, press <code>Space</code> to toggle
+          the selected model, <code>Ctrl+A</code> to select all/none, and <code>Enter</code> to save. Model lists are DeepSeek-only: fetched IDs are filtered case-insensitively for <code>deepseek</code>, and non-DeepSeek models are hidden and pruned from saved lists. <code>/model</code> lists enabled DeepSeek models from every
+          enabled connection as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>),
+          and selecting one switches the active connection automatically. Model lists never display prices.</p>
+        <table>
+          <tr><th>Provider</th><th><code>--provider</code></th><th>Endpoint</th><th>Model</th></tr>
+          <tr><td>DeepSeek (default)</td><td><code>deepseek</code></td><td><code>https://api.deepseek.com</code> or <code>--base-url</code></td><td><code>auto</code> / <code>deepseek-flash</code> / <code>deepseek-v4-pro</code></td></tr>
+          <tr><td>OpenCode Console (pay-as-you-go)</td><td><code>opencode-console</code></td><td><code>https://opencode.ai/inference</code></td><td>default <code>deepseek-v4.1-flash</code>, or any Console model ID</td></tr>
+          <tr><td>OpenCode Console Go</td><td><code>opencode-console-go</code></td><td><code>https://opencode.ai/inference/go</code></td><td>same Console model IDs with a Go workspace key</td></tr>
+          <tr><td>OpenAI-compatible service</td><td><code>openai-compatible</code></td><td>your <code>--base-url</code> (required)</td><td>your model ID (required)</td></tr>
+        </table>
+        <h3>OpenCode Console</h3>
+        <pre><code>export DEEPANVIL_PROVIDER=opencode-console
+export DEEPANVIL_API_KEY=oc_sk_...
+deepanvil --model deepseek-v4.1-flash
+
+deepanvil --provider opencode-console-go --api-key oc_sk_... --model deepseek-v4.1-flash</code></pre>
+        <p>Console requests go to <code>.../openai/v1/chat/completions</code> and include a stable
+          <code>x-opencode-session: ses_...</code> header for routing and prompt-cache affinity. Free-tier OpenCode
+          chat models return HTTP 403 outside OpenCode; use paid Console credits or a Go subscription. This is the
+          Console gateway API-key integration, not the browser-OAuth <code>@opencode/console setup</code> flow
+          (workspace policies and MCP/skills sync are not included).</p>
+        <h3>Any OpenAI-compatible provider</h3>
+        <pre><code># Hosted service
+deepanvil --provider openai-compatible \
+  --base-url https://api.siliconflow.cn/v1 \
+  --api-key sk-... --model Qwen/Qwen3-Coder-480B-A35B-Instruct
+
+# Local keyless endpoint (Ollama, vLLM, LM Studio)
+deepanvil --provider openai-compatible \
+  --base-url http://localhost:11434/v1 --model qwen3-coder</code></pre>
+        <div class="doc-callout"><code>openai-compatible</code> requests use standard Chat Completions fields: no
+          DeepSeek-only <code>thinking</code>, <code>reasoning_effort</code>, or <code>reasoning_content</code> fields and
+          no empty <code>tools</code> array. Streaming, tool calls, reasoning display, and usage accounting share the
+          same SSE parser. The API key is optional for keyless local endpoints.</div>
+        <pre><code># ~/.deepanvil/config.toml
+provider = "opencode-console"      # or opencode-console-go, openai-compatible, deepseek
+# model = "deepseek-v4.1-flash"
+# base_url = "https://example.test/v1"  # required for openai-compatible
+# enabled_models = ["deepseek-v4.1-flash"]  # models enabled for the model window
+# api_key = "..."                   # prefer DEEPANVIL_API_KEY or auth.json</code></pre>
+        <p>HTTP requests honor the macOS/Windows system proxy configuration and proxy environment variables. Multiple connections live in <code>~/.deepanvil/providers.toml</code> (including an optional <code>enabled = false</code> flag); keys stay in
+          <code>~/.deepanvil/auth.json</code> under <code>provider:&lt;id&gt;</code>. A model ID with the
+          <code>provider-id/model-id</code> prefix selects that connection and sends only the model ID on the wire.</p>
+        <p>Environment overrides are <code>DEEPANVIL_PROVIDER</code>, <code>DEEPANVIL_API_KEY</code>,
+          <code>DEEPANVIL_MODEL</code>, <code>DEEPANVIL_BASE_URL</code>, <code>DEEPANVIL_MODE</code>, and
+          <code>DEEPANVIL_REASONING_EFFORT</code>. Every provider defaults to the same 1M-token context window
+          unless configured per model or in <code>[model_runtime]</code>. <code>deepanvil doctor</code> shows the provider,
+          resolved model, and endpoint; <code>--online</code> probes <code>GET /models</code> (DeepSeek/generic) or
+          <code>GET /v1/models</code> (Console).</p>
       </section>
 
       <section id="terminal-ui">
@@ -206,11 +275,26 @@ deepanvil</code></pre>
           <tr><td><code>deepanvil exec resume &lt;ID&gt; "continue"</code></td><td>Resume a headless session with a fresh budget scope.</td></tr>
           <tr><td><code>deepanvil rewind --at MID [--dry-run]</code></td><td>Preview or restore files and/or conversation to an earlier turn.</td></tr>
           <tr><td><code>deepanvil doctor [--online]</code></td><td>Inspect key, trust, home, sandbox readiness; optionally probe the endpoint.</td></tr>
+          <tr><td><code>deepanvil blueprint [--json]</code></td><td>Print the read-only provider contract: provider, endpoint, routed model, context watermarks, tool catalog, and sandbox decision.</td></tr>
           <tr><td><code>deepanvil mcp add|list|get|remove|login|logout</code></td><td>Manage stdio, streamable HTTP, and SSE MCP servers.</td></tr>
           <tr><td><code>deepanvil acp</code> / <code>deepanvil app-server</code></td><td>Serve Agent Client Protocol or the JSON-RPC app protocol over stdio.</td></tr>
           <tr><td><code>deepanvil daemon</code> / <code>attach</code> / <code>acp-bridge</code></td><td>Shared ACP sessions on a restricted local socket (Unix).</td></tr>
           <tr><td><code>deepanvil workflow</code> / <code>deepanvil trust</code> / <code>deepanvil storage</code></td><td>Run and inspect workflows, folder trust, and disk usage.</td></tr>
         </table>
+        <p><strong>Blueprint.</strong> <code>deepanvil blueprint</code> is a local, read-only report of the
+          kernel decisions that shape a workspace before any token is spent. It prints the requested and
+          provider, endpoint, routed model, reasoning effort, context window, reply reserve, all three
+          compaction watermarks, the transport and cache contract, the alphabetical tool catalog with
+          action kinds, and the OS sandbox enforcement decision. Add <code>--json</code> for a stable
+          camelCase document with <code>schemaVersion: 1</code>.</p>
+        <pre><code>$ deepanvil blueprint --json
+{
+  "schemaVersion": 1,
+  "model": { "provider": "deepseek", "endpoint": "https://api.deepseek.com/chat/completions", "requested": "auto", "routed": "deepseek-flash", "reasoningEffort": "max" },
+  "context": { "softCompactionLimitTokens": 768928, "hardCompactionLimitTokens": 768928, "targetAfterCompactionTokens": 48000, "protectedSegments": ["system prompt", "tool catalog", "recent turns"] },
+  "tools": { "catalogSize": 45, "readOnly": 23, "sideEffecting": 22 },
+  "sandbox": { "enforcement": "enforced", "noSilentHostFallback": true }
+}</code></pre>
       </section>
 
       <section id="tools">
@@ -300,6 +384,7 @@ deepanvil</code></pre>
           <tr><td><code>--cwd &lt;path&gt;</code></td><td>Workspace directory for the run.</td></tr>
           <tr><td><code>--approval-mode suggest|auto-edit|full-auto</code></td><td>Approval policy (default <code>auto-edit</code>).</td></tr>
           <tr><td><code>--verifier &lt;command&gt;</code></td><td>Post-completion verification command; failure exits 2.</td></tr>
+          <tr><td><code>--provider &lt;name&gt;</code></td><td><code>deepseek</code>, <code>opencode-console</code>, <code>opencode-console-go</code>, or <code>openai-compatible</code>.</td></tr>
           <tr><td><code>--model &lt;name&gt;</code> / <code>--base-url &lt;url&gt;</code></td><td>Override model or endpoint.</td></tr>
         </table>
         <p>Events include <code>turn_started</code>, <code>reasoning_delta</code>, <code>tool_requested</code>,
@@ -317,7 +402,7 @@ deepanvil</code></pre>
         <ul>
           <li><strong>CLI (root <code>src/</code>)</strong> — command parsing and dispatch to TUI, exec, servers, daemon, or maintenance commands.</li>
           <li><strong>Core</strong> — shared config, approval, tool, provider, and protocol types.</li>
-          <li><strong>Provider</strong> — DeepSeek SSE transport, retries, reasoning replay, token accounting, and compaction.</li>
+          <li><strong>Provider</strong> — DeepSeek/OpenCode Console/OpenAI-compatible transport, SSE streaming, retries, reasoning replay, token accounting, and compaction.</li>
           <li><strong>Runtime</strong> — runtime actor, turn engine, thread store, sessions, goals, memory, workflows, subagents, alarms, schedules, and protocol surfaces.</li>
           <li><strong>TUI</strong> — ratatui/crossterm renderer, composer, approval and command surfaces, console, themes, and golden frame tests.</li>
           <li><strong>Tools / Platform / Sandbox</strong> — built-in tool executors, workspace guards, platform adapters, capability kernel, and OS sandbox backends.</li>
@@ -325,9 +410,12 @@ deepanvil</code></pre>
         <h3>Context</h3>
         <p>The wire prompt stays append-only at the byte level: system prompt, tool catalog, history, and
           summary baseline keep a stable prefix so DeepSeek's prefix cache hits across multi-turn tool loops,
-          compaction, and resume. Past 80% of the 1M-token window, automatic compaction summarizes older turns
-          while preserving the system prompt and recent turns. Summaries are hashed so identical prefixes never
-          trigger duplicate remote summary calls. <code>reasoning_content</code> is replayed on every tool turn.</p>
+          compaction, and resume; OpenCode Console adds a stable session header for gateway cache affinity.
+          Past 80% of the model window, automatic compaction summarizes older turns while preserving the system
+          prompt and recent turns. DeepSeek summaries are hashed so identical prefixes never trigger duplicate
+          remote summary calls, and <code>reasoning_content</code> is replayed on every DeepSeek tool turn.
+          Generic OpenAI-compatible providers use standard Chat Completions messages without DeepSeek-only
+          fields.</p>
         <h3>State</h3>
         <p>A SQLite thread store owns sessions, turns, messages, goals, memory index, tasks, and tasks' output;
           JSONL transcripts under <code>~/.deepanvil/sessions/</code> remain the readable source of conversation

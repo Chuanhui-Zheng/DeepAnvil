@@ -28,7 +28,7 @@ pub struct ExecCommandRequest {
     pub continue_latest: bool,
     pub no_history: bool,
     pub save_history: bool,
-    pub provider: ProviderKind,
+    pub provider: Option<ProviderKind>,
     pub prompt: Vec<String>,
 }
 
@@ -113,6 +113,7 @@ pub fn run_with_stdin(
     config_request.overrides = ConfigOverrides {
         model: request.model,
         mode: request.approval_mode,
+        provider: None,
         api_key: request.api_key,
         base_url: request.base_url,
         reasoning_effort: None,
@@ -130,7 +131,9 @@ pub fn run_with_stdin(
 /// Converts CLI budget arguments into a `BudgetConfig`. Invalid values
 /// (zero, negative, NaN, or infinite amounts) are rejected with a clear error
 /// instead of being silently dropped into an unlimited budget.
-fn cli_budget(request: &ExecCommandRequest) -> Result<deepanvil_core::config::BudgetConfig, String> {
+fn cli_budget(
+    request: &ExecCommandRequest,
+) -> Result<deepanvil_core::config::BudgetConfig, String> {
     let cost_usd = request
         .max_cost_usd
         .or(request.max_budget)

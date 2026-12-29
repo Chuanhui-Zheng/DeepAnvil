@@ -16,7 +16,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 async-trait = "0.1"
 futures = { version = "0.3", default-features = false }
 agent-client-protocol = "=3.2.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "hickory-dns", "json", "query", "rustls-no-provider", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "hickory-dns", "json", "query", "rustls-no-provider", "stream", "system-proxy"] }
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint", "functions"] }
 hickory-resolver = "0.26.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -66,9 +66,9 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 
 [package]
 name = "deepanvil-agent"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
-description = "DeepAnvil: a DeepSeek-native terminal coding agent"
+description = "DeepAnvil: a DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers"
 license = "MIT"
 repository = "https://github.com/Chuanhui-Zheng/DeepAnvil"
 default-run = "deepanvil"

@@ -2613,8 +2613,21 @@ fn welcome_text_rows(state: &AppState, theme: &Theme, width: usize) -> Vec<Vec<S
 
     vec![
         vec![
-            Span::styled("DeepAnvil", accent.add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  v{}", state.app_version), muted),
+            Span::styled("DEEPANVIL", accent.add_modifier(Modifier::BOLD)),
+            Span::styled(
+                match state.provider {
+                    deepanvil_core::config::ProviderKind::OpenCodeConsole => "  OpenCode Console  ",
+                    deepanvil_core::config::ProviderKind::OpenCodeConsoleGo => {
+                        "  OpenCode Console Go  "
+                    }
+                    deepanvil_core::config::ProviderKind::OpenAiCompatible => {
+                        "  OpenAI-compatible  "
+                    }
+                    _ => "  DeepSeek workbench  ",
+                },
+                muted,
+            ),
+            Span::styled(format!("v{}", state.app_version), muted),
         ],
         vec![],
         vec![
@@ -3091,7 +3104,9 @@ fn append_message_lines(
         ChatMessage::AssistantCutShort(reason) => {
             let marker = match reason {
                 deepanvil_core::conversation::CutShort::Interrupted => "(interrupted)",
-                deepanvil_core::conversation::CutShort::OutputLimit => "(stopped at the output limit)",
+                deepanvil_core::conversation::CutShort::OutputLimit => {
+                    "(stopped at the output limit)"
+                }
             };
             lines.push(Line::from(vec![
                 Span::raw(GUTTER_CONTINUATION),
@@ -3980,6 +3995,43 @@ fn render_search_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         None,
         theme,
         state.blocking_layer().is_none(),
+    );
+}
+
+fn render_setup_static_field(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    value: &str,
+    masked: bool,
+    placeholder: &str,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            title.to_string(),
+            Style::default().fg(theme.border),
+        ))
+        .border_style(Style::default().fg(theme.border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let shown = if value.is_empty() {
+        placeholder.to_string()
+    } else if masked {
+        "*".repeat(value.chars().count())
+    } else {
+        value.to_string()
+    };
+    let style = if value.is_empty() {
+        Style::default().fg(theme.muted)
+    } else {
+        Style::default().fg(theme.text)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(shown, style))),
+        inner,
     );
 }
 
@@ -6319,7 +6371,8 @@ fn approval_option_label(option: ApprovalOption, tool: &str, target: Option<&str
             "Always allow all apps (saved)".to_string()
         }
         ApprovalOption::AlwaysToolSaved => format!("Always allow {tool} (saved)"),
-        ApprovalOption::AlwaysServerSaved => match deepanvil_core::mcp_types::mcp_tool_server(tool) {
+        ApprovalOption::AlwaysServerSaved => match deepanvil_core::mcp_types::mcp_tool_server(tool)
+        {
             Some(server) => format!("Always allow the {server} server (saved)"),
             None => "Always allow this server (saved)".to_string(),
         },
@@ -6517,7 +6570,8 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                             .checks
                             .iter()
                             .filter(|check| {
-                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Pass
+                                check.status
+                                    == deepanvil_runtime::diagnostics::DiagnosticStatus::Pass
                             })
                             .count(),
                         first_run
@@ -6525,7 +6579,8 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                             .checks
                             .iter()
                             .filter(|check| {
-                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Warn
+                                check.status
+                                    == deepanvil_runtime::diagnostics::DiagnosticStatus::Warn
                             })
                             .count(),
                         first_run
@@ -6533,7 +6588,8 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                             .checks
                             .iter()
                             .filter(|check| {
-                                check.status == deepanvil_runtime::diagnostics::DiagnosticStatus::Fail
+                                check.status
+                                    == deepanvil_runtime::diagnostics::DiagnosticStatus::Fail
                             })
                             .count(),
                     ),
@@ -6620,48 +6676,152 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
             frame.render_widget(paragraph, popup_area);
         }
         1 => {
-            let width = 60u16.min(area.width.saturating_sub(4));
-            let content = vec![
-                Line::from(""),
+            let width = 64u16.min(area.width.saturating_sub(4));
+            let block = crate::chrome::panel_block(theme, "Setup", theme.border);
+            let popup_inner_width = usize::from(width.saturating_sub(4));
+            let mut text_lines = vec![
                 Line::from(Span::styled(
-                    "  Step 1: API Key",
+                    "  Step 1: API Key & URL",
                     Style::default()
                         .fg(theme.border)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from(""),
                 Line::from(Span::styled(
-                    "  DeepAnvil needs a DeepSeek API key to function.",
+                    "  DeepAnvil needs an API key and API URL for your configured provider.",
                     Style::default().fg(theme.text),
                 )),
-                Line::from(Span::styled(
-                    "  https://platform.deepseek.com/api_keys",
-                    Style::default().fg(theme.plan_mode),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  Paste below and press Enter:",
-                    Style::default().fg(theme.muted),
-                )),
             ];
-            // Content rows plus the 3-row textarea surface below it.
-            let textarea_rows = 3u16;
-            let popup_area =
-                crate::chrome::dialog_rect(area, width, content.len() as u16 + textarea_rows, 14);
-
-            let block = crate::chrome::panel_block(theme, "Setup", theme.border);
-            // Derive the textarea's rect from the block's own inset instead
-            // of re-deriving the border offset by hand, so it always lines
-            // up with the padded text above it (`panel_block` reserves one
-            // cell of padding beyond the border on each side).
-            let inner = Layout::vertical([Constraint::Min(3), Constraint::Length(textarea_rows)])
-                .split(block.inner(popup_area));
-
-            let paragraph = Paragraph::new(content).block(block);
-            frame.render_widget(paragraph, popup_area);
-            render_textarea_surface(frame, inner[1], textarea, None, theme, true);
+            text_lines.extend(wrap_notice_line(
+                "  API key → ~/.deepanvil/auth.json · API URL → ~/.deepanvil/config.toml.",
+                popup_inner_width,
+                Style::default().fg(theme.plan_mode),
+            ));
+            if let Some(status) = &state.setup_status {
+                let style = if status.starts_with("Fetched") || status.starts_with("Press") {
+                    Style::default().fg(theme.plan_mode)
+                } else {
+                    Style::default().fg(theme.error)
+                };
+                text_lines.extend(wrap_notice_line(
+                    &format!("  {status}"),
+                    popup_inner_width,
+                    style,
+                ));
+            }
+            let hint = "  Tab field · Ctrl+R fetch models · Enter save & continue · Esc exit";
+            let hint_lines = vec![Line::from(Span::styled(
+                hint,
+                Style::default().fg(theme.muted),
+            ))];
+            let body_rows = (text_lines.len() + 6 + hint_lines.len()) as u16;
+            let popup_area = crate::chrome::dialog_rect(area, width, body_rows, 26);
+            let inner = block.inner(popup_area);
+            frame.render_widget(block, popup_area);
+            let chunks = Layout::vertical([
+                Constraint::Length(text_lines.len() as u16),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(hint_lines.len() as u16),
+            ])
+            .split(inner);
+            frame.render_widget(Paragraph::new(text_lines), chunks[0]);
+            if state.setup_focus == 0 {
+                render_textarea_surface(frame, chunks[1], textarea, None, theme, true);
+                render_setup_static_field(
+                    frame,
+                    chunks[2],
+                    " API URL ",
+                    &state.setup_base_url,
+                    false,
+                    "https://api.example.com/v1",
+                    theme,
+                );
+            } else {
+                render_setup_static_field(
+                    frame,
+                    chunks[1],
+                    " API Key ",
+                    &state.setup_api_key,
+                    true,
+                    "sk-...",
+                    theme,
+                );
+                render_textarea_surface(frame, chunks[2], textarea, None, theme, true);
+            }
+            frame.render_widget(Paragraph::new(hint_lines), chunks[3]);
         }
         2 => {
+            let width = 72u16.min(area.width.saturating_sub(4));
+            let inner_width = usize::from(width.saturating_sub(4));
+            let url = state
+                .provider_base_url
+                .clone()
+                .or_else(|| deepanvil_provider::profile::effective_base_url(state.provider, None))
+                .unwrap_or_else(|| "<API URL>".into());
+            let status = state
+                .setup_status
+                .clone()
+                .unwrap_or_else(|| format!("Press R to fetch models from {url}."));
+            let mut header = vec![Line::from(Span::styled(
+                "  Step 2: Select Models",
+                Style::default()
+                    .fg(theme.border)
+                    .add_modifier(Modifier::BOLD),
+            ))];
+            let style = if status.starts_with("Fetched") || status.starts_with("Press") {
+                Style::default().fg(theme.plan_mode)
+            } else {
+                Style::default().fg(theme.error)
+            };
+            header.extend(wrap_notice_line(&format!("  {status}"), inner_width, style));
+            let mut list_lines = Vec::new();
+            if state.setup_models.is_empty() {
+                list_lines.push(Line::from(Span::styled(
+                    "  No models fetched yet. Press R to fetch.",
+                    Style::default().fg(theme.muted),
+                )));
+            } else {
+                let max_visible = 12usize;
+                let start = state
+                    .setup_model_cursor
+                    .saturating_add(1)
+                    .saturating_sub(max_visible);
+                let end = (start + max_visible).min(state.setup_models.len());
+                for (index, choice) in state.setup_models.iter().enumerate().take(end).skip(start) {
+                    let selected = index == state.setup_model_cursor;
+                    let mark = if choice.enabled { "[x]" } else { "[ ]" };
+                    let cursor = if selected { "›" } else { " " };
+                    let style = if selected {
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    list_lines.push(Line::from(Span::styled(
+                        format!("  {cursor} {mark} {}", choice.id),
+                        style,
+                    )));
+                }
+            }
+            let hint_lines = vec![Line::from(Span::styled(
+                "  ↑↓ move · Space toggle · A all · R refresh · Enter save · Esc exit",
+                Style::default().fg(theme.muted),
+            ))];
+            let body_rows = (header.len() + list_lines.len() + hint_lines.len()) as u16;
+            let popup_area = crate::chrome::dialog_rect(area, width, body_rows, 26);
+            let block = crate::chrome::panel_block(theme, "Setup", theme.border);
+            let inner = block.inner(popup_area);
+            frame.render_widget(block, popup_area);
+            let chunks = Layout::vertical([
+                Constraint::Length(header.len() as u16),
+                Constraint::Length(list_lines.len() as u16),
+                Constraint::Length(hint_lines.len() as u16),
+            ])
+            .split(inner);
+            frame.render_widget(Paragraph::new(header), chunks[0]);
+            frame.render_widget(Paragraph::new(list_lines), chunks[1]);
+            frame.render_widget(Paragraph::new(hint_lines), chunks[2]);
+        }
+        3 => {
             let width = 60u16.min(area.width.saturating_sub(4));
             let inner_width = usize::from(width.saturating_sub(4));
 
@@ -6670,23 +6830,40 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                 .as_ref()
                 .map(|first_run| path_for_display(&first_run.auth_path))
                 .unwrap_or_else(|| "~/.deepanvil/auth.json".to_string());
+            let url = state
+                .provider_base_url
+                .clone()
+                .or_else(|| deepanvil_provider::profile::effective_base_url(state.provider, None))
+                .unwrap_or_else(|| "<API URL>".into());
             let mut content = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  ✓ API key saved successfully!",
+                    "  ✓ API key and API URL saved successfully!",
                     Style::default()
                         .fg(theme.success)
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
             ];
-            // Pre-wrap: a real support-directory path can exceed the popup
-            // width, and the popup below is sized from `content.len()`.
             content.extend(wrap_notice_line(
                 &format!("  Saved to: {auth_path}"),
                 inner_width,
                 Style::default().fg(theme.muted),
             ));
+            content.extend(wrap_notice_line(
+                &format!("  API URL: {url}"),
+                inner_width,
+                Style::default().fg(theme.muted),
+            ));
+            if let Some(models) = &state.enabled_models
+                && !models.is_empty()
+            {
+                content.extend(wrap_notice_line(
+                    &format!("  Enabled models: {}", models.len()),
+                    inner_width,
+                    Style::default().fg(theme.muted),
+                ));
+            }
             content.extend([
                 Line::from(""),
                 Line::from(Span::styled(
@@ -6699,7 +6876,7 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                     Style::default().fg(theme.muted),
                 )),
             ]);
-            let popup_area = crate::chrome::dialog_rect(area, width, content.len() as u16, 12);
+            let popup_area = crate::chrome::dialog_rect(area, width, content.len() as u16, 16);
 
             let block = crate::chrome::panel_block(theme, "Setup Complete", theme.success);
 

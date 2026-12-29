@@ -15,6 +15,7 @@ pub use alarms::{
 };
 pub mod approval_resolution;
 pub mod background_turn;
+pub mod blueprint;
 pub mod budget_controller;
 mod budget_soft_landing;
 pub mod child_agent_entrypoints;
@@ -58,7 +59,6 @@ pub mod goal_tracker;
 pub mod goal_verifier;
 pub mod history;
 mod history_search;
-pub mod home_migration;
 pub mod hooks;
 mod image_routing;
 pub mod instructions;

@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use deepanvil_core::cancel::CancelToken;
+use deepanvil_core::config::ProviderKind;
 use deepanvil_core::conversation::{
     Conversation, ImageDetail, ImageInput, ImageSource, Message, RawToolCall, SummaryState,
     assistant_message_has_payload, normalize_tool_boundaries,
@@ -44,6 +45,66 @@ const TEXT_TOOL_CALL_ERROR: &str =
     "malformed response: the model wrote a tool call as text instead of calling the tool";
 const TEXT_TOOL_CALL_RECOVERY_PROMPT: &str = "Continue the current turn. The previous response wrote a tool call as plain text in its content instead of calling the tool. To use a tool, call it through the tool-calling interface. Otherwise return a user-facing answer. Do not write tool-call markup in content.";
 
+/// The wire dialect used by a remote chat request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChatFlavor {
+    DeepSeek,
+    OpenCodeConsole,
+    OpenCodeConsoleGo,
+    OpenAiCompatible,
+}
+
+impl ChatFlavor {
+    pub(crate) fn from_kind(kind: ProviderKind) -> Option<Self> {
+        match kind {
+            ProviderKind::DeepSeek => Some(Self::DeepSeek),
+            ProviderKind::OpenCodeConsole => Some(Self::OpenCodeConsole),
+            ProviderKind::OpenCodeConsoleGo => Some(Self::OpenCodeConsoleGo),
+            ProviderKind::OpenAiCompatible => Some(Self::OpenAiCompatible),
+            ProviderKind::Mock | ProviderKind::DeepSeekFixture => None,
+        }
+    }
+
+    fn kind(self) -> ProviderKind {
+        match self {
+            Self::DeepSeek => ProviderKind::DeepSeek,
+            Self::OpenCodeConsole => ProviderKind::OpenCodeConsole,
+            Self::OpenCodeConsoleGo => ProviderKind::OpenCodeConsoleGo,
+            Self::OpenAiCompatible => ProviderKind::OpenAiCompatible,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        self.kind().display_name()
+    }
+
+    fn is_deepseek(self) -> bool {
+        matches!(self, Self::DeepSeek)
+    }
+
+    fn uses_console_session(self) -> bool {
+        matches!(self, Self::OpenCodeConsole | Self::OpenCodeConsoleGo)
+    }
+
+    fn requires_api_key(self) -> bool {
+        self.is_deepseek() || self.uses_console_session()
+    }
+
+    fn endpoint(self, config: &ProviderConfig) -> Result<String, DeepSeekRequestError> {
+        crate::profile::chat_completions_url(self.kind(), config.base_url.as_deref())
+            .map_err(DeepSeekRequestError::new)
+    }
+
+    fn model(self, config: &ProviderConfig) -> Result<String, DeepSeekRequestError> {
+        if self.is_deepseek() {
+            Ok(replay_prefix::model(config))
+        } else {
+            crate::profile::effective_model(self.kind(), config.model.as_deref())
+                .map_err(DeepSeekRequestError::new)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DeepSeekRequestError {
     kind: ProviderErrorKind,
@@ -52,6 +113,7 @@ struct DeepSeekRequestError {
     http_status: Option<u16>,
     request_id: Option<String>,
     partial_reply: Option<PartialReply>,
+    provider_label: Option<&'static str>,
 }
 
 impl DeepSeekRequestError {
@@ -68,7 +130,13 @@ impl DeepSeekRequestError {
             partial_reply: None,
             http_status: None,
             request_id: None,
+            provider_label: None,
         }
+    }
+
+    fn with_provider_label(mut self, label: &'static str) -> Self {
+        self.provider_label = Some(label);
+        self
     }
 
     fn from_request(error: RequestFailure, usage: Option<Usage>) -> Self {
@@ -91,6 +159,7 @@ impl DeepSeekRequestError {
                     http_status: Some(status),
                     request_id: failure.request_id,
                     partial_reply: None,
+                    provider_label: None,
                 }
             }
         }
@@ -112,19 +181,19 @@ impl DeepSeekRequestError {
     }
 
     fn into_provider_error(self) -> (ProviderError, Option<Usage>) {
+        let label = self.provider_label.unwrap_or("DeepSeek");
         let mut message = match self.http_status {
-            Some(401 | 403) => "DeepSeek rejected the API key",
-            Some(402) => "DeepSeek reports an insufficient account balance",
+            Some(401 | 403) => format!("{label} rejected the API key"),
+            Some(402) => format!("{label} reports an insufficient account balance"),
             _ if self
                 .message
                 .to_ascii_lowercase()
                 .contains("insufficient balance") =>
             {
-                "DeepSeek reports an insufficient account balance"
+                format!("{label} reports an insufficient account balance")
             }
-            _ => "DeepSeek provider error",
-        }
-        .to_string();
+            _ => format!("{label} provider error"),
+        };
         let suffix = match (self.http_status, self.request_id.as_deref()) {
             (Some(status), Some(id)) => format!(" (HTTP {status}, request id {id})"),
             (Some(status), None) => format!(" (HTTP {status})"),
@@ -240,7 +309,8 @@ fn classify_deepseek_error(message: &str) -> ProviderErrorKind {
 struct ChatRequest {
     model: String,
     messages: ChatMessages,
-    thinking: ThinkingConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<ThinkingConfig>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
@@ -541,9 +611,63 @@ fn merge_usage(total: &mut Option<Usage>, usage: Option<Usage>) {
     total.cache_tokens = total.cache_tokens.saturating_add(usage.cache_tokens);
 }
 
+impl ChatMessages {
+    /// OpenAI-compatible endpoints reject unknown message fields, so the
+    /// DeepSeek-only `reasoning_content` replay field is removed for them.
+    fn strip_reasoning_content(&mut self) {
+        match self {
+            Self::Conversation(messages) => {
+                for message in messages {
+                    message.reasoning_content = None;
+                }
+            }
+            Self::Fork(messages) => {
+                for message in &mut messages.child {
+                    message.reasoning_content = None;
+                }
+            }
+            Self::Replay(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct StreamOptions {
     include_usage: bool,
+}
+
+fn chat_request_builder(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    flavor: ChatFlavor,
+) -> reqwest::RequestBuilder {
+    let mut builder = client.post(url);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(api_key);
+    }
+    if flavor.uses_console_session() {
+        builder.header("x-opencode-session", crate::profile::opencode_session_id())
+    } else {
+        builder
+    }
+}
+
+fn blocking_chat_request_builder(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    api_key: &str,
+    flavor: ChatFlavor,
+) -> reqwest::blocking::RequestBuilder {
+    let mut builder = client.post(url);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(api_key);
+    }
+    if flavor.uses_console_session() {
+        builder.header("x-opencode-session", crate::profile::opencode_session_id())
+    } else {
+        builder
+    }
 }
 
 #[derive(Debug)]
@@ -689,6 +813,7 @@ struct Choice {
 #[derive(Debug, Deserialize)]
 struct AssistantMessage {
     content: Option<String>,
+    #[serde(alias = "reasoning")]
     reasoning_content: Option<String>,
     tool_calls: Option<Vec<ApiToolCallResponse>>,
 }
@@ -738,10 +863,21 @@ impl From<ApiUsage> for Usage {
 }
 
 pub fn call(conversation: &Conversation, config: &ProviderConfig) -> ProviderResponse {
-    match request_chat(conversation, config) {
+    call_for_kind(ProviderKind::DeepSeek, conversation, config)
+}
+
+pub(crate) fn call_for_kind(
+    kind: ProviderKind,
+    conversation: &Conversation,
+    config: &ProviderConfig,
+) -> ProviderResponse {
+    let flavor = ChatFlavor::from_kind(kind).unwrap_or(ChatFlavor::DeepSeek);
+    match request_chat_with_flavor(conversation, config, flavor) {
         Ok(response) => response,
         Err(error) => {
-            let (error, usage) = error.into_provider_error();
+            let (error, usage) = error
+                .with_provider_label(flavor.label())
+                .into_provider_error();
             ProviderResponse {
                 steps: vec![ProviderStep::Error(error)],
                 assistant_content: None,
@@ -769,25 +905,66 @@ pub async fn call_streaming_async(
     .await
 }
 
+pub async fn call_streaming_async_for_kind(
+    kind: ProviderKind,
+    conversation: &Conversation,
+    config: &ProviderConfig,
+    cancel: &CancelToken,
+    on_step: impl FnMut(&ProviderStep),
+) -> ProviderResponse {
+    call_streaming_async_with_retry_budget_for_kind(
+        kind,
+        conversation,
+        config,
+        cancel,
+        &RetryBudget::default(),
+        on_step,
+    )
+    .await
+}
+
 pub async fn call_streaming_async_with_retry_budget(
+    conversation: &Conversation,
+    config: &ProviderConfig,
+    cancel: &CancelToken,
+    budget: &RetryBudget,
+    on_step: impl FnMut(&ProviderStep),
+) -> ProviderResponse {
+    call_streaming_async_with_retry_budget_for_kind(
+        ProviderKind::DeepSeek,
+        conversation,
+        config,
+        cancel,
+        budget,
+        on_step,
+    )
+    .await
+}
+
+pub async fn call_streaming_async_with_retry_budget_for_kind(
+    kind: ProviderKind,
     conversation: &Conversation,
     config: &ProviderConfig,
     cancel: &CancelToken,
     budget: &RetryBudget,
     mut on_step: impl FnMut(&ProviderStep),
 ) -> ProviderResponse {
+    let flavor = ChatFlavor::from_kind(kind).unwrap_or(ChatFlavor::DeepSeek);
     match request_chat_streaming_with_budget(
         StreamingRequest::Turn(conversation),
         config,
         cancel,
         &mut on_step,
         budget,
+        flavor,
     )
     .await
     {
         Ok(response) => response,
         Err(error) => {
-            let (error, usage) = error.into_provider_error();
+            let (error, usage) = error
+                .with_provider_label(flavor.label())
+                .into_provider_error();
             let step = ProviderStep::Error(error);
             on_step(&step);
             ProviderResponse {
@@ -835,8 +1012,32 @@ pub async fn call_streaming_async_bounded_with_retry_budget(
     max_tokens: u32,
     timeout: Duration,
     retry_budget: &RetryBudget,
+    on_step: impl FnMut(&ProviderStep),
+) -> ProviderResponse {
+    call_streaming_async_bounded_with_retry_budget_for_kind(
+        ProviderKind::DeepSeek,
+        conversation,
+        config,
+        cancel,
+        max_tokens,
+        timeout,
+        retry_budget,
+        on_step,
+    )
+    .await
+}
+
+pub async fn call_streaming_async_bounded_with_retry_budget_for_kind(
+    kind: ProviderKind,
+    conversation: &Conversation,
+    config: &ProviderConfig,
+    cancel: &CancelToken,
+    max_tokens: u32,
+    timeout: Duration,
+    retry_budget: &RetryBudget,
     mut on_step: impl FnMut(&ProviderStep),
 ) -> ProviderResponse {
+    let flavor = ChatFlavor::from_kind(kind).unwrap_or(ChatFlavor::DeepSeek);
     let request = request_chat_streaming_with_budget(
         StreamingRequest::Auxiliary {
             conversation,
@@ -847,11 +1048,14 @@ pub async fn call_streaming_async_bounded_with_retry_budget(
         cancel,
         &mut on_step,
         retry_budget,
+        flavor,
     );
     match tokio::time::timeout(timeout.max(Duration::from_millis(1)), request).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
-            let (error, usage) = error.into_provider_error();
+            let (error, usage) = error
+                .with_provider_label(flavor.label())
+                .into_provider_error();
             let step = ProviderStep::Error(error);
             on_step(&step);
             ProviderResponse {
@@ -892,6 +1096,7 @@ async fn request_chat_streaming(
         cancel,
         on_step,
         &RetryBudget::default(),
+        ChatFlavor::DeepSeek,
     )
     .await
 }
@@ -970,6 +1175,7 @@ fn call_summary_request(
                         Duration::from_secs(120),
                         Some(std::time::Instant::now() + Duration::from_secs(120)),
                     ),
+                    ChatFlavor::DeepSeek,
                 ))
             })
             .join()
@@ -1009,14 +1215,23 @@ async fn request_chat_streaming_with_budget(
     cancel: &CancelToken,
     on_step: &mut impl FnMut(&ProviderStep),
     retry_budget: &RetryBudget,
+    flavor: ChatFlavor,
 ) -> Result<ProviderResponse, DeepSeekRequestError> {
-    let api_key = config
+    let api_key = match config
         .api_key
         .as_deref()
-        .ok_or_else(missing_api_key_message)?;
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => key,
+        None if flavor.requires_api_key() => {
+            return Err(DeepSeekRequestError::new(missing_api_key_message()));
+        }
+        None => "",
+    };
     let base_url = config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
-    let model = replay_prefix::model(config);
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let model = flavor.model(config)?;
+    let url = flavor.endpoint(config)?;
     let streaming_client = crate::http_client::streaming_client()?;
 
     let ordinary = match &request {
@@ -1025,8 +1240,8 @@ async fn request_chat_streaming_with_budget(
     };
     let interactive = ordinary.is_some();
     let definitions = config.tools_override.as_deref().unwrap_or_default();
-    let mut strict_applied = ordinary
-        .is_some_and(|conversation| conversation.fork_prefix.is_none())
+    let mut strict_applied = flavor.is_deepseek()
+        && ordinary.is_some_and(|conversation| conversation.fork_prefix.is_none())
         && deepseek_strict_tools_schema_for_endpoint(definitions, base_url).is_some();
     let accept_truncated_partial = matches!(
         request,
@@ -1036,10 +1251,14 @@ async fn request_chat_streaming_with_budget(
         }
     );
     let auxiliary = matches!(request, StreamingRequest::Auxiliary { .. });
-    let (messages, tools, max_tokens) = match request {
+    let (mut messages, tools, max_tokens) = match request {
         StreamingRequest::Turn(conversation) => (
             chat_messages(conversation).map_err(|error| error.to_string())?,
-            deepseek_conversation_tools(conversation, config),
+            if flavor.is_deepseek() {
+                deepseek_conversation_tools(conversation, config)
+            } else {
+                deepseek_plain_request_tools(config)
+            },
             chat_max_tokens(config),
         ),
         StreamingRequest::Auxiliary {
@@ -1061,24 +1280,29 @@ async fn request_chat_streaming_with_budget(
             max_tokens,
         } => (ChatMessages::Replay(messages), tools, max_tokens),
     };
+    if !flavor.is_deepseek() {
+        messages.strip_reasoning_content();
+    }
 
     let mut request = ChatRequest {
         model,
         messages,
-        thinking: if auxiliary {
-            ThinkingConfig {
-                thinking_type: "disabled",
+        thinking: flavor.is_deepseek().then(|| {
+            if auxiliary {
+                ThinkingConfig {
+                    thinking_type: "disabled",
+                }
+            } else {
+                ThinkingConfig::default()
             }
-        } else {
-            ThinkingConfig::default()
-        },
+        }),
         stream: true,
         stream_options: Some(StreamOptions {
             include_usage: true,
         }),
-        tools: Some(tools),
+        tools: (flavor.is_deepseek() || !tools.is_empty()).then_some(tools),
         max_tokens: Some(max_tokens),
-        reasoning_effort: (!auxiliary).then_some(config.reasoning_effort),
+        reasoning_effort: (flavor.is_deepseek() && !auxiliary).then_some(config.reasoning_effort),
     };
 
     let offered_tools = request
@@ -1104,10 +1328,7 @@ async fn request_chat_streaming_with_budget(
         let sends_before = retry_budget.attempts();
         let response_result = if !interactive {
             crate::http_client::execute_streaming_once_with_budget(
-                streaming_client
-                    .post(&url)
-                    .bearer_auth(api_key)
-                    .json(&request),
+                chat_request_builder(&streaming_client, &url, api_key, flavor).json(&request),
                 cancel,
                 retry_budget,
             )
@@ -1115,7 +1336,7 @@ async fn request_chat_streaming_with_budget(
         } else {
             crate::http_client::execute_streaming_with_retry_details(
                 &streaming_client,
-                |client| client.post(&url).bearer_auth(api_key).json(&request),
+                |client| chat_request_builder(client, &url, api_key, flavor).json(&request),
                 cancel,
                 retry_budget,
                 pending_recovery
@@ -1270,7 +1491,7 @@ async fn request_chat_streaming_with_budget(
         let assistant_reasoning = if stream_result.reasoning.is_empty() {
             None
         } else {
-            if !raw_calls_for_history.is_empty() {
+            if flavor.is_deepseek() && !raw_calls_for_history.is_empty() {
                 let tool_call_ids: Vec<String> = raw_calls_for_history
                     .iter()
                     .map(|tc| tc.id.clone())
@@ -1353,7 +1574,9 @@ async fn request_chat_streaming_with_budget(
         if accumulated_usage != stream_result.usage {
             on_step(&ProviderStep::AttemptUsage(stream_result.usage));
         }
-        if let Some(conversation) = ordinary {
+        if flavor.is_deepseek()
+            && let Some(conversation) = ordinary
+        {
             record_replay_source(conversation, config, &request, recovery_edit);
         }
         return Ok(ProviderResponse {
@@ -1406,37 +1629,56 @@ fn missing_api_key_message() -> String {
     let path = deepanvil_core::config::file::auth_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "~/.deepanvil/auth.json".to_owned());
-    format!("An API key is required (set DEEPANVIL_API_KEY or DEEPSEEK_API_KEY, or add it to {path})")
+    format!(
+        "An API key is required (set DEEPANVIL_API_KEY or DEEPSEEK_API_KEY, or add it to {path})"
+    )
 }
 
-fn request_chat(
+fn request_chat_with_flavor(
     conversation: &Conversation,
     config: &ProviderConfig,
+    flavor: ChatFlavor,
 ) -> Result<ProviderResponse, DeepSeekRequestError> {
-    let api_key = config
+    let api_key = match config
         .api_key
         .as_deref()
-        .ok_or_else(missing_api_key_message)?;
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => key,
+        None if flavor.requires_api_key() => {
+            return Err(DeepSeekRequestError::new(missing_api_key_message()));
+        }
+        None => "",
+    };
     let base_url = config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
-    let model = replay_prefix::model(config);
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let model = flavor.model(config)?;
+    let url = flavor.endpoint(config)?;
 
-    let messages = chat_messages(conversation).map_err(|error| error.to_string())?;
+    let mut messages = chat_messages(conversation).map_err(|error| error.to_string())?;
+    if !flavor.is_deepseek() {
+        messages.strip_reasoning_content();
+    }
     let definitions = config.tools_override.as_deref().unwrap_or(&[]);
     let tools = cap_tools_for_deepseek(deepseek_tools_schema(definitions));
-    let mut strict_applied = conversation.fork_prefix.is_none()
+    let mut strict_applied = flavor.is_deepseek()
+        && conversation.fork_prefix.is_none()
         && deepseek_strict_tools_schema_for_endpoint(definitions, base_url).is_some();
-    let primary_tools = deepseek_conversation_tools(conversation, config);
+    let primary_tools = if flavor.is_deepseek() {
+        deepseek_conversation_tools(conversation, config)
+    } else {
+        deepseek_plain_request_tools(config)
+    };
 
     let mut request = ChatRequest {
         model,
         messages,
-        thinking: ThinkingConfig::default(),
+        thinking: flavor.is_deepseek().then(ThinkingConfig::default),
         stream: false,
         stream_options: None,
-        tools: Some(primary_tools),
+        tools: (flavor.is_deepseek() || !primary_tools.is_empty()).then_some(primary_tools),
         max_tokens: Some(chat_max_tokens(config)),
-        reasoning_effort: Some(config.reasoning_effort),
+        reasoning_effort: flavor.is_deepseek().then_some(config.reasoning_effort),
     };
 
     let retry_budget = RetryBudget::default();
@@ -1445,7 +1687,7 @@ fn request_chat(
     let mut recovery_edit = None;
     for empty_attempt in 0..=EMPTY_RESPONSE_RETRIES {
         let response = match crate::http_client::execute_with_retry_details(
-            |client| client.post(&url).bearer_auth(api_key).json(&request),
+            |client| blocking_chat_request_builder(client, &url, api_key, flavor).json(&request),
             &retry_budget,
             &cancel,
         ) {
@@ -1460,7 +1702,9 @@ fn request_chat(
                 strict_applied = false;
                 request.tools = Some(tools.clone());
                 crate::http_client::execute_with_retry_details(
-                    |client| client.post(&url).bearer_auth(api_key).json(&request),
+                    |client| {
+                        blocking_chat_request_builder(client, &url, api_key, flavor).json(&request)
+                    },
                     &retry_budget,
                     &cancel,
                 )
@@ -1537,7 +1781,9 @@ fn request_chat(
             let tool_call_ids: Vec<String> =
                 raw_tool_calls.iter().map(|tc| tc.id.clone()).collect();
 
-            if let Some(ref reasoning) = assistant_reasoning {
+            if flavor.is_deepseek()
+                && let Some(ref reasoning) = assistant_reasoning
+            {
                 steps.push(ProviderStep::ReplayState(ProviderReplayState {
                     provider: "deepseek",
                     reasoning_content: reasoning.clone(),
@@ -1579,9 +1825,10 @@ fn request_chat(
             ));
         }
 
-        if !steps
-            .iter()
-            .any(|step| matches!(step, ProviderStep::Error(_)))
+        if flavor.is_deepseek()
+            && !steps
+                .iter()
+                .any(|step| matches!(step, ProviderStep::Error(_)))
         {
             record_replay_source(conversation, config, &request, recovery_edit);
         }
@@ -2515,6 +2762,7 @@ done
             &CancelToken::new(),
             &mut |_| {},
             &RetryBudget::new(1, Duration::from_secs(1), None),
+            ChatFlavor::DeepSeek,
         )
         .await
         .unwrap_err()
@@ -2586,6 +2834,7 @@ done
                 &CancelToken::new(),
                 &mut |_| {},
                 &RetryBudget::new(1, Duration::from_secs(1), None),
+                ChatFlavor::DeepSeek,
             ),
         )
         .await;
@@ -2744,7 +2993,8 @@ done
             external_tools: Vec::new(),
             max_output_tokens: None,
         };
-        request_chat(&conversation, &config).expect("request with MCP instructions");
+        request_chat_with_flavor(&conversation, &config, ChatFlavor::DeepSeek)
+            .expect("request with MCP instructions");
         serde_json::from_str(&bodies.lock().unwrap()[0]).expect("captured body")
     }
 
@@ -2777,7 +3027,8 @@ done
             external_tools: Vec::new(),
             max_output_tokens: Some(2048),
         };
-        request_chat(&conversation, &config).expect("request with eager MCP instructions");
+        request_chat_with_flavor(&conversation, &config, ChatFlavor::DeepSeek)
+            .expect("request with eager MCP instructions");
         let body = bodies.lock().unwrap()[0].clone();
         body
     }
@@ -3510,6 +3761,7 @@ done
             &cancel,
             &mut |_| {},
             &RetryBudget::default(),
+            ChatFlavor::DeepSeek,
         )
         .await
         .expect("bounded completion should preserve a useful partial report");
@@ -4415,5 +4667,311 @@ done
             assert_eq!(usage.input_tokens, 100, "{body}");
             assert_eq!(usage.cache_tokens, 0, "{body}");
         }
+    }
+
+    fn capture_request_server(
+        content_type: &'static str,
+        response: &'static str,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, String)>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture server");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buffer = Vec::new();
+            let (head_end, content_length) = loop {
+                let mut chunk = [0_u8; 4096];
+                let read = stream.read(&mut chunk).expect("read request");
+                assert!(read > 0, "request ended before headers");
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buffer[..head_end]);
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                break (head_end, content_length);
+            };
+            while buffer.len() < head_end + 4 + content_length {
+                let mut chunk = [0_u8; 4096];
+                let read = stream.read(&mut chunk).expect("read body");
+                assert!(read > 0, "request ended before body");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let head = String::from_utf8(buffer[..head_end].to_vec()).expect("header utf8");
+            let body =
+                String::from_utf8(buffer[head_end + 4..head_end + 4 + content_length].to_vec())
+                    .expect("body utf8");
+            sink.lock().unwrap().push((head, body));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            stream.write_all(reply.as_bytes()).expect("write reply");
+        });
+        (base_url, captured, handle)
+    }
+
+    fn generic_tool_definition() -> crate::tool_schema::ProviderToolDefinition {
+        crate::tool_schema::ProviderToolDefinition {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+            strict_capable: true,
+        }
+    }
+
+    #[test]
+    fn generic_request_sends_standard_openai_fields_only() {
+        let reply = r#"{"choices":[{"message":{"content":"ok","reasoning_content":"hidden"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}"#;
+        let (base_url, captured, handle) = capture_request_server("application/json", reply);
+        let mut conversation = Conversation::new();
+        conversation.add_system("system".into());
+        conversation.add_user("first".into());
+        conversation.add_assistant(
+            Some("answer".into()),
+            Some("private thinking".into()),
+            vec![RawToolCall {
+                id: "call-1".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            }],
+        );
+        conversation.add_tool_result("call-1".into(), "file body".into());
+        conversation.add_user("second".into());
+        let config = ProviderConfig {
+            api_key: Some("sk-test".into()),
+            base_url: Some(format!("{base_url}/v1/")),
+            model: Some("qwen3-coder".into()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+            tools_override: Some(vec![generic_tool_definition()]),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: Some(512),
+        };
+
+        let response = call_for_kind(ProviderKind::OpenAiCompatible, &conversation, &config);
+        assert_eq!(response.assistant_content.as_deref(), Some("ok"));
+        assert_eq!(response.assistant_reasoning.as_deref(), Some("hidden"));
+        assert_eq!(response.usage.expect("usage").cache_tokens, 4);
+        handle.join().unwrap();
+        let captured = captured.lock().unwrap();
+        let (head, body) = &captured[0];
+        assert!(
+            head.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "{head}"
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], "qwen3-coder");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(body.get("stream_options").is_none(), "{body}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message.get("reasoning_content").is_none()),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_streaming_accepts_standard_sse_tool_calls() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"plan\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"README.md\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base_url, captured, handle) = capture_request_server("text/event-stream", sse);
+        let mut conversation = Conversation::new();
+        conversation.add_system("system".into());
+        conversation.add_user("read it".into());
+        let config = ProviderConfig {
+            api_key: Some("sk-test".into()),
+            base_url: Some(format!("{base_url}/v1")),
+            model: Some("qwen3-coder".into()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(vec![generic_tool_definition()]),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: Some(512),
+        };
+
+        let response = call_streaming_async_for_kind(
+            ProviderKind::OpenAiCompatible,
+            &conversation,
+            &config,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .await;
+        assert!(response.error().is_none(), "{response:?}");
+        assert_eq!(response.assistant_reasoning.as_deref(), Some("plan"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].function_name, "read_file");
+        assert_eq!(response.tool_calls[0].arguments, r#"{"path":"README.md"}"#);
+        handle.join().unwrap();
+        let captured = captured.lock().unwrap();
+        let (head, body) = &captured[0];
+        assert!(
+            head.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "{head}"
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["stream"], true);
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn opencode_console_uses_gateway_path_default_model_and_session_header() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base_url, captured, handle) = capture_request_server("text/event-stream", sse);
+        let mut conversation = Conversation::new();
+        conversation.add_user("hi".into());
+        let config = ProviderConfig {
+            api_key: Some("oc_sk_test".into()),
+            base_url: Some(base_url),
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: Some(256),
+        };
+
+        let response = call_streaming_async_for_kind(
+            ProviderKind::OpenCodeConsole,
+            &conversation,
+            &config,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(response.assistant_content.as_deref(), Some("hello"));
+        handle.join().unwrap();
+        let captured = captured.lock().unwrap();
+        let (head, body) = &captured[0];
+        assert!(
+            head.starts_with("POST /openai/v1/chat/completions HTTP/1.1"),
+            "{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nx-opencode-session: ses_"),
+            "{head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer oc_sk_test\r\n"),
+            "{head}"
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], "deepseek-v4.1-flash");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("tools").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn generic_provider_allows_a_keyless_local_endpoint() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"local\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base_url, captured, handle) = capture_request_server("text/event-stream", sse);
+        let mut conversation = Conversation::new();
+        conversation.add_user("hi".into());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: Some(format!("{base_url}/v1")),
+            model: Some("llama3.2".into()),
+            reasoning_effort: Default::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: Some(128),
+        };
+
+        let response = call_streaming_async_for_kind(
+            ProviderKind::OpenAiCompatible,
+            &conversation,
+            &config,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(response.assistant_content.as_deref(), Some("local"));
+        handle.join().unwrap();
+        let captured = captured.lock().unwrap();
+        let (head, _) = &captured[0];
+        assert!(
+            !head.to_ascii_lowercase().contains("authorization:"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn generic_provider_reports_missing_base_url_or_model_clearly() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("hi".into());
+        let missing_base = ProviderConfig {
+            api_key: Some("sk-test".into()),
+            base_url: None,
+            model: Some("qwen3-coder".into()),
+            reasoning_effort: Default::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let response = call_for_kind(ProviderKind::OpenAiCompatible, &conversation, &missing_base);
+        let error = response.error().expect("missing base url error");
+        assert!(
+            error.message.contains("OpenAI-compatible provider error")
+                && error.message.contains("base URL"),
+            "{error:?}"
+        );
+
+        let missing_model = ProviderConfig {
+            base_url: Some("https://example.test/v1".into()),
+            model: None,
+            ..missing_base
+        };
+        let response = call_for_kind(
+            ProviderKind::OpenAiCompatible,
+            &conversation,
+            &missing_model,
+        );
+        let error = response.error().expect("missing model error");
+        assert!(error.message.contains("requires a model"), "{error:?}");
     }
 }

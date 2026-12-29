@@ -286,6 +286,7 @@ fn apply_hosted_settings(
         };
         if let Ok(mut cfg) = config.lock() {
             cfg.model = cfg.model.with_value_unchecked(Some(model.clone()));
+            deepanvil_core::config::file::apply_provider_for_model_from_store(&mut cfg, &model);
             cfg.reasoning_effort = reasoning_effort;
             cfg.approval_mode = approval_mode;
             cfg.execution_profile =
@@ -316,6 +317,10 @@ fn apply_hosted_settings(
                 cfg.model = cfg
                     .model
                     .with_value_unchecked(Some(model.as_str().to_string()));
+                deepanvil_core::config::file::apply_provider_for_model_from_store(
+                    &mut cfg,
+                    model.as_str(),
+                );
             }
             deepanvil_runtime::surface::RuntimeSettingsPatch::SetReasoning { effort } => {
                 cfg.reasoning_effort = match effort {

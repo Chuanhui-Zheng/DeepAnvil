@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use deepanvil_core::thread_title_search::ThreadTitleSearch;
+use chrono::{DateTime, Utc};
 use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
@@ -15,7 +15,7 @@ use rusqlite::{
 };
 
 use super::local::{
-    collect_session_files, is_regular_history_file, deepanvil_home, storage_identity_for_path,
+    deepanvil_home, collect_session_files, is_regular_history_file, storage_identity_for_path,
     summarize_session_with_archive_flag,
 };
 use super::types::{SessionMeta, SessionSummary, StoredSessionHealth, StoredSessionHealthIssue};

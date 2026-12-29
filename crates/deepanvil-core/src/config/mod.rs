@@ -142,11 +142,27 @@ pub enum OutputFormat {
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     #[default]
+    #[serde(rename = "mock")]
+    #[value(name = "mock", hide = true)]
     Mock,
-    #[value(name = "deepseek-fixture")]
+    #[serde(rename = "deepseek-fixture")]
+    #[value(name = "deepseek-fixture", hide = true)]
     DeepSeekFixture,
+    #[serde(rename = "deepseek", alias = "deep-seek")]
     #[value(name = "deepseek")]
     DeepSeek,
+    /// OpenCode Console pay-as-you-go preset (Chat Completions gateway).
+    #[serde(rename = "opencode-console")]
+    #[value(name = "opencode-console")]
+    OpenCodeConsole,
+    /// OpenCode Console Go subscription preset (Chat Completions gateway).
+    #[serde(rename = "opencode-console-go", alias = "opencode-go")]
+    #[value(name = "opencode-console-go", alias = "opencode-go")]
+    OpenCodeConsoleGo,
+    /// Any OpenAI Chat Completions compatible endpoint selected by base URL.
+    #[serde(rename = "openai-compatible")]
+    #[value(name = "openai-compatible")]
+    OpenAiCompatible,
 }
 
 impl ProviderKind {
@@ -155,7 +171,54 @@ impl ProviderKind {
             Self::Mock => "mock",
             Self::DeepSeekFixture => "deepseek-fixture",
             Self::DeepSeek => "deepseek",
+            Self::OpenCodeConsole => "opencode-console",
+            Self::OpenCodeConsoleGo => "opencode-console-go",
+            Self::OpenAiCompatible => "openai-compatible",
         }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Mock => "Mock",
+            Self::DeepSeekFixture => "DeepSeek fixture",
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenCodeConsole => "OpenCode Console",
+            Self::OpenCodeConsoleGo => "OpenCode Console Go",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mock" => Some(Self::Mock),
+            "deepseek-fixture" => Some(Self::DeepSeekFixture),
+            "deepseek" => Some(Self::DeepSeek),
+            "opencode-console" | "opencode" => Some(Self::OpenCodeConsole),
+            "opencode-console-go" | "opencode-go" => Some(Self::OpenCodeConsoleGo),
+            "openai-compatible" => Some(Self::OpenAiCompatible),
+            _ => None,
+        }
+    }
+
+    /// Providers that use the generic OpenAI Chat Completions transport rather
+    /// than the DeepSeek-native one.
+    pub fn is_openai_compatible(self) -> bool {
+        matches!(
+            self,
+            Self::OpenCodeConsole | Self::OpenCodeConsoleGo | Self::OpenAiCompatible
+        )
+    }
+
+    pub fn is_deepseek(self) -> bool {
+        matches!(self, Self::DeepSeek)
+    }
+
+    /// Default context budget for providers whose model catalog does not
+    /// publish one. DeepSeek and every compatible provider use the same 1M
+    /// context window unless the user configures a smaller model window.
+    pub fn default_context_window(self) -> Option<usize> {
+        let _ = self;
+        Some(crate::model::max_context_tokens(None))
     }
 }
 
@@ -558,6 +621,79 @@ fn default_workflow_keyword_trigger_enabled() -> bool {
     true
 }
 
+fn default_provider_enabled() -> bool {
+    true
+}
+
+fn provider_enabled_is_true(enabled: &bool) -> bool {
+    *enabled
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProviderConnection {
+    /// The prefix used in model IDs (`opencode/deepseek-v4.1-flash`).
+    pub id: String,
+    pub kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
+    /// Disabled providers stay configured but their models are hidden from
+    /// the model picker. Missing entries in older files default to enabled.
+    #[serde(default = "default_provider_enabled", skip_serializing_if = "provider_enabled_is_true")]
+    pub enabled: bool,
+    /// Kept in memory from auth.json; never serialized into providers.toml.
+    #[serde(skip)]
+    pub api_key: Option<String>,
+}
+
+impl ProviderConnection {
+    pub fn display_name(&self) -> String {
+        match self.kind {
+            ProviderKind::OpenCodeConsole => "OpenCode Console".to_string(),
+            ProviderKind::OpenCodeConsoleGo => "OpenCode Console Go".to_string(),
+            ProviderKind::DeepSeek => "DeepSeek".to_string(),
+            ProviderKind::OpenAiCompatible => "OpenAI-compatible".to_string(),
+            _ => self.kind.display_name().to_string(),
+        }
+    }
+
+    pub fn key_configured(&self) -> bool {
+        self.api_key.as_deref().is_some_and(|key| !key.trim().is_empty())
+    }
+}
+
+pub fn default_provider_id(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::DeepSeek | ProviderKind::DeepSeekFixture => "deepseek",
+        ProviderKind::OpenCodeConsole => "opencode",
+        ProviderKind::OpenCodeConsoleGo => "opencode-go",
+        ProviderKind::OpenAiCompatible => "openai",
+        ProviderKind::Mock => "mock",
+    }
+}
+
+pub fn validate_provider_id(id: &str) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("provider name is required".to_string());
+    }
+    if id.len() > 32 {
+        return Err("provider name must be at most 32 characters".to_string());
+    }
+    if id == "auto" {
+        return Err("'auto' is reserved".to_string());
+    }
+    if !id
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+        || !id.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return Err("provider name must use lowercase letters, digits, '-' or '_', starting with a letter or digit".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct RunConfig {
     pub app_version: String,
@@ -572,10 +708,12 @@ pub struct RunConfig {
     pub provider: ProviderKind,
     pub verifier: Option<String>,
     pub model: ModelSelection,
+    pub providers: Vec<ProviderConnection>,
     pub model_runtime: ModelRuntimeConfig,
     pub reasoning_effort: ReasoningEffort,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    pub enabled_models: Option<Vec<String>>,
     pub mcp_servers: Vec<McpServerConfig>,
     /// Where the logins of remote MCP servers are stored
     /// (`$DEEPANVIL_HOME/mcp-credentials.json`), set when the config is loaded.
@@ -610,6 +748,35 @@ pub struct RunConfig {
 /// A config that does only what it is told to: the mock provider, no
 /// history, no MCP servers, hooks or notifications, and no MCP credentials
 /// path, so no MCP connection made with it reads or writes a stored login.
+impl RunConfig {
+    /// The model ID sent to the provider: a `provider/model` selection drops
+    /// the configured provider prefix, while generic IDs with slashes keep
+    /// their provider-owned path.
+    pub fn resolve_model_id(&self, model: &str) -> String {
+        if let Some((id, rest)) = model.split_once('/')
+            && self.providers.iter().any(|provider| provider.id == id)
+        {
+            return rest.to_string();
+        }
+        model.to_string()
+    }
+
+    /// Sync the active provider credentials from a prefixed model selection.
+    pub fn apply_provider_for_model(&mut self, model: &str) -> bool {
+        let Some((id, _)) = model.split_once('/') else {
+            return false;
+        };
+        let Some(connection) = self.providers.iter().find(|provider| provider.id == id).cloned()
+        else {
+            return false;
+        };
+        self.provider = connection.kind;
+        self.base_url = connection.base_url;
+        self.api_key = connection.api_key;
+        true
+    }
+}
+
 impl Default for RunConfig {
     fn default() -> Self {
         let approval_mode = ApprovalMode::default();
@@ -626,10 +793,12 @@ impl Default for RunConfig {
             provider: ProviderKind::default(),
             verifier: None,
             model: ModelSelection::from_unchecked(None),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: ReasoningEffort::default(),
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),
@@ -1261,6 +1430,7 @@ mod tests {
             provider: ProviderKind::DeepSeekFixture,
             verifier: None,
             model: ModelSelection::from_unchecked(Some("deepseek-flash".to_string())),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig {
                 context_window: Some(128_000),
                 auto_compact_token_limit: Some(96_000),
@@ -1270,6 +1440,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Max,
             api_key: Some("sk-secret".to_string()),
             base_url: Some("https://api.example".to_string()),
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),
@@ -1362,10 +1533,12 @@ mod tests {
             provider: crate::config::ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(None).unwrap(),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),
@@ -1450,10 +1623,12 @@ mod tests {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(Some(AUTO_MODEL.to_string())).unwrap(),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: ReasoningEffort::default(),
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),

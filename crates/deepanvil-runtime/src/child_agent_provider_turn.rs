@@ -54,7 +54,9 @@ pub fn route_child_agent_model(
     });
     child_cost_tracker.set_model(Some(&decision.actual_model));
     let mut provider_config = setup.provider_config.clone();
-    provider_config.model = Some(decision.actual_model.clone());
+    if provider_config.model.is_none() {
+        provider_config.model = Some(decision.actual_model.clone());
+    }
     RuntimeModelTurn {
         decision,
         provider_config,

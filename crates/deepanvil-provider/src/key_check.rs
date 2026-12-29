@@ -22,6 +22,19 @@ pub enum KeyCheck {
 /// so a path there such as `/beta` is dropped; any other endpoint gets
 /// `/models` after its path, the OpenAI-compatible layout.
 pub fn models_url(base_url: Option<&str>) -> String {
+    models_url_for(deepanvil_core::config::ProviderKind::DeepSeek, base_url)
+}
+
+/// The models list next to the chat endpoint for `provider`. DeepSeek serves
+/// it at its origin (`/models`, even for `/beta`); OpenCode Console serves
+/// `/v1/models` under each base URL; generic endpoints use `/models`.
+pub fn models_url_for(
+    provider: deepanvil_core::config::ProviderKind,
+    base_url: Option<&str>,
+) -> String {
+    if let Ok(url) = crate::profile::models_url(provider, base_url) {
+        return url;
+    }
     let base_url = base_url
         .map(|url| url.trim().trim_end_matches('/'))
         .filter(|url| !url.is_empty())
@@ -43,7 +56,23 @@ pub fn models_url(base_url: Option<&str>) -> String {
 /// request is free: it reaches no model. The key is sent as it is, as the
 /// provider sends it, and a redirect is not followed.
 pub fn check_api_key(base_url: Option<&str>, api_key: &str, timeout: Duration) -> KeyCheck {
+    check_api_key_for(
+        deepanvil_core::config::ProviderKind::DeepSeek,
+        base_url,
+        api_key,
+        timeout,
+    )
+}
+
+/// Provider-aware form of [`check_api_key`].
+pub fn check_api_key_for(
+    provider: deepanvil_core::config::ProviderKind,
+    base_url: Option<&str>,
+    api_key: &str,
+    timeout: Duration,
+) -> KeyCheck {
     let builder = deepanvil_mcp::http::blocking_client_builder()
+        .user_agent(concat!("DeepAnvil/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     // Test fixtures listen on loopback, which a proxy cannot reach.
@@ -53,7 +82,11 @@ pub fn check_api_key(base_url: Option<&str>, api_key: &str, timeout: Duration) -
         Ok(client) => client,
         Err(error) => return KeyCheck::Unreachable(deepanvil_mcp::http::build_error(&error)),
     };
-    match client.get(models_url(base_url)).bearer_auth(api_key).send() {
+    match client
+        .get(models_url_for(provider, base_url))
+        .bearer_auth(api_key)
+        .send()
+    {
         Ok(response) => match response.status().as_u16() {
             200..=299 => KeyCheck::Valid,
             status @ (401 | 403) => KeyCheck::Rejected(status),
@@ -61,6 +94,82 @@ pub fn check_api_key(base_url: Option<&str>, api_key: &str, timeout: Duration) -
         },
         Err(error) => KeyCheck::Unreachable(describe(error.without_url())),
     }
+}
+
+/// Fetches the model IDs the provider publishes at its models endpoint
+/// (`GET /models`, or `/v1/models` for OpenCode Console) with `api_key`.
+/// Returns unique, non-empty IDs in the order the provider lists them.
+pub fn fetch_models_for(
+    provider: deepanvil_core::config::ProviderKind,
+    base_url: Option<&str>,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let builder = deepanvil_mcp::http::blocking_client_builder()
+        .user_agent(concat!("DeepAnvil/", env!("CARGO_PKG_VERSION")))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    // Test fixtures listen on loopback, which a proxy cannot reach.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder.build().map_err(|error| {
+        format!(
+            "could not build the models HTTP client: {}",
+            deepanvil_mcp::http::build_error(&error)
+        )
+    })?;
+    let url = models_url_for(provider, base_url);
+    let mut request = client.get(&url);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let response = request
+        .send()
+        .map_err(|error| format!("could not reach {}: {}", url, describe(error.without_url())))?;
+    let status = response.status();
+    if !status.is_success() {
+        let detail = match status.as_u16() {
+            401 | 403 => "the provider rejected the API key",
+            404 => "the provider does not expose a models endpoint at this URL",
+            _ => "the models endpoint returned an error",
+        };
+        return Err(format!("{detail} (HTTP {})", status.as_u16()));
+    }
+    let body = response.text().map_err(|error| {
+        format!(
+            "could not read the models list from {url}: {}",
+            describe(error.without_url())
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| format!("invalid JSON from the models endpoint at {url}"))?;
+    let items = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("models").and_then(serde_json::Value::as_array))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| format!("no model list found in the response from {url}"))?;
+    let mut models = Vec::new();
+    for item in items {
+        let id = match item {
+            serde_json::Value::String(id) => Some(id.as_str()),
+            serde_json::Value::Object(object) => object
+                .get("id")
+                .or_else(|| object.get("name"))
+                .and_then(serde_json::Value::as_str),
+            _ => None,
+        };
+        let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !models.iter().any(|existing| existing == id) {
+            models.push(id.to_string());
+        }
+    }
+    if models.is_empty() {
+        return Err(format!("the provider returned no models from {url}"));
+    }
+    Ok(models)
 }
 
 /// `error` followed by each of its sources: reqwest's own message alone
@@ -146,6 +255,78 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    fn serve_models(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind models fixture");
+        let base = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept models request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = [0_u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let reply = format!(
+                "HTTP/1.1 {status} Fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn fetch_models_returns_unique_provider_ids_in_order() {
+        let (base, server) = serve_models(
+            200,
+            r#"{"object":"list","data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-b"},{"id":"  "}]}"#,
+        );
+        let models = fetch_models_for(
+            deepanvil_core::config::ProviderKind::OpenAiCompatible,
+            Some(&format!("{base}/v1")),
+            "sk-test",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(models, ["model-b", "model-a"]);
+        let request = server.join().expect("models fixture");
+        assert!(
+            request.starts_with("GET /v1/models HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn fetch_models_reports_provider_errors_without_a_list() {
+        let (base, server) = serve_models(401, r#"{"error":"bad key"}"#);
+        let error = fetch_models_for(
+            deepanvil_core::config::ProviderKind::DeepSeek,
+            Some(&base),
+            "sk-bad",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("HTTP 401"), "{error}");
+        let _ = server.join();
+
+        let (base, server) = serve_models(200, "not json");
+        let error = fetch_models_for(
+            deepanvil_core::config::ProviderKind::OpenAiCompatible,
+            Some(&base),
+            "",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid JSON"), "{error}");
+        let _ = server.join();
     }
 
     #[test]

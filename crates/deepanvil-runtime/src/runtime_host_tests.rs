@@ -6365,10 +6365,12 @@ fn surface_test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::parse(None).unwrap(),
+        providers: Vec::new(),
         model_runtime: ModelRuntimeConfig::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: None,
         base_url: None,
+        enabled_models: None,
         mcp_servers: Vec::new(),
         mcp_credentials_path: None,
         hooks: Vec::new(),
@@ -9322,7 +9324,6 @@ fn cold_restart_exposes_exact_resume_and_cancel_for_suspended_operation() {
                 .env(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV, phase)
                 .env("DEEPANVIL_HOME", home.path())
                 .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_INVOKED_AS")
                 .env_remove("DEEPANVIL_NPM_BRIDGE")
                 .status()
@@ -9713,7 +9714,6 @@ fn cold_restart_terminalizes_transferred_provider_and_main_session_task() {
             .env(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV, phase)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -10842,7 +10842,6 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
                 .env(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV, &phase)
                 .env("DEEPANVIL_HOME", home.path())
                 .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_INVOKED_AS")
                 .env_remove("DEEPANVIL_NPM_BRIDGE")
                 .status()
@@ -15726,7 +15725,6 @@ fn a_resumed_thread_settles_the_agents_it_lost() {
                 .env(PHASE, phase)
                 .env("DEEPANVIL_HOME", home.path())
                 .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_INVOKED_AS")
                 .env_remove("DEEPANVIL_NPM_BRIDGE")
                 .status()
@@ -20846,7 +20844,6 @@ fn live_terminal_append_failure_wakes_registered_waiter() {
             .env(TERMINAL_FAILURE_CHILD_ENV, phase)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -20880,7 +20877,6 @@ fn prepared_terminal_recovery_advances_owner_before_next_reservation() {
             .env(PREPARED_TERMINAL_CHILD_ENV, phase)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -20909,7 +20905,6 @@ fn cold_resume_empty_thread_materializes_owner_before_first_reservation() {
         .env(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV, "1")
         .env("DEEPANVIL_HOME", home.path())
         .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-        .env_remove("DEEPANVIL_HOME")
         .env_remove("DEEPANVIL_INVOKED_AS")
         .env_remove("DEEPANVIL_NPM_BRIDGE")
         .status()
@@ -21015,7 +21010,6 @@ fn pre_admission_terminal_failure_wakes_waiters_and_blocks_admission() {
             .env(RESERVATION_TERMINAL_FAILURE_CHILD_ENV, phase)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -22474,7 +22468,6 @@ fn prepared_combined_terminalization_recovers_with_exact_authority_after_restart
             .env(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV, phase)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -27356,7 +27349,6 @@ fn recovered_tool_approval_releases_owner_when_its_surface_detaches() {
             .env(SEED, cwd.path())
             .env("DEEPANVIL_HOME", home)
             .env(crate::test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()

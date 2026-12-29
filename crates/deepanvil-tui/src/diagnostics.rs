@@ -21,10 +21,21 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 /// The effective base URL as diagnostics should show it. A configured value
 /// is marked custom because it means prompts and tool schemas go to a service
 /// other than the DeepSeek default.
+#[cfg(test)]
 pub(crate) fn base_url_summary(base_url: Option<&str>) -> String {
+    base_url_summary_for(deepanvil_core::config::ProviderKind::DeepSeek, base_url)
+}
+
+pub(crate) fn base_url_summary_for(
+    provider: deepanvil_core::config::ProviderKind,
+    base_url: Option<&str>,
+) -> String {
     match base_url.map(str::trim).filter(|url| !url.is_empty()) {
         Some(url) => format!("{url} (custom)"),
-        None => format!("default: {DEFAULT_BASE_URL}"),
+        None => format!(
+            "default: {}",
+            deepanvil_provider::profile::default_base_url(provider).unwrap_or(DEFAULT_BASE_URL)
+        ),
     }
 }
 
@@ -932,8 +943,10 @@ mod tests {
                 observed: 9,
             },
             OperationBudget::WorkflowTokenBudget {
-                workflow_run_id: deepanvil_runtime::surface::SurfaceWorkflowRunId::try_new("workflow-1")
-                    .unwrap(),
+                workflow_run_id: deepanvil_runtime::surface::SurfaceWorkflowRunId::try_new(
+                    "workflow-1",
+                )
+                .unwrap(),
                 limit: 10,
                 observed: 11,
             },
@@ -988,6 +1001,21 @@ mod tests {
 
         assert!(diagnostic.detail().len() <= MAX_DIAGNOSTIC_DETAIL_BYTES + 27);
         assert!(diagnostic.detail().ends_with("[diagnostic truncated]"));
+    }
+
+    #[test]
+    fn base_url_summary_shows_provider_presets() {
+        assert_eq!(
+            base_url_summary_for(deepanvil_core::config::ProviderKind::OpenCodeConsole, None),
+            "default: https://opencode.ai/inference"
+        );
+        assert_eq!(
+            base_url_summary_for(
+                deepanvil_core::config::ProviderKind::OpenCodeConsoleGo,
+                None
+            ),
+            "default: https://opencode.ai/inference/go"
+        );
     }
 
     #[test]

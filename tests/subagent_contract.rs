@@ -149,7 +149,7 @@ fn async_subagent_launches_without_blocking_parent_tool() {
     assert_eq!(task_update["payload"]["task"]["status"], "running");
     assert_eq!(events.last().unwrap()["payload"]["status"], "success");
 
-    for directory in [".deepanvil", ".deepanvil"] {
+    for directory in [".deepanvil"] {
         assert!(
             !cwd.path().join(directory).join("task-sessions").exists(),
             "task sessions should not be written under project {directory}"

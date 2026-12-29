@@ -319,10 +319,12 @@ fn test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::parse(None).unwrap(),
+        providers: Vec::new(),
         model_runtime: ModelRuntimeConfig::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: None,
         base_url: None,
+        enabled_models: None,
         mcp_servers: Vec::new(),
         mcp_credentials_path: None,
         hooks: Vec::new(),
@@ -1553,7 +1555,6 @@ fn tui_foreground_restart_reconciles_requested_and_started_states() {
                 .env(RESTART_CHILD_ENV, phase)
                 .env("DEEPANVIL_HOME", home)
                 .env(test_home_guard::FIXTURE_HOME, home)
-                .env_remove("DEEPANVIL_HOME")
                 .env_remove("DEEPANVIL_INVOKED_AS")
                 .env_remove("DEEPANVIL_NPM_BRIDGE")
                 .status()

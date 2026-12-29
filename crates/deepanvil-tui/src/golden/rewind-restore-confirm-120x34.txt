@@ -2,7 +2,7 @@
 
 
 
-                                                   DeepAnvil  v0.0.0-test
+                                       DEEPANVIL  DeepSeek workbench  v0.0.0-test
 
                                             deepseek-flash · max · auto-edit
                   ╭ Rewind · confirm ────────────────────────────────────────────────────────────────╮

@@ -634,7 +634,7 @@ fn describe_images(
     images: &[ImageInput],
     provenance: Option<&serde_json::Value>,
 ) -> ProviderResponse {
-    if provider != ProviderKind::DeepSeek {
+    if matches!(provider, ProviderKind::Mock | ProviderKind::DeepSeekFixture) {
         let description = (1..=images.len())
             .map(|number| format!("Image #{number}: test image attachment"))
             .collect::<Vec<_>>()
@@ -673,7 +673,9 @@ fn describe_images(
     analysis.add_user_with_images(prompt, images.to_vec());
 
     let mut config = provider_config.clone();
-    config.model = Some(VISION_MODEL.to_string());
+    if provider == ProviderKind::DeepSeek {
+        config.model = Some(VISION_MODEL.to_string());
+    }
     config.tools_override = Some(Vec::new());
     config.mcp_registry = None;
     config.external_tools.clear();
@@ -1924,7 +1926,8 @@ mod tests {
             },
             "review-image-cost",
         );
-        let mut events = deepanvil_core::event_schema::EventFactory::new("review-image-cost".into());
+        let mut events =
+            deepanvil_core::event_schema::EventFactory::new("review-image-cost".into());
         let mut output = Vec::new();
         let hooks = crate::hooks::HookRunner::default();
         let context = deepanvil_provider::context::ContextConfig::for_model_with_runtime(
@@ -1992,7 +1995,10 @@ mod tests {
             error.reason,
             crate::lifecycle::TurnEndReason::CostBudgetExhausted
         );
-        assert_eq!(error.status, deepanvil_core::event_schema::RunStatus::Failed);
+        assert_eq!(
+            error.status,
+            deepanvil_core::event_schema::RunStatus::Failed
+        );
         assert!(
             error.terminal.is_some(),
             "budget stop has a committed boundary"
@@ -2100,7 +2106,10 @@ mod tests {
         let crate::provider_turn::RuntimeProviderTurnOutput::Terminal(error) = result else {
             panic!("cancelled vision request cannot report success")
         };
-        assert_eq!(error.status, deepanvil_core::event_schema::RunStatus::Cancelled);
+        assert_eq!(
+            error.status,
+            deepanvil_core::event_schema::RunStatus::Cancelled
+        );
         assert_eq!(sends, 2);
         assert_eq!(cost, 14);
         let totals = tracker.totals();

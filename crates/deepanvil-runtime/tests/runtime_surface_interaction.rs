@@ -1516,7 +1516,6 @@ fn cold_recovery_discards_durable_partial_assistant_stream() {
             .env(ASSISTANT_STREAM_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -1743,7 +1742,6 @@ fn completed_tool_lifecycle_recovers_without_generation_reexecution() {
             .env(TOOL_COMPLETION_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2477,7 +2475,6 @@ fn cold_recovery_cancels_unavailable_interaction_before_failing_operation() {
             .env(INTERACTION_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2552,7 +2549,6 @@ fn cold_recovery_fails_operation_when_resolved_live_only_payload_is_lost() {
             .env(RESOLVED_INTERACTION_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2628,7 +2624,6 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_appr
             .env(EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2700,7 +2695,6 @@ fn cold_recovery_fails_closed_after_effect_allow_loses_live_only_waiter() {
             .env(RESOLVED_EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2761,7 +2755,6 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_perm
             .env(EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -2833,7 +2826,6 @@ fn cold_recovery_fails_closed_after_permission_allow_loses_live_only_waiter() {
             .env(RESOLVED_EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("DEEPANVIL_HOME", home)
             .env(test_home_guard::FIXTURE_HOME, home)
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .status()
@@ -5005,10 +4997,12 @@ fn test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::parse(None).unwrap(),
+        providers: Vec::new(),
         model_runtime: ModelRuntimeConfig::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: None,
         base_url: None,
+        enabled_models: None,
         mcp_servers: Vec::new(),
         mcp_credentials_path: None,
         hooks: Vec::new(),

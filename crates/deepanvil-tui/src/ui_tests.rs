@@ -48,8 +48,7 @@ fn recurring_dock_combines_pending_held_and_failure_paused_tasks() {
     alarms.alarms[0].due_at_ms = now + 360_000;
     let store = ScheduleStore::restore(None, None);
     store.set_clock(Arc::new(move || now));
-    let task =
-        crate::surfaces::schedule::tests::create_task(&store, "Weekly dependency digest", 5);
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Weekly dependency digest", 5);
     let failed = crate::surfaces::schedule::tests::create_task(&store, "Tests", 10);
     store.pause(&failed.id, PausedBy::Person).unwrap();
     let theme = Theme::named(ThemeName::Dark);
@@ -147,9 +146,7 @@ fn the_dock_shows_the_nearest_alarm_and_a_count() {
         .unwrap()
         .timestamp_millis();
     assert_eq!(row(&view), " ◷ Dec 3 09:00 · look at CI run 123");
-    assert!(
-        alarm_activity_row(&AlarmsView::default(), now, &chrono::Utc, 40, &theme).is_none()
-    );
+    assert!(alarm_activity_row(&AlarmsView::default(), now, &chrono::Utc, 40, &theme).is_none());
 }
 
 #[test]
@@ -352,11 +349,7 @@ impl Backend for RecordingBackend {
         infallible(self.inner.scroll_region_up(region, line_count))
     }
 
-    fn scroll_region_down(
-        &mut self,
-        region: Range<u16>,
-        line_count: u16,
-    ) -> std::io::Result<()> {
+    fn scroll_region_down(&mut self, region: Range<u16>, line_count: u16) -> std::io::Result<()> {
         infallible(self.inner.scroll_region_down(region, line_count))
     }
 }
@@ -804,8 +797,7 @@ fn compact_queued_preview_frames_never_panic_or_escape_bounds() {
             state.enqueue_user_message(queued("queued")).unwrap();
             let textarea = TextArea::from(["draft"]);
             let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                    .unwrap();
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
 
             terminal
                 .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1060,8 +1052,8 @@ fn search_frame_shows_query_count_and_hardware_cursor() {
     state.replace_transcript_search_query("alpha");
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1137,8 +1129,8 @@ fn full_access_confirmation_renders_risk_and_defaults_to_cancel() {
     });
     let theme = Theme::named(ThemeName::Dark);
     let textarea = TextArea::from([""]);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(84, 22))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(84, 22)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1205,8 +1197,8 @@ fn user_input_questionnaire_renders_inline_without_skill_popup() {
     state.mention.phase = Some(SearchPhase::Complete);
     let theme = Theme::named(ThemeName::Dark);
     let textarea = TextArea::from(["$harness-creator: reply in Chinese"]);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1272,8 +1264,8 @@ fn user_input_choice_descriptions_share_one_display_column() {
     ));
     let theme = Theme::named(ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1379,8 +1371,8 @@ fn narrow_user_input_questionnaire_keeps_context_and_stacks_preview() {
     ));
     let theme = Theme::named(ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 18))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 18)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1438,8 +1430,8 @@ fn multi_question_confirmation_does_not_duplicate_header_across_border_and_navig
         );
     }
     let theme = Theme::named(ThemeName::Dark);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 31))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(121, 31)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1531,8 +1523,8 @@ fn narrow_search_frame_keeps_count_and_cursor_segment_without_composer_cursor() 
     state.replace_transcript_search_query("prefix-long-query-tail");
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::from(["COMPOSER_CURSOR_SENTINEL"]);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(18, 8))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(18, 8)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -1624,8 +1616,7 @@ fn a_streamed_reply_draws_its_bullet_once_across_chunks_and_the_tail() {
     let tail = ChatMessage::Assistant("closing paragraph".to_string());
 
     let chunk_lines = build_lines_for_message_after(None, &chunk, &theme, 80, 0, false, None);
-    let tail_lines =
-        build_lines_for_message_after(Some(&chunk), &tail, &theme, 80, 0, false, None);
+    let tail_lines = build_lines_for_message_after(Some(&chunk), &tail, &theme, 80, 0, false, None);
 
     assert_eq!(
         chunk_lines.first().map(ToString::to_string),
@@ -2201,8 +2192,8 @@ fn setup_security_notice_uses_theme_colors_and_no_empty_rows() {
     state.setup_step = 0;
     let theme = Theme::named(ThemeName::Dark);
     let textarea = crate::composer_textarea::make_setup_textarea(&theme);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .expect("draw");
@@ -3549,15 +3540,17 @@ fn welcome_chooses_the_largest_art_that_fits_above_the_text() {
         assert_eq!(rows.len(), start + block_height, "{width}x{height}");
         assert!(rows[..start].iter().all(|row| row.is_empty()));
         if let Some(art) = art {
-            let offset = usize::from(art == WelcomeArt::Large);
-            let indent = " ".repeat((width - art.columns()) / 2 - offset);
+            let indent = " ".repeat((width - art.columns()) / 2 - art.left_centre_correction());
             for (line, art_row) in lines[start..].iter().zip(art.lines(None)) {
                 assert_eq!(line.spans[0].content, indent);
                 assert_eq!(line.spans[1..], art_row);
             }
             assert!(rows[start + art.rows()].is_empty());
         }
-        assert_eq!(rows[start + art_height].trim(), "DeepAnvil  v0.0.0");
+        assert_eq!(
+            rows[start + art_height].trim(),
+            "DEEPANVIL  DeepSeek workbench  v0.0.0"
+        );
     }
 }
 
@@ -3593,7 +3586,7 @@ fn welcome_centres_each_text_row_by_display_width() {
     let start = (20 - 7) * 42 / 100;
     assert_eq!(rows.len(), start + 7);
     for (row, expected) in rows[start..].iter().zip([
-        "DeepAnvil  v0.0.0",
+        "DEEPANVIL  DeepSeek workbench  v0.0.0",
         "",
         "deepseek-flash · max · suggest",
         "~/工作/deepanvil · git:main",
@@ -3615,10 +3608,10 @@ fn welcome_fits_overlong_rows_and_keeps_the_title_in_a_very_short_window() {
     let state = untrusted_welcome_state();
     let one_row = welcome_text_in(&state, 80, 1);
     assert_eq!(one_row.len(), 1);
-    assert_eq!(one_row[0].trim(), "DeepAnvil  v0.0.0");
+    assert_eq!(one_row[0].trim(), "DEEPANVIL  DeepSeek workbench  v0.0.0");
     let short = welcome_text_in(&state, 80, 7);
     assert_eq!(short.len(), 3);
-    assert!(short[2].trim().starts_with("DeepAnvil  v"));
+    assert!(short[2].trim().starts_with("DEEPANVIL  DeepSeek workbench  v"));
     for width in 1..=60 {
         let rows = welcome_text_in(&state, width, 20);
         assert!(
@@ -3641,7 +3634,7 @@ fn welcome_notices_take_space_from_the_art_before_they_cut_the_text() {
     let block_height = 14 + 1 + 7 + 2;
     let start = (31 - block_height) * 42 / 100;
     assert_eq!(rows.len(), start + block_height);
-    assert_eq!(rows[start + 15].trim(), "DeepAnvil  v0.0.0");
+    assert_eq!(rows[start + 15].trim(), "DEEPANVIL  DeepSeek workbench  v0.0.0");
     let notice = "ℹ Model changed.";
     assert_eq!(
         rows.last().unwrap(),
@@ -3737,18 +3730,21 @@ fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
             .draw(|frame| render(frame, &mut state, &textarea, &theme))
             .unwrap();
         let area = state.viewport.transcript_area.unwrap();
-        let x = area.x + (area.width - 34) / 2 - 1;
+        let x = area.x + (area.width - 34) / 2;
         let y = area.y + ((area.height - 29) * 42 / 100).max(1);
         let still = terminal.backend().inner().buffer();
-        let body = color_level.adapt_color(Color::Rgb(91, 124, 255));
-        assert_eq!(still[(x + 23, y + 1)].symbol(), "▀");
-        assert_eq!(still[(x + 23, y + 1)].fg, body);
-        assert_eq!(still[(x + 23, y + 1)].bg, body);
-        assert_eq!(still[(x + 21, y + 1)].symbol(), "▄");
-        assert_eq!(still[(x + 21, y + 1)].fg, body);
-        assert_eq!(still[(x + 21, y + 1)].bg, Color::Reset);
-        // Frame 0 puts the centre drop at canvas (9, 4), above the sprite.
-        let drop_position = (x + 9, y + 2);
+        let body = color_level.adapt_color(Color::Rgb(255, 140, 66));
+        // Top face of the deepanvil: rows 10 and 11 of the sprite are both body-coloured.
+        assert_eq!(still[(x + 5, y + 6)].symbol(), "▀");
+        assert_eq!(still[(x + 5, y + 6)].fg, body);
+        assert_eq!(still[(x + 5, y + 6)].bg, body);
+        // Left edge where the waist widens into the foot: the lower half of the cell
+        // is body, the upper half is empty.
+        assert_eq!(still[(x + 9, y + 12)].symbol(), "▄");
+        assert_eq!(still[(x + 9, y + 12)].fg, body);
+        assert_eq!(still[(x + 9, y + 12)].bg, Color::Reset);
+        // Frame 0 puts the centre spark at canvas (17, 6), above the deepanvil.
+        let drop_position = (x + 17, y + 3);
         assert_eq!(still[drop_position].symbol(), " ");
 
         let now = Instant::now();
@@ -3759,7 +3755,7 @@ fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
             .unwrap();
         let spout = &terminal.backend().inner().buffer()[drop_position];
         assert_eq!(spout.symbol(), "▀");
-        assert_eq!(spout.fg, color_level.adapt_color(Color::Rgb(150, 175, 255)));
+        assert_eq!(spout.fg, color_level.adapt_color(Color::Rgb(255, 208, 120)));
         assert_eq!(spout.bg, Color::Reset);
 
         assert!(
@@ -3791,7 +3787,7 @@ fn the_welcome_redraws_when_its_content_or_height_changes() {
 
     let short = frame_string(&mut state, 90, 16);
     assert!(!short.contains(['▀', '▄']), "{short}");
-    assert!(short.contains("DeepAnvil  v"), "{short}");
+    assert!(short.contains("DEEPANVIL  DeepSeek workbench  v"), "{short}");
 }
 
 #[test]
@@ -3971,15 +3967,13 @@ fn surface_layout_keeps_goal_queue_status_and_a_transcript_row_at_eighty_by_twel
         crate::command_surface::SurfaceData::Fixture(vec![]),
     );
     state.command_surface.as_mut().unwrap().data =
-        crate::command_surface::SurfaceData::Fixture(vec![
-            crate::command_surface::SurfaceItem {
-                id: "one".into(),
-                title: "First thread".into(),
-                meta: Vec::new(),
-                marker: None,
-                group: None,
-            },
-        ]);
+        crate::command_surface::SurfaceData::Fixture(vec![crate::command_surface::SurfaceItem {
+            id: "one".into(),
+            title: "First thread".into(),
+            meta: Vec::new(),
+            marker: None,
+            group: None,
+        }]);
 
     let frame = frame_string(&mut state, 80, 12);
 
@@ -4003,8 +3997,8 @@ fn long_goal_objective_keeps_status_visible_on_one_line() {
     state.replace_current_goal_for_test(Some(goal));
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let width = 80u16;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).expect("test backend");
 
     terminal
         .draw(|frame| {
@@ -4036,8 +4030,8 @@ fn waiting_approval_does_not_render_composer_under_dialog() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -4062,8 +4056,8 @@ fn completed_plan_renders_implementation_prompt_without_composer() {
     });
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -4090,8 +4084,8 @@ fn waiting_approval_renders_numeric_shortcuts_in_semantic_order() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -4129,8 +4123,8 @@ fn an_approval_shows_the_whole_command_even_if_it_carries_escape_sequences() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .expect("draw");
@@ -4171,8 +4165,8 @@ fn waiting_permission_approval_renders_specific_risk_title() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -4199,8 +4193,8 @@ fn approval_dialog_keeps_actions_visible_with_long_content() {
         mcp_definition_changed: false,
     });
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).expect("test backend");
 
     terminal
         .draw(|frame| {
@@ -4336,9 +4330,7 @@ fn a_diff_taller_than_the_approval_panel_pages_with_pgup_and_pgdn() {
     );
     assert!(!first.contains("+added line 13 "), "{first}");
 
-    crate::approval_dialog_actions::handle_approval_dialog_key(
-        &page_down, &mut state, &action_tx,
-    );
+    crate::approval_dialog_actions::handle_approval_dialog_key(&page_down, &mut state, &action_tx);
     let second = frame_string(&mut state, 80, 36);
     assert!(second.contains("+added line 13 "), "{second}");
     assert!(second.contains("… lines 13–24 of 40"), "{second}");
@@ -4373,8 +4365,8 @@ fn long_slash_and_mention_menus_keep_selection_visible() {
             .collect(),
         selected: 19,
     });
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).expect("test backend");
     terminal
         .draw(|frame| {
             render_slash_menu(frame, frame.area(), Rect::new(0, 18, 70, 1), &state, &theme);
@@ -4403,13 +4395,7 @@ fn long_slash_and_mention_menus_keep_selection_visible() {
     state.mention.phase = Some(deepanvil_file_search::SearchPhase::Complete);
     terminal
         .draw(|frame| {
-            render_mention_candidates(
-                frame,
-                frame.area(),
-                Rect::new(0, 18, 70, 1),
-                &state,
-                &theme,
-            );
+            render_mention_candidates(frame, frame.area(), Rect::new(0, 18, 70, 1), &state, &theme);
         })
         .expect("draw");
     let rendered = format!("{:?}", terminal.backend().buffer());
@@ -4497,18 +4483,12 @@ fn skill_picker_uses_compact_dollar_rows_and_interaction_hint() {
         })
         .collect();
     state.mention.selected = 12;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 12)).expect("test backend");
 
     terminal
         .draw(|frame| {
-            render_mention_candidates(
-                frame,
-                frame.area(),
-                Rect::new(0, 10, 70, 1),
-                &state,
-                &theme,
-            );
+            render_mention_candidates(frame, frame.area(), Rect::new(0, 10, 70, 1), &state, &theme);
         })
         .expect("draw");
     let rendered = terminal
@@ -4679,18 +4659,12 @@ fn mention_popup_highlights_unicode_character_indices() {
         },
     )];
     state.mention.phase = Some(SearchPhase::Complete);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6)).expect("test backend");
 
     terminal
         .draw(|frame| {
-            render_mention_candidates(
-                frame,
-                frame.area(),
-                Rect::new(0, 5, 20, 1),
-                &state,
-                &theme,
-            );
+            render_mention_candidates(frame, frame.area(), Rect::new(0, 5, 20, 1), &state, &theme);
         })
         .expect("draw");
 
@@ -4718,18 +4692,12 @@ fn mention_popup_renders_in_a_narrow_terminal() {
     )];
     state.mention.phase = Some(SearchPhase::Scanning);
     state.mention.progress.scanned_paths = 10;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 5))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 5)).expect("test backend");
 
     terminal
         .draw(|frame| {
-            render_mention_candidates(
-                frame,
-                frame.area(),
-                Rect::new(0, 4, 12, 1),
-                &state,
-                &theme,
-            );
+            render_mention_candidates(frame, frame.area(), Rect::new(0, 4, 12, 1), &state, &theme);
         })
         .expect("draw");
 
@@ -4755,8 +4723,8 @@ fn cached_frames_do_not_scan_offscreen_tool_outputs_for_image_markers() {
     state.push_message(ChatMessage::Assistant("older\n".repeat(20)));
     state.push_message(tool.clone());
     state.push_message(ChatMessage::Assistant("newer\n".repeat(20)));
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 6)).expect("test backend");
 
     for follow_tail in [true, false] {
         state.viewport.auto_scroll = follow_tail;
@@ -4815,8 +4783,8 @@ fn live_pane_honours_scroll_offset_when_content_overflows() {
         .messages
         .push(ChatMessage::Assistant(body.clone()));
     auto.viewport.auto_scroll = true;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6)).expect("test backend");
     terminal
         .draw(|frame| {
             let area = frame.area();
@@ -4838,8 +4806,8 @@ fn live_pane_honours_scroll_offset_when_content_overflows() {
         .push(ChatMessage::Assistant(body));
     scrolled.viewport.auto_scroll = false;
     scrolled.viewport.scroll_offset = 0;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6)).expect("test backend");
     terminal
         .draw(|frame| {
             let area = frame.area();
@@ -4869,8 +4837,8 @@ fn live_pane_auto_scrolls_cjk_content_to_the_tail() {
     state.transcript.messages.push(ChatMessage::Assistant(body));
     state.viewport.auto_scroll = true;
 
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8)).expect("test backend");
     terminal
         .draw(|frame| {
             let area = frame.area();
@@ -5113,9 +5081,7 @@ fn a_cancel_during_backoff_clears_the_retry_status() {
     state.update(crate::protocol::TuiEvent::ProviderRetry(Some(
         retry.clone(),
     )));
-    assert!(
-        status_text(&state, 120).contains("Retrying in 2s (attempt 1 of 5): provider is busy")
-    );
+    assert!(status_text(&state, 120).contains("Retrying in 2s (attempt 1 of 5): provider is busy"));
     state.update(crate::protocol::TuiEvent::ProviderRetry(None));
     assert!(!status_text(&state, 120).contains("Retrying"));
     state.update(crate::protocol::TuiEvent::ProviderRetry(Some(retry)));
@@ -5562,8 +5528,8 @@ fn jump_pill_appears_when_scrolled_up_and_leaves_with_follow() {
             expanded: false,
         });
     }
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
     let mut draw = |state: &mut AppState| {
         terminal
             .draw(|frame| render(frame, state, &textarea, &theme))
@@ -5626,8 +5592,8 @@ fn monochrome_jump_pill_reverses_completed_buffer_cells() {
             expanded: false,
         });
     }
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -5661,8 +5627,7 @@ fn jump_to_bottom_pill_sits_on_the_composer_rule_when_scrolled_up() {
     let theme = Theme::named(ThemeName::Dark);
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .unwrap();
@@ -5722,8 +5687,7 @@ fn jump_to_bottom_pill_falls_back_below_the_transcript_when_the_composer_is_hidd
     let theme = Theme::named(ThemeName::Dark);
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .unwrap();
@@ -5755,8 +5719,8 @@ fn monochrome_selection_reverses_completed_transcript_buffer_cells() {
     });
     let pos = crate::selection::SelectionPos { row: 0, col: 0 };
     state.viewport.selection = Some(crate::selection::TranscriptSelection::begin(pos));
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -5785,8 +5749,8 @@ fn copy_notice_overlays_input_border_and_expires() {
         Some("hello")
     );
 
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
     let mut draw = |state: &mut AppState| {
         terminal
             .draw(|frame| render(frame, state, &textarea, &theme))
@@ -5844,7 +5808,10 @@ fn welcome_notices_move_into_the_transcript_in_order() {
 
     state.push_message(ChatMessage::User("First prompt".into()));
     let transcript = frame_string(&mut state, 100, 40);
-    assert!(!transcript.contains("DeepAnvil  v"), "{transcript}");
+    assert!(
+        !transcript.contains("DEEPANVIL  DeepSeek workbench  v"),
+        "{transcript}"
+    );
     let first = transcript.find("ℹ Model changed.").unwrap();
     let second = transcript.find("ℹ Stopped 1 run").unwrap();
     assert!(first < second && second < transcript.find("First prompt").unwrap());
@@ -5858,7 +5825,10 @@ fn overflowing_welcome_notices_keep_the_title_in_view_and_can_be_scrolled() {
     }
 
     let frame = frame_string(&mut state, 80, 12);
-    assert!(frame.contains("DeepAnvil  v0.0.0"), "{frame}");
+    assert!(
+        frame.contains("DEEPANVIL  DeepSeek workbench  v0.0.0"),
+        "{frame}"
+    );
     assert!(frame.contains("ℹ Early notice 1"), "{frame}");
     assert!(!frame.contains("ℹ Early notice 12"), "{frame}");
 
@@ -5873,7 +5843,10 @@ fn restored_history_is_rendered_after_early_notices_without_the_welcome() {
     state.push_action_receipt("Early notice.");
     state.startup_history_pending = true;
     let loading = frame_string(&mut state, 100, 40);
-    assert!(!loading.contains("DeepAnvil  v"), "{loading}");
+    assert!(
+        !loading.contains("DEEPANVIL  DeepSeek workbench  v"),
+        "{loading}"
+    );
     state.update(TuiEvent::HistoryLoaded {
         agent_lines: Default::default(),
         messages: vec![ChatMessage::Assistant("Restored reply".into())],
@@ -5881,7 +5854,7 @@ fn restored_history_is_rendered_after_early_notices_without_the_welcome() {
         label: "Resumed saved conversation.".into(),
     });
     let frame = frame_string(&mut state, 100, 40);
-    assert!(!frame.contains("DeepAnvil  v"), "{frame}");
+    assert!(!frame.contains("DEEPANVIL  DeepSeek workbench  v"), "{frame}");
     assert!(
         frame.find("ℹ Early notice.").unwrap() < frame.find("Restored reply").unwrap(),
         "{frame}"
@@ -5905,7 +5878,10 @@ fn a_fresh_welcome_does_not_inherit_the_previous_transcripts_scroll_height() {
         state.push_action_receipt(&format!("Early notice {n}"));
     }
     let frame = frame_string(&mut state, 80, 12);
-    assert!(frame.contains("DeepAnvil  v0.0.0"), "{frame}");
+    assert!(
+        frame.contains("DEEPANVIL  DeepSeek workbench  v0.0.0"),
+        "{frame}"
+    );
     assert!(frame.contains("ℹ Early notice 1"), "{frame}");
 }
 
@@ -5979,7 +5955,10 @@ fn welcome_screen_text_is_selectable_and_copyable() {
         .pending_clipboard_copy
         .as_deref()
         .expect("welcome text should be copyable");
-    assert!(copied.contains("DeepAnvil  v0.0.0"), "{copied}");
+    assert!(
+        copied.contains("DEEPANVIL  DeepSeek workbench  v0.0.0"),
+        "{copied}"
+    );
     assert!(copied.contains("ℹ Model changed."), "{copied}");
 }
 
@@ -6001,8 +5980,8 @@ fn long_plan_steps_and_tool_targets_stay_on_single_rows() {
             },
         ],
     )));
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 4))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 4)).expect("test backend");
     terminal
         .draw(|frame| {
             let area = frame.area();
@@ -6167,8 +6146,7 @@ fn running_child_activity_line_after_projection_rebuild_does_not_offer_interrupt
             input_context: None,
             projection: Box::new(projection),
         });
-        for event in
-            TuiSurfaceProjection::for_conversation(&snapshot, None).hydrate_open_streams()
+        for event in TuiSurfaceProjection::for_conversation(&snapshot, None).hydrate_open_streams()
         {
             state.update(event);
         }
@@ -6318,10 +6296,7 @@ fn active_goal_activity_line_adds_persisted_and_live_elapsed_time() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     state.status = AppStatus::Running;
-    state.replace_current_goal_for_test(Some(goal_with_elapsed(
-        ThreadGoalStatus::Active,
-        13 * 60,
-    )));
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, 13 * 60)));
     state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
 
     let text = activity_line(&state, &theme).expect("running shows an activity line");
@@ -6334,10 +6309,7 @@ fn active_goal_activity_line_never_decreases_across_continuations() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     state.status = AppStatus::Running;
-    state.replace_current_goal_for_test(Some(goal_with_elapsed(
-        ThreadGoalStatus::Active,
-        13 * 60,
-    )));
+    state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, 13 * 60)));
     state.running_started_at = Some(Instant::now() - Duration::from_secs(10));
     let first = activity_line(&state, &theme).unwrap();
 
@@ -6608,8 +6580,8 @@ fn idle_default_view_renders_each_active_subagent_activity() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -6640,16 +6612,15 @@ fn default_agent_dock_is_stable_and_reports_overflow() {
         })
         .collect::<Vec<_>>();
 
-    let lines: Vec<String> =
-        background_task_activity_lines(&tasks, &theme, 0, None, false, 100)
-            .into_iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
+    let lines: Vec<String> = background_task_activity_lines(&tasks, &theme, 0, None, false, 100)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
 
     assert_eq!(lines.len(), 11);
     assert_eq!(lines[0], " ● Agents 5 active · /agents view");
@@ -6857,18 +6828,11 @@ fn the_tasks_dock_hint_lists_only_keys_that_do_something() {
         " Shift+↑↓ select · Enter approve · Esc close"
     );
     // During a running turn Enter leaves the approval for later.
-    let running = background_task_activity_rows(
-        &[approval],
-        &theme,
-        0,
-        Default::default(),
-        true,
-        false,
-        100,
-    )
-    .into_iter()
-    .map(|(line, _)| line)
-    .collect::<Vec<_>>();
+    let running =
+        background_task_activity_rows(&[approval], &theme, 0, Default::default(), true, false, 100)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect::<Vec<_>>();
     assert_eq!(lines_text(&running).pop().unwrap(), " Esc close");
 }
 
@@ -7073,8 +7037,8 @@ fn workflows_panel_renders_async_subagent_tasks() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 16))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 16)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7169,8 +7133,8 @@ fn workflows_panel_renders_selected_workflow_agent_rows() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(180, 30))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(180, 30)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7191,8 +7155,7 @@ fn workflows_panel_renders_selected_workflow_agent_rows() {
     assert!(!rendered.contains("/tmp/agent-1.json"));
     assert!(rendered.contains("run workflow-run-1"));
     assert!(
-        rendered
-            .contains("script /repo/.deepanvil/workflow-sessions/s1/workflow-runs/run-1/script.js")
+        rendered.contains("script /repo/.deepanvil/workflow-sessions/s1/workflow-runs/run-1/script.js")
     );
     assert!(rendered.contains("launch name=audit args={\"target\":\"src\"}"));
     assert!(rendered.contains("failures 1"));
@@ -7219,8 +7182,8 @@ fn agents_panel_renders_all_workflow_agent_rows() {
     state.select_next_agent();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7257,8 +7220,8 @@ fn agent_switcher_keeps_ordinary_subagent_in_bottom_dock() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7343,8 +7306,8 @@ fn agent_workspace_renders_summary_focus_and_truthful_actions() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7381,8 +7344,8 @@ fn workflow_owned_agent_focus_does_not_advertise_unsupported_controls() {
     state.select_next_agent();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7416,8 +7379,8 @@ fn agent_workspace_keeps_status_and_composer_visible_in_a_narrow_terminal() {
     // prompt, bottom rule) regardless of the textarea's own block, so the
     // workspace panel needs the same two extra rows it always effectively
     // rendered under to keep every hint line visible.
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 14))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(52, 14)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7488,8 +7451,8 @@ fn agent_workspace_renders_the_typed_safe_transcript_checkpoint() {
     });
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7768,8 +7731,8 @@ fn workflows_panel_renders_selected_task_error_detail() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7828,8 +7791,8 @@ fn workflows_panel_renders_selected_task_multiline_error_detail() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 14))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 14)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7942,8 +7905,8 @@ fn workflows_panel_renders_selected_task_result_detail() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -7978,8 +7941,8 @@ fn workflows_panel_renders_expanded_child_tasks_with_tree_indentation() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8059,8 +8022,8 @@ fn workflows_panel_renders_contextual_action_hints_for_selected_task() {
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8149,8 +8112,8 @@ fn workflows_panel_renders_foreground_action_hint_for_backgrounded_main_session(
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8217,8 +8180,8 @@ fn workflows_panel_renders_approval_action_hint_for_selected_background_approval
     }]);
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8395,8 +8358,8 @@ fn composer_renders_two_rules_and_a_prompt_without_side_borders() {
     let theme = Theme::named(ThemeName::Dark);
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).expect("test backend");
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .expect("draw");
@@ -8496,11 +8459,7 @@ fn composer_internal_grapheme_keeps_intact_width_and_cursor_cell() {
         let layout = textarea_visual_layout(&textarea, width);
         let area = Rect::new(0, 0, width as u16, 1);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
-        ratatui::widgets::Widget::render(
-            Paragraph::new(layout.lines.clone()),
-            area,
-            &mut buffer,
-        );
+        ratatui::widgets::Widget::render(Paragraph::new(layout.lines.clone()), area, &mut buffer);
 
         assert_eq!(layout.lines.len(), 1, "{text:?}");
         assert_eq!(layout.lines[0].to_string(), text, "{text:?}");
@@ -8708,8 +8667,7 @@ fn composer_frame_reuses_the_height_layout_for_rendering() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::from(["x".repeat(500)]);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
     reset_textarea_grapheme_tokenization_count();
 
     terminal
@@ -8726,8 +8684,7 @@ fn hardware_cursor_matches_idle_composer_software_cursor() {
     let mut textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
     textarea.insert_str("ab界");
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8750,8 +8707,7 @@ fn hardware_cursor_matches_wrapped_cjk_composer_software_cursor() {
     let mut textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
     textarea.insert_str("界界界界");
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 10)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 10)).unwrap();
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8849,8 +8805,7 @@ fn exact_width_synthetic_row_completed_draw_uses_next_row_first_cell() {
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let mut textarea = TextArea::from(["界"]);
     textarea.move_cursor(ratatui_textarea::CursorMove::End);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(2, 2)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(2, 2)).unwrap();
 
     terminal
         .draw(|frame| {
@@ -8949,8 +8904,7 @@ fn compact_tall_slash_menu_keeps_cursor_on_reversed_composer_cell() {
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -8991,8 +8945,7 @@ fn compact_tall_mention_menu_keeps_cursor_on_reversed_composer_cell() {
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -9102,8 +9055,7 @@ fn the_api_key_field_has_the_rounded_border_every_panel_has() {
     state.setup_step = 1;
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = crate::composer_textarea::make_setup_textarea(&theme);
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .unwrap();
@@ -9122,6 +9074,75 @@ fn the_api_key_field_has_the_rounded_border_every_panel_has() {
 }
 
 #[test]
+fn setup_page_renders_api_key_and_api_url_fields() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 1;
+    state.setup_base_url = "https://api.example.com/v1".to_string();
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = crate::composer_textarea::make_setup_field_textarea(&theme, 0, "sk-secret");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(84, 24)).unwrap();
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    assert!(rendered.contains("Step 1: API Key & URL"), "{rendered}");
+    assert!(rendered.contains("API Key"), "{rendered}");
+    assert!(rendered.contains("API URL"), "{rendered}");
+    assert!(rendered.contains("https://api.example.com/v1"), "{rendered}");
+    assert!(rendered.contains("Ctrl+R fetch models"), "{rendered}");
+    assert!(!rendered.contains("sk-secret"), "{rendered}");
+}
+
+#[test]
+fn setup_model_step_lists_fetched_models_without_prices() {
+    let mut state = test_state();
+    state.status = AppStatus::Setup;
+    state.setup_step = 2;
+    state.provider = deepanvil_core::config::ProviderKind::OpenAiCompatible;
+    state.provider_base_url = Some("https://api.example.com/v1".to_string());
+    state.setup_status = Some("Fetched 2 models from https://api.example.com/v1.".to_string());
+    state.setup_models = vec![
+        crate::types::SetupModelChoice {
+            id: "provider-model-a".into(),
+            enabled: true,
+        },
+        crate::types::SetupModelChoice {
+            id: "provider-model-b".into(),
+            enabled: false,
+        },
+    ];
+    let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
+    let textarea = crate::composer_textarea::make_setup_textarea(&theme);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(84, 24)).unwrap();
+    terminal
+        .draw(|frame| render(frame, &mut state, &textarea, &theme))
+        .unwrap();
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    assert!(rendered.contains("Step 2: Select Models"), "{rendered}");
+    assert!(rendered.contains("provider-model-a"), "{rendered}");
+    assert!(rendered.contains("[x] provider-model-a"), "{rendered}");
+    assert!(rendered.contains("[ ] provider-model-b"), "{rendered}");
+    assert!(rendered.contains("Space toggle"), "{rendered}");
+    assert!(!rendered.contains("/M in"), "{rendered}");
+    assert!(!rendered.contains("US$"), "{rendered}");
+}
+
+#[test]
 fn setup_cursor_uses_masked_api_key_cell() {
     let mut state = test_state();
     state.status = AppStatus::Setup;
@@ -9129,17 +9150,15 @@ fn setup_cursor_uses_masked_api_key_cell() {
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let mut textarea = crate::composer_textarea::make_setup_textarea(&theme);
     textarea.insert_str("密钥abc");
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20)).unwrap();
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .unwrap();
 
-    // x=13: one border cell plus one padding cell in from the popup's
-    // left edge (`panel_block`'s interior padding, I2), then the
-    // textarea's own inset up to the masked cursor cell.
-    let cursor = Position::new(13, 13);
+    // The popup starts at x=10,y=8 on a 70x20 terminal; one panel border and
+    // one inner cell put the key field's cursor at x=11,y=9.
+    let cursor = Position::new(11, 9);
     terminal.backend_mut().assert_cursor_position(cursor);
     let buffer = terminal.backend().buffer();
     let rendered = buffer
@@ -9163,7 +9182,7 @@ fn setup_cursor_events_match_the_active_setup_step() {
     let mut textarea = crate::composer_textarea::make_setup_textarea(&theme);
     textarea.insert_str("密钥abc");
 
-    for setup_step in [0, 1, 2] {
+    for setup_step in [0, 1, 2, 3] {
         let mut state = test_state();
         state.status = AppStatus::Setup;
         state.setup_step = setup_step;
@@ -9197,11 +9216,10 @@ fn setup_cursor_events_match_the_active_setup_step() {
                 0,
                 "{cursor_events:?}"
             );
-            // x=13: `panel_block`'s border-plus-padding inset (I2); see
-            // `setup_cursor_uses_masked_api_key_cell`.
+            // See `setup_cursor_uses_masked_api_key_cell`.
             assert_eq!(
                 moves,
-                [CursorEvent::Move(Position::new(13, 13))],
+                [CursorEvent::Move(Position::new(11, 9))],
                 "{cursor_events:?}"
             );
             let rendered = terminal
@@ -9702,8 +9720,8 @@ fn composer_render_soft_wraps_long_pasted_lines() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::from(vec!["alpha bravo charlie".to_string()]);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 8))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 8)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -9863,8 +9881,8 @@ fn streaming_newline_gate_hides_partial_source_until_completion_frame() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).expect("test backend");
 
     state.update(TuiEvent::MessageDelta(
         "visible line\nhidden half".to_string(),
@@ -9905,8 +9923,8 @@ fn streaming_table_holdback_reveals_the_whole_table_at_one_boundary() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).expect("test backend");
 
     for delta in ["| Name | Value |\n", "|---|---|\n", "| A | 1 |\n"] {
         state.update(TuiEvent::MessageDelta(delta.to_string()));
@@ -9949,8 +9967,8 @@ fn streaming_auto_follow_tracks_checkpoints_without_showing_partial_tail() {
     let mut state = test_state();
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).expect("test backend");
 
     for index in 0..100 {
         state.update(TuiEvent::MessageDelta(format!("block {index:03}\n\n")));
@@ -10019,8 +10037,8 @@ fn completed_turn_keeps_tail_marker_visible_after_large_diff() {
 
     let theme = Theme::named(deepanvil_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
 
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
@@ -10090,9 +10108,7 @@ fn completed_table_tail_state() -> AppState {
     answer.push_str(
         "[thinking] The HTML report has been created. Let me provide a summary to the user.\n",
     );
-    answer.push_str(
-        "报告已生成，保存至 `/Users/bytedance/美股走势分析报告_2026年7月.html`。\n\n",
-    );
+    answer.push_str("报告已生成，保存至 `/Users/bytedance/美股走势分析报告_2026年7月.html`。\n\n");
     answer.push_str("📊 报告核心亮点\n\n");
     answer.push_str("| 章节 | 内容 |\n");
     answer.push_str("| --- | --- |\n");
@@ -10224,8 +10240,8 @@ fn streaming_deltas_keep_the_newest_line_visible_without_user_input() {
         turn: 1,
         task: None,
     });
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
 
     for index in 0..120u32 {
         state.update(TuiEvent::MessageDelta(format!(
@@ -10267,8 +10283,8 @@ fn stray_wheel_up_on_first_screen_does_not_break_streaming_follow() {
         turn: 1,
         task: None,
     });
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
 
     for index in 0..60u32 {
         state.update(TuiEvent::MessageDelta(format!(
@@ -10310,8 +10326,8 @@ fn scrolling_back_to_bottom_mid_stream_re_arms_follow() {
         turn: 1,
         task: None,
     });
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
 
     let mut draw = |state: &mut AppState| {
         if state.viewport.auto_scroll {
@@ -10396,8 +10412,8 @@ fn overflowing_transcript_keeps_input_and_status_pinned() {
     let textarea =
         crate::composer_textarea::make_textarea(&crate::vim::VimState::new(false), &theme);
     let h = 24u16;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, h))
-        .expect("test backend");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, h)).expect("test backend");
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .expect("draw");
@@ -10574,7 +10590,10 @@ fn monochrome_welcome_keeps_the_centred_text() {
     let text = lines_text(&build_welcome_lines(&state, &theme, 100, 40));
     let start = (40 - 7) * 42 / 100;
     assert_eq!(text.len(), start + 7, "{text:?}");
-    assert_eq!(text[start], format!("{}DeepAnvil  v0.0.0", " ".repeat(43)));
+    assert_eq!(
+        text[start],
+        format!("{}DEEPANVIL  DeepSeek workbench  v0.0.0", " ".repeat(31))
+    );
     assert!(text.iter().all(|row| !row.contains(['▀', '▄'])), "{text:?}");
 }
 

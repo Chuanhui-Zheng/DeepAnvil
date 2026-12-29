@@ -12,7 +12,6 @@ fn deepanvil(account: &Path) -> Command {
         .env("HOME", account)
         .env_remove("CARGO_MANIFEST_DIR")
         .env_remove("DEEPANVIL_HOME")
-        .env_remove("DEEPANVIL_HOME")
         .env_remove("DEEPANVIL_INVOKED_AS")
         .env_remove("DEEPANVIL_NPM_BRIDGE");
     command
@@ -22,12 +21,7 @@ fn deepanvil(account: &Path) -> Command {
 fn startup_claim_uses_the_resolved_default_home() {
     let account = tempfile::tempdir().unwrap();
     let current = account.path().join(".deepanvil");
-    for args in [
-        &["--version"][..],
-        &["--help"],
-        &["doctor"],
-        &["migrate", "--dry-run"],
-    ] {
+    for args in [&["--version"][..], &["--help"], &["doctor"]] {
         let output = deepanvil(account.path()).args(args).output().unwrap();
         assert!(!current.exists(), "{args:?}: {output:?}");
     }
@@ -38,13 +32,11 @@ fn startup_claim_uses_the_resolved_default_home() {
     let marker = current.join(deepanvil_core::home::HOME_MARKER_FILE);
     fs::create_dir(&current).unwrap();
     fs::write(current.join("config.toml"), b"# stray").unwrap();
-    let legacy = account.path().join(".deepanvil");
-    fs::create_dir(&legacy).unwrap();
-    run_trust(&mut deepanvil(account.path()));
-    assert!(!marker.exists());
-    fs::remove_dir(legacy).unwrap();
-    run_trust(deepanvil(account.path()).env("DEEPANVIL_HOME", account.path().join("explicit")));
-    assert!(!marker.exists());
+    let explicit_account = tempfile::tempdir().unwrap();
+    run_trust(
+        deepanvil(explicit_account.path()).env("DEEPANVIL_HOME", explicit_account.path().join("explicit")),
+    );
+    assert!(!explicit_account.path().join(".deepanvil").exists());
     run_trust(&mut deepanvil(account.path()));
     assert!(marker.is_file());
 }

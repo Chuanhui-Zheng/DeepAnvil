@@ -5,6 +5,7 @@ pub mod deepseek_fixture;
 pub mod deepseek_http;
 pub mod http_client;
 pub mod key_check;
+pub mod profile;
 pub mod prompt_cache;
 mod replay_prefix;
 pub mod streaming;
@@ -212,7 +213,12 @@ pub fn call(
                 }
             }
         }
-        ProviderKind::DeepSeek => deepseek_http::call(conversation, config),
+        ProviderKind::DeepSeek
+        | ProviderKind::OpenCodeConsole
+        | ProviderKind::OpenCodeConsoleGo
+        | ProviderKind::OpenAiCompatible => {
+            deepseek_http::call_for_kind(kind, conversation, config)
+        }
     }
 }
 
@@ -780,12 +786,16 @@ async fn call_streaming_async_with_output_budget(
             }
             response
         }
-        ProviderKind::DeepSeek => match max_output_tokens {
+        ProviderKind::DeepSeek
+        | ProviderKind::OpenCodeConsole
+        | ProviderKind::OpenCodeConsoleGo
+        | ProviderKind::OpenAiCompatible => match max_output_tokens {
             Some(max_output_tokens) => {
                 let timeout = bounded_timeout.expect("bounded output requires a bounded timeout");
                 // The bounded facade owns its timeout and partial fallback.
                 let default_budget = http_client::RetryBudget::new(5, timeout, None);
-                deepseek_http::call_streaming_async_bounded_with_retry_budget(
+                deepseek_http::call_streaming_async_bounded_with_retry_budget_for_kind(
+                    kind,
                     conversation,
                     config,
                     cancel,
@@ -798,7 +808,8 @@ async fn call_streaming_async_with_output_budget(
             }
             None => match retry_budget {
                 Some(budget) => {
-                    deepseek_http::call_streaming_async_with_retry_budget(
+                    deepseek_http::call_streaming_async_with_retry_budget_for_kind(
+                        kind,
                         conversation,
                         config,
                         cancel,
@@ -808,7 +819,14 @@ async fn call_streaming_async_with_output_budget(
                     .await
                 }
                 None => {
-                    deepseek_http::call_streaming_async(conversation, config, cancel, on_step).await
+                    deepseek_http::call_streaming_async_for_kind(
+                        kind,
+                        conversation,
+                        config,
+                        cancel,
+                        on_step,
+                    )
+                    .await
                 }
             },
         },

@@ -1,0 +1,33 @@
+{
+  "name": "@deepanvil-agent/deepanvil",
+  "version": "1.0.1",
+  "description": "DeepAnvil: a DeepSeek-first terminal coding agent with multiple provider connections.",
+  "license": "MIT",
+  "bin": {
+    "deepanvil": "scripts/npm-deepanvil.js"
+  },
+  "scripts": {
+    "prepare": "node scripts/npm-prepare.mjs"
+  },
+  "files": [
+    "scripts/npm-deepanvil.js",
+    "scripts/npm-prepare.mjs",
+    ".npm-bin/",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    ".cargo/",
+    "crates/",
+    "src/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Chuanhui-Zheng/DeepAnvil.git"
+  },
+  "homepage": "https://chuanhui-zheng.github.io/DeepAnvil/",
+  "engines": {
+    "node": ">=16"
+  }
+}

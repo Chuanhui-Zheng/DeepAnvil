@@ -943,15 +943,10 @@ mod tests {
         let Some(repo) = committed_repo() else { return };
         let root = repo.path();
         fs::create_dir_all(root.join(".deepanvil/worktrees/folder-deepanvil")).unwrap();
-        fs::create_dir_all(root.join(".deepanvil/worktrees/folder-deepanvil")).unwrap();
-        repo_git(root, &["branch", "deepanvil/branch-deepanvil"]);
         repo_git(root, &["branch", "deepanvil/branch-deepanvil"]);
         let mut taken = read_worktrees(root).unwrap().taken;
         taken.sort();
-        assert_eq!(
-            taken,
-            ["branch-deepanvil", "branch-deepanvil", "folder-deepanvil", "folder-deepanvil"]
-        );
+        assert_eq!(taken, ["branch-deepanvil", "folder-deepanvil"]);
         let now = Local
             .with_ymd_and_hms(2026, 12, 13, 12, 0, 0)
             .single()
@@ -983,7 +978,6 @@ mod tests {
             base.join("wt-legacy-project").canonicalize().unwrap()
         );
         assert_eq!(new.branch.as_deref(), Some("deepanvil/wt-legacy-project"));
-        assert!(!root.join(".deepanvil").exists());
         let listing = read_worktrees(root).unwrap();
         assert!(
             listing
@@ -996,7 +990,7 @@ mod tests {
         assert!(!legacy.exists());
         assert_eq!(
             local_branches(root),
-            ["refs/heads/main", "refs/heads/deepanvil/wt-legacy-project"]
+            ["refs/heads/deepanvil/wt-legacy-project", "refs/heads/main"]
         );
     }
 
@@ -1037,14 +1031,14 @@ mod tests {
         );
         assert_eq!(
             local_branches(root),
-            ["refs/heads/main", "refs/heads/deepanvil/wt-branch"]
+            ["refs/heads/deepanvil/wt-branch", "refs/heads/main"]
         );
     }
 
     #[test]
     fn deepanvil_and_legacy_worktrees_belong_to_their_project() {
         let project = Path::new("projects").join("main");
-        for directory in [".deepanvil", ".deepanvil"] {
+        for directory in [".deepanvil"] {
             let worktree = project.join(directory).join("worktrees").join("wt-test");
             let place = deepanvil_worktree_of(&worktree).unwrap_or_else(|| {
                 panic!("{} should be recognized as a worktree", worktree.display())

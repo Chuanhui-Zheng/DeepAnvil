@@ -332,10 +332,11 @@ pub(crate) fn provider_config_for_agent_loop(
             }
         }
     }
+    let resolved_model = config.model.as_option().map(|model| config.resolve_model_id(&model));
     let mut provider_config = ProviderConfig {
         api_key: config.api_key.clone(),
         base_url: config.base_url.clone(),
-        model: config.model.as_option(),
+        model: resolved_model,
         reasoning_effort: config.reasoning_effort,
         tools_override,
         mcp_registry: Some(mcp_registry.clone()),
@@ -961,10 +962,12 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             provider: ProviderKind::Mock,
             model: ModelSelection::from_unchecked(Some("mock".to_string())),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             approval_mode: ApprovalMode::Suggest,
             startup_approval_mode: None,
             execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
@@ -1189,10 +1192,10 @@ mod tests {
         assert_eq!(
             patch_prefix_digests(),
             [
-                "fac8dbcf9d0df13477d7c7c913fb44b257a555345ddeaad8e1015f023626f55f",
-                "2c78454b32b28ee40823e7307275467d9edca10f260cb50a68ca9f915d5a03bb",
-                "0db99a672899a45a458ec8cb48f5ec2eacf9be4cbb50caabf5bc897021b54c73",
-                "c83b81736c7d4c823d33c6f4cfa4b074e37f1b0534ce68f2f7f9d62212798e16",
+                "01328801ae32aa234b2f0b2db52817e5e50479463df7b07d2ede663dbc703b97",
+                "a6021178da1d87dbbde6c0676b291685d035942b7c12e6b919d3afa16b86183f",
+                "d01fe8a3cd39dbfad954524ae4cc4bfefb6e6778e686a545967e23e08162f67b",
+                "bb895579f04a9efef81e9810d0ae29fc74f0cf0a6fe1c85d959b7a629ce8b8e0",
             ]
         );
     }

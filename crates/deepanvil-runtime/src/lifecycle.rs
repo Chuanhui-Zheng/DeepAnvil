@@ -538,7 +538,9 @@ impl<'a> RuntimeTaskActor<'a> {
         });
         cost_tracker.set_model(Some(&decision.actual_model));
         let mut provider_config = provider_config.clone();
-        provider_config.model = Some(decision.actual_model.clone());
+        if provider_config.model.is_none() {
+            provider_config.model = Some(decision.actual_model.clone());
+        }
         RuntimeModelTurn {
             decision,
             provider_config,
@@ -1952,10 +1954,12 @@ mod tests {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(None).unwrap(),
+            providers: Vec::new(),
             model_runtime: Default::default(),
             reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             history_mode: HistoryMode::Disabled,
             show_session_picker: false,
             active_permission_profile: None,

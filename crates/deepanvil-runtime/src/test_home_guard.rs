@@ -12,15 +12,11 @@ pub const FIXTURE_HOME: &str = "DEEPANVIL_TEST_FIXTURE_HOME";
 static CHECK_TEST_HOME: extern "C" fn() = {
     extern "C" fn check() {
         let deepanvil = std::env::var_os("DEEPANVIL_HOME");
-        let deepanvil = std::env::var_os("DEEPANVIL_HOME");
         let fixture = std::env::var_os(FIXTURE_HOME);
-        let allowed = |home: &Option<std::ffi::OsString>| home.is_none() || home == &fixture;
-        if allowed(&deepanvil) && allowed(&deepanvil) {
+        if deepanvil.is_none() || deepanvil == fixture {
             return;
         }
-        eprintln!(
-            "Runtime tests require DEEPANVIL_HOME and DEEPANVIL_HOME to be unset. Unset both and rerun."
-        );
+        eprintln!("Runtime tests require DEEPANVIL_HOME to be unset. Unset it and rerun.");
         std::process::exit(2);
     }
     check
@@ -31,7 +27,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixture_home_allows_either_explicit_name() {
+    fn fixture_home_uses_the_deepanvil_home_name() {
         if std::env::var_os(FIXTURE_HOME).is_some() {
             assert_eq!(
                 deepanvil_core::home::deepanvil_home().unwrap(),
@@ -40,27 +36,24 @@ mod tests {
             return;
         }
         let fixture = tempfile::tempdir().unwrap();
-        for name in ["DEEPANVIL_HOME", "DEEPANVIL_HOME"] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    concat!(
-                        "test_home_guard::tests::",
-                        "fixture_home_allows_either_explicit_name"
-                    ),
-                ])
-                .env_remove("DEEPANVIL_HOME")
-                .env_remove("DEEPANVIL_HOME")
-                .env(name, fixture.path())
-                .env(FIXTURE_HOME, fixture.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    "test_home_guard::tests::",
+                    "fixture_home_uses_the_deepanvil_home_name"
+                ),
+            ])
+            .env_remove("DEEPANVIL_HOME")
+            .env("DEEPANVIL_HOME", fixture.path())
+            .env(FIXTURE_HOME, fixture.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }

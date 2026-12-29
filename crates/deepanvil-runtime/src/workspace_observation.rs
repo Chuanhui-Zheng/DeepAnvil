@@ -13,13 +13,7 @@ use deepanvil_core::project_dirs::PROJECT_DIR_NAMES;
 
 const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
 
-const EXCLUDED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    PROJECT_DIR_NAMES[0],
-    PROJECT_DIR_NAMES[1],
-];
+const EXCLUDED_DIRS: &[&str] = &[".git", "target", "node_modules", PROJECT_DIR_NAMES[0]];
 static OBSERVATION_WORKER_BUSY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
@@ -677,13 +671,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("nested/deeper")).unwrap();
         std::fs::write(dir.path().join("nested/deeper/file"), "before").unwrap();
-        for excluded in [".git", "target", "node_modules", ".deepanvil", ".deepanvil"] {
+        for excluded in [".git", "target", "node_modules", ".deepanvil"] {
             std::fs::create_dir(dir.path().join(excluded)).unwrap();
             std::fs::write(dir.path().join(excluded).join("ignored"), "before").unwrap();
         }
         let before = Snapshot::capture(dir.path());
         std::fs::write(dir.path().join("nested/deeper/file"), "after").unwrap();
-        for excluded in [".git", "target", "node_modules", ".deepanvil", ".deepanvil"] {
+        for excluded in [".git", "target", "node_modules", ".deepanvil"] {
             std::fs::write(dir.path().join(excluded).join("ignored"), "after").unwrap();
         }
         let evidence = before.compare(&Snapshot::capture(dir.path()));

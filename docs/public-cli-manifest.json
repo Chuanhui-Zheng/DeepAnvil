@@ -3,21 +3,50 @@
   "package": "@deepanvil-agent/deepanvil",
   "website": "https://chuanhui-zheng.github.io/DeepAnvil",
   "commands": {
-    "root": ["doctor", "migrate", "storage", "rewind", "exec", "app-server", "acp", "workflow", "trust", "mcp", "daemon", "acp-bridge", "attach"],
+    "root": [
+      "doctor",
+      "blueprint",
+      "storage",
+      "rewind",
+      "exec",
+      "app-server",
+      "acp",
+      "workflow",
+      "trust",
+      "mcp",
+      "daemon",
+      "acp-bridge",
+      "attach"
+    ],
     "doctor": {
-      "options": ["--cwd", "--format", "--json", "--online"],
-      "subcommands": []
-    },
-    "migrate": {
-      "options": ["--yes", "--dry-run", "--rollback"],
+      "options": [
+        "--cwd",
+        "--format",
+        "--json",
+        "--online"
+      ],
       "subcommands": []
     },
     "storage": {
-      "options": ["--max-bytes", "--older-than-days", "--include-scheduled-runs", "--apply"],
+      "options": [
+        "--max-bytes",
+        "--older-than-days",
+        "--include-scheduled-runs",
+        "--apply"
+      ],
       "subcommands": []
     },
     "rewind": {
-      "options": ["--last", "--at", "--mode", "--dry-run", "--json", "--force", "--rollback", "--prune"],
+      "options": [
+        "--last",
+        "--at",
+        "--mode",
+        "--dry-run",
+        "--json",
+        "--force",
+        "--rollback",
+        "--prune"
+      ],
       "subcommands": []
     },
     "exec": {
@@ -36,6 +65,7 @@
         "--max-tool-calls",
         "--max-cost-usd",
         "--max-wall-time-secs",
+        "--provider",
         "--resume",
         "--resume-at",
         "--fork",
@@ -43,14 +73,28 @@
         "--no-history",
         "--save-history"
       ],
-      "subcommands": ["resume"]
+      "subcommands": [
+        "resume"
+      ]
     },
     "app-server": {
-      "options": ["--cwd", "--model", "--api-key", "--base-url"],
+      "options": [
+        "--cwd",
+        "--model",
+        "--api-key",
+        "--base-url",
+        "--provider"
+      ],
       "subcommands": []
     },
     "acp": {
-      "options": ["--cwd", "--model", "--api-key", "--base-url"],
+      "options": [
+        "--cwd",
+        "--model",
+        "--api-key",
+        "--base-url",
+        "--provider"
+      ],
       "subcommands": []
     },
     "workflow": {
@@ -69,23 +113,49 @@
       ]
     },
     "trust": {
-      "options": ["--cwd"],
+      "options": [
+        "--cwd"
+      ],
       "subcommands": []
     },
     "mcp": {
       "options": [],
-      "subcommands": ["add", "list", "get", "remove", "login", "logout"]
+      "subcommands": [
+        "add",
+        "list",
+        "get",
+        "remove",
+        "login",
+        "logout"
+      ]
     },
     "daemon": {
-      "options": ["--socket", "--cwd"],
+      "options": [
+        "--socket",
+        "--cwd"
+      ],
       "subcommands": []
     },
     "acp-bridge": {
-      "options": ["--socket"],
+      "options": [
+        "--socket"
+      ],
       "subcommands": []
     },
     "attach": {
-      "options": ["--socket", "--cwd", "--exec"],
+      "options": [
+        "--socket",
+        "--cwd",
+        "--exec"
+      ],
+      "subcommands": []
+    },
+    "blueprint": {
+      "options": [
+        "--cwd",
+        "--format",
+        "--json"
+      ],
       "subcommands": []
     }
   }

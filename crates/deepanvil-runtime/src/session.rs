@@ -1332,12 +1332,13 @@ impl InteractiveSession {
             subagent_model: None,
             has_images: false,
         });
-        provider_config.model = Some(model.actual_model);
+        provider_config.model = Some(config.resolve_model_id(&model.actual_model));
         let mut recorded = false;
         let compaction = deepanvil_provider::context::compact_with_summary_settled(
             config.provider,
             &candidate,
-            &deepanvil_provider::context::ContextConfig::for_selection(
+            &deepanvil_provider::context::ContextConfig::for_provider_selection(
+                config.provider,
                 &config.model,
                 &config.model_runtime,
                 config.reasoning_effort,
@@ -1474,10 +1475,12 @@ mod tests {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(None).expect("model"),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),

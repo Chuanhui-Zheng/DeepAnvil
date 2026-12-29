@@ -6,7 +6,6 @@ mod acp_rpc_facade;
 mod budget_lease_contract;
 mod budget_resume_contract;
 mod execution_journal;
-mod home_migration;
 mod jsonl_surface_interactions;
 mod onboarding_contract;
 mod operation_terminal_contract;

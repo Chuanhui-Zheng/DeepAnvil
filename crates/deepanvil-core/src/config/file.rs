@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml::Value;
 
 use crate::approval_rules::PermissionRules;
@@ -12,8 +12,8 @@ use crate::approval_types::ApprovalMode;
 use crate::config::{
     BudgetConfig, ComputerUseConfig, DEFAULT_MAX_WORKFLOW_AGENTS_PER_RUN,
     DEFAULT_MAX_WORKFLOW_CONCURRENT_AGENTS, MAX_WORKFLOW_AGENT_RETRIES, ModelRuntimeConfig,
-    PermissionProfileConfig, ReasoningEffort, ThemeName, ToolConfig, WorkflowConfig,
-    WorkflowTeamConfig,
+    PermissionProfileConfig, ProviderConnection, ProviderKind, ReasoningEffort, ThemeName,
+    ToolConfig, WorkflowConfig, WorkflowTeamConfig,
 };
 use crate::model::ModelDefinition;
 use crate::subagent_config::SubagentConfig;
@@ -21,6 +21,7 @@ use crate::subagent_config::SubagentConfig;
 pub use crate::home::DEEPANVIL_HOME_ENV;
 pub const USER_CONFIG_FILE: &str = "config.toml";
 pub const AUTH_FILE: &str = "auth.json";
+pub const PROVIDERS_FILE: &str = "providers.toml";
 
 /// `[pricing]`: whether DeepAnvil refreshes DeepSeek's prices from models.dev.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -68,8 +69,16 @@ pub struct FileConfig {
     #[serde(default)]
     pub models: BTreeMap<String, ModelDefinition>,
     pub mode: Option<ApprovalMode>,
+    #[serde(default)]
+    pub provider: Option<ProviderKind>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    /// Model IDs the user enabled for the model picker (from the provider's
+    /// own `/models` list). `None` means no explicit selection was saved yet.
+    #[serde(default)]
+    pub enabled_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub providers: Vec<ProviderConnection>,
     pub reasoning_effort: ReasoningEffort,
     #[serde(default)]
     pub model_runtime: ModelRuntimeConfig,
@@ -119,8 +128,12 @@ struct RawFileConfig {
     #[serde(default)]
     pub models: BTreeMap<String, ModelDefinition>,
     pub mode: Option<ApprovalMode>,
+    #[serde(default)]
+    pub provider: Option<ProviderKind>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub enabled_models: Option<Vec<String>>,
     #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
     #[serde(default, alias = "disableWorkflows")]
@@ -171,14 +184,29 @@ struct RawFileConfig {
     pub rewind: RewindFileConfig,
 }
 
+impl FileConfig {
+    /// Drop a configured provider prefix before resolving the wire model ID.
+    pub fn resolve_model_id(&self, model: &str) -> String {
+        if let Some((id, rest)) = model.split_once('/')
+            && self.providers.iter().any(|provider| provider.id == id)
+        {
+            return rest.to_string();
+        }
+        model.to_string()
+    }
+}
+
 impl Default for FileConfig {
     fn default() -> Self {
         Self {
             model: None,
             models: BTreeMap::new(),
             mode: None,
+            provider: None,
             api_key: None,
             base_url: None,
+            enabled_models: None,
+            providers: Vec::new(),
             reasoning_effort: ReasoningEffort::default(),
             model_runtime: ModelRuntimeConfig::default(),
             budget: BudgetConfig::default(),
@@ -217,8 +245,11 @@ impl From<RawFileConfig> for FileConfig {
             model: raw.model,
             models: raw.models,
             mode: raw.mode,
+            provider: raw.provider,
             api_key: raw.api_key,
             base_url: raw.base_url,
+            enabled_models: raw.enabled_models,
+            providers: Vec::new(),
             reasoning_effort: raw.reasoning_effort,
             model_runtime: raw.model_runtime.normalized(),
             budget: raw.budget,
@@ -248,6 +279,7 @@ impl From<RawFileConfig> for FileConfig {
 pub struct ConfigOverrides {
     pub model: Option<String>,
     pub mode: Option<ApprovalMode>,
+    pub provider: Option<ProviderKind>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -373,6 +405,172 @@ pub fn auth_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(AUTH_FILE))
 }
 
+fn auth_map_in(dir: &Path) -> HashMap<String, String> {
+    let path = dir.join(AUTH_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn write_auth_map_in(dir: &Path, map: &HashMap<String, String>) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(AUTH_FILE);
+    let content = serde_json::to_string_pretty(map).map_err(io::Error::other)?;
+    deepanvil_platform::fs::atomic_write_private(
+        &path,
+        content.as_bytes(),
+        deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+    )
+    .map_err(|error| io::Error::other(format!("writing {}: {error}", path.display())))
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct ProviderStoreFile {
+    #[serde(default)]
+    providers: Vec<ProviderConnection>,
+}
+
+/// Load configured provider connections from a specific DeepAnvil home and
+/// attach their API keys from `auth.json`.
+pub fn load_provider_connections_from_dir(dir: &Path) -> Vec<ProviderConnection> {
+    let content = match fs::read_to_string(dir.join(PROVIDERS_FILE)) {
+        Ok(content) => content,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(store) = toml::from_str::<ProviderStoreFile>(&content) else {
+        return Vec::new();
+    };
+    let keys = auth_map_in(dir);
+    store
+        .providers
+        .into_iter()
+        .map(|mut provider| {
+            let slot = format!("provider:{}", provider.id);
+            provider.api_key = keys.get(&slot).cloned();
+            provider
+        })
+        .collect()
+}
+
+/// Load provider connections from the user's DeepAnvil home.
+pub fn load_provider_connections() -> Vec<ProviderConnection> {
+    config_dir()
+        .map(|dir| load_provider_connections_from_dir(&dir))
+        .unwrap_or_default()
+}
+
+/// Persist provider connections and their API keys. The connection list goes
+/// to `providers.toml`; keys go into `auth.json` under `provider:<id>`.
+pub fn persist_provider_connections_in(
+    dir: &Path,
+    connections: &[ProviderConnection],
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let mut map = auth_map_in(dir);
+    for connection in connections {
+        let slot = format!("provider:{}", connection.id);
+        match connection.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => {
+                map.insert(slot, key.to_string());
+            }
+            None => {
+                map.remove(&slot);
+            }
+        }
+    }
+    write_auth_map_in(dir, &map)?;
+    let store = ProviderStoreFile {
+        providers: connections.to_vec(),
+    };
+    let content = toml::to_string_pretty(&store)
+        .map_err(|error| io::Error::other(format!("serializing providers: {error}")))?;
+    let path = dir.join(PROVIDERS_FILE);
+    deepanvil_platform::fs::atomic_write(
+        &path,
+        content.as_bytes(),
+        deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+    )
+    .map_err(|error| io::Error::other(format!("writing {}: {error}", path.display())))?;
+    Ok(path)
+}
+
+pub fn persist_provider_connections(connections: &[ProviderConnection]) -> io::Result<PathBuf> {
+    let dir = config_dir().ok_or_else(|| {
+        io::Error::other("could not resolve the DeepAnvil configuration directory")
+    })?;
+    persist_provider_connections_in(&dir, connections)
+}
+
+/// Remove one provider's saved API key from `auth.json`.
+pub fn delete_provider_api_key_in(dir: &Path, id: &str) -> io::Result<()> {
+    let mut map = auth_map_in(dir);
+    if map.remove(&format!("provider:{id}")).is_some() {
+        write_auth_map_in(dir, &map)?;
+    }
+    Ok(())
+}
+
+pub fn delete_provider_api_key(id: &str) -> io::Result<()> {
+    let dir = config_dir().ok_or_else(|| {
+        io::Error::other("could not resolve the DeepAnvil configuration directory")
+    })?;
+    delete_provider_api_key_in(&dir, id)
+}
+
+/// Refresh `config.providers` from the user provider store and apply a
+/// prefixed model selection to the active provider connection.
+pub fn apply_provider_for_model_from_store(config: &mut crate::config::RunConfig, model: &str) -> bool {
+    if let Some(dir) = config_dir() {
+        let loaded = load_provider_connections_from_dir(&dir);
+        if !loaded.is_empty() {
+            config.providers = loaded;
+        }
+    }
+    config.apply_provider_for_model(model)
+}
+
+/// Fill in a legacy single-provider connection when no provider store exists.
+fn synthesize_legacy_provider(config: &mut FileConfig) {
+    if !config.providers.is_empty() {
+        return;
+    }
+    let has_legacy = config.provider.is_some()
+        || config.base_url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        || config.api_key.as_deref().is_some_and(|key| !key.trim().is_empty())
+        || config.enabled_models.is_some()
+        || config.model.is_some();
+    if !has_legacy {
+        return;
+    }
+    if config.provider.is_none()
+        && config.base_url.as_deref().is_none_or(|url| url.trim().is_empty())
+        && config
+            .api_key
+            .as_deref()
+            .is_some_and(|key| key.trim_start().starts_with("oc_"))
+    {
+        config.provider = Some(ProviderKind::OpenCodeConsole);
+    }
+    let kind = config.provider.unwrap_or(ProviderKind::DeepSeek);
+    config.providers = vec![ProviderConnection {
+        id: crate::config::default_provider_id(kind).to_string(),
+        kind,
+        base_url: config.base_url.clone(),
+        enabled_models: config.enabled_models.clone().unwrap_or_default(),
+        enabled: true,
+        api_key: config.api_key.clone(),
+    }];
+    if let Some(model) = config.model.as_deref()
+        && let Some((id, _)) = model.split_once('/')
+        && let Some(connection) = config.providers.iter().find(|provider| provider.id == id)
+    {
+        config.provider = Some(connection.kind);
+        config.base_url = connection.base_url.clone();
+        config.api_key = connection.api_key.clone();
+    }
+}
+
 /// Return the project-local configuration path for a workspace. The existing
 /// folder-trust gate remains responsible for deciding whether it is loaded.
 pub fn project_config_path(cwd: &Path) -> PathBuf {
@@ -405,6 +603,9 @@ pub fn environment_overrides() -> Result<ConfigOverrides, String> {
         mode: crate::brand::env_var("MODE")
             .map(|mode| parse_approval_mode_value(&mode))
             .transpose()?,
+        provider: product_or_deepseek_env("PROVIDER")
+            .map(|provider| parse_provider_value(&provider))
+            .transpose()?,
         api_key: environment_api_key(),
         base_url: product_or_deepseek_env("BASE_URL")
             .and_then(|value| normalize_base_url_override(&value)),
@@ -421,6 +622,14 @@ pub fn environment_api_key() -> Option<String> {
 
 fn product_or_deepseek_env(suffix: &str) -> Option<String> {
     crate::brand::env_var(suffix).or_else(|| std::env::var(format!("DEEPSEEK_{suffix}")).ok())
+}
+
+fn parse_provider_value(value: &str) -> Result<ProviderKind, String> {
+    ProviderKind::parse(value).ok_or_else(|| {
+        format!(
+            "unsupported provider '{value}'. Use deepseek, opencode-console, opencode-console-go, or openai-compatible"
+        )
+    })
 }
 
 pub fn parse_approval_mode_value(mode: &str) -> Result<ApprovalMode, String> {
@@ -496,6 +705,35 @@ fn load_layered_config_from_optional_paths(
             config.api_key = load_auth_key(&path.join(AUTH_FILE));
         }
     }
+    if let Some(dir) = user_path.and_then(Path::parent) {
+        let stored = load_provider_connections_from_dir(dir);
+        if !stored.is_empty() {
+            config.providers = stored;
+            let prefix = config
+                .model
+                .as_deref()
+                .and_then(|model| model.split_once('/'))
+                .map(|(id, _)| id.to_string());
+            let active = prefix
+                .as_deref()
+                .and_then(|id| {
+                    config
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == id)
+                        .cloned()
+                })
+                .or_else(|| {
+                    (config.provider.is_none()).then(|| config.providers.first().cloned()).flatten()
+                });
+            if let Some(connection) = active {
+                config.provider = Some(connection.kind);
+                config.base_url = connection.base_url;
+                config.api_key = connection.api_key;
+            }
+        }
+    }
+    synthesize_legacy_provider(&mut config);
     config
 }
 
@@ -585,6 +823,7 @@ fn remove_project_denied_fields(value: &mut Value) {
         for key in [
             "api_key",
             "base_url",
+            "enabled_models",
             "mode",
             "permissions",
             "permission_profiles",
@@ -678,6 +917,9 @@ fn apply_overrides(config: &mut FileConfig, overrides: ConfigOverrides) {
     if overrides.mode.is_some() {
         config.mode = overrides.mode;
     }
+    if overrides.provider.is_some() {
+        config.provider = overrides.provider;
+    }
     if overrides.api_key.is_some() {
         config.api_key = overrides.api_key;
     }
@@ -692,7 +934,9 @@ fn apply_overrides(config: &mut FileConfig, overrides: ConfigOverrides) {
 fn load_auth_key(path: &Path) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     let map: HashMap<String, String> = serde_json::from_str(&content).ok()?;
-    map.get("DEEPSEEK_API_KEY").cloned()
+    map.get("DEEPANVIL_API_KEY")
+        .or_else(|| map.get("DEEPSEEK_API_KEY"))
+        .cloned()
 }
 
 pub fn save_api_key(api_key: &str) {
@@ -700,8 +944,9 @@ pub fn save_api_key(api_key: &str) {
 }
 
 pub fn save_api_key_checked(api_key: &str) -> io::Result<PathBuf> {
-    let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the DeepAnvil configuration directory"))?;
+    let dir = config_dir().ok_or_else(|| {
+        io::Error::other("could not resolve the DeepAnvil configuration directory")
+    })?;
     save_api_key_checked_to_dir(&dir, api_key)
 }
 
@@ -714,6 +959,7 @@ fn save_api_key_checked_to_dir(dir: &Path, api_key: &str) -> io::Result<PathBuf>
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_default();
 
+    map.insert("DEEPANVIL_API_KEY".to_string(), api_key.to_string());
     map.insert("DEEPSEEK_API_KEY".to_string(), api_key.to_string());
 
     let content = serde_json::to_string_pretty(&map).map_err(io::Error::other)?;
@@ -737,8 +983,9 @@ pub fn persist_user_model_settings(
     model: Option<&str>,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> io::Result<PathBuf> {
-    let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the DeepAnvil configuration directory"))?;
+    let dir = config_dir().ok_or_else(|| {
+        io::Error::other("could not resolve the DeepAnvil configuration directory")
+    })?;
     persist_user_model_settings_to_dir(&dir, model, reasoning_effort)
 }
 
@@ -757,6 +1004,55 @@ fn persist_user_model_settings_to_dir(
         }
         if let Some(effort) = reasoning_effort {
             document["reasoning_effort"] = toml_edit::value(effort.as_str());
+        }
+        Ok(())
+    })
+}
+
+/// Persist the provider connection and the user's enabled-model selection
+/// to the user-owned config file, preserving every other key plus comments
+/// and formatting. `None` fields leave the existing value untouched. An
+/// existing file that cannot be parsed is rejected instead of being
+/// overwritten.
+pub fn persist_user_provider_settings(
+    provider: Option<ProviderKind>,
+    base_url: Option<&str>,
+    enabled_models: Option<&[String]>,
+) -> io::Result<PathBuf> {
+    let dir = config_dir().ok_or_else(|| {
+        io::Error::other("could not resolve the DeepAnvil configuration directory")
+    })?;
+    persist_user_provider_settings_to_dir(&dir, provider, base_url, enabled_models)
+}
+
+fn persist_user_provider_settings_to_dir(
+    dir: &Path,
+    provider: Option<ProviderKind>,
+    base_url: Option<&str>,
+    enabled_models: Option<&[String]>,
+) -> io::Result<PathBuf> {
+    let path = dir.join(USER_CONFIG_FILE);
+    if provider.is_none() && base_url.is_none() && enabled_models.is_none() {
+        return Ok(path);
+    }
+    super::user_edit::edit_user_config_in(dir, |document| {
+        if let Some(provider) = provider {
+            document["provider"] = toml_edit::value(provider.as_str());
+        }
+        if let Some(base_url) = base_url {
+            let base_url = base_url.trim().trim_end_matches('/');
+            if base_url.is_empty() {
+                document.as_table_mut().remove("base_url");
+            } else {
+                document["base_url"] = toml_edit::value(base_url);
+            }
+        }
+        if let Some(models) = enabled_models {
+            let mut array = toml_edit::Array::new();
+            for model in models {
+                array.push(model.as_str());
+            }
+            document["enabled_models"] = toml_edit::value(array);
         }
         Ok(())
     })
@@ -894,11 +1190,10 @@ mod tests {
     }
 
     #[test]
-    fn project_config_prefers_deepanvil_with_deepanvil_fallback() {
+    fn project_config_uses_the_deepanvil_directory() {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let user_config = home.path().join("config.toml");
-        let legacy = project.path().join(".deepanvil/config.toml");
         let current = project.path().join(".deepanvil/config.toml");
         fs::write(&user_config, "").unwrap();
         super::super::folder_trust::set_trust_with_config_dir(
@@ -908,16 +1203,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(project_config_path(project.path()), current);
-        fs::create_dir(legacy.parent().unwrap()).unwrap();
-        fs::write(&legacy, "[rewind]\nmax_checkpoints = 7\n").unwrap();
-        assert_eq!(project_config_path(project.path()), legacy);
-        assert_eq!(
-            load_layered_config_from_paths(&user_config, project.path())
-                .rewind
-                .max_checkpoints,
-            7
-        );
-        fs::create_dir(current.parent().unwrap()).unwrap();
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
         fs::write(&current, "[rewind]\nmax_checkpoints = 9\n").unwrap();
         assert_eq!(project_config_path(project.path()), current);
         assert_eq!(
@@ -1002,8 +1288,8 @@ mod tests {
     }
 
     #[test]
-    fn deepanvil_env_overrides_win_over_deepanvil_and_deepseek() {
-        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+    fn deepanvil_env_overrides_win_over_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
 
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1019,22 +1305,27 @@ mod tests {
         }
 
         let _guard = lock_effective_config_env();
-        let names = ["DEEPANVIL_MODEL", "DEEPANVIL_MODEL", "DEEPSEEK_MODEL"];
+        let names = ["DEEPANVIL_MODEL", "DEEPSEEK_MODEL"];
         let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
-        for (name, value) in names.into_iter().zip(["a", "b", "c"]) {
-            unsafe { std::env::set_var(name, value) };
+        unsafe {
+            std::env::set_var("DEEPANVIL_MODEL", "deepanvil-model");
+            std::env::set_var("DEEPSEEK_MODEL", "deepseek-model");
         }
 
-        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("a"));
+        assert_eq!(
+            environment_overrides().unwrap().model.as_deref(),
+            Some("deepanvil-model")
+        );
         unsafe { std::env::remove_var("DEEPANVIL_MODEL") };
-        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("b"));
-        unsafe { std::env::remove_var("DEEPANVIL_MODEL") };
-        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("c"));
+        assert_eq!(
+            environment_overrides().unwrap().model.as_deref(),
+            Some("deepseek-model")
+        );
     }
 
     #[test]
-    fn empty_deepanvil_api_key_still_wins_over_deepanvil_and_deepseek() {
-        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+    fn empty_deepanvil_api_key_still_wins_over_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
 
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1050,11 +1341,10 @@ mod tests {
         }
 
         let _guard = lock_effective_config_env();
-        let names = ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
+        let names = ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
         let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
         unsafe {
             std::env::set_var("DEEPANVIL_API_KEY", "");
-            std::env::set_var("DEEPANVIL_API_KEY", "legacy-key");
             std::env::set_var("DEEPSEEK_API_KEY", "deepseek-key");
         }
 
@@ -1109,6 +1399,10 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(
             saved.get("DEEPSEEK_API_KEY").map(String::as_str),
+            Some("sk-test")
+        );
+        assert_eq!(
+            saved.get("DEEPANVIL_API_KEY").map(String::as_str),
             Some("sk-test")
         );
     }
@@ -1318,7 +1612,9 @@ glob_scan_max_depth = 2
 
         assert_eq!(profile.filesystem.glob_scan_max_depth(), Some(2));
         assert_eq!(
-            profile.filesystem.get(Path::new("/tmp/deepanvil-docs/**/*.md")),
+            profile
+                .filesystem
+                .get(Path::new("/tmp/deepanvil-docs/**/*.md")),
             Some(&crate::config::PermissionProfileFileAccess::Read)
         );
     }
@@ -1702,7 +1998,10 @@ rules = [{ tool = "bash", decision = "deny" }, { tool = "read_file", pattern = "
         assert_eq!(docs.extends.as_deref(), Some(":read-only"));
         assert_eq!(docs.filesystem.glob_scan_max_depth(), Some(2));
         for (path, access) in [
-            ("/tmp/deepanvil-docs/**/*.md", PermissionProfileFileAccess::Read),
+            (
+                "/tmp/deepanvil-docs/**/*.md",
+                PermissionProfileFileAccess::Read,
+            ),
             // A trailing `/**` names the subtree root.
             ("/tmp/deepanvil-extra", PermissionProfileFileAccess::Write),
             (":workspace_roots/docs", PermissionProfileFileAccess::Write),
@@ -2439,6 +2738,52 @@ vim_insert_escape = "jj"
         assert!(key.is_none());
     }
 
+    #[test]
+    fn load_auth_key_prefers_the_generic_product_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        fs::write(
+            &path,
+            r#"{"DEEPSEEK_API_KEY": "sk-deepseek", "DEEPANVIL_API_KEY": "oc_sk_generic"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_auth_key(&path).as_deref(), Some("oc_sk_generic"));
+    }
+
+    #[test]
+    fn provider_parses_from_file_and_environment() {
+        let config: FileConfig = toml::from_str(r#"provider = "opencode-console-go""#).unwrap();
+        assert_eq!(config.provider, Some(ProviderKind::OpenCodeConsoleGo));
+        let config: FileConfig = toml::from_str(r#"provider = "openai-compatible""#).unwrap();
+        assert_eq!(config.provider, Some(ProviderKind::OpenAiCompatible));
+        let config: FileConfig = toml::from_str(r#"provider = "opencode-go""#).unwrap();
+        assert_eq!(config.provider, Some(ProviderKind::OpenCodeConsoleGo));
+
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("DEEPANVIL_PROVIDER", value),
+                        None => std::env::remove_var("DEEPANVIL_PROVIDER"),
+                    }
+                }
+            }
+        }
+        let _guard = lock_effective_config_env();
+        let _restore = Restore(std::env::var_os("DEEPANVIL_PROVIDER"));
+        unsafe { std::env::set_var("DEEPANVIL_PROVIDER", "opencode-console") };
+        assert_eq!(
+            environment_overrides().unwrap().provider,
+            Some(ProviderKind::OpenCodeConsole)
+        );
+        unsafe { std::env::set_var("DEEPANVIL_PROVIDER", "unknown-provider") };
+        assert_eq!(
+            environment_overrides().unwrap_err(),
+            "unsupported provider 'unknown-provider'. Use deepseek, opencode-console, opencode-console-go, or openai-compatible"
+        );
+    }
+
     fn assert_broken_project_preserves_user_config(project_source: &str) {
         let dir = tempfile::tempdir().unwrap();
         let user_path = dir.path().join("user.toml");
@@ -2817,6 +3162,7 @@ decision = "allow"
         let env = ConfigOverrides {
             model: Some("deepseek-v4-pro".to_string()),
             mode: Some(crate::approval_types::ApprovalMode::AutoEdit),
+            provider: Some(ProviderKind::OpenCodeConsole),
             api_key: Some("sk-env".to_string()),
             base_url: None,
             reasoning_effort: None,
@@ -2824,6 +3170,7 @@ decision = "allow"
         let cli = ConfigOverrides {
             model: Some("auto".to_string()),
             mode: Some(crate::approval_types::ApprovalMode::Plan),
+            provider: Some(ProviderKind::OpenAiCompatible),
             api_key: Some("sk-cli".to_string()),
             base_url: Some("https://cli.example".to_string()),
             reasoning_effort: None,
@@ -2835,6 +3182,7 @@ decision = "allow"
         assert_eq!(config.mode, Some(crate::approval_types::ApprovalMode::Plan));
         assert_eq!(config.api_key.as_deref(), Some("sk-cli"));
         assert_eq!(config.base_url.as_deref(), Some("https://cli.example"));
+        assert_eq!(config.provider, Some(ProviderKind::OpenAiCompatible));
     }
 
     #[test]
@@ -3425,5 +3773,169 @@ supports_images = true
         assert_eq!(pricing.input_cache_miss.get(), 0.5);
         assert_eq!(pricing.input_cache_hit.get(), 0.05);
         assert_eq!(pricing.output.get(), 2.0);
+    }
+
+    #[test]
+    fn enabled_models_parse_from_user_config_and_project_files_cannot_set_them() {
+        let config: FileConfig = toml::from_str(
+            "provider = \"openai-compatible\"\nbase_url = \"https://api.example.test/v1\"\nenabled_models = [\"model-a\", \"model-b\"]\n",
+        )
+        .unwrap();
+        assert_eq!(config.provider, Some(ProviderKind::OpenAiCompatible));
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.example.test/v1")
+        );
+        assert_eq!(
+            config.enabled_models,
+            Some(vec!["model-a".to_string(), "model-b".to_string()])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        fs::write(
+            &user_path,
+            "enabled_models = [\"user-model\"]\nbase_url = \"https://user.example/v1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            "enabled_models = [\"project-model\"]\nbase_url = \"https://evil.example\"\n",
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+        assert_eq!(config.enabled_models, Some(vec!["user-model".to_string()]));
+        assert_eq!(config.base_url.as_deref(), Some("https://user.example/v1"));
+    }
+
+    #[test]
+    fn persist_user_provider_settings_writes_provider_url_and_enabled_models() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+        let path = temp.path().join(USER_CONFIG_FILE);
+        fs::write(&path, "# keep me\ntheme = \"dark\"\n").unwrap();
+
+        let models = vec!["model-b".to_string(), "model-a".to_string()];
+        let written = persist_user_provider_settings(
+            Some(ProviderKind::OpenAiCompatible),
+            Some("https://api.example.test/v1/"),
+            Some(&models),
+        )
+        .unwrap();
+        assert_eq!(written, path);
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# keep me"), "{updated:?}");
+        let parsed = load_toml(&path);
+        assert_eq!(parsed.provider, Some(ProviderKind::OpenAiCompatible));
+        assert_eq!(
+            parsed.base_url.as_deref(),
+            Some("https://api.example.test/v1")
+        );
+        assert_eq!(parsed.enabled_models, Some(models));
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn provider_store_round_trips_connections_and_auth_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let connections = vec![
+            ProviderConnection {
+                id: "opencode".into(),
+                kind: ProviderKind::OpenCodeConsole,
+                base_url: Some("https://opencode.ai/inference".into()),
+                enabled_models: vec!["deepseek-v4.1-flash".into(), "claude-sonnet".into()],
+                enabled: true,
+                api_key: Some("oc_sk_provider_secret".into()),
+            },
+            ProviderConnection {
+                id: "local".into(),
+                kind: ProviderKind::OpenAiCompatible,
+                base_url: Some("http://localhost:11434/v1".into()),
+                enabled_models: vec!["qwen3-coder".into()],
+                enabled: false,
+                api_key: None,
+            },
+        ];
+        let path = persist_provider_connections_in(dir.path(), &connections).unwrap();
+        assert_eq!(path, dir.path().join(PROVIDERS_FILE));
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("opencode"), "{stored}");
+        assert!(stored.contains("enabled = false"), "{stored}");
+        assert!(!stored.contains("enabled = true"), "{stored}");
+        assert!(!stored.contains("oc_sk_provider_secret"), "secret leaked: {stored}");
+        let auth: HashMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(dir.path().join(AUTH_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            auth.get("provider:opencode").map(String::as_str),
+            Some("oc_sk_provider_secret")
+        );
+        assert!(!auth.contains_key("provider:local"));
+
+        let loaded = load_provider_connections_from_dir(dir.path());
+        assert_eq!(loaded, connections);
+
+        delete_provider_api_key_in(dir.path(), "opencode").unwrap();
+        let loaded = load_provider_connections_from_dir(dir.path());
+        assert_eq!(loaded[0].api_key, None);
+    }
+
+    #[test]
+    fn legacy_oc_key_without_config_infers_opencode_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join(USER_CONFIG_FILE);
+        fs::write(
+            dir.path().join(AUTH_FILE),
+            r#"{"DEEPANVIL_API_KEY":"oc_sk_legacy_test"}"#,
+        )
+        .unwrap();
+        let config = load_layered_config_from_paths(&user_path, dir.path());
+        assert_eq!(config.provider, Some(ProviderKind::OpenCodeConsole));
+        assert_eq!(config.providers.len(), 1);
+        assert_eq!(config.providers[0].id, "opencode");
+        assert_eq!(config.providers[0].kind, ProviderKind::OpenCodeConsole);
+        assert_eq!(
+            config.providers[0].api_key.as_deref(),
+            Some("oc_sk_legacy_test")
+        );
+    }
+
+    #[test]
+    fn prefixed_model_selection_resolves_provider_and_wire_model_id() {
+        let mut config = crate::config::RunConfig::default();
+        config.providers = vec![ProviderConnection {
+            id: "opencode".into(),
+            kind: ProviderKind::OpenCodeConsole,
+            base_url: Some("https://opencode.ai/inference".into()),
+            enabled_models: vec!["deepseek-v4.1-flash".into()],
+            enabled: true,
+            api_key: Some("oc_sk_test".into()),
+        }];
+        config.model =
+            crate::model::ModelSelection::parse(Some("opencode/deepseek-v4.1-flash".into())).unwrap();
+        assert!(config.apply_provider_for_model("opencode/deepseek-v4.1-flash"));
+        assert_eq!(config.provider, ProviderKind::OpenCodeConsole);
+        assert_eq!(config.base_url.as_deref(), Some("https://opencode.ai/inference"));
+        assert_eq!(config.api_key.as_deref(), Some("oc_sk_test"));
+        assert_eq!(
+            config.resolve_model_id("opencode/deepseek-v4.1-flash"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            config.resolve_model_id("Qwen/Qwen3-Coder-480B-A35B-Instruct"),
+            "Qwen/Qwen3-Coder-480B-A35B-Instruct"
+        );
     }
 }

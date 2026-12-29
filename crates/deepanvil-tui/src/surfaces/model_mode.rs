@@ -1,11 +1,9 @@
 use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
 use deepanvil_core::approval_types::ApprovalMode;
 use deepanvil_core::config::ReasoningEffort;
-use deepanvil_core::model::FLASH_MODEL;
-use deepanvil_runtime::pricing::rates::{self, is_peak};
+use deepanvil_runtime::pricing::rates::is_peak;
 
 use super::SurfaceCommand;
-use crate::chrome::MetaField;
 use crate::command_surface::{
     ChoiceLayout, CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem,
     SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
@@ -31,13 +29,199 @@ const MODES: [ApprovalMode; 4] = [
 #[derive(Default)]
 pub(crate) struct ModelModeState {
     pending: Option<u64>,
+    provider_names: std::collections::HashMap<String, String>,
     #[cfg(test)]
     pub(crate) clock: Option<DateTime<Utc>>,
-    #[cfg(test)]
-    pub(crate) clock_offset: Option<FixedOffset>,
+}
+
+fn provider_fallback_models(
+    provider: deepanvil_core::config::ProviderKind,
+    current: &str,
+) -> Vec<String> {
+    use deepanvil_core::config::ProviderKind;
+    match provider {
+        ProviderKind::DeepSeek | ProviderKind::DeepSeekFixture | ProviderKind::Mock => vec![
+            deepanvil_core::model::FLASH_MODEL.to_string(),
+            deepanvil_core::model::PRO_MODEL.to_string(),
+        ],
+        ProviderKind::OpenCodeConsole | ProviderKind::OpenCodeConsoleGo => {
+            vec![deepanvil_provider::profile::OPENCODE_CONSOLE_DEFAULT_MODEL.to_string()]
+        }
+        ProviderKind::OpenAiCompatible => {
+            if current == deepanvil_core::model::AUTO_MODEL || current == "mock" {
+                Vec::new()
+            } else {
+                vec![current.to_string()]
+            }
+        }
+    }
+}
+
+fn fetch_connection_models(
+    connection: &deepanvil_core::config::ProviderConnection,
+) -> Result<Vec<String>, String> {
+    use deepanvil_core::config::ProviderKind;
+    let base_url = connection
+        .base_url
+        .clone()
+        .or_else(|| deepanvil_provider::profile::default_base_url(connection.kind).map(str::to_string));
+    if connection.kind != ProviderKind::OpenAiCompatible && !connection.key_configured() {
+        return Err("no API key is configured".to_string());
+    }
+    deepanvil_provider::key_check::fetch_models_for(
+        connection.kind,
+        base_url.as_deref(),
+        connection.api_key.as_deref().unwrap_or(""),
+        std::time::Duration::from_secs(10),
+    )
+    .map(deepanvil_provider::profile::filter_deepseek_models)
+}
+
+fn model_choices(state: &mut AppState, notice: &mut Option<String>) -> Vec<String> {
+    let mut options = vec![deepanvil_core::model::AUTO_MODEL.to_string()];
+    if !state.provider_connections.is_empty() {
+        let mut changed = false;
+        let mut fetched_models: Vec<String> = Vec::new();
+        let count = state.provider_connections.len();
+        for index in 0..count {
+            if !state.provider_connections[index].enabled {
+                continue;
+            }
+            let mut connection = state.provider_connections[index].clone();
+            let had_saved_models = !connection.enabled_models.is_empty();
+            let saved_models = deepanvil_provider::profile::filter_deepseek_models(
+                connection.enabled_models.clone(),
+            );
+            if saved_models.len() != connection.enabled_models.len() {
+                connection.enabled_models = saved_models.clone();
+                state.provider_connections[index] = connection.clone();
+                changed = true;
+            }
+            let models = if !had_saved_models {
+                match fetch_connection_models(&connection) {
+                    Ok(models) => {
+                        connection.enabled_models = models.clone();
+                        state.provider_connections[index] = connection.clone();
+                        changed = true;
+                        models
+                    }
+                    Err(error) => {
+                        if connection.kind != deepanvil_core::config::ProviderKind::Mock {
+                            let message = format!(
+                                "Could not fetch models for {}: {error}",
+                                connection.id
+                            );
+                            *notice = Some(match notice.take() {
+                                Some(mut prior) => {
+                                    prior.push_str(" · ");
+                                    prior.push_str(&message);
+                                    prior
+                                }
+                                None => message,
+                            });
+                        }
+                        deepanvil_provider::profile::filter_deepseek_models(
+                            provider_fallback_models(connection.kind, &state.model_name),
+                        )
+                    }
+                }
+            } else {
+                saved_models
+            };
+            fetched_models.extend(models);
+            for model in fetched_models.drain(..) {
+                let option = format!("{}/{}", connection.id, model);
+                if !options.contains(&option) {
+                    options.push(option);
+                }
+            }
+        }
+        if changed {
+            let _ = deepanvil_core::config::file::persist_provider_connections(
+                &state.provider_connections,
+            );
+        }
+        let current_hidden = state.model_name.split_once('/').is_some_and(|(id, _)| {
+            state
+                .provider_connections
+                .iter()
+                .any(|provider| provider.id == id && !provider.enabled)
+        });
+        let current_not_deepseek = state.model_name != deepanvil_core::model::AUTO_MODEL
+            && !deepanvil_provider::profile::is_deepseek_model(&state.model_name);
+        if !options.contains(&state.model_name) && !current_hidden && !current_not_deepseek {
+            options.push(state.model_name.clone());
+        }
+        return options;
+    }
+    // Legacy/test fallback when no provider connection list is present.
+    let mut models = if let Some(enabled) =
+        state.enabled_models.clone().filter(|models| !models.is_empty())
+    {
+        enabled
+    } else if let Some(cached) = state.fetched_models.clone().filter(|models| !models.is_empty()) {
+        cached
+    } else {
+        let provider = state.provider;
+        let base_url = state
+            .provider_base_url
+            .clone()
+            .or_else(|| deepanvil_provider::profile::default_base_url(provider).map(str::to_string));
+        let key = state.provider_api_key.clone().unwrap_or_default();
+        if matches!(
+            provider,
+            deepanvil_core::config::ProviderKind::DeepSeek
+                | deepanvil_core::config::ProviderKind::OpenCodeConsole
+                | deepanvil_core::config::ProviderKind::OpenCodeConsoleGo
+                | deepanvil_core::config::ProviderKind::OpenAiCompatible
+        ) {
+            match deepanvil_provider::key_check::fetch_models_for(
+                provider,
+                base_url.as_deref(),
+                &key,
+                std::time::Duration::from_secs(10),
+            ) {
+                Ok(fetched) => {
+                    let fetched =
+                        deepanvil_provider::profile::filter_deepseek_models(fetched);
+                    state.fetched_models = Some(fetched.clone());
+                    fetched
+                }
+                Err(error) => {
+                    *notice = Some(format!(
+                        "Could not fetch models from the provider: {error}. Showing fallback models."
+                    ));
+                    deepanvil_provider::profile::filter_deepseek_models(
+                        provider_fallback_models(provider, &state.model_name),
+                    )
+                }
+            }
+        } else {
+            deepanvil_provider::profile::filter_deepseek_models(provider_fallback_models(
+                provider,
+                &state.model_name,
+            ))
+        }
+    };
+    for model in models.drain(..) {
+        if model != deepanvil_core::model::AUTO_MODEL
+            && deepanvil_provider::profile::is_deepseek_model(&model)
+            && !options.contains(&model)
+        {
+            options.push(model);
+        }
+    }
+    let current_not_deepseek = state.model_name != deepanvil_core::model::AUTO_MODEL
+        && !deepanvil_provider::profile::is_deepseek_model(&state.model_name);
+    if !options.contains(&state.model_name) && !current_not_deepseek {
+        options.push(state.model_name.clone());
+    }
+    options
 }
 
 pub(crate) fn open(state: &mut AppState, focus: usize) {
+    let mut notice = None;
+    let models = model_choices(state, &mut notice);
     open_surface(
         state,
         SurfaceKind::ModelMode,
@@ -45,13 +229,15 @@ pub(crate) fn open(state: &mut AppState, focus: usize) {
         "",
         SurfaceData::ModelMode(ModelModeState::default()),
     );
-    let surface = state.command_surface.as_mut().unwrap();
-    let mut models: Vec<String> = crate::commands::available_models()
+    let provider_names = state
+        .provider_connections
         .iter()
-        .map(|model| (*model).into())
+        .map(|provider| (provider.id.clone(), provider.display_name()))
         .collect();
-    if !models.contains(&state.model_name) {
-        models.push(state.model_name.clone());
+    let surface = state.command_surface.as_mut().unwrap();
+    surface.notice = notice;
+    if let SurfaceData::ModelMode(data) = &mut surface.data {
+        data.provider_names = provider_names;
     }
     surface.form = Some(SurfaceForm {
         title: "".into(),
@@ -138,18 +324,7 @@ pub(crate) fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> Stri
     format!("{label} until {time}")
 }
 
-pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceView {
-    #[cfg(test)]
-    let now = _data.clock.unwrap_or_else(rates::off_peak_instant);
-    #[cfg(not(test))]
-    let now = Utc::now();
-    #[cfg(test)]
-    let offset = _data
-        .clock_offset
-        .or_else(|| FixedOffset::east_opt(8 * 3600));
-    #[cfg(not(test))]
-    let offset = None;
-    let multiplier = rates::time_of_use_multiplier(now);
+pub(super) fn view(surface: &CommandSurface, data: &ModelModeState) -> SurfaceView {
     let models = surface
         .form
         .as_ref()
@@ -162,28 +337,16 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
     let items = models
         .iter()
         .map(|model| {
-            let rates = rates::builtin_rates()
-                .into_iter()
-                .find(|(name, _)| *name == model)
-                .map(|(_, price)| price);
-            let meta = if let Some(price) = rates {
-                vec![MetaField {
-                    text: format!(
-                        "${}/M in · ${}/M cached · ${}/M out",
-                        price.input_cache_miss * multiplier,
-                        price.input_cache_hit * multiplier,
-                        price.output * multiplier
-                    ),
-                    priority: 1,
-                }]
-            } else if model == "auto" {
-                vec![MetaField {
-                    text: format!("{FLASH_MODEL} for the main conversation"),
-                    priority: 1,
-                }]
-            } else {
-                Vec::new()
-            };
+            let meta = model
+                .split_once('/')
+                .and_then(|(id, _)| data.provider_names.get(id).cloned())
+                .map(|name| {
+                    vec![crate::chrome::MetaField {
+                        text: name,
+                        priority: 1,
+                    }]
+                })
+                .unwrap_or_default();
             SurfaceItem {
                 id: model.clone(),
                 title: model.clone(),
@@ -193,9 +356,16 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
             }
         })
         .collect();
+    let focus = surface.form.as_ref().map_or(0, |form| form.focus);
+    let arrow_hint = match focus {
+        0 => "↑↓←→ to choose model",
+        1 => "←→ to change effort",
+        2 => "←→ to change mode",
+        _ => "↑↓←→ to choose",
+    };
     SurfaceView {
         title: SurfaceKind::ModelMode.title().into(),
-        title_note: Some(peak_label(now, offset)),
+        title_note: None,
         form_error: None,
         tabs: vec![],
         search_placeholder: String::new(),
@@ -203,8 +373,7 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
         empty_text: String::new(),
         detail: vec![],
         hints: vec![
-            "↑↓ to choose model".into(),
-            "←→ to change effort or mode".into(),
+            arrow_hint.into(),
             "Tab to move between fields".into(),
             "Enter to apply".into(),
         ],
@@ -238,6 +407,7 @@ pub(super) fn on_command(
         return SurfaceOutcome::Stay;
     };
     let model = options[*selected].clone();
+    state.apply_provider_for_model(&model);
     let FormFieldKind::Choice {
         selected: effort, ..
     } = effort.kind

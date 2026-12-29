@@ -355,7 +355,7 @@ mod tests {
         assert!(local.contains(" · local"), "{local}");
 
         state.workspace_git = Some(GitIdentity::Branch("deepanvil/wt-1207-abcd".into()));
-        for directory in [".deepanvil", ".deepanvil"] {
+        for directory in [".deepanvil"] {
             state.workspace_path = format!("/dev/deepanvil/{directory}/worktrees/wt-1207-abcd");
             let worktree = crate::test_support::frame_string(&mut state, 160, 40);
             assert!(

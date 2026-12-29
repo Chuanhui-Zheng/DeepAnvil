@@ -10,9 +10,9 @@ the surfaces (TUI, headless, servers) that sit on top.
 | --- | --- |
 | `src/` | Thin CLI binary (`deepanvil`): argument parsing, console handling, dispatch to TUI, `exec`, servers, daemon, maintenance commands. |
 | `crates/deepanvil-core` | Shared types: config, approval policy, tool types and schemas, conversation model, events, provider types, home resolution. |
-| `crates/deepanvil-provider` | DeepSeek Chat Completions transport: SSE streaming, retries, reasoning replay, prompt-cache layout, context accounting and compaction, summary cache, pricing. |
-| `crates/deepanvil-runtime` | Runtime host/actor, turn kernel, thread store, sessions, rewind, goals, memory, alarms, schedules, subagents, workflows, MCP lifecycle, hooks, execution broker, terminal service, protocol servers. |
-| `crates/deepanvil-tui` | Terminal UI: ratatui renderer, app state machine, composer, mention menu, approval panels, console surfaces, themes, golden-frame tests. |
+| `crates/deepanvil-provider` | Provider transport: DeepSeek native Chat Completions loop plus OpenCode Console and generic OpenAI-compatible Chat Completions, SSE streaming, retries, prompt-cache layout, context accounting and compaction, summary cache, pricing. |
+| `crates/deepanvil-runtime` | Runtime host/actor, turn kernel, thread store, sessions, rewind, goals, memory, alarms, schedules, subagents, workflows, MCP lifecycle, hooks, execution broker, terminal service, protocol servers, and the read-only `blueprint` kernel report. |
+| `crates/deepanvil-tui` | Terminal UI: ratatui renderer, app state machine, composer, mention menu, approval panels, console surfaces, the ember forge theme, the animated pixel forge welcome mark, golden-frame tests. |
 | `crates/deepanvil-tools` | Built-in tool executors, registry, output truncation/spill, workspace read/write guards, shell/sandbox integration. |
 | `crates/deepanvil-platform` | OS primitives: filesystem identity and containment, process launch, signals, platform-specific helpers. |
 | `crates/deepanvil-approval` | Approval modes, permission rules, grant evaluation, deny precedence. |
@@ -22,8 +22,8 @@ the surfaces (TUI, headless, servers) that sit on top.
 | `crates/deepanvil-computer-use` | macOS accessibility/screen driver for desktop control. |
 | `crates/deepanvil-windows-sandbox*` | Windows AppContainer sandbox, helper setup, and runner. |
 
-The internal crate prefix stays `deepanvil-*` for historical continuity; user-facing binaries,
-configuration, and paths use `deepanvil`.
+All workspace crates use the `deepanvil-*` prefix, matching the user-facing binary,
+configuration, and paths.
 
 ## Process and ownership model
 
@@ -32,12 +32,12 @@ CLI (deepanvil)
  ├─ TUI (deepanvil-tui) ── surface client ──┐
  ├─ exec (headless, JSONL/text) ───────┤──> Runtime Host / Runtime Actor (deepanvil-runtime)
  ├─ app-server / acp / daemon ─────────┘        │
- │                                              ├─ Provider stream (deepanvil-provider) ── DeepSeek API
+ │                                              ├─ Provider stream (deepanvil-provider) ── DeepSeek / Console / OpenAI-compatible API
  │                                              ├─ Tool scheduler ──> Tool executors (deepanvil-tools)
  │                                              ├─ Execution broker ──> Sandbox backend (OS)
  │                                              ├─ Thread store / session index (SQLite + JSONL)
  │                                              └─ Subagents / workflows / MCP / hooks / goals / memory
- └─ doctor, rewind, storage, trust, mcp, workflow, migrate (local maintenance)
+ └─ doctor, blueprint, rewind, storage, trust, mcp, workflow (local maintenance)
 ```
 
 The runtime host owns turn lifecycle, cancellation, persistence, and terminal results. Every
@@ -45,9 +45,31 @@ surface (TUI, headless `exec`, ACP, app-server, daemon-attached sessions) drives
 the TUI is a view/controller, not an agent loop. Background subagent workers are detached and
 never hold the terminal open; they end when their task is gone or their lease is lost.
 
+## Forge identity and Blueprint
+
+DeepAnvil's product shell is deliberately distinct from the inherited harness. The default
+`dark` and `light` TUI themes use an ember-on-graphite palette (`#FF8C42` accent, warm
+steel text, forge-brown selection); the welcome screen draws an animated pixel forge
+whose top face is struck by embers for twelve frames before settling into a still mark.
+Colour is decorative: the mark, first-run flow, and all actions remain available on
+monochrome and 16-colour terminals. `DEEPANVIL_COLOR=truecolor|256|16|none` overrides
+terminal capability detection for deterministic recordings, CI snapshots, and
+wrappers that hide `TERM`/`COLORTERM`; unknown values fall back to detection.
+
+`deepanvil blueprint [--json]` is a new read-only kernel inspection surface in
+`crates/deepanvil-runtime/src/blueprint.rs`. For one workspace it collects the effective
+trust state, approval mode, execution profile, routed DeepSeek model, reasoning effort,
+reply reserve, soft/hard/target compaction watermarks, prompt/summary cache contract,
+the alphabetical tool catalog with action kind and read-only flags, and the OS sandbox
+enforcement decision with probe evidence. It is offline and mutation-free: it never
+starts MCP, contacts the provider, provisions capabilities, or writes config, trust, or
+session state. JSON output uses `schemaVersion: 1` and camelCase fields so CI and editor
+integrations can consume it as a stable contract. `doctor` answers "is this machine
+healthy?"; `blueprint` answers "what contract will the kernel apply to this workspace?"
+
 ## Context construction
 
-- **Transport.** DeepSeek Chat Completions with SSE streaming. The provider keeps message roles
+- **Transport.** DeepSeek Chat Completions with SSE streaming by default; `opencode-console`, `opencode-console-go`, and `openai-compatible` reuse the same SSE parser with standard Chat Completions payloads (Console adds `x-opencode-session`, and generic providers omit DeepSeek-only fields). DeepSeek keeps message roles
   aligned with DeepSeek's reasoning semantics: assistant `reasoning_content` returned on a tool
   turn is replayed in full on subsequent requests.
 - **Models.** `deepseek-flash` (DeepSeek-V4.1-Flash) is the default for unset/`auto`; 
@@ -72,12 +94,12 @@ never hold the terminal open; they end when their task is gone or their lease is
 
 ## Durable state
 
-Home directory resolution: `DEEPANVIL_HOME` (or legacy `DEEPANVIL_HOME`) overrides; otherwise `~/.deepanvil`
-once created/marked, with migration support from an older `.deepanvil` home.
+Home directory resolution: `DEEPANVIL_HOME` overrides; otherwise `~/.deepanvil`. The directory is
+created on first launch and never shares state with any other product.
 
 | Location | Content |
 | --- | --- |
-| `<home>/config.toml` | User configuration: model, reasoning effort, mode, approval rules, sandbox/network policy, MCP servers, hooks, external tools, budgets, pricing overrides. |
+| `<home>/config.toml` | User configuration: provider, model, base URL, reasoning effort, mode, approval rules, sandbox/network policy, MCP servers, hooks, external tools, budgets, pricing overrides. |
 | `<home>/auth.json` | API key, written with `0600` permissions by the setup flow or `--api-key`. |
 | `<home>/sessions/` | Local JSONL conversation transcripts; human-readable and resumable. |
 | `<home>/sessions-index.sqlite3` | Session index: ids, titles, project, timestamps, archived state, and metadata for fast search. |
@@ -175,9 +197,13 @@ Security-sensitive launches follow `CapabilityRequest → EffectiveCapability::r
 
 ## Surfaces
 
-- **TUI.** Ratatui + crossterm renderer, responsive layout, dark/light themes, golden-frame
-  tests. Surfaces include the composer, `@` mention and `/` command menus, approval panel,
-  sessions/threads console, config, MCP, goals, workflows, agents, schedule, and help.
+- **TUI.** Ratatui + crossterm renderer, responsive layout, ember forge dark/light themes
+  with an animated pixel forge welcome mark, golden-frame tests. Surfaces include the
+  composer, `@` mention and `/` command menus, approval panel, sessions/threads console,
+  config, MCP, goals, workflows, agents, schedule, and help. First run walks through folder
+  trust and the DeepSeek API key (`~/.deepanvil/auth.json`).
+- **Blueprint.** `deepanvil blueprint [--json]` renders the effective DeepSeek contract for a
+  workspace without network access or state mutation.
 - **Headless `deepanvil exec`.** Same runtime host with a versioned JSONL event stream, verifier gate
   (exit 2 on verifier failure), typed budget stops (exit 4), signal exits (128 + signal), and
   resumable sessions via `deepanvil exec resume`.

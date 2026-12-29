@@ -26,8 +26,10 @@ Options:
 - `--cwd <path>` — Workspace directory
 - `--approval-mode suggest|auto-edit|full-auto` — Approval policy (default: auto-edit)
 - `--verifier <command>` — Post-completion verification command; it runs in the workspace (`--cwd`, default the current folder)
+- `--provider <name>` — Provider: `deepseek`, `opencode-console`, `opencode-console-go`, or `openai-compatible`
 - `--model <name>` — Model override
-- `--base-url <url>` — API base URL override
+- `--base-url <url>` — Endpoint override (required for `openai-compatible`)
+- `--api-key <key>` — API key override (optional for keyless local `openai-compatible` endpoints)
 
 ## Interactive command surfaces
 
@@ -532,7 +534,7 @@ Built-in tools:
 
 To decide whether an outside Git directory belongs to the workspace, DeepAnvil reads the workspace's `.git` pointer and checks the candidate `worktrees/<name>/gitdir` backlink or the candidate Git directory's own `config` for `core.worktree`. `config` can therefore be read before the association is established. The backlink must point to the workspace's `.git` file, or `core.worktree` must resolve to the workspace. The association gates `info/exclude`. System, global and XDG Git configuration can supply `core.excludesFile`. All these reads affect filtering only. DeepAnvil never returns their content to the model through search discovery.
 
-The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.deepanvil/workflows` or legacy `.deepanvil/workflows`, or your user workflows directory. Saved-name lookup checks `.deepanvil/workflows` before `.deepanvil/workflows` in each project directory it checks. You can still pass a path directly to `deepanvil workflow run`. Draft IDs must be a single component. DeepAnvil reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
+The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.deepanvil/workflows`, or your user workflows directory. Saved-name lookup checks each project directory's `.deepanvil/workflows` in order. You can still pass a path directly to `deepanvil workflow run`. Draft IDs must be a single component. DeepAnvil reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
 
 Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition.
 
@@ -652,7 +654,7 @@ When an action is denied:
 
 ## Provider Contract
 
-The default (and only production) provider is DeepSeek. Internal test providers (`mock`, `deepseek-fixture`) exist for harness testing but are not user-facing.
+The default production provider is DeepSeek. `opencode-console` and `opencode-console-go` connect to the OpenCode Console Chat Completions gateway, and `openai-compatible` connects to any endpoint implementing Chat Completions by API key (optional) and base URL. Internal test providers (`mock`, `deepseek-fixture`) exist for harness testing but are not user-facing.
 
 ### DeepSeek Provider
 
@@ -727,6 +729,8 @@ Context window management:
 
 CLI arguments take precedence over environment variables, followed by trusted project configuration, user configuration, and defaults.
 
-`<home>` denotes the resolved DeepAnvil home, which contains the user `config.toml`. DeepAnvil checks `DEEPANVIL_HOME`, then `DEEPANVIL_HOME` when `DEEPANVIL_HOME` is unset. A blank override uses the account default. For the account default, DeepAnvil uses `~/.deepanvil` once DeepAnvil has created or migrated it, otherwise `~/.deepanvil` while it resolves to a directory other than DeepAnvil’s compatibility link, otherwise `~/.deepanvil`. In a trusted workspace, `.deepanvil/config.toml` takes precedence over `.deepanvil/config.toml`.
+`<home>` denotes the resolved DeepAnvil home, which contains the user `config.toml`. DeepAnvil checks `DEEPANVIL_HOME`; a set blank value means the account default `~/.deepanvil`. In a trusted workspace, project `.deepanvil/config.toml` is layered over the user configuration under the rules above.
 
-Config file fields include `model`, `api_key`, `base_url`, `approval_mode`, permission rules, hooks, MCP servers, and related runtime settings.
+Config file fields include `provider`, `model`, `api_key`, `base_url`, `enabled_models`, `approval_mode`, permission rules, hooks, MCP servers, and related runtime settings. `DEEPANVIL_PROVIDER`, `DEEPANVIL_MODEL`, `DEEPANVIL_BASE_URL`, and `DEEPANVIL_API_KEY` override the file; `--provider`, `--model`, `--base-url`, and `--api-key` override both. Provider choices are `deepseek` (default), `opencode-console`, `opencode-console-go`, and `openai-compatible`.
+
+OpenCode Console presets send a stable `x-opencode-session: ses_...` header to `/openai/v1/chat/completions` under the configured base URL. `openai-compatible` sends standard Chat Completions fields (no `thinking`, `reasoning_effort`, or `reasoning_content`, and no empty `tools` array). Every provider defaults to the same 1M-token context window unless configured. The first-run setup collects the API key and API URL, fetches models from the provider's models endpoint on request, and stores selected models for the TUI model window; model lists do not display prices. Multiple provider connections live in `providers.toml` (keys stay in `auth.json` under `provider:<id>`), `/provider` adds or removes connections and fetches model checklists, and `/model` lists enabled models as `<provider-id>/<model-id>`; selecting a prefixed model resolves that connection and strips the prefix on the wire.

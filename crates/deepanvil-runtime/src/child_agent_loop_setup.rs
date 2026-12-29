@@ -147,8 +147,10 @@ fn build_child_agent_loop_setup(
     continuation: Option<ChildAgentContinuationRuntimeState>,
     turn: u32,
 ) -> ChildAgentLoopSetup {
-    let mcp_registry =
-        deepanvil_mcp::initialize_registry(&config.mcp_servers, config.mcp_credentials_path.clone());
+    let mcp_registry = deepanvil_mcp::initialize_registry(
+        &config.mcp_servers,
+        config.mcp_credentials_path.clone(),
+    );
     mcp_registry.wait_for_startup(&|| false);
     let mcp_registry = crate::mcp_startup::restore_tool_scope(mcp_registry, &conversation);
     if let SubagentType::Custom(_) = request.subagent_type
@@ -177,9 +179,23 @@ fn build_child_agent_loop_setup(
     let mut provider_config =
         child_provider_config(config, request, cwd, &mcp_registry, &provider_tools);
     crate::mcp_startup::refresh_request_instructions(&mut conversation, &mcp_registry);
-    provider_config.model = Some(deepanvil_core::model::FLASH_MODEL.to_string());
+    let raw_model = config
+        .model
+        .as_option()
+        .map(|model| config.resolve_model_id(&model));
+    provider_config.model = if !config.provider.is_openai_compatible() {
+        Some(deepanvil_core::model::FLASH_MODEL.to_string())
+    } else {
+        deepanvil_provider::profile::effective_model(
+            config.provider,
+            raw_model.as_deref(),
+        )
+        .ok()
+        .or(raw_model)
+    };
 
-    let context_config = ContextConfig::for_selection(
+    let context_config = ContextConfig::for_provider_selection(
+        config.provider,
         &config.model,
         &config.model_runtime,
         config.reasoning_effort,

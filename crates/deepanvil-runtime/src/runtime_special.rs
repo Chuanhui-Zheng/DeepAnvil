@@ -948,7 +948,6 @@ mod tests {
         let cwd = workspace.path().canonicalize().unwrap();
         let session_dir = cwd.join(".deepanvil/workflow-sessions/session-1");
         std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::create_dir(cwd.join(".deepanvil")).unwrap();
         let request = ToolRequest {
             id: "draft".to_string(),
             name: ToolName::WorkflowDraft,
@@ -982,7 +981,6 @@ mod tests {
             assert!(script.starts_with(session_dir.join("workflow-drafts")));
             assert!(script.is_file());
         }
-        assert!(!cwd.join(".deepanvil/workflow-sessions").exists());
     }
 
     #[test]

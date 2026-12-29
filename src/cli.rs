@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use deepanvil_core::approval_types::ApprovalMode;
 use deepanvil_core::config::{OutputFormat, ProviderKind};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "deepanvil")]
@@ -53,8 +53,8 @@ pub struct Cli {
     #[arg(short = 'C', long, visible_alias = "cd")]
     cwd: Option<PathBuf>,
 
-    /// Provider implementation (internal, for testing).
-    #[arg(long, value_enum, hide = true)]
+    /// Model provider: deepseek (default), opencode-console, opencode-console-go, or openai-compatible.
+    #[arg(long, value_enum)]
     provider: Option<ProviderKind>,
 
     #[command(subcommand)]
@@ -68,10 +68,10 @@ pub struct Cli {
 enum Command {
     #[command(hide = true)]
     ComputerUseDriver,
-    /// Inspect local configuration, trust, home migration, and sandbox readiness without network access.
+    /// Inspect local configuration, trust, and sandbox readiness without network access.
     Doctor(DoctorArgs),
-    /// Move the default DeepAnvil home to DeepAnvil, repair it, or roll back the move.
-    Migrate(MigrateArgs),
+    /// Print the DeepSeek contract for this workspace: model, context watermarks, tools, and sandbox.
+    Blueprint(BlueprintArgs),
     /// Inspect disk usage and optionally prune archived sessions.
     Storage(StorageArgs),
     /// Restore files and/or the conversation of a saved session to an earlier turn.
@@ -113,8 +113,8 @@ struct ProtocolArgs {
     /// API base URL (overrides config file and DEEPANVIL_BASE_URL (or DEEPANVIL_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
-    /// Provider implementation (internal, for testing).
-    #[arg(long, value_enum, hide = true)]
+    /// Model provider: deepseek (default), opencode-console, opencode-console-go, or openai-compatible.
+    #[arg(long, value_enum)]
     provider: Option<ProviderKind>,
 }
 
@@ -280,28 +280,24 @@ enum DoctorFormatArg {
 }
 
 #[derive(Debug, Parser)]
-struct MigrateArgs {
-    /// Proceed without asking for confirmation.
-    #[arg(long)]
-    yes: bool,
+struct BlueprintArgs {
+    /// Workspace directory to inspect.
+    #[arg(short = 'C', long, visible_alias = "cd")]
+    cwd: Option<PathBuf>,
 
-    /// Preview the plan without changing either home.
-    #[arg(long)]
-    dry_run: bool,
+    /// Output format: text (operator summary) or json (stable machine-readable blueprint).
+    #[arg(long, value_enum, default_value_t = BlueprintFormatArg::Text)]
+    format: BlueprintFormatArg,
 
-    /// Move the home back to ~/.deepanvil.
-    #[arg(long)]
-    rollback: bool,
+    /// Output the stable JSON blueprint (shorthand for --format json).
+    #[arg(long, conflicts_with = "format")]
+    json: bool,
 }
 
-impl From<MigrateArgs> for deepanvil_runtime::command::migrate::MigrateRequest {
-    fn from(args: MigrateArgs) -> Self {
-        Self {
-            yes: args.yes,
-            dry_run: args.dry_run,
-            rollback: args.rollback,
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum BlueprintFormatArg {
+    Json,
+    Text,
 }
 
 #[derive(Debug, Parser)]
@@ -410,8 +406,8 @@ struct ExecOptions {
     #[arg(long, hide = true)]
     max_budget: Option<f64>,
 
-    /// Provider implementation (internal, for testing).
-    #[arg(id = "exec_provider", long = "provider", value_enum, hide = true)]
+    /// Model provider: deepseek (default), opencode-console, opencode-console-go, or openai-compatible.
+    #[arg(id = "exec_provider", long = "provider", value_enum)]
     provider: Option<ProviderKind>,
 }
 
@@ -1004,7 +1000,7 @@ impl ExecArgs {
                     continue_latest: false,
                     no_history: false,
                     save_history: false,
-                    provider: self.options.provider.unwrap_or(ProviderKind::DeepSeek),
+                    provider: self.options.provider,
                     prompt,
                 });
             }
@@ -1035,7 +1031,7 @@ impl ExecArgs {
             continue_latest,
             no_history: self.no_history,
             save_history: self.save_history,
-            provider: self.options.provider.unwrap_or(ProviderKind::DeepSeek),
+            provider: self.options.provider,
             prompt,
         })
     }
@@ -1163,6 +1159,12 @@ impl Cli {
             }
             args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
         }
+        if let Some(Command::Blueprint(args)) = &mut self.command {
+            if args.json {
+                args.format = BlueprintFormatArg::Json;
+            }
+            args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+        }
         Ok(())
     }
 }
@@ -1235,7 +1237,7 @@ pub fn run() -> i32 {
     let interactive =
         cli.command.is_none() && !matches!(cli.mode.as_deref(), Some("server" | "acp"));
     if !interactive
-        && !matches!(cli.command, Some(Command::Doctor(_) | Command::Migrate(_)))
+        && !matches!(cli.command, Some(Command::Doctor(_)))
         && let Err(error) = deepanvil_core::home::claim_startup_home()
     {
         eprintln!("deepanvil: warning: could not claim the default home: {error}");
@@ -1281,7 +1283,7 @@ pub fn run() -> i32 {
                     mode: cli.mode,
                     api_key: cli.api_key,
                     base_url: cli.base_url,
-                    provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                    provider: cli.provider,
                     prompt: Vec::new(),
                 },
             );
@@ -1323,7 +1325,7 @@ pub fn run() -> i32 {
                     mode: None,
                     api_key: None,
                     base_url: None,
-                    provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                    provider: cli.provider,
                     prompt: Vec::new(),
                 },
             );
@@ -1396,7 +1398,20 @@ pub fn run() -> i32 {
                 },
             })
         }
-        Some(Command::Migrate(args)) => deepanvil_runtime::command::migrate::run(args.into()),
+        Some(Command::Blueprint(args)) => {
+            deepanvil_runtime::blueprint::run(deepanvil_runtime::blueprint::BlueprintRequest {
+                cwd: args.cwd,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                format: match args.format {
+                    BlueprintFormatArg::Json => {
+                        deepanvil_runtime::blueprint::BlueprintOutputFormat::Json
+                    }
+                    BlueprintFormatArg::Text => {
+                        deepanvil_runtime::blueprint::BlueprintOutputFormat::Text
+                    }
+                },
+            })
+        }
         Some(Command::Exec(args)) => match args.into_request() {
             Ok(request) => deepanvil_runtime::command::exec::run(request),
             Err(message) => {
@@ -1414,11 +1429,6 @@ pub fn run() -> i32 {
             deepanvil_runtime::command::launch::run_subagent_worker(args.into())
         }
         None => {
-            if let Some(code) =
-                deepanvil_tui::migration_prompt::run_before_launch(env!("CARGO_PKG_VERSION"))
-            {
-                return code;
-            }
             if let Err(error) = deepanvil_core::home::claim_startup_home() {
                 eprintln!("deepanvil: warning: could not claim the default home: {error}");
             }
@@ -1434,7 +1444,7 @@ pub fn run() -> i32 {
                 mode: cli.mode,
                 api_key: cli.api_key,
                 base_url: cli.base_url,
-                provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                provider: cli.provider,
                 prompt: cli.prompt,
             };
             match deepanvil_runtime::command::launch::prepare_interactive(request) {
@@ -1475,7 +1485,7 @@ fn protocol_request(
             && !matches!(cli.command, Some(Command::AppServer(_) | Command::Acp(_))),
         prompt: cli.prompt,
         cwd: cli.cwd,
-        provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+        provider: cli.provider,
         model: cli.model,
         api_key: cli.api_key,
         base_url: cli.base_url,
@@ -1717,7 +1727,7 @@ mod tests {
             assert_eq!(request.cwd, Some(PathBuf::from("/workspace")));
             assert_eq!(request.api_key.as_deref(), Some("cli-test-key"));
             assert_eq!(request.base_url.as_deref(), Some("http://localhost:9000"));
-            assert_eq!(request.provider, ProviderKind::Mock);
+            assert_eq!(request.provider, Some(ProviderKind::Mock));
         }
     }
 
@@ -1899,7 +1909,7 @@ mod tests {
             assert!(request.prompt.is_empty());
             assert_eq!(request.model.as_deref(), Some("custom-model"));
             assert_eq!(request.cwd, Some(PathBuf::from("/workspace")));
-            assert_eq!(request.provider, ProviderKind::Mock);
+            assert_eq!(request.provider, Some(ProviderKind::Mock));
         }
     }
 
@@ -1931,31 +1941,30 @@ mod tests {
     }
 
     #[test]
-    fn migrate_flags_parse_into_request() {
-        for (flags, expected) in [
-            (&[][..], (false, false, false)),
-            (&["--dry-run"][..], (false, true, false)),
-            (&["--yes"][..], (true, false, false)),
-            (&["--rollback"][..], (false, false, true)),
-            (&["--rollback", "--dry-run"][..], (false, true, true)),
-        ] {
-            let mut cli =
-                Cli::try_parse_from(["deepanvil", "migrate"].into_iter().chain(flags.iter().copied()))
-                    .unwrap();
-            cli.normalize_options().unwrap();
-            let Some(Command::Migrate(args)) = cli.command else {
-                panic!("migrate");
-            };
-            let request: deepanvil_runtime::command::migrate::MigrateRequest = args.into();
-            assert_eq!((request.yes, request.dry_run, request.rollback), expected);
-        }
+    fn blueprint_json_and_workspace_flags_parse() {
+        let mut cli =
+            Cli::try_parse_from(["deepanvil", "blueprint", "--json", "-C", "/workspace"]).unwrap();
+        cli.normalize_options().unwrap();
+        let Some(Command::Blueprint(args)) = cli.command else {
+            panic!("blueprint");
+        };
+        assert_eq!(args.format, BlueprintFormatArg::Json);
+        assert_eq!(args.cwd, Some(PathBuf::from("/workspace")));
     }
 
     #[test]
     fn cli_habits_familiar_model_and_directory_aliases_are_accepted() {
         for argv in [
             vec!["deepanvil", "-m", "model", "-C", "/workspace"],
-            vec!["deepanvil", "--cd", "/workspace", "exec", "-m", "model", "hello"],
+            vec![
+                "deepanvil",
+                "--cd",
+                "/workspace",
+                "exec",
+                "-m",
+                "model",
+                "hello",
+            ],
             vec![
                 "deepanvil",
                 "exec",
@@ -2077,7 +2086,10 @@ mod tests {
                 .expect("valid public CLI manifest");
         assert_eq!(manifest["schemaVersion"], 1);
         assert_eq!(manifest["package"], "@deepanvil-agent/deepanvil");
-        assert_eq!(manifest["website"], "https://chuanhui-zheng.github.io/DeepAnvil");
+        assert_eq!(
+            manifest["website"],
+            "https://chuanhui-zheng.github.io/DeepAnvil"
+        );
 
         let command = Cli::command();
         let visible = command

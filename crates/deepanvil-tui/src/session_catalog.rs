@@ -541,7 +541,7 @@ mod tests {
         let root = temp.path().join("project");
         let project = root.join("packages/界");
         std::fs::create_dir_all(&project).unwrap();
-        for directory in [".deepanvil", ".deepanvil"] {
+        for directory in [".deepanvil"] {
             let worktree = root
                 .join(directory)
                 .join("worktrees/wt-1207-aaaa/packages/界");

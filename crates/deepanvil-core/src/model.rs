@@ -312,6 +312,21 @@ impl ModelSelection {
         }
     }
 
+    /// Like [`Self::runtime_for`], then applies the provider's conservative
+    /// default window when neither the model entry nor global config sets one.
+    pub fn runtime_for_provider(
+        &self,
+        provider: crate::config::ProviderKind,
+        model: &str,
+        global: &ModelRuntimeConfig,
+    ) -> ModelRuntimeConfig {
+        let mut runtime = self.runtime_for(model, global);
+        if runtime.context_window.is_none() {
+            runtime.context_window = provider.default_context_window();
+        }
+        runtime
+    }
+
     /// Fixed prices from `[models."<name>".pricing]`, by canonical model name.
     pub fn price_overrides(&self) -> BTreeMap<String, ModelPriceOverride> {
         self.models
@@ -785,6 +800,35 @@ mod tests {
                 .unwrap()
                 .routed_model(),
             "vendor/private-model"
+        );
+    }
+
+    #[test]
+    fn every_provider_defaults_to_the_same_one_million_token_window() {
+        let selection = ModelSelection::parse(None).unwrap();
+        let global = ModelRuntimeConfig::default();
+        for provider in [
+            crate::config::ProviderKind::DeepSeek,
+            crate::config::ProviderKind::OpenCodeConsole,
+            crate::config::ProviderKind::OpenCodeConsoleGo,
+            crate::config::ProviderKind::OpenAiCompatible,
+        ] {
+            let runtime = selection.runtime_for_provider(provider, "vendor/model", &global);
+            assert_eq!(runtime.context_window, Some(1_000_000), "{provider:?}");
+        }
+        let configured = ModelRuntimeConfig {
+            context_window: Some(128_000),
+            ..ModelRuntimeConfig::default()
+        };
+        assert_eq!(
+            selection
+                .runtime_for_provider(
+                    crate::config::ProviderKind::OpenAiCompatible,
+                    "vendor/model",
+                    &configured,
+                )
+                .context_window,
+            Some(128_000)
         );
     }
 }

@@ -301,7 +301,9 @@ fn dispatch_slash_command(
                 request_settings_receipt(
                     state,
                     action_tx,
-                    SettingsReceipt::Model(deepanvil_core::model::canonical_model_name(&model).into()),
+                    SettingsReceipt::Model(
+                        deepanvil_core::model::canonical_model_name(&model).into(),
+                    ),
                 );
             }
             Err(error) => state.push_message(ChatMessage::Error(error)),
@@ -309,21 +311,32 @@ fn dispatch_slash_command(
         SlashCommand::Model(None) | SlashCommand::Config => {
             crate::surfaces::model_mode::open(state, 0)
         }
+        SlashCommand::Provider => {
+            crate::surfaces::providers::open(state);
+        }
         SlashCommand::BaseUrl(argument) => match argument.as_deref() {
             None => state.push_action_receipt(&format!(
                 "Current base URL: {}",
-                crate::diagnostics::base_url_summary(config.base_url.as_deref())
+                crate::diagnostics::base_url_summary_for(
+                    config.provider,
+                    config.base_url.as_deref()
+                )
             )),
             Some("reset") => {
                 set_session_base_url(config, shared_config, None);
+                state.provider_base_url = None;
+                state.fetched_models = None;
                 state.push_action_receipt(&format!(
                     "Base URL reset to the default: {}",
-                    crate::diagnostics::DEFAULT_BASE_URL
+                    deepanvil_provider::profile::default_base_url(config.provider)
+                        .unwrap_or(crate::diagnostics::DEFAULT_BASE_URL)
                 ));
             }
             Some(value) => match normalize_base_url_argument(value) {
                 Ok(url) => {
                     set_session_base_url(config, shared_config, Some(url.clone()));
+                    state.provider_base_url = Some(url.clone());
+                    state.fetched_models = None;
                     state.push_action_receipt(&format!("Base URL set to {url} for this session."));
                 }
                 Err(error) => state.push_message(ChatMessage::Error(error)),
@@ -409,12 +422,16 @@ fn dispatch_slash_command(
             let revision = state.runtime_queue_revision();
             let action = match queue_command {
                 QueueSlashCommand::List => deepanvil_runtime::prompt_queue::PromptQueueAction::List,
-                QueueSlashCommand::Pause => deepanvil_runtime::prompt_queue::PromptQueueAction::Pause {
-                    expected_revision: revision,
-                },
-                QueueSlashCommand::Start => deepanvil_runtime::prompt_queue::PromptQueueAction::Start {
-                    expected_revision: revision,
-                },
+                QueueSlashCommand::Pause => {
+                    deepanvil_runtime::prompt_queue::PromptQueueAction::Pause {
+                        expected_revision: revision,
+                    }
+                }
+                QueueSlashCommand::Start => {
+                    deepanvil_runtime::prompt_queue::PromptQueueAction::Start {
+                        expected_revision: revision,
+                    }
+                }
             };
             let _ = action_tx.send(UserAction::PromptQueueControl(
                 action,
@@ -824,8 +841,10 @@ mod tests {
         assert_eq!(legacy.approval_mode, Some(ApprovalMode::AutoEdit));
         assert!(!legacy.full_access_confirmed);
         assert!(
-            decode_settings_intent("__deepanvil_runtime_settings__:-|-|auto-edit|full-access-confirmed")
-                .is_none()
+            decode_settings_intent(
+                "__deepanvil_runtime_settings__:-|-|auto-edit|full-access-confirmed"
+            )
+            .is_none()
         );
     }
 
@@ -899,10 +918,11 @@ mod tests {
     fn status_slash_command_reports_session_snapshot() {
         let _home = crate::test_support::isolate_deepanvil_home();
         let mut state = state();
-        let recoverable_operation_id = deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
-            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
-        ])
-        .unwrap();
+        let recoverable_operation_id =
+            deepanvil_runtime::surface::SurfaceOperationId::try_from_bytes([
+                0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
+            ])
+            .unwrap();
         state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
             SurfaceProjectionState {
                 cursor: crate::surface_projection::test_surface_cursor(1),
@@ -961,6 +981,42 @@ mod tests {
                 item.meta[0].text
             );
         }
+    }
+
+    #[test]
+    fn provider_command_opens_the_multi_provider_surface() {
+        let mut state = state();
+        let mut config = test_run_config();
+        config.provider = deepanvil_core::config::ProviderKind::OpenCodeConsole;
+        config.model = deepanvil_core::model::ModelSelection::from_unchecked(None);
+        config.api_key = Some("oc_sk_test".into());
+        config.providers = vec![deepanvil_core::config::ProviderConnection {
+            id: "opencode".into(),
+            kind: deepanvil_core::config::ProviderKind::OpenCodeConsole,
+            base_url: Some("https://opencode.ai/inference".into()),
+            enabled_models: vec!["deepseek-v4.1-flash".into()],
+            enabled: true,
+            api_key: Some("oc_sk_test".into()),
+        }];
+        state.provider_connections = config.providers.clone();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, _) = mpsc::unbounded();
+
+        handle_slash_command("/provider", &mut config, &shared, &mut state, &action_tx);
+
+        let surface = state.command_surface.as_ref().expect("provider surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::Providers
+        );
+        assert!(
+            matches!(
+                &surface.data,
+                crate::command_surface::SurfaceData::Providers(data)
+                    if data.provider_count() == 1
+            ),
+            "provider data"
+        );
     }
 
     #[test]

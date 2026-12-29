@@ -13,6 +13,7 @@ deepanvil-mcp = { path = "../deepanvil-mcp" }
 deepanvil-tools = { path = "../deepanvil-tools" }
 deepanvil-approval = { path = "../deepanvil-approval" }
 deepanvil-runtime = { path = "../deepanvil-runtime" }
+deepanvil-provider = { path = "../deepanvil-provider" }
 deepanvil-file-search = { path = "../deepanvil-file-search" }
 base64 = { workspace = true }
 serde = { workspace = true }

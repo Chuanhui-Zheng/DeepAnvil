@@ -166,7 +166,6 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             .env(EPHEMERAL_CONFIG_CWD_ENV, cwd.path())
             .env("DEEPANVIL_HOME", home.path())
             .env(test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .output()
@@ -187,7 +186,7 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             entries.is_empty(),
             "ephemeral one-shot wrote persistent DEEPANVIL_HOME state: {entries:?}"
         );
-        for directory in [".deepanvil", ".deepanvil"] {
+        for directory in [".deepanvil"] {
             assert!(
                 !directory_tree_has_files(&cwd.path().join(directory)),
                 "ephemeral one-shot wrote persistent workspace state under {directory}"
@@ -2282,10 +2281,12 @@ fn test_config(cwd: std::path::PathBuf) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::parse(None).expect("default model"),
+        providers: Vec::new(),
         model_runtime: ModelRuntimeConfig::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: None,
         base_url: None,
+        enabled_models: None,
         mcp_servers: Vec::new(),
         mcp_credentials_path: None,
         hooks: Vec::new(),

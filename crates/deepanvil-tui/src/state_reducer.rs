@@ -1791,6 +1791,7 @@ impl AppState {
                     self.pre_plan_approval_mode = None;
                     self.plan_approval_dialog = None;
                 }
+                self.apply_provider_for_model(&model);
                 self.model_name = model;
                 self.reasoning_effort = reasoning_effort;
                 self.approval_mode = approval_mode;

@@ -183,21 +183,21 @@ mod tests {
                 .map(|_| ())
                 .unwrap();
         };
-        let mut terminal = Terminal::new(CursorBlindBackend(TestBackend::new(6, 2))).unwrap();
+        let mut terminal = Terminal::new(CursorBlindBackend(TestBackend::new(10, 2))).unwrap();
         draw(&mut terminal);
 
         clear_terminal(&mut terminal).expect("clearing must not need the cursor position");
         terminal
             .backend()
             .0
-            .assert_buffer_lines(["      ", "      "]);
+            .assert_buffer_lines(["          ", "          "]);
 
         // The same frame again is painted in full, not skipped as unchanged.
         draw(&mut terminal);
         terminal
             .backend()
             .0
-            .assert_buffer_lines(["deepanvil  ", "      "]);
+            .assert_buffer_lines(["deepanvil ", "      "]);
     }
 
     #[test]

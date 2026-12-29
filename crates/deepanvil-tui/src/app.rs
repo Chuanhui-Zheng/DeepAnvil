@@ -34,7 +34,7 @@ use crate::background_tasks::notify_recovered_background_approvals_for_tui;
 use crate::bridge;
 use crate::channels::{tui_event_channel, user_action_channel};
 use crate::clipboard;
-use crate::composer_textarea::{make_setup_textarea, make_textarea};
+use crate::composer_textarea::make_textarea;
 use crate::exit_policy::TuiExit;
 use crate::exit_policy::{
     ExitConversation, exit_alarm_pause_notice, exit_resume_hint, exit_session_id,
@@ -225,7 +225,15 @@ fn run_tui_inner(
     let pending_workflow_notifications: bridge::PendingWorkflowNotifications =
         bridge::PendingWorkflowNotifications::new();
 
-    let model_name = config.model.display_name().to_string();
+    let model_name = if config.provider.is_openai_compatible() {
+        deepanvil_provider::profile::effective_model(
+            config.provider,
+            config.model.as_option().as_deref(),
+        )
+        .unwrap_or_else(|_| config.model.display_name().to_string())
+    } else {
+        config.model.display_name().to_string()
+    };
 
     // A credential is not proof that the user has seen the workspace and
     // sandbox disclosure. Inspect the same policy-bound record used by the
@@ -235,7 +243,10 @@ fn run_tui_inner(
     let first_run_error = first_run_result.err().map(|error| error.to_string());
     let needs_disclosure =
         first_run_error.is_some() || first_run.as_ref().is_none_or(|state| !state.acknowledged);
-    let needs_setup = remote.is_none() && (config.api_key.is_none() || needs_disclosure);
+    let needs_setup = remote.is_none()
+        && (needs_disclosure
+            || (config.api_key.is_none()
+                && config.provider != deepanvil_core::config::ProviderKind::OpenAiCompatible));
     let should_show_picker = config.show_session_picker
         && !needs_setup
         && config.prompt.trim().is_empty()
@@ -266,6 +277,11 @@ fn run_tui_inner(
     if !state.attached_session {
         state.mcp_server_configs.clone_from(&config.mcp_servers);
     }
+    state.provider = config.provider;
+    state.provider_api_key = config.api_key.clone();
+    state.provider_base_url = config.base_url.clone();
+    state.provider_connections = config.providers.clone();
+    state.enabled_models = config.enabled_models.clone();
     state.approval_mode = config.approval_mode;
     state.reasoning_effort = config.reasoning_effort;
     state.first_run = first_run;
@@ -277,6 +293,12 @@ fn run_tui_inner(
     if needs_setup {
         state.status = AppStatus::Setup;
         state.setup_step = if needs_disclosure { 0 } else { 1 };
+        state.setup_api_key = config.api_key.clone().unwrap_or_default();
+        state.setup_base_url = deepanvil_provider::profile::effective_base_url(
+            config.provider,
+            config.base_url.as_deref(),
+        )
+        .unwrap_or_default();
     }
 
     let mut initial_prompt = if config.prompt.trim().is_empty() {
@@ -370,7 +392,16 @@ fn run_tui_inner(
     let mut vim_state =
         VimState::with_insert_escape(config.vim_mode, config.vim_insert_escape.clone());
     let mut textarea = if needs_setup && state.setup_step == 1 {
-        make_setup_textarea(pending_terminal_session.theme())
+        let value = if state.setup_focus == 0 {
+            state.setup_api_key.clone()
+        } else {
+            state.setup_base_url.clone()
+        };
+        crate::composer_textarea::make_setup_field_textarea(
+            pending_terminal_session.theme(),
+            state.setup_focus,
+            &value,
+        )
     } else {
         if !needs_setup && let Some(prompt) = initial_prompt.clone() {
             crate::idle_submit_actions::submit_command_line_prompt(&mut state, &action_tx, prompt);

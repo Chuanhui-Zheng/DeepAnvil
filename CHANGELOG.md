@@ -1,8 +1,31 @@
 # Changelog
 
 All notable changes to DeepAnvil Agent are documented in this file. The project follows
-a rolling release cadence, with 20 tagged releases between September 12 and
-December 28, 2026.
+a rolling release cadence, with 21 tagged releases between September 12 and
+December 29, 2026.
+
+## [v1.0.1](docs/releases/v1.0.1.md) — 2026-12-29
+
+Consolidated release after v1.0.0: Forge identity, Blueprint, multi-provider management,
+provider-fetched model lists, and multiple install methods.
+
+- Forge identity: ember-on-graphite truecolor themes, animated pixel forge welcome mark,
+  and the DeepAnvil workbench header
+- `deepanvil blueprint [-C DIR] [--json]`: read-only contract report covering workspace,
+  model, context, tools, and sandbox
+- Providers: DeepSeek, OpenCode Console (pay-as-you-go and Go), and any OpenAI-compatible
+  endpoint; shared API key + URL setup, 1M context defaults, system proxy support, and
+  `auto` provider kind detection from the API URL
+- `/provider` manager: add and remove connections, fetch model lists with `Ctrl+R`, filter
+  with Search models, toggle models or whole providers with `Space`, with connections in
+  `~/.deepanvil/providers.toml` and keys in `~/.deepanvil/auth.json`; only model IDs
+  containing `deepseek` (case-insensitive) are shown and saved
+- `/model` lists enabled models from every enabled provider as `provider/model`; choosing
+  one switches provider, URL, and API key and strips the prefix on the wire; no prices;
+  non-DeepSeek models are hidden
+- Install methods: npm wrapper, curl installer, and PowerShell installer on the website
+- Health: `deepanvil doctor --online`, provider and TUI tests, site, docs, and Chinese
+  desktop guide updated
 
 ## [v1.0.0](docs/releases/v1.0.0.md) — 2026-12-28
 

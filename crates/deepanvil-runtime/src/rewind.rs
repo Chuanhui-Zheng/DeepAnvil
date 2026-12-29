@@ -1088,7 +1088,8 @@ pub(crate) fn summarize_messages(
             "nothing to summarize in the selected range",
         ));
     }
-    let context_config = context::ContextConfig::for_selection(
+    let context_config = context::ContextConfig::for_provider_selection(
+        config.provider,
         &config.model,
         &config.model_runtime,
         config.reasoning_effort,
@@ -1096,7 +1097,16 @@ pub(crate) fn summarize_messages(
     let provider_config = ProviderConfig {
         api_key: config.api_key.clone(),
         base_url: config.base_url.clone(),
-        model: Some(deepanvil_core::model::auxiliary_model().to_string()),
+        model: deepanvil_provider::profile::effective_model(
+            config.provider,
+            config
+                .model
+                .as_option()
+                .map(|model| config.resolve_model_id(&model))
+                .as_deref(),
+        )
+        .ok()
+        .or_else(|| Some(deepanvil_core::model::auxiliary_model().to_string())),
         reasoning_effort: config.reasoning_effort,
         tools_override: Some(Vec::new()),
         mcp_registry: None,

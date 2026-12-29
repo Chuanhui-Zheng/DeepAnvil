@@ -1,79 +1,87 @@
-use std::collections::HashSet;
-use std::f64::consts::TAU;
+//! Animated welcome mark for DeepAnvil.
+//!
+//! The welcome screen shows a pixel forge emblem struck by an ember spark instead of
+//! a mascot. The mark is drawn with half-block cells so it stays crisp on
+//! truecolor terminals and collapses cleanly to text on narrow or monochrome
+//! terminals (handled by the caller).
+
 use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 
+/// A wide deepanvil with a horn on the left and a heavy stepped foot.
 const LARGE_SPRITE: [&str; 38] = [
-    ".......................BBBBB......",
-    ".....................BBBBBBB......",
-    "...................BBBBBBBB.......",
-    "..................BBBBBBBB........",
-    ".........BBBBBBB.BBBBBBBB.........",
-    "......BBBBBBBBBBBBBBBBBBB.........",
-    ".....BBBBBBBBBBBBBBBBBBBB.........",
-    "....BBBBBBBBBBBBBBBBBBBBB.........",
-    "...BBBBBBBBBBBBBBBBBBBBBB.........",
-    "...BBBBBBBBBBBBBBBBBBBBBBB........",
-    "..BBBBBBBBBBBBBBBBBBBBBBBB........",
-    "..BBBBBBBBBBBBBBBBBBBBBBBBB.......",
-    "..BBBBBBBBBBBBDDDBBBBBBBBBBB......",
-    "..BBBBBBBBBBBBDDDDBBBBBBBBBBB.....",
-    "..BBBWWBBBBBBBDDDBBBBBBBBBBBBB....",
-    "..BWWWWWWWWWWWWWWBBBBBBBBBBBBB....",
-    "..BWWDDWWWDDWWWWWWBBBBBBBBBBBBB...",
-    "...WWWDDDDDWWWWWWWWBBBBBBBBBBBB...",
-    "...BWWWWWWWWWWWWWWWBBBBBBBBBBBBB..",
-    "....BWWWWWWWWWWWWWWBBBBBBBBBBBBB..",
-    "...BBBWWWWWWWWWWWWBBBBBBBBBBBBBB..",
-    "..BBBBBBWWWWWWWWWWBBBBBBBBBBBBBB..",
-    ".BBBBBBBBWWWWWWWWWBBBBBBBBBBBBBB..",
-    ".BBBBBB..BBWWWWWWWWBBBBBBBBBBBBBB.",
-    "BBBBBB.....BBBBBWBBBBBBBBBBBBBBBB.",
-    "BBBBB...........BB..BBBBBBBBBBBB..",
-    "BBBB.................BBBBBBBBBBB..",
-    "BB....................BBBBBBBBBB..",
-    ".......................BBBBBBBBB..",
-    "..........................BBBBB...",
-    ".........................BBBBBB...",
-    ".......................BBBBBBBBB..",
-    "......................BBBBBBBBBBB.",
-    ".....................BBBBBBBBBBBBB",
-    ".....................BB......BBBBB",
-    "...............................BBB",
-    "................................BB",
-    ".................................B",
-];
-const HEAD_SPRITE: [&str; 22] = [
-    ".................BBB.....",
-    "................BBBBB....",
-    ".......BBBBBBB.BBBBBBB...",
-    "....BBBBBBBBBBBBBBBBBBB..",
-    "...BBBBBBBBBBBBBBBBBBBB..",
-    "..BBBBBBBBBBBBBBBBBBBBB..",
-    ".BBBBBBBBBBBBBBBBBBBBBB..",
-    ".BBBBBBBBBBBBBBBBBBBBBBB.",
-    "BBBBBBBBBBBBBBBBBBBBBBBB.",
-    "BBBBBBBBBBBBBBBBBBBBBBBB.",
-    "BBBBBBBBBBBBDDDBBBBBBBBB.",
-    "BBBBBBBBBBBBDDDDBBBBBBBB.",
-    "BBBWWBBBBBBBDDDBBBBBBBBB.",
-    "BWWWWWWWWWWWWWWBBBBBBBBB.",
-    "BWWDDWWWDDWWWWWWBBBBBBB..",
-    ".WWWDDDDDWWWWWWWWBBBBBB..",
-    ".BWWWWWWWWWWWWWWWBBBBB...",
-    "..BWWWWWWWWWWWWWWBBBB....",
-    "..BBWWWWWWWWWWWWBBBB.....",
-    "....BBWWWWWWWWWWBB.......",
-    ".....BBWWWWWWWWWBB.......",
-    ".......BBBBBBBBBB........",
+    "..................................",
+    "..................................",
+    "..................................",
+    "..................................",
+    "..................................",
+    "..................................",
+    "...........WWWWWWWWWWWW...........",
+    "........WWWWWWWWWWWWWWWWWW........",
+    "....BBWWWWWWWWWWWWWWWWWWWWWWBB....",
+    ".BWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWB.",
+    "DBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD",
+    "..BBBBBBWWWWWWWWWWWWWWWWWWWWBBBB..",
+    "....BBBBBBWWWWWWWWWWWWWWWWBBBB....",
+    ".......BBBBBBBBBBBBBBBBBBBB.......",
+    "..........BBBBBBBBBBBBBB..........",
+    "...........BBBBBBBBBBBB...........",
+    "............WBBBBBBBBD............",
+    "............WBBBBBBBBD............",
+    "............WBBBBBBBBD............",
+    "............WBBBBBBBBD............",
+    "............WBBBBBBBBD............",
+    "............WBBBBBBBBD............",
+    "...........BBBBBBBBBBBD...........",
+    ".........BBBBBBBBBBBBBBBD.........",
+    "......BBBBBBBBBBBBBBBBBBBBBD......",
+    "....BBBBBBBBBBBBBBBBBBBBBBBBBD....",
+    "...WBBBBBBBBBBBBBBBBBBBBBBBBBBD...",
+    "...BBBBBBBBBBBBBBBBBBBBBBBBBBBD...",
+    "...BBBBBBBBBBBBBBBBBBBBBBBBBBBD...",
+    "..BBBBBBBBBBBBBBBBBBBBBBBBBBBBBD..",
+    ".BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD.",
+    "DBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD",
+    "..DDDDDDDDDDDDDDDDDDDDDDDDDDDDDD..",
+    "....DDDDDDDDDDDDDDDDDDDDDDDDDD....",
+    "..................................",
+    "..................................",
+    "..................................",
+    "..................................",
 ];
 
-const BODY: Color = Color::Rgb(91, 124, 255);
-const BELLY: Color = Color::Rgb(236, 240, 255);
-const DARK: Color = Color::Rgb(40, 52, 140);
-const DROP: Color = Color::Rgb(150, 175, 255);
+/// A compact deepanvil that fits beside the welcome copy on mid-size terminals.
+const HEAD_SPRITE: [&str; 22] = [
+    ".........................",
+    ".........................",
+    ".......WWWWWWWWWWW.......",
+    "....WWWWWWWWWWWWWWWWW....",
+    "..BBWWWWWWWWWWWWWWWWWBB..",
+    "DBBBBBBBBBBBBBBBBBBBBBBBD",
+    "..BBBBBBBBBBBBBBBBBBBBB..",
+    ".....BBWWWWWWWWWWWBB.....",
+    "........BBBBBBBBB........",
+    ".........WBBBBBD.........",
+    ".........WBBBBBD.........",
+    ".........WBBBBBD.........",
+    ".........WBBBBBD.........",
+    "........BBBBBBBBD........",
+    "......BBBBBBBBBBBBD......",
+    "....BBBBBBBBBBBBBBBBD....",
+    "...BBBBBBBBBBBBBBBBBBD...",
+    "..BBBBBBBBBBBBBBBBBBBBD..",
+    ".BBBBBBBBBBBBBBBBBBBBBBD.",
+    "..DDDDDDDDDDDDDDDDDDDDD..",
+    "....DDDDDDDDDDDDDDDDD....",
+    ".........................",
+];
+
+const STEEL: Color = Color::Rgb(255, 140, 66);
+const HIGHLIGHT: Color = Color::Rgb(255, 224, 186);
+const SHADOW: Color = Color::Rgb(122, 58, 24);
+const SPARK: Color = Color::Rgb(255, 208, 120);
 const BOTTOM_MARGIN: usize = 2;
 
 pub(crate) const WELCOME_ART_FRAMES: u32 = 48;
@@ -86,14 +94,9 @@ pub(crate) enum WelcomeArt {
 }
 
 impl WelcomeArt {
-    // The large dolphin's pixel mass sits about one column right of its box centre.
-    const LARGE_LEFT_CORRECTION: usize = 1;
-
+    /// The deepanvil mark is symmetric around its centre column.
     pub(crate) const fn left_centre_correction(self) -> usize {
-        match self {
-            Self::Large => Self::LARGE_LEFT_CORRECTION,
-            Self::Head => 0,
-        }
+        0
     }
 
     pub(crate) const fn columns(self) -> usize {
@@ -118,53 +121,13 @@ impl WelcomeArt {
         }
     }
 
-    fn blowhole(self) -> (usize, usize) {
-        let front_width = self.columns() / 2;
-        for (y, row) in self.sprite().iter().enumerate() {
-            if let Some(x) = row
-                .bytes()
-                .take(front_width)
-                .position(|pixel| pixel != b'.')
-            {
-                return (x, y);
-            }
+    /// Canvas coordinates of the strike point on the top face. The first
+    /// twelve frames drop an ember spark onto this point.
+    const fn strike_point(self) -> (usize, usize) {
+        match self {
+            Self::Large => (17, 6),
+            Self::Head => (12, 2),
         }
-        unreachable!("welcome sprites have pixels in their front half")
-    }
-
-    fn eye_pixels(self) -> HashSet<(usize, usize)> {
-        let sprite = self.sprite();
-        let mut eye = HashSet::new();
-        // Row order chooses the topmost dark pixel, with ties going to the left.
-        let Some(seed) = sprite
-            .iter()
-            .enumerate()
-            .find_map(|(y, row)| row.bytes().position(|pixel| pixel == b'D').map(|x| (x, y)))
-        else {
-            return eye;
-        };
-        let mut pending = vec![seed];
-        eye.insert(seed);
-        while let Some((x, y)) = pending.pop() {
-            for (ny, row) in sprite
-                .iter()
-                .enumerate()
-                .take(y + 2)
-                .skip(y.saturating_sub(1))
-            {
-                for (nx, pixel) in row
-                    .bytes()
-                    .enumerate()
-                    .take(x + 2)
-                    .skip(x.saturating_sub(1))
-                {
-                    if pixel == b'D' && eye.insert((nx, ny)) {
-                        pending.push((nx, ny));
-                    }
-                }
-            }
-        }
-        eye
     }
 
     /// Renders a frame as half-block spans, with each row exactly `columns()` cells wide.
@@ -182,37 +145,26 @@ impl WelcomeArt {
         };
 
         let sprite = self.sprite();
-        let bob = frame.map_or(0.0, |t| {
-            (TAU * f64::from(t) / f64::from(WELCOME_ART_FRAMES))
-                .sin()
-                .round()
-        });
-        let sprite_top = self.top_margin() as isize + bob as isize;
-        let blinking_eye = matches!(frame, Some(34 | 35)).then(|| self.eye_pixels());
+        let sprite_top = self.top_margin();
         for (y, row) in sprite.iter().enumerate() {
             for (x, pixel) in row.bytes().enumerate() {
                 let color = match pixel {
-                    b'B' => BODY,
-                    b'W' => BELLY,
-                    b'D' if blinking_eye
-                        .as_ref()
-                        .is_some_and(|eye| eye.contains(&(x, y))) =>
-                    {
-                        BODY
-                    }
-                    b'D' => DARK,
+                    b'B' => STEEL,
+                    b'W' => HIGHLIGHT,
+                    b'D' => SHADOW,
                     _ => continue,
                 };
-                paint(x as isize, sprite_top + y as isize, color);
+                paint(x as isize, (sprite_top + y) as isize, color);
             }
         }
+
         if let Some(t) = frame.filter(|&t| t < 12) {
-            let (bx, by) = self.blowhole();
+            let (sx, sy) = self.strike_point();
             let radius = 1.0 + f64::from(t) * 0.45;
-            for angle in [-0.6_f64, 0.0, 0.6] {
-                let x = (bx as f64 + angle.sin() * radius).round();
-                let y = (by as f64 + sprite_top as f64 - 1.0 - angle.cos() * radius).round();
-                paint(x as isize, y as isize, DROP);
+            for angle in [-0.7_f64, 0.0, 0.7] {
+                let x = (sx as f64 + angle.sin() * radius).round();
+                let y = (sprite_top as f64 + sy as f64 - 1.0 - angle.cos() * radius).round();
+                paint(x as isize, y as isize, SPARK);
             }
         }
 
@@ -295,46 +247,6 @@ impl WelcomeArtAnimation {
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
-    const LARGE_STILL: [&str; 21] = [
-        "                                  ",
-        "                     ▄▄▀▀▀▀▀      ",
-        "                  ▄▀▀▀▀▀▀▀▀       ",
-        "      ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀         ",
-        "    ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀         ",
-        "   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄        ",
-        "  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄       ",
-        "  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄     ",
-        "  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀    ",
-        "  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   ",
-        "   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  ",
-        "  ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  ",
-        " ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄ ",
-        "▀▀▀▀▀▀     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
-        "▀▀▀▀                 ▀▀▀▀▀▀▀▀▀▀▀  ",
-        "                       ▀▀▀▀▀▀▀▀▀  ",
-        "                       ▄▄▀▀▀▀▀▀▄  ",
-        "                     ▄▀▀▀▀▀▀▀▀▀▀▀▄",
-        "                     ▀▀      ▀▀▀▀▀",
-        "                                ▀▀",
-        "                                  ",
-    ];
-
-    const HEAD_STILL: [&str; 14] = [
-        "                         ",
-        "                         ",
-        "                ▄▀▀▀▄    ",
-        "    ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄  ",
-        "  ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  ",
-        " ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄ ",
-        "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
-        "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
-        "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
-        "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  ",
-        " ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   ",
-        "  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀     ",
-        "     ▀▀▀▀▀▀▀▀▀▀▀▀▀       ",
-        "                         ",
-    ];
 
     #[test]
     fn sprites_have_the_approved_dimensions_and_palette() {
@@ -352,34 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn blowhole_uses_the_highest_pixel_in_the_front_half() {
-        assert_eq!(WelcomeArt::Large.blowhole(), (9, 4));
-        assert_eq!(WelcomeArt::Head.blowhole(), (7, 2));
+    fn strike_point_is_the_top_centre_of_the_deepanvil() {
+        assert_eq!(WelcomeArt::Large.strike_point(), (17, 6));
+        assert_eq!(WelcomeArt::Head.strike_point(), (12, 2));
     }
 
     #[test]
-    fn still_frames_match_the_approved_glyphs() {
-        for (art, expected) in [
-            (WelcomeArt::Large, &LARGE_STILL[..]),
-            (WelcomeArt::Head, &HEAD_STILL),
-        ] {
-            let actual: Vec<String> = art
-                .lines(None)
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|span| span.content.into_owned())
-                        .collect()
-                })
-                .collect();
-            assert_eq!(actual, expected, "{art:?}");
-        }
-    }
-
-    #[test]
-    fn every_frame_fills_the_canvas_and_only_the_first_twelve_spout() {
+    fn every_frame_fills_the_canvas_and_only_the_first_twelve_spark() {
         for (art, columns, rows) in [(WelcomeArt::Large, 34, 21), (WelcomeArt::Head, 25, 14)] {
-            for frame in (0..48).map(Some).chain([None]) {
+            for frame in (0..WELCOME_ART_FRAMES).map(Some).chain([None]) {
                 let lines = art.lines(frame);
                 assert_eq!(lines.len(), rows, "{art:?} frame {frame:?}");
                 for row in &lines {
@@ -393,8 +286,7 @@ mod tests {
                     lines
                         .iter()
                         .flatten()
-                        .any(|span| [span.style.fg, span.style.bg]
-                            .contains(&Some(Color::Rgb(150, 175, 255)))),
+                        .any(|span| [span.style.fg, span.style.bg].contains(&Some(SPARK))),
                     frame.is_some_and(|frame| frame < 12),
                     "{art:?} frame {frame:?}"
                 );
@@ -402,101 +294,41 @@ mod tests {
         }
     }
 
-    fn rendered_pixels(art: WelcomeArt, frame: Option<u32>) -> Vec<Vec<Option<Color>>> {
-        let mut pixels = Vec::with_capacity(art.rows() * 2);
-        for row in art.lines(frame) {
-            let mut top = Vec::with_capacity(art.columns());
-            let mut bottom = Vec::with_capacity(art.columns());
-            for span in row {
-                for glyph in span.content.chars() {
-                    let (upper, lower) = match glyph {
-                        '▀' => (span.style.fg, span.style.bg),
-                        '▄' => (None, span.style.fg),
-                        ' ' => (None, None),
-                        _ => panic!("unexpected welcome glyph {glyph:?}"),
-                    };
-                    top.push(upper);
-                    bottom.push(lower);
-                }
-            }
-            pixels.extend([top, bottom]);
-        }
-        pixels
+    #[test]
+    fn deepanvil_mark_uses_ember_steel_colors() {
+        let still: Vec<_> = WelcomeArt::Large
+            .lines(None)
+            .into_iter()
+            .flatten()
+            .collect();
+        let colors: Vec<_> = still
+            .iter()
+            .flat_map(|span| [span.style.fg, span.style.bg])
+            .flatten()
+            .collect();
+        assert!(colors.contains(&STEEL), "deepanvil body is ember steel");
+        assert!(colors.contains(&HIGHLIGHT), "top face has a pale highlight");
+        assert!(colors.contains(&SHADOW), "base has a dark foot");
+        assert!(!colors.contains(&SPARK), "still frame has no flying spark");
     }
 
     #[test]
-    fn blink_recolors_the_entire_eye_and_preserves_the_smile() {
-        let dark = Some(Color::Rgb(40, 52, 140));
-        let body = Some(Color::Rgb(91, 124, 255));
-        let dark_pixels = |pixels: &[Vec<Option<Color>>]| {
-            let mut positions = Vec::new();
-            for (y, row) in pixels.iter().enumerate() {
-                for (x, &color) in row.iter().enumerate() {
-                    if color == dark {
-                        positions.push((x, y));
-                    }
-                }
-            }
-            positions
-        };
-
-        for (art, (eye_x, eye_y), (smile_x, smile_y)) in [
-            (WelcomeArt::Large, (14, 12), (5, 16)),
-            (WelcomeArt::Head, (12, 10), (3, 14)),
-        ] {
-            let eye = [
-                (0, 0),
-                (1, 0),
-                (2, 0),
-                (0, 1),
-                (1, 1),
-                (2, 1),
-                (3, 1),
-                (0, 2),
-                (1, 2),
-                (2, 2),
-            ]
-            .map(|(x, y)| (eye_x + x, eye_y + y));
-            let smile = [
-                (0, 0),
-                (1, 0),
-                (5, 0),
-                (6, 0),
-                (1, 1),
-                (2, 1),
-                (3, 1),
-                (4, 1),
-                (5, 1),
-            ]
-            .map(|(x, y)| (smile_x + x, smile_y + y));
-            assert_eq!(art.eye_pixels(), HashSet::from(eye), "{art:?} eye pixels");
-
-            let sprite_top = art.top_margin();
-            let still_dark = dark_pixels(&rendered_pixels(art, None));
-            assert_eq!(still_dark.len(), 19, "{art:?} still frame");
-            let expected_still_dark: Vec<_> = eye
-                .iter()
-                .chain(&smile)
-                .map(|&(x, y)| (x, y + sprite_top))
-                .collect();
-            assert_eq!(still_dark, expected_still_dark, "{art:?} still frame");
-
-            // Both blink frames bob up by one pixel.
-            let blink_top = sprite_top - 1;
-            for frame in [34, 35] {
-                let pixels = rendered_pixels(art, Some(frame));
-                assert_eq!(
-                    dark_pixels(&pixels),
-                    smile.map(|(x, y)| (x, y + blink_top)),
-                    "{art:?} frame {frame} dark pixels"
-                );
-                for (x, y) in eye {
-                    assert_eq!(
-                        pixels[y + blink_top][x],
-                        body,
-                        "{art:?} frame {frame} eye at ({x}, {y})"
-                    );
-                }
+    fn spark_frames_do_not_move_the_deepanvil_itself() {
+        let still = WelcomeArt::Large.lines(None);
+        for frame in 0..12 {
+            let animated = WelcomeArt::Large.lines(Some(frame));
+            for (still_row, animated_row) in still.iter().zip(&animated) {
+                let still_steel: String = still_row
+                    .iter()
+                    .filter(|span| span.style.fg == Some(STEEL) || span.style.bg == Some(STEEL))
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                let animated_steel: String = animated_row
+                    .iter()
+                    .filter(|span| span.style.fg == Some(STEEL) || span.style.bg == Some(STEEL))
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert_eq!(still_steel, animated_steel, "frame {frame}");
             }
         }
     }

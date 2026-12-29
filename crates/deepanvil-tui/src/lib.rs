@@ -78,7 +78,6 @@ mod mcp_prompt_actions;
 mod mcp_server_actions;
 mod mention_menu_actions;
 mod mention_search_manager;
-pub mod migration_prompt;
 mod operation_controller;
 mod plan_approval_actions;
 mod plan_panel;
@@ -596,10 +595,12 @@ pub(crate) mod test_support {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::from_unchecked(Some("auto".to_string())),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),

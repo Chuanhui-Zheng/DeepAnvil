@@ -18,11 +18,12 @@ pub(crate) enum SurfaceKind {
     Schedule,
     Memory,
     WorkLocation,
+    Providers,
 }
 
 impl SurfaceKind {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Sessions,
         Self::ModelMode,
         Self::Mcp,
@@ -34,6 +35,7 @@ impl SurfaceKind {
         Self::Schedule,
         Self::Memory,
         Self::WorkLocation,
+        Self::Providers,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -49,6 +51,7 @@ impl SurfaceKind {
             Self::Memory => "Memory",
             Self::Schedule => "Schedule",
             Self::WorkLocation => "Work location",
+            Self::Providers => "Providers",
         }
     }
 }
@@ -110,6 +113,7 @@ pub(crate) enum SurfaceData {
     Skills(crate::surfaces::skills::SkillsSurfaceState),
     Mcp(crate::surfaces::mcp::McpSurfaceState),
     ModelMode(crate::surfaces::model_mode::ModelModeState),
+    Providers(crate::surfaces::providers::ProvidersState),
     Sessions(crate::surfaces::sessions::SessionsSurfaceState),
     WorkLocation(crate::surfaces::work_location::WorkLocationState),
     #[cfg(test)]
@@ -255,6 +259,10 @@ pub(crate) enum ConfirmAction {
     },
     RemoveWorktree {
         name: String,
+    },
+    RemoveProvider {
+        dir: std::path::PathBuf,
+        id: String,
     },
 }
 

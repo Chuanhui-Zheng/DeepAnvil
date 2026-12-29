@@ -9,7 +9,7 @@ fn a_project_launched_inside_an_deepanvil_worktree_uses_the_main_folder() {
     let root = temp.path().join("project");
     let project = root.join("packages/app");
     std::fs::create_dir_all(&project).unwrap();
-    for directory in [".deepanvil", ".deepanvil"] {
+    for directory in [".deepanvil"] {
         let worktree = root
             .join(directory)
             .join("worktrees/wt-1207-aaaa/packages/app");
@@ -681,10 +681,12 @@ fn test_config(history_mode: HistoryMode) -> RunConfig {
         provider: ProviderKind::Mock,
         verifier: None,
         model: ModelSelection::from_unchecked(Some("auto".to_string())),
+        providers: Vec::new(),
         model_runtime: ModelRuntimeConfig::default(),
         reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
         api_key: Some("sk-test".to_string()),
         base_url: None,
+        enabled_models: None,
         mcp_servers: Vec::new(),
         mcp_credentials_path: None,
         hooks: Vec::new(),

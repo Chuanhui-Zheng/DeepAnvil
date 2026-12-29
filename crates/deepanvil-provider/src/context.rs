@@ -127,6 +127,17 @@ impl std::fmt::Display for DisplaySummaryError {
     }
 }
 
+/// The model used for background summaries on `provider_kind`: DeepSeek's
+/// cheap Flash model, or the configured model of another provider (Console's
+/// default model when none was chosen).
+fn summary_model_for(provider_kind: ProviderKind, config: &ProviderConfig) -> String {
+    if provider_kind == ProviderKind::DeepSeek {
+        return deepanvil_core::model::auxiliary_model().to_string();
+    }
+    crate::profile::effective_model(provider_kind, config.model.as_deref())
+        .unwrap_or_else(|_| deepanvil_core::model::auxiliary_model().to_string())
+}
+
 pub fn display_summary_provider_config(config: &ProviderConfig) -> ProviderConfig {
     ProviderConfig {
         api_key: config.api_key.clone(),
@@ -156,7 +167,10 @@ pub fn display_summary_cache_key(
         "provider={};base_url={};model={};prompt_version={};prompt={}",
         provider_kind.as_str(),
         provider_config.base_url.as_deref().unwrap_or("<default>"),
-        deepanvil_core::model::auxiliary_model(),
+        provider_config
+            .model
+            .as_deref()
+            .unwrap_or(deepanvil_core::model::auxiliary_model()),
         DISPLAY_SUMMARY_PROMPT_VERSION,
         DISPLAY_SUMMARY_SYSTEM_PROMPT,
     );
@@ -188,7 +202,8 @@ pub fn request_display_summary(
         return Err(DisplaySummaryError::InputTooLarge);
     }
 
-    let summary_config = display_summary_provider_config(provider_config);
+    let mut summary_config = display_summary_provider_config(provider_config);
+    summary_config.model = Some(summary_model_for(provider_kind, provider_config));
     let cache_key = display_summary_cache_key(provider_kind, &summary_config, evidence);
     if provider_kind == ProviderKind::DeepSeek
         && let Some(cached) = crate::summary_cache::lookup(&cache_key)
@@ -437,6 +452,20 @@ impl ContextConfig {
     ) -> Self {
         let model = selection.routed_model();
         Self::for_model_with_runtime(Some(model), &selection.runtime_for(model, runtime), effort)
+    }
+
+    /// Provider-aware form of [`Self::for_selection`]. Every provider falls
+    /// back to the same 1M context window when the user did not configure one
+    /// for the model.
+    pub fn for_provider_selection(
+        provider: ProviderKind,
+        selection: &deepanvil_core::model::ModelSelection,
+        runtime: &ModelRuntimeConfig,
+        effort: ReasoningEffort,
+    ) -> Self {
+        let model = selection.routed_model();
+        let runtime = selection.runtime_for_provider(provider, model, runtime);
+        Self::for_model_with_runtime(Some(model), &runtime, effort)
     }
 
     /// Reply tokens one request can reserve once its prompt measures
@@ -2140,11 +2169,11 @@ fn request_summary(
     }
     emit_summary_telemetry(purpose, false, rendered);
 
-    let summary_model = deepanvil_core::model::auxiliary_model();
+    let summary_model = summary_model_for(provider_kind, provider_config);
     let summary_config = ProviderConfig {
         api_key: provider_config.api_key.clone(),
         base_url: provider_config.base_url.clone(),
-        model: Some(summary_model.to_string()),
+        model: Some(summary_model.clone()),
         reasoning_effort: provider_config.reasoning_effort,
         tools_override: Some(Vec::new()),
         mcp_registry: None,
@@ -2182,12 +2211,12 @@ fn request_summary(
     } else {
         crate::call(provider_kind, &summary_conversation, &summary_config)
     };
-    let proceed = (requests.settle_usage)(summary_model, response.usage);
+    let proceed = (requests.settle_usage)(&summary_model, response.usage);
     let request_index = observation.summary_requests.len();
     let summary = observed_summary_response(
         provider_kind,
         purpose,
-        summary_model,
+        &summary_model,
         &response,
         cancel,
         observation,
@@ -2293,7 +2322,10 @@ fn summary_cache_scope(provider_kind: ProviderKind, provider_config: &ProviderCo
         "provider={};base_url={};model={};prompt_version={};prompt={}",
         provider_kind.as_str(),
         provider_config.base_url.as_deref().unwrap_or("<default>"),
-        deepanvil_core::model::auxiliary_model(),
+        provider_config
+            .model
+            .as_deref()
+            .unwrap_or(deepanvil_core::model::auxiliary_model()),
         SUMMARY_PROMPT_VERSION,
         SUMMARY_SYSTEM_PROMPT
     )
@@ -2986,8 +3018,8 @@ mod tests {
             .unwrap()
             .join("session/spill")
             .join("long".repeat(75));
-        let spill =
-            deepanvil_core::tool_types::ToolOutputSpill::new(directory, "call".into(), 123).unwrap();
+        let spill = deepanvil_core::tool_types::ToolOutputSpill::new(directory, "call".into(), 123)
+            .unwrap();
         let notice = spill.notice();
         let content = spill.render(&"output ".repeat(2000));
         let compacted = micro_compact_tool_output(&content, Some(&spill));

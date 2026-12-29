@@ -301,7 +301,7 @@ fn full_auto_bash_persists_runtime_shell_task_record() {
     assert_eq!(envelope["output"], "persisted-shell-task");
     assert_eq!(envelope["state"], "completed");
 
-    for directory in [".deepanvil", ".deepanvil"] {
+    for directory in [".deepanvil"] {
         let project_sessions_root = workspace.join(directory).join("task-sessions");
         assert!(
             !project_sessions_root.exists(),

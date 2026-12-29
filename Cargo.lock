@@ -130,31 +130,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deepanvil-agent"
-version = "1.0.0"
-dependencies = [
- "base64 0.23.1",
- "clap",
- "crossterm",
- "libc",
- "deepanvil-approval",
- "deepanvil-core",
- "deepanvil-mcp",
- "deepanvil-platform",
- "deepanvil-provider",
- "deepanvil-runtime",
- "deepanvil-tools",
- "deepanvil-tui",
- "deepanvil-windows-sandbox",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "toml 1.1.7+spec-1.1.0",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -780,6 +755,318 @@ name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
+name = "deepanvil-agent"
+version = "1.0.1"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "crossterm",
+ "deepanvil-approval",
+ "deepanvil-core",
+ "deepanvil-mcp",
+ "deepanvil-platform",
+ "deepanvil-provider",
+ "deepanvil-runtime",
+ "deepanvil-tools",
+ "deepanvil-tui",
+ "deepanvil-windows-sandbox",
+ "libc",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "toml 1.1.7+spec-1.1.0",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "deepanvil-approval"
+version = "0.1.0"
+dependencies = [
+ "deepanvil-core",
+]
+
+[[package]]
+name = "deepanvil-computer-use"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "block2",
+ "clap",
+ "crossbeam-channel",
+ "deepanvil-computer-use",
+ "deepanvil-core",
+ "deepanvil-platform",
+ "image",
+ "libc",
+ "libtest-mimic",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "deepanvil-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "deepanvil-platform",
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.0",
+ "tempfile",
+ "toml 0.8.23",
+ "toml 1.1.7+spec-1.1.0",
+ "toml_edit 0.25.16+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "deepanvil-file-search"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "globset",
+ "ignore",
+ "nucleo",
+ "tempfile",
+]
+
+[[package]]
+name = "deepanvil-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "deepanvil-core",
+ "deepanvil-platform",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "deepanvil-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "deepanvil-provider"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "deepanvil-core",
+ "deepanvil-mcp",
+ "deepanvil-platform",
+ "dirs",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tiktoken-rs",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "deepanvil-rewind"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "deepanvil-platform",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "similar",
+ "tempfile",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "deepanvil-runtime"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "crossbeam-channel",
+ "deepanvil-approval",
+ "deepanvil-computer-use",
+ "deepanvil-core",
+ "deepanvil-file-search",
+ "deepanvil-mcp",
+ "deepanvil-platform",
+ "deepanvil-provider",
+ "deepanvil-rewind",
+ "deepanvil-tools",
+ "deepanvil-windows-sandbox",
+ "dirs",
+ "flate2",
+ "futures",
+ "globset",
+ "hickory-resolver",
+ "libc",
+ "nucleo",
+ "reqwest",
+ "ring",
+ "rquickjs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "toml 1.1.7+spec-1.1.0",
+ "tracing",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "deepanvil-tools"
+version = "0.1.0"
+dependencies = [
+ "cap-std",
+ "chrono",
+ "deepanvil-core",
+ "deepanvil-mcp",
+ "deepanvil-platform",
+ "dirs",
+ "globset",
+ "ignore",
+ "landlock",
+ "libc",
+ "memchr",
+ "rayon",
+ "regex",
+ "regex-syntax",
+ "reqwest",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "similar",
+ "tempfile",
+ "tiktoken-rs",
+ "tokio",
+ "toml 1.1.7+spec-1.1.0",
+ "unicode-casefold",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "deepanvil-tui"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "arboard",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "crossbeam-channel",
+ "crossterm",
+ "deepanvil-approval",
+ "deepanvil-computer-use",
+ "deepanvil-core",
+ "deepanvil-file-search",
+ "deepanvil-mcp",
+ "deepanvil-platform",
+ "deepanvil-provider",
+ "deepanvil-runtime",
+ "deepanvil-tools",
+ "dirs",
+ "image",
+ "libc",
+ "pulldown-cmark",
+ "qwertty",
+ "ratatui",
+ "ratatui-image",
+ "ratatui-textarea",
+ "serde",
+ "serde_json",
+ "shlex",
+ "similar",
+ "supports-color",
+ "syntect",
+ "tempfile",
+ "tokio",
+ "two-face",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "deepanvil-windows-runner"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "deepanvil-platform",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "deepanvil-windows-sandbox"
+version = "0.1.0"
+dependencies = [
+ "deepanvil-platform",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "deepanvil-windows-sandbox-setup"
+version = "0.1.0"
+dependencies = [
+ "deepanvil-windows-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "defmt"
@@ -1572,9 +1859,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -2551,292 +2840,6 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
-name = "deepanvil-approval"
-version = "0.1.0"
-dependencies = [
- "deepanvil-core",
-]
-
-[[package]]
-name = "deepanvil-computer-use"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "block2",
- "clap",
- "crossbeam-channel",
- "image",
- "libc",
- "libtest-mimic",
- "objc2",
- "objc2-app-kit",
- "objc2-application-services",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-screen-capture-kit",
- "deepanvil-computer-use",
- "deepanvil-core",
- "deepanvil-platform",
- "serde",
- "serde_json",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "deepanvil-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "clap",
- "dirs",
- "libc",
- "deepanvil-platform",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2 0.11.0",
- "tempfile",
- "toml 0.8.23",
- "toml 1.1.7+spec-1.1.0",
- "toml_edit 0.25.16+spec-1.1.0",
- "uuid",
-]
-
-[[package]]
-name = "deepanvil-file-search"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "globset",
- "ignore",
- "nucleo",
- "tempfile",
-]
-
-[[package]]
-name = "deepanvil-mcp"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "deepanvil-core",
- "deepanvil-platform",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "deepanvil-platform"
-version = "0.1.0"
-dependencies = [
- "libc",
- "rustix 1.1.5",
- "serde",
- "serde_json",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "deepanvil-provider"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs",
- "deepanvil-core",
- "deepanvil-mcp",
- "deepanvil-platform",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "tiktoken-rs",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "deepanvil-rewind"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "deepanvil-platform",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "similar",
- "tempfile",
- "uuid",
- "zstd",
-]
-
-[[package]]
-name = "deepanvil-runtime"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "crossbeam-channel",
- "dirs",
- "flate2",
- "futures",
- "globset",
- "hickory-resolver",
- "libc",
- "nucleo",
- "deepanvil-approval",
- "deepanvil-computer-use",
- "deepanvil-core",
- "deepanvil-file-search",
- "deepanvil-mcp",
- "deepanvil-platform",
- "deepanvil-provider",
- "deepanvil-rewind",
- "deepanvil-tools",
- "deepanvil-windows-sandbox",
- "reqwest",
- "ring",
- "rquickjs",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml 0.8.23",
- "toml 1.1.7+spec-1.1.0",
- "tracing",
- "uuid",
- "walkdir",
- "windows-sys 0.61.2",
- "zstd",
-]
-
-[[package]]
-name = "deepanvil-tools"
-version = "0.1.0"
-dependencies = [
- "cap-std",
- "chrono",
- "dirs",
- "globset",
- "ignore",
- "landlock",
- "libc",
- "memchr",
- "deepanvil-core",
- "deepanvil-mcp",
- "deepanvil-platform",
- "rayon",
- "regex",
- "regex-syntax",
- "reqwest",
- "seccompiler",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "similar",
- "tempfile",
- "tiktoken-rs",
- "tokio",
- "toml 1.1.7+spec-1.1.0",
- "unicode-casefold",
- "unicode-normalization",
- "url",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "deepanvil-tui"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "arboard",
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "crossbeam-channel",
- "crossterm",
- "dirs",
- "image",
- "libc",
- "deepanvil-approval",
- "deepanvil-computer-use",
- "deepanvil-core",
- "deepanvil-file-search",
- "deepanvil-mcp",
- "deepanvil-platform",
- "deepanvil-runtime",
- "deepanvil-tools",
- "pulldown-cmark",
- "qwertty",
- "ratatui",
- "ratatui-image",
- "ratatui-textarea",
- "serde",
- "serde_json",
- "shlex",
- "similar",
- "supports-color",
- "syntect",
- "tempfile",
- "tokio",
- "two-face",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "deepanvil-windows-runner"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "deepanvil-platform",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "deepanvil-windows-sandbox"
-version = "0.1.0"
-dependencies = [
- "deepanvil-platform",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "deepanvil-windows-sandbox-setup"
-version = "0.1.0"
-dependencies = [
- "deepanvil-windows-sandbox",
- "serde",
- "serde_json",
- "tempfile",
-]
 
 [[package]]
 name = "ordered-float"

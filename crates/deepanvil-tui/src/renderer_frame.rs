@@ -59,7 +59,7 @@ impl RendererFrameOwner {
                         .command_surface
                         .as_ref()
                         .is_some_and(|surface| match surface.kind {
-                            SurfaceKind::ModelMode => true,
+                            SurfaceKind::ModelMode => false,
                             SurfaceKind::UsageStatus => surface.tab == 0,
                             _ => false,
                         }));
@@ -293,15 +293,10 @@ mod tests {
     fn idle_pricing_views_redraw_at_the_boundary() {
         use crate::command_surface::SurfaceKind;
 
-        for surface in [
-            None,
-            Some(SurfaceKind::ModelMode),
-            Some(SurfaceKind::UsageStatus),
-        ] {
+        for surface in [None, Some(SurfaceKind::UsageStatus)] {
             let mut state = state();
             if let Some(kind) = surface {
                 match kind {
-                    SurfaceKind::ModelMode => crate::surfaces::model_mode::open(&mut state, 0),
                     SurfaceKind::UsageStatus => crate::surfaces::usage_status::open(
                         &mut state,
                         &crate::test_support::test_run_config(),
@@ -344,6 +339,31 @@ mod tests {
             assert_eq!(outcome.draw_at, Some(boundary), "{surface:?}");
             assert_eq!((outcome.input_events, outcome.runtime_events), (0, 0));
         }
+
+        // The model picker no longer shows prices, so it has no pricing
+        // boundary to redraw at.
+        let mut state = state();
+        crate::surfaces::model_mode::open(&mut state, 0);
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, 160, 40));
+        let mut presentation = presentation();
+        let now = Instant::now();
+        let mut frame =
+            RendererFrameOwner::new(now, Duration::from_millis(16), Duration::from_millis(80));
+        frame.prepare_iteration_at(
+            now,
+            "2026-10-19T00:59:59Z".parse().unwrap(),
+            &mut state,
+            &mut presentation,
+        );
+        assert!(frame.pricing_boundary.is_none());
+        let boundary = now + Duration::from_secs(1);
+        frame.prepare_iteration_at(
+            boundary,
+            "2026-10-19T01:00:00Z".parse().unwrap(),
+            &mut state,
+            &mut presentation,
+        );
+        assert!(!frame.should_draw_for_test(boundary));
     }
 
     #[test]

@@ -19,180 +19,6 @@ use brand_env::remove_brand_env;
 
 const PROMPT: &str = "typed TUI PTY submit";
 const ASSISTANT_SENTINEL: &str = "Mock runtime completed the headless harness contract.";
-const MIGRATION_BLOCKER_ROLE: &str = "DEEPANVIL_TEST_MIGRATION_BLOCKER";
-
-#[cfg(debug_assertions)]
-#[test]
-fn migration_prompt_remind_later_then_migrate_now_opens_the_tui() {
-    let fixture = MigrationPromptFixture::new();
-    fixture.with_blocker(|_| {
-        for choice in ["2", "1"] {
-            let mut process = fixture.spawn();
-            let mut output = Vec::new();
-            assert_screen_has_text(
-                &process,
-                &mut output,
-                "Remind me next time",
-                "migration offer did not open",
-            );
-            process
-                .write(choice.as_bytes())
-                .expect("choose migration prompt action");
-
-            if choice == "2" {
-                accept_new_workspace(&mut process, &mut output);
-                assert!(fixture.legacy().join("config.toml").is_file());
-                assert!(
-                    !fixture.current().exists(),
-                    "the reminder must leave the home in place"
-                );
-                assert_screen_shows(
-                    &process,
-                    &mut output,
-                    "Message DeepAnvil",
-                    "TUI did not open after choosing Remind me next time",
-                );
-            } else {
-                assert_screen_has_text(
-                    &process,
-                    &mut output,
-                    "Done. Press Enter to start DeepAnvil.",
-                    "migration did not finish with the Done prompt",
-                );
-                process.write(b"\r").expect("start DeepAnvil after migration");
-                assert_screen_shows(
-                    &process,
-                    &mut output,
-                    "Message DeepAnvil",
-                    "TUI did not open after Migrate now",
-                );
-                assert!(fixture.current().join("config.toml").is_file());
-                assert_eq!(
-                    fixture.legacy().canonicalize().unwrap(),
-                    fixture.current().canonicalize().unwrap()
-                );
-            }
-
-            arm_idle_exit(&mut process, &mut output);
-            assert_eq!(
-                process.wait_for_exit(Duration::from_secs(5)).code(),
-                Some(130)
-            );
-            process.close_io_and_join();
-        }
-    });
-}
-
-#[cfg(not(debug_assertions))]
-#[test]
-fn release_migration_prompt_still_checks_running_processes() {
-    let fixture = MigrationPromptFixture::new();
-    fixture.with_blocker(|pid| {
-        let mut process = fixture.spawn();
-        let mut output = Vec::new();
-        assert_screen_has_text(
-            &process,
-            &mut output,
-            "Remind me next time",
-            "migration offer did not open",
-        );
-        process.write(b"1").expect("choose Migrate now");
-        assert_screen_has_text(
-            &process,
-            &mut output,
-            "Can't migrate while these are running",
-            "the release migration must still check the live process table",
-        );
-        assert_screen_has_text(
-            &process,
-            &mut output,
-            &format!("{pid}  "),
-            "the release prompt did not list the DeepAnvil fixture",
-        );
-        assert!(fixture.legacy().join("config.toml").is_file());
-        assert!(!fixture.current().exists());
-        process.write(b"\x03").expect("quit blocked migration");
-        assert_eq!(
-            process.wait_for_exit(Duration::from_secs(5)).code(),
-            Some(130)
-        );
-        process.close_io_and_join();
-    });
-}
-
-struct MigrationPromptFixture {
-    home: tempfile::TempDir,
-    cwd: tempfile::TempDir,
-    process_table: std::path::PathBuf,
-}
-
-impl MigrationPromptFixture {
-    fn new() -> Self {
-        let home = tempfile::tempdir().expect("temporary account home");
-        let cwd = tempfile::tempdir().expect("temporary workspace");
-        let process_table = home.path().join("migration-processes.json");
-        let fixture = Self {
-            home,
-            cwd,
-            process_table,
-        };
-        let legacy = fixture.legacy();
-        std::fs::create_dir(&legacy).unwrap();
-        std::fs::write(legacy.join("config.toml"), "mode = \"suggest\"\n").unwrap();
-        std::fs::write(&fixture.process_table, "[]").unwrap();
-        fixture
-    }
-
-    fn legacy(&self) -> std::path::PathBuf {
-        self.home.path().join(".deepanvil")
-    }
-
-    fn current(&self) -> std::path::PathBuf {
-        self.home.path().join(".deepanvil")
-    }
-
-    fn spawn(&self) -> PtyProcess {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_deepanvil"));
-        command
-            .args(["--provider", "mock", "--cwd"])
-            .arg(self.cwd.path())
-            .env("DEEPANVIL_TEST_MIGRATION_PROCESS_TABLE", &self.process_table);
-        PtyProcess::spawn_account_home_command(command, self.home.path())
-            .expect("spawn TUI migration prompt")
-    }
-
-    fn with_blocker(&self, test: impl FnOnce(u32) + std::panic::UnwindSafe) {
-        // Both /proc and macOS ps see a real DeepAnvil executable name. The process
-        // itself only waits for EOF and never reads an application home.
-        let blocker_path = self.home.path().join("deepanvil");
-        std::fs::copy(std::env::current_exe().unwrap(), &blocker_path)
-            .expect("copy test executable for the blocker");
-        let mut blocker = Command::new(blocker_path)
-            .args(["--exact", "migration_blocker_fixture"])
-            .env(MIGRATION_BLOCKER_ROLE, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn an DeepAnvil-named process");
-        let pid = blocker.id();
-        let result = std::panic::catch_unwind(|| test(pid));
-        drop(blocker.stdin.take());
-        let status = blocker.wait().expect("reap DeepAnvil fixture");
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-        assert!(status.success(), "DeepAnvil fixture failed: {status}");
-    }
-}
-
-#[test]
-fn migration_blocker_fixture() {
-    if std::env::var_os(MIGRATION_BLOCKER_ROLE).is_some() {
-        io::copy(&mut io::stdin().lock(), &mut io::sink()).expect("wait for fixture release");
-    }
-}
-
 #[test]
 fn startup_claim_failure_warns_and_opens_the_interactive_tui() {
     let home = tempfile::tempdir().expect("temporary account home");
@@ -4607,7 +4433,7 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
 
 #[test]
 fn tui_new_conversation_shows_the_centred_welcome_again() {
-    const TITLE: &str = "DeepAnvil  v";
+    const TITLE: &str = "DEEPANVIL  DeepSeek workbench  v";
     const TIP: &str = "/resume to continue a saved conversation";
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -7400,7 +7226,7 @@ fn tui_work_location_starts_a_conversation_in_a_new_worktree() {
         |screen| {
             screen.contains("worktree wt-")
                 && screen.contains("· worktree wt-")
-                && screen.contains("DeepAnvil  v")
+                && screen.contains("DEEPANVIL  DeepSeek workbench  v")
                 && screen.contains("Message DeepAnvil")
         },
         "new worktree conversation started and status bar updated",

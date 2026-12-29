@@ -37,6 +37,21 @@
     });
   });
 
+  // Install method tabs
+  document.querySelectorAll("[data-install-tab]").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var target = tab.getAttribute("data-install-tab");
+      document.querySelectorAll("[data-install-tab]").forEach(function (other) {
+        var active = other === tab;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.querySelectorAll("[data-install-panel]").forEach(function (panel) {
+        panel.classList.toggle("active", panel.getAttribute("data-install-panel") === target);
+      });
+    });
+  });
+
   // Scroll reveal
   var revealEls = document.querySelectorAll(".reveal");
   if ("IntersectionObserver" in window && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -91,7 +106,7 @@
       // 2. Welcome / trust dialog
       await sleep(260);
       var trust = makeLine(
-        '<div class="t-box"><span class="t-blue">Welcome</span>\n' +
+        '<div class="t-box"><span class="t-ember">Welcome</span>\n' +
         '<span class="t-muted">Workspace:</span> ~/src/app   <span class="t-muted">Folder trust:</span> <span class="t-green">untrusted</span>\n' +
         '<span class="t-sel">▸ Trust workspace</span>    Continue untrusted    Exit\n' +
         '<span class="t-muted">Generated tools remain sandboxed and may request explicit access.</span></div>'
@@ -101,12 +116,14 @@
       if (sel) { sel.style.background = "rgba(255,140,66,.3)"; sel.style.borderColor = "#ff8c42"; }
       await sleep(180);
 
-      // 3. Setup: API key
+      // 3. Setup: API key + API URL
       var setup = makeLine(
-        '<div class="t-box"><span class="t-blue">Setup</span> · Step 1: API Key\n' +
-        'DeepAnvil needs a DeepSeek API key to function.\n' +
-        '<span class="t-teal">https://platform.deepseek.com/api_keys</span>\n' +
-        'Paste below and press Enter: <span class="t-ember" data-key></span><span class="caret" data-keycaret></span></div>'
+        '<div class="t-box"><span class="t-ember">Setup</span> · Step 1: API Key & URL\n' +
+        'DeepAnvil needs an API key and API URL for your configured provider.\n' +
+        '<span class="t-teal">API key → ~/.deepanvil/auth.json · API URL → ~/.deepanvil/config.toml</span>\n' +
+        'API Key  <span class="t-ember" data-key></span><span class="caret" data-keycaret></span>\n' +
+        'API URL  <span class="t-teal">https://api.deepseek.com</span>\n' +
+        '<span class="t-muted">Tab field · Ctrl+R fetch models · Enter save & continue · Esc exit</span></div>'
       );
       var keySpan = setup.querySelector("[data-key]");
       await sleep(500);
@@ -118,10 +135,19 @@
       var kc = setup.querySelector("[data-keycaret]");
       if (kc) kc.remove();
 
-      // 4. Saved
+      // 4. Fetched models
       makeLine(
-        '<div class="t-box green"><span class="t-green">✓ API key saved successfully!</span>\n' +
-        '<span class="t-muted">Saved to:</span> ~/.deepanvil/auth.json  ·  You\'re all set!</div>'
+        '<div class="t-box"><span class="t-ember">Setup</span> · Step 2: Select Models\n' +
+        '  › <span class="t-teal">[x] deepseek-chat</span>\n' +
+        '    [ ] deepseek-reasoner\n' +
+        '<span class="t-muted">↑↓ move · Space toggle · A all · R refresh · Enter save · Esc exit</span></div>'
+      );
+      await sleep(1500);
+
+      // 5. Saved
+      makeLine(
+        '<div class="t-box green"><span class="t-green">✓ API key and API URL saved successfully!</span>\n' +
+        '<span class="t-muted">Saved to:</span> ~/.deepanvil/auth.json  ·  API URL: https://api.deepseek.com</div>'
       );
       await sleep(1700);
 

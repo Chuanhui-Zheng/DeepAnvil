@@ -49,7 +49,6 @@ pub(crate) mod tests {
             .env(CHILD_ENV, name)
             .env("DEEPANVIL_HOME", home.path())
             .env(crate::test_home_guard::FIXTURE_HOME, home.path())
-            .env_remove("DEEPANVIL_HOME")
             .env_remove("DEEPANVIL_INVOKED_AS")
             .env_remove("DEEPANVIL_NPM_BRIDGE")
             .output()

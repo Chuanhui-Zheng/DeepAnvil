@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn child_environment_scrubs_both_api_key_names() {
         let mut command = Command::new("deepanvil-test-noop");
-        let names = ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY"];
+        let names = ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
         for name in names {
             command.env(name, "sk-test-credential");
         }
@@ -1094,7 +1094,7 @@ mod tests {
             "DEEPSEEK_API_KEY",
             "deepseek_api_key",
             "DeepAnvil_Api_Key",
-            "DeepAnvil_Api_Key",
+            "DEEPSEEK_API_KEY",
             "BRAVE_SEARCH_API_KEY",
         ] {
             assert!(is_credential_env(std::ffi::OsStr::new(name)), "{name}");

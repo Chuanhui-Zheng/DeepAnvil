@@ -40,6 +40,10 @@ pub(crate) fn handle_command_surface_key(
             None
         } else if surfaces::schedule::back_to_tasks(state, &mut surface) {
             None
+        } else if surface.kind == crate::command_surface::SurfaceKind::Providers
+            && surfaces::providers::escape(&mut surface)
+        {
+            None
         } else if matches!(
             surface.kind,
             crate::command_surface::SurfaceKind::ModelMode
@@ -101,6 +105,18 @@ pub(crate) fn handle_command_surface_key(
         state.surface_geometry = None;
         return None;
     } else if surfaces::rewind::confirmation_pending(&surface) {
+        None
+    } else if surface.kind == crate::command_surface::SurfaceKind::Providers
+        && key.code == KeyCode::Enter
+        && key.modifiers.is_empty()
+        && surface
+            .form
+            .as_ref()
+            .is_some_and(|form| form.focus + 1 < form.fields.len())
+    {
+        if let Some(form) = &mut surface.form {
+            form.focus += 1;
+        }
         None
     } else if let Some(form) = &mut surface.form {
         handle_form_key(form, key)
@@ -216,6 +232,13 @@ fn handle_list_key(
             (KeyCode::Char('d'), true) => Some(SurfaceCommand::Shortcut('d')),
             _ => None,
         };
+    }
+    if surface.kind == crate::command_surface::SurfaceKind::Providers
+        && matches!(surface.data, crate::command_surface::SurfaceData::Providers(_))
+        && key.code == KeyCode::Char(' ')
+        && key.modifiers.is_empty()
+    {
+        return Some(SurfaceCommand::Shortcut(' '));
     }
     match (key.code, ctrl) {
         (KeyCode::Enter, false) => return Some(SurfaceCommand::Primary),
@@ -549,6 +572,9 @@ pub(crate) fn handle_confirm_key(
                     }
                     ConfirmAction::RemoveWorktree { name } => {
                         surfaces::work_location::remove_confirmed(state, &name)
+                    }
+                    ConfirmAction::RemoveProvider { dir, id } => {
+                        surfaces::providers::remove_confirmed(state, &dir, &id)
                     }
                 }
             }

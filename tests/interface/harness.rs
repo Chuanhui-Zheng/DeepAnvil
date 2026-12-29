@@ -269,7 +269,7 @@ fn harness_runs_ignore_the_callers_deepanvil_environment() {
             "{name}"
         );
     }
-    for name in ["DEEPANVIL_HOME", "DEEPANVIL_HOME", "HOME"] {
+    for name in ["DEEPANVIL_HOME", "HOME"] {
         let value = changes[&env_key(name)].as_deref().unwrap();
         assert!(
             Path::new(value).starts_with(env.root()),

@@ -198,6 +198,17 @@ impl RendererRuntimeEventOwner {
                 approval_mode,
             } => {
                 config.model = config.model.with_value_unchecked(Some(model.clone()));
+                if let Some((id, _)) = model.split_once('/')
+                    && let Some(connection) = state
+                        .provider_connections
+                        .iter()
+                        .find(|provider| provider.id == id)
+                        .cloned()
+                {
+                    config.provider = connection.kind;
+                    config.base_url = connection.base_url;
+                    config.api_key = connection.api_key;
+                }
                 config.reasoning_effort = reasoning_effort;
                 config.approval_mode = approval_mode;
                 config.execution_profile =

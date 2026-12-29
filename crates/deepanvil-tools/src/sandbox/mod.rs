@@ -38,7 +38,7 @@ fn linux_sensitive_denied_roots_in(
 fn linux_sensitive_roots_include_both_product_homes_and_the_override() {
     let account = tempfile::tempdir().unwrap();
     let override_home = tempfile::tempdir().unwrap();
-    let expected: Vec<_> = [".ssh", ".deepanvil", ".deepanvil"]
+    let expected: Vec<_> = [".ssh", ".deepanvil"]
         .into_iter()
         .map(|name| {
             let path = account.path().join(name);

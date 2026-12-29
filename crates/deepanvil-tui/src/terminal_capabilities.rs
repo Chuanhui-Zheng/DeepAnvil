@@ -71,7 +71,28 @@ fn linear_channel(channel: u8) -> f32 {
     }
 }
 
+/// Parses an explicit `DEEPANVIL_COLOR` override: `truecolor`/`24bit`, `256`,
+/// `16`/`basic`, or `none`/`mono`. Recording scripts, CI snapshots, and
+/// terminals that advertise their palette poorly can pin the render level
+/// instead of relying on `TERM`/`COLORTERM` heuristics.
+pub(crate) fn color_level_override(value: &str) -> Option<TerminalColorLevel> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "truecolor" | "24bit" | "true-color" => Some(TerminalColorLevel::TrueColor),
+        "256" | "ansi256" | "256color" => Some(TerminalColorLevel::Ansi256),
+        "16" | "basic" | "ansi16" => Some(TerminalColorLevel::Ansi16),
+        "none" | "mono" | "monochrome" | "0" => Some(TerminalColorLevel::Monochrome),
+        _ => None,
+    }
+}
+
 pub(crate) fn system_color_level() -> TerminalColorLevel {
+    if let Some(level) = std::env::var("DEEPANVIL_COLOR")
+        .ok()
+        .as_deref()
+        .and_then(color_level_override)
+    {
+        return level;
+    }
     color_level_from_facts(
         supports_color::on(supports_color::Stream::Stdout).map(|level| ColorSupportFacts {
             has_basic: level.has_basic,
@@ -237,8 +258,42 @@ mod tests {
 
     use super::{
         ColorSupportFacts, TerminalBackground, TerminalColorLevel, color_level_from_facts,
-        resolve_base_theme, terminal_background_from_rgb,
+        color_level_override, resolve_base_theme, terminal_background_from_rgb,
     };
+
+    #[test]
+    fn explicit_deepanvil_color_override_parses_the_four_render_levels() {
+        for value in ["truecolor", "24bit", " TrueColor "] {
+            assert_eq!(
+                color_level_override(value),
+                Some(TerminalColorLevel::TrueColor),
+                "{value:?}"
+            );
+        }
+        for value in ["256", "ansi256", "256color"] {
+            assert_eq!(
+                color_level_override(value),
+                Some(TerminalColorLevel::Ansi256),
+                "{value:?}"
+            );
+        }
+        for value in ["16", "basic", "ansi16"] {
+            assert_eq!(
+                color_level_override(value),
+                Some(TerminalColorLevel::Ansi16),
+                "{value:?}"
+            );
+        }
+        for value in ["none", "mono", "monochrome", "0"] {
+            assert_eq!(
+                color_level_override(value),
+                Some(TerminalColorLevel::Monochrome),
+                "{value:?}"
+            );
+        }
+        assert_eq!(color_level_override("auto"), None);
+        assert_eq!(color_level_override(""), None);
+    }
 
     #[test]
     fn qwertty_background_rgb_maps_by_perceived_lightness() {

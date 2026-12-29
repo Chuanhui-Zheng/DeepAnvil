@@ -570,6 +570,12 @@ pub(crate) enum EditorOrigin {
     Memory(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct SetupModelChoice {
+    pub id: String,
+    pub enabled: bool,
+}
+
 pub struct AppState {
     pub(crate) conversation_target: ConversationTarget,
     pub(crate) transcript: TranscriptState,
@@ -584,6 +590,7 @@ pub struct AppState {
     pub running_started_at: Option<Instant>,
     pub(crate) viewport: ViewportState,
     pub app_version: String,
+    pub provider: deepanvil_core::config::ProviderKind,
     pub model_name: String,
     pub reasoning_effort: deepanvil_core::config::ReasoningEffort,
     pub approval_mode: ApprovalMode,
@@ -723,6 +730,24 @@ pub struct AppState {
     pub(crate) held_submissions: Vec<HeldSubmission>,
     pub setup_step: u8,
     pub setup_selection: u8,
+    /// Setup step 1: which credential field has focus (0 API key, 1 API URL).
+    pub setup_focus: u8,
+    /// Setup step 1: draft values kept across focus switches.
+    pub setup_api_key: String,
+    pub setup_base_url: String,
+    /// Inline status/error shown on setup credential/model screens.
+    pub setup_status: Option<String>,
+    /// Setup step 2: provider models fetched by the user's request.
+    pub setup_models: Vec<SetupModelChoice>,
+    pub setup_model_cursor: usize,
+    /// Configured provider connections loaded from providers.toml/legacy config.
+    pub provider_connections: Vec<deepanvil_core::config::ProviderConnection>,
+    /// Provider models enabled for the model picker.
+    pub(crate) enabled_models: Option<Vec<String>>,
+    /// Models fetched in this process for the active provider connection.
+    pub(crate) fetched_models: Option<Vec<String>>,
+    pub(crate) provider_api_key: Option<String>,
+    pub(crate) provider_base_url: Option<String>,
     /// Runtime-owned first-run disclosure state. The TUI may render and
     /// acknowledge it, but never mutates folder trust as a side effect.
     pub(crate) first_run: Option<FirstRunState>,
@@ -863,6 +888,23 @@ pub(crate) enum BlockingLayer {
     CommandSurface,
 }
 
+
+impl AppState {
+    pub(crate) fn apply_provider_for_model(&mut self, model: &str) {
+        if let Some((id, _)) = model.split_once('/')
+            && let Some(connection) = self
+                .provider_connections
+                .iter()
+                .find(|provider| provider.id == id)
+                .cloned()
+        {
+            self.provider = connection.kind;
+            self.provider_base_url = connection.base_url;
+            self.provider_api_key = connection.api_key;
+            self.fetched_models = None;
+        }
+    }
+}
 impl AppState {
     const AUTO_RECAP_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -1244,6 +1286,7 @@ impl AppState {
             status: AppStatus::Idle,
             running_started_at: None,
             app_version,
+            provider: deepanvil_core::config::ProviderKind::Mock,
             model_name,
             reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
             approval_mode: ApprovalMode::default(),
@@ -1311,6 +1354,17 @@ impl AppState {
             held_submissions: Vec::new(),
             setup_step: 0,
             setup_selection: 0,
+            setup_focus: 0,
+            setup_api_key: String::new(),
+            setup_base_url: String::new(),
+            setup_status: None,
+            setup_models: Vec::new(),
+            setup_model_cursor: 0,
+            provider_connections: Vec::new(),
+            enabled_models: None,
+            fetched_models: None,
+            provider_api_key: None,
+            provider_base_url: None,
             first_run: None,
             first_run_error: None,
             input_history: load_input_history(),

@@ -120,7 +120,7 @@ git pull --ff-only origin main
 
 Run these commands from the release checkout on macOS or Linux with Node.js,
 Cargo, Python 3 for the TUI PTY, and a DeepSeek API key with credit. The harnesses
-look for `DEEPANVIL_API_KEY`, `DEEPANVIL_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
+look for `DEEPANVIL_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
 `DEEPSEEK_API_KEY` in the resolved DeepAnvil home's `auth.json`. Use a live credential
 and clear `DEEPANVIL_RELEASE_FAKE_SCENARIO` before running the checks.
 
@@ -177,7 +177,7 @@ and:
 1. Verifies the tagged SHA already passed the required `main` checks. The `version` job also checks for `docs/releases/<tag>.md`, then `docs/releases/vX.Y.Z.md` for a prerelease. If both paths are missing, the workflow fails before building or publishing.
 2. Proves npm trusted publishing works for this workflow (`npm-trust`)
 3. Builds binaries for all six targets, including native Windows x64 and ARM64
-4. Creates a GitHub Release and sets its body from the notes file selected by `version`, with GitHub-generated notes appended. This replaces the manual release-day body update. It attaches `deepanvil-<target>` and legacy `deepanvil-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
+4. Creates a GitHub Release and sets its body from the notes file selected by `version`, with GitHub-generated notes appended. This replaces the manual release-day body update. It attaches `deepanvil-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
 5. Stages, smoke-tests, and publishes the `@deepanvil-agent/deepanvil` platform builds, the main package, and the `@deepanvil-agent/deepanvil` bridge
 
 npm publishing uses trusted publishing (OIDC); there is no `NPM_TOKEN`

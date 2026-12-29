@@ -694,12 +694,13 @@ fn build_workflow_run_config(
     let mut request = RunConfigRequest::new(app_version, cwd.to_path_buf());
     request.runtime_cwd = Some(cwd.to_path_buf());
     request.output_format = OutputFormat::Jsonl;
-    request.provider = provider;
+    request.provider = Some(provider);
     request.history_mode = HistoryMode::Disabled;
     request.desktop_notifications = DesktopNotifications::Disabled;
     request.overrides = ConfigOverrides {
         model: model_override,
         mode: None,
+        provider: None,
         api_key: api_key_override,
         base_url: base_url_override,
         reasoning_effort: None,
@@ -794,7 +795,6 @@ fn spawn_workflow_worker(
         .arg(session_dir)
         .arg("--input-json")
         .arg(input_json)
-        .env_remove("DEEPANVIL_API_KEY")
         .env_remove("DEEPANVIL_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     if let Some(model) = &record.model {
@@ -1350,7 +1350,6 @@ mod tests {
             state["lists"]["audit"][0]["status"].clone()
         };
         assert_eq!(read_task_status(), "running");
-        fs::create_dir(cwd.join(".deepanvil")).unwrap();
         let found = find_workflow_by_run_id_for_restart(&cwd, &run_id)
             .unwrap()
             .unwrap();
@@ -1379,7 +1378,6 @@ mod tests {
             Some(format!("{} (cached 1 agent)", original.summary).as_str())
         );
         assert_eq!(read_task_status(), "pending");
-        assert!(!cwd.join(".deepanvil/workflow-sessions").exists());
     }
 
     #[test]

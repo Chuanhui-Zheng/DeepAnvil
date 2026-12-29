@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use deepanvil_core::approval_rules::PermissionRules;
 use deepanvil_core::approval_types::ApprovalMode;
 use deepanvil_core::config::{ActivePermissionProfile, AdditionalWorkingDirectory};
 use deepanvil_core::tool_types::truncate_output;
+use chrono::{DateTime, Utc};
 
 use super::LiveThread;
 use super::assets::{self, HydrateImages};
@@ -1932,7 +1932,7 @@ mod tests {
         // from one release to the next.
         assert_eq!(
             storage_identity_for_path(Path::new("/deepanvil/pin/workspace")),
-            "storage-791c488b9fb032cf020e1261bd3b0de10f6a36d201332f3b90f4cd8011c24a10"
+            "storage-b56a7cd4c55f63414118d6914e36a99067265328d4253cfbabc78cbe76bbe520"
         );
     }
 }

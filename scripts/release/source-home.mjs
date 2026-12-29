@@ -1,28 +1,15 @@
-import { lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export function sourceHome(account = os.homedir(), env = process.env) {
-  const override = env.DEEPANVIL_HOME ?? env.DEEPANVIL_HOME;
+  const override = env.DEEPANVIL_HOME;
   if (override?.trim()) return override;
-  const current = path.join(account, ".deepanvil");
-  const legacy = path.join(account, ".deepanvil");
-  const isFile = (name) => statSync(path.join(current, name), { throwIfNoEntry: false })?.isFile();
-  if (statSync(current, { throwIfNoEntry: false })?.isDirectory()
-      && (isFile(".deepanvil-home") || isFile("migrated-from-deepanvil.json"))) return current;
-  const legacyMeta = lstatSync(legacy, { throwIfNoEntry: false });
-  if (statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) {
-    if (!legacyMeta.isSymbolicLink()) return legacy;
-    try {
-      if (!statSync(current, { throwIfNoEntry: false })?.isDirectory()
-          || realpathSync(legacy) !== realpathSync(current)) return legacy;
-    } catch {}
-  }
-  return current;
+  return path.join(account, ".deepanvil");
 }
 
 export function sourceApiKey(env = process.env, account = os.homedir()) {
-  for (const name of ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"]) {
+  for (const name of ["DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"]) {
     if (env[name]?.trim()) return env[name];
   }
   try {
@@ -36,7 +23,7 @@ export function sourceApiKey(env = process.env, account = os.homedir()) {
 // Fixture children receive their product settings explicitly. Keep harness controls
 // such as DEEPANVIL_RELEASE_FAKE_SCENARIO while removing inherited DeepAnvil overrides.
 export function withoutDeepAnvilSettings(env = process.env) {
-  return Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("DEEPANVIL_") && name !== "NODE_OPTIONS"));
+  return Object.fromEntries(Object.entries(env).filter(([name]) => (!name.startsWith("DEEPANVIL_") || name === "DEEPANVIL_RELEASE_FAKE_SCENARIO") && name !== "NODE_OPTIONS"));
 }
 
 const fixtureSwitches = new Set([
@@ -54,7 +41,7 @@ const fixtureSwitches = new Set([
 export function withoutProviderSettings(env = process.env) {
   return Object.fromEntries(Object.entries(env).filter(([name]) => {
     const upper = name.toUpperCase();
-    return fixtureSwitches.has(name) || (!/^(DEEPANVIL_|DEEPANVIL_|DEEPSEEK_)/.test(upper) && upper !== "NODE_OPTIONS");
+    return fixtureSwitches.has(name) || (!/^(DEEPANVIL_|DEEPSEEK_)/.test(upper) && upper !== "NODE_OPTIONS");
   }));
 }
 
@@ -66,7 +53,6 @@ export function realApiEnv(home, key) {
   return {
     ...withoutProviderSettings(),
     DEEPANVIL_HOME: home,
-    DEEPANVIL_HOME: home,
-    ...(key ? { DEEPANVIL_API_KEY: key, DEEPANVIL_API_KEY: key } : {}),
+    ...(key ? { DEEPANVIL_API_KEY: key } : {}),
   };
 }

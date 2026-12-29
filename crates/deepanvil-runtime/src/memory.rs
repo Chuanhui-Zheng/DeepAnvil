@@ -274,7 +274,9 @@ pub(crate) fn enqueue_automatic_memory_turn(
         return Ok(None);
     }
     let Some(root) = memory_root() else {
-        return Err("cannot determine DEEPANVIL_HOME (or DEEPANVIL_HOME) or home directory".to_string());
+        return Err(
+            "cannot determine DEEPANVIL_HOME (or DEEPANVIL_HOME) or home directory".to_string(),
+        );
     };
     let project_root = project_memory_dir(&root, cwd);
     ensure_project_metadata(&project_root, cwd, cancel)?;
@@ -621,10 +623,19 @@ fn persist_automatic_extraction_for_root(
 }
 
 fn auto_memory_provider_config(config: &RunConfig) -> ProviderConfig {
+    let raw_model = config
+        .model
+        .as_option()
+        .map(|model| config.resolve_model_id(&model));
     ProviderConfig {
         api_key: config.api_key.clone(),
         base_url: config.base_url.clone(),
-        model: Some(model::auxiliary_model().to_string()),
+        model: deepanvil_provider::profile::effective_model(
+            config.provider,
+            raw_model.as_deref(),
+        )
+        .ok()
+        .or_else(|| Some(model::auxiliary_model().to_string())),
         reasoning_effort: config.reasoning_effort,
         tools_override: Some(Vec::new()),
         mcp_registry: None,
@@ -1058,10 +1069,12 @@ mod tests {
             provider: ProviderKind::Mock,
             verifier: None,
             model: ModelSelection::parse(None).expect("model"),
+            providers: Vec::new(),
             model_runtime: ModelRuntimeConfig::default(),
             reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
             api_key: None,
             base_url: None,
+            enabled_models: None,
             mcp_servers: Vec::new(),
             mcp_credentials_path: None,
             hooks: Vec::new(),

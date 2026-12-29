@@ -646,6 +646,64 @@ h3 { font-size: 19px; letter-spacing: -0.015em; margin: 0 0 8px; font-weight: 70
   border-radius: 999px;
   padding: 4px 10px;
 }
+
+.install-methods { grid-column: 1 / -1; }
+.install-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  margin: 4px 0 16px;
+}
+.install-tab {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 9px 16px;
+  position: relative;
+  top: 1px;
+}
+.install-tab:hover { color: var(--text); }
+.install-tab.active {
+  background: rgba(15, 19, 29, 0.95);
+  border-color: var(--line);
+  color: var(--ember-soft);
+}
+.install-panel { display: none; }
+.install-panel.active { display: block; }
+.install-command {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #0a0d15;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.install-command code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.7;
+  color: #e3e8f4;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.install-command .install-copy {
+  position: static;
+  flex: none;
+  padding: 8px 14px;
+  font-size: 12px;
+}
+.install-platforms { margin-top: 16px; }
+
 .copy-inline {
   position: absolute;
   top: 8px;

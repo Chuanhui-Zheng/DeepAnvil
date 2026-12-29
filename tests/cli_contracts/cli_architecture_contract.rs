@@ -14,7 +14,7 @@ fn root_binary_exposes_the_supported_command_surface() {
     let stdout = String::from_utf8(output.stdout).expect("help is UTF-8");
 
     for command in [
-        "migrate",
+        "blueprint",
         "exec",
         "app-server",
         "acp",

@@ -1173,10 +1173,6 @@ pub(crate) const SUBAGENT_STOPPED_BY_PERSON: &str = "the person using DeepAnvil 
 
 pub(crate) const SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION: &str = "the person using DeepAnvil stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
 
-// These match records written by DeepAnvil 0.5.x and must never change.
-pub(crate) const LEGACY_SUBAGENT_STOPPED_BY_PERSON: &str = "the person using DeepAnvil stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
-pub(crate) const LEGACY_SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION: &str = "the person using DeepAnvil stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
-
 pub(crate) fn person_stop_result(origin: StopOrigin) -> &'static str {
     match origin {
         StopOrigin::AgentsPanel => SUBAGENT_STOPPED_BY_PERSON,
@@ -1190,13 +1186,7 @@ pub(crate) fn person_stop_result(origin: StopOrigin) -> &'static str {
 /// its own first keeps its own report, and a report that only repeats the
 /// statement is still the child's.
 pub(crate) fn is_a_persons_stop(origin: Option<StopOrigin>, result: Option<&str>) -> bool {
-    origin.is_some_and(|origin| {
-        let legacy = match origin {
-            StopOrigin::AgentsPanel => LEGACY_SUBAGENT_STOPPED_BY_PERSON,
-            StopOrigin::AgentConversation => LEGACY_SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION,
-        };
-        result == Some(person_stop_result(origin)) || result == Some(legacy)
-    })
+    origin.is_some_and(|origin| result == Some(person_stop_result(origin)))
 }
 
 /// A child result the parent model has not been told about yet.
@@ -1451,7 +1441,9 @@ fn finished_child_session_transcript(
         turns: session
             .messages
             .iter()
-            .filter(|message| matches!(message, deepanvil_core::conversation::Message::Assistant { .. }))
+            .filter(|message| {
+                matches!(message, deepanvil_core::conversation::Message::Assistant { .. })
+            })
             .count() as u32,
         tool_calls: items
             .iter()
