@@ -149,7 +149,7 @@ deepanvil</code></pre>
           OpenCode Console Go, and any OpenAI-compatible endpoint. Every provider uses the same first-run
           <strong>Step 1: API Key &amp; URL</strong> screen and <code>~/.deepanvil/auth.json</code> /
           <code>~/.deepanvil/providers.toml</code> stores. In the TUI, <code>/provider</code> opens the provider
-          manager: <code>Ctrl+A</code> or <code>+ Add provider</code> adds a connection (in the form, <code>Enter</code> or <code>Tab</code> moves through Name → Kind → API URL → API Key; <code>Enter</code> on API Key saves), <code>Ctrl+R</code>
+          manager: <code>Ctrl+A</code> or <code>+ Add provider</code> adds a connection (in the form, <code>Enter</code> or <code>Tab</code> moves through Name → Kind → API URL → API Key; <code>Enter</code> on API Key saves). Kind defaults to <code>auto</code>, which detects DeepSeek, OpenCode Console, OpenCode Console Go, or a generic OpenAI-compatible endpoint from the API URL; <code>Ctrl+R</code>
           fetches its models from the provider, and <code>Ctrl+D</code> removes a connection. In the provider
           list, <code>Space</code> enables or disables the selected provider (green marker = enabled, gray = disabled);
           disabled providers keep their key and saved models but are hidden from <code>/model</code>. In the fetched

@@ -20,7 +20,7 @@
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
   <script type="application/ld+json">
-  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.4.4"}
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.0.1"}
   </script>
 </head>
 <body>
@@ -56,7 +56,7 @@
     <div class="container">
       <div class="hero-grid">
         <div class="hero-left">
-          <span class="pill"><span class="dot"></span> v1.4.4 · Rust-native · MIT</span>
+          <span class="pill"><span class="dot"></span> v1.0.1 · Rust-native · MIT</span>
           <h1>DeepAnvil Agent —<br><span class="grad">DeepSeek-first</span><br>terminal coding agent</h1>
           <p class="hero-copy">
             DeepAnvil is a local terminal coding agent built around DeepSeek, with <strong>OpenCode Console</strong>
@@ -453,7 +453,7 @@ deepanvil doctor --online</pre>
         </details>
         <details class="reveal">
           <summary>How do I enter my API key on first run?</summary>
-          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then fill in <strong>Step 1: API Key &amp; URL</strong> and press Enter. Every provider uses the same key and URL screen. Press <code>Ctrl+R</code> to fetch the provider's models, then pick the ones to enable in <strong>Step 2: Select Models</strong>; the model window uses that list and shows no prices. Later, <code>/provider</code> lets you add or remove multiple provider connections and fetch their model checklists, and <code>/model</code> lists every enabled model as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>).</div>
+          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then fill in <strong>Step 1: API Key &amp; URL</strong> and press Enter. Every provider uses the same key and URL screen. Press <code>Ctrl+R</code> to fetch the provider's models, then pick the ones to enable in <strong>Step 2: Select Models</strong>; the model window uses that list and shows no prices. Later, <code>/provider</code> lets you add or remove multiple provider connections and fetch their model checklists: its Kind field defaults to <code>auto</code> and detects DeepSeek, OpenCode Console, OpenCode Console Go, or a generic OpenAI-compatible endpoint from the API URL. <code>/model</code> lists every enabled model as <code>provider/model</code> (for example <code>opencode/deepseek-v4.1-flash</code>).</div>
         </details>
         <details class="reveal">
           <summary>Will my session history be lost?</summary>
@@ -568,7 +568,7 @@ deepanvil</pre>
           <p>Every component landed with its own tagged release. Browse the notes, changelog, and
             source archives.</p>
           <div class="install-meta" style="margin-bottom:16px">
-            <span>v0.1.0 → v1.4.4</span><span>30 releases</span><span>Sep 12 – Dec 29, 2026</span>
+            <span>v0.1.0 → v1.0.1</span><span>21 releases</span><span>Sep 12 – Dec 29, 2026</span>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn btn-primary btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a>
@@ -584,20 +584,11 @@ deepanvil</pre>
     <div class="container">
       <div class="section-head reveal">
         <span class="eyebrow">Latest releases</span>
-        <h2>Thirty releases, one per milestone.</h2>
+        <h2>Twenty-one releases, one per milestone.</h2>
         <p>From the first workspace scaffold in September to multi-provider management in December.</p>
       </div>
       <div class="releases">
-        <a class="release reveal" href="changelog/#v1.4.4"><span class="ver">v1.4.4</span><span class="title">Keep provider kind first in provider list rows</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.4.3"><span class="ver">v1.4.3</span><span class="title">Disable providers with Space, hide their models, and filter model lists</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.4.2"><span class="ver">v1.4.2</span><span class="title">System proxy support for third-party provider endpoints</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.4.1"><span class="ver">v1.4.1</span><span class="title">Provider add form Enter/Tab field progression</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.4.0"><span class="ver">v1.4.0</span><span class="title">Multiple providers in /provider and prefixed models in /model</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.3.2"><span class="ver">v1.3.2</span><span class="title">API key + URL setup, provider-fetched models, no prices</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.3.1"><span class="ver">v1.3.1</span><span class="title">Shared API key setup and 1M context for every provider</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.3.0"><span class="ver">v1.3.0</span><span class="title">OpenCode Console, OpenAI-compatible providers, and /provider</span><span class="date">2026-12-29</span></a>
-        <a class="release reveal" href="changelog/#v1.2.0"><span class="ver">v1.2.0</span><span class="title">Blueprint: inspect the DeepSeek contract before the first token</span><span class="date">2026-12-28</span></a>
-        <a class="release reveal" href="changelog/#v1.1.0"><span class="ver">v1.1.0</span><span class="title">Forge identity: ember TUI, pixel forge emblem, DeepSeek workbench</span><span class="date">2026-12-28</span></a>
+        <a class="release reveal" href="changelog/#v1.0.1"><span class="ver">v1.0.1</span><span class="title">Consolidated post-1.0.0 release: Forge identity, Blueprint, multi-provider setup, and install methods</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.0.0"><span class="ver">v1.0.0</span><span class="title">DeepAnvil 1.0: homepage, demo, docs, and release readiness</span><span class="date">2026-12-28</span></a>
         <a class="release reveal" href="changelog/#v0.7.1"><span class="ver">v0.7.1</span><span class="title">Reliability, security fixes, and Windows parity</span><span class="date">2026-12-17</span></a>
         <a class="release reveal" href="changelog/#v0.7.0"><span class="ver">v0.7.0</span><span class="title">Image input, pricing, and provider resilience</span><span class="date">2026-12-10</span></a>
@@ -606,7 +597,7 @@ deepanvil</pre>
         <a class="release reveal" href="changelog/#v0.6.0"><span class="ver">v0.6.0</span><span class="title">TUI polish, sessions console, and theming</span><span class="date">2026-11-23</span></a>
       </div>
       <div style="margin-top:22px" class="reveal">
-        <a class="btn btn-ghost" href="changelog/">View all 30 releases <span aria-hidden="true">→</span></a>
+        <a class="btn btn-ghost" href="changelog/">View all 21 releases <span aria-hidden="true">→</span></a>
       </div>
     </div>
   </section>

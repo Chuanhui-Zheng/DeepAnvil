@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 30 releases from v0.1.0 in September 2026 through v1.4.4 on December 29, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 21 releases from v0.1.0 in September 2026 through v1.0.1 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,7 +53,7 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Thirty releases. One per milestone.</h1>
+    <h1>Twenty-one releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
       through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
       Every release below is tagged in the repository and published on GitHub Releases.</p>
@@ -61,16 +61,7 @@
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
-        <a href="#v1.4.4"><span>v1.4.4</span><small>2026-12-29</small></a>
-        <a href="#v1.4.3"><span>v1.4.3</span><small>2026-12-29</small></a>
-        <a href="#v1.4.2"><span>v1.4.2</span><small>2026-12-29</small></a>
-        <a href="#v1.4.1"><span>v1.4.1</span><small>2026-12-29</small></a>
-        <a href="#v1.4.0"><span>v1.4.0</span><small>2026-12-29</small></a>
-        <a href="#v1.3.2"><span>v1.3.2</span><small>2026-12-29</small></a>
-        <a href="#v1.3.1"><span>v1.3.1</span><small>2026-12-29</small></a>
-        <a href="#v1.3.0"><span>v1.3.0</span><small>2026-12-29</small></a>
-        <a href="#v1.2.0"><span>v1.2.0</span><small>2026-12-28</small></a>
-        <a href="#v1.1.0"><span>v1.1.0</span><small>2026-12-28</small></a>
+        <a href="#v1.0.1"><span>v1.0.1</span><small>2026-12-29</small></a>
         <a href="#v1.0.0"><span>v1.0.0</span><small>2026-12-28</small></a>
         <a href="#v0.7.1"><span>v0.7.1</span><small>2026-12-17</small></a>
         <a href="#v0.7.0"><span>v0.7.0</span><small>2026-12-10</small></a>
@@ -93,179 +84,22 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
-      <article class="rel-card" id="v1.4.4">
+      <article class="rel-card" id="v1.0.1">
         <div class="rel-head">
-          <span class="ver">v1.4.4</span>
+          <span class="ver">v1.0.1</span>
           <span class="date">2026-12-29</span>
         </div>
-        <h2>Keep provider kind first in provider list rows</h2>
-        <p>The provider kind stays first in each <code>/provider</code> row after the enabled/disabled label was added; green and gray markers still show the provider state.</p>
+        <h2>Consolidated release: Forge identity, Blueprint, multi-provider support, and install methods</h2>
+        <p>All work after v1.0.0 now ships as one release: ember forge visual identity, the read-only Blueprint report, multiple provider connections, provider-fetched model lists, system proxy support, and npm/curl/PowerShell installation.</p>
         <ul>
-        <li>Reordered row metadata to show the provider kind, then enabled/disabled, model count, key status, and endpoint</li>
-        <li>Restored the provider list regression test; the full TUI library test suite passes</li>
+        <li>Forge identity: ember-on-graphite themes, pixel forge welcome mark, and the DeepAnvil workbench header; <code>deepanvil blueprint [-C DIR] [--json]</code> reports the workspace, model, context, tool, and sandbox contract</li>
+        <li>Providers: DeepSeek, OpenCode Console (pay-as-you-go and Go), and any OpenAI-compatible endpoint; shared API key + URL setup, 1M context defaults, provider <code>/models</code> fetching, and no price labels</li>
+        <li><code>/provider</code> manages multiple connections with add/remove, <code>Ctrl+R</code> model fetching, <strong>Search models</strong> filtering, <code>Space</code> toggles for models or whole providers, and <code>auto</code> kind detection from the API URL; <code>/model</code> lists enabled <code>provider/model</code> entries and switches credentials automatically</li>
+        <li>System proxy support follows the OS proxy for third-party endpoints; the site offers npm, curl, and PowerShell install tabs; tests, README, docs, site, and Chinese desktop guide updated</li>
         </ul>
         <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.4" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.4.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.4.3">
-        <div class="rel-head">
-          <span class="ver">v1.4.3</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>Disable providers with Space, hide their models, and filter model lists</h2>
-        <p>Press <code>Space</code> on a provider in <code>/provider</code> to toggle it enabled or disabled. Disabled providers keep their key and saved model list, show a gray marker, and are hidden from <code>/model</code>.</p>
-        <ul>
-        <li>Provider rows show a green marker when enabled and gray when disabled; <code>Space</code> toggles the state and persists <code>enabled = false</code> in <code>providers.toml</code></li>
-        <li><code>/model</code> skips disabled providers entirely, while older provider files without an <code>enabled</code> field default to enabled</li>
-        <li>In the model checklist, type in <strong>Search models</strong> to filter fetched models by substring; <code>Space</code> toggles the selected model, <code>Ctrl+A</code> selects all/none, and <code>Enter</code> saves</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.3" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.3.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.4.2">
-        <div class="rel-head">
-          <span class="ver">v1.4.2</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>System proxy support for third-party provider endpoints</h2>
-        <p>Provider model fetching and chat requests now use the operating system proxy, matching browser connectivity for third-party OpenAI-compatible endpoints.</p>
-        <ul>
-        <li>Enabled reqwest <code>system-proxy</code> support</li>
-        <li>Verified via a local macOS proxy against an OpenAI-compatible endpoint returning 289 models</li>
-        <li>No config format changes; use <code>kind = "openai-compatible"</code> for custom URLs</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.2" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.2.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.4.1">
-        <div class="rel-head">
-          <span class="ver">v1.4.1</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>Provider add form Enter/Tab field progression</h2>
-        <p>Fixes adding a provider with a custom API URL: Enter on Name now moves to Kind → API URL → API Key, and Enter on the last field saves.</p>
-        <ul>
-        <li>Provider add form advances fields with Enter instead of submitting early</li>
-        <li>Tab continues to move between fields; hints updated</li>
-        <li>Added regression test for Enter progression</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.1" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.1.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.4.0">
-        <div class="rel-head">
-          <span class="ver">v1.4.0</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>Multiple providers in /provider and prefixed models in /model</h2>
-        <p>DeepAnvil now manages multiple provider connections, fetches every connection's models, and lists them as <code>provider/model</code> in the model window.</p>
-        <ul>
-        <li><code>/provider</code> opens a provider manager with add, remove, and model-fetch actions; connections are saved in <code>providers.toml</code> with keys in <code>auth.json</code></li>
-        <li>All models returned by each provider can be fetched and toggled with <code>Space</code>; enabled models appear in the model picker as <code>provider/model</code></li>
-        <li>Selecting a prefixed model switches the active provider, URL, and API key automatically, and strips the prefix before sending the request</li>
-        <li>Install section now offers npm, curl, and PowerShell tabs with a Windows installer script; model lists still show no prices</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.4.0" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.4.0.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.3.2">
-        <div class="rel-head">
-          <span class="ver">v1.3.2</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>API key + URL setup, provider-fetched models, no prices</h2>
-        <p>First-run setup now collects API key and API URL, fetches the provider's own model list, and lets you choose which models appear in the model window. Price labels are removed from model lists.</p>
-        <ul>
-        <li>Step 1 now has API Key and API URL fields for every provider; <code>Tab</code> switches fields and the URL is prefilled with the provider default</li>
-        <li><code>Ctrl+R</code> / <code>R</code> calls the provider's <code>/models</code> endpoint; Step 2 lists the returned models so you can toggle which ones to enable in <code>enabled_models</code></li>
-        <li>The model window uses provider-returned and enabled models instead of a hardcoded preset list; price and peak-pricing labels are gone</li>
-        <li>Arrow keys on the model field select models, not effort; the setup summary and README, site, docs, and Chinese desktop guide are updated</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.2" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.2.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.3.1">
-        <div class="rel-head">
-          <span class="ver">v1.3.1</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>Shared API key setup and 1M context for every provider</h2>
-        <p>Every provider now uses the same Step 1 API key screen and input box, and every provider defaults to the same 1M-token context window.</p>
-        <ul>
-        <li>Removed the OpenCode-specific API key prompt copy; all providers share one setup page, prompt, input box, and <code>~/.deepanvil/auth.json</code> credential slot</li>
-        <li>Keyless local <code>openai-compatible</code> endpoints can submit the shared empty input once; the key screen is not shown again after the trust disclosure</li>
-        <li>All providers default to a 1,000,000-token context window; explicit model runtime overrides still apply</li>
-        <li>Updated first-run copy across the app, README, site, docs, and Chinese desktop guide</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.1" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.1.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.3.0">
-        <div class="rel-head">
-          <span class="ver">v1.3.0</span>
-          <span class="date">2026-12-29</span>
-        </div>
-        <h2>OpenCode Console, OpenAI-compatible providers, and /provider</h2>
-        <p>Stage 1 multi-provider support: connect DeepSeek, OpenCode Console (pay-as-you-go or Go), or any OpenAI Chat Completions compatible endpoint.</p>
-        <ul>
-        <li>New provider presets: <code>opencode-console</code>, <code>opencode-console-go</code>, and <code>openai-compatible</code> via <code>--provider</code>, <code>DEEPANVIL_PROVIDER</code>, or <code>provider</code> in <code>config.toml</code></li>
-        <li>OpenCode Console uses the documented <code>/openai/v1/chat/completions</code> gateway path and a stable <code>x-opencode-session: ses_...</code> header</li>
-        <li>Generic endpoints send standard Chat Completions fields without DeepSeek-only <code>thinking</code>, <code>reasoning_effort</code>, or <code>reasoning_content</code>; local keyless endpoints are supported</li>
-        <li>Provider-aware <code>doctor</code>, <code>blueprint</code>, TUI first-run copy, <code>/provider</code> status, and <code>/base-url</code> details; non-DeepSeek context defaults to 128K</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.0" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.0.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.2.0">
-        <div class="rel-head">
-          <span class="ver">v1.2.0</span>
-          <span class="date">2026-12-28</span>
-        </div>
-        <h2>Blueprint: inspect the DeepSeek contract before the first token</h2>
-        <p>A new read-only kernel report projects the model, context, tool, and sandbox decisions that shape a workspace.</p>
-        <ul>
-        <li><code>deepanvil blueprint [-C DIR] [--json]</code> prints a text or stable camelCase JSON report</li>
-        <li>Shows routed model, reasoning effort, 1M-token window, reply reserve, and all three compaction watermarks</li>
-        <li>Lists the effective tool catalog in alphabetical order with action kind, read-only flag, concurrency safety, and visibility</li>
-        <li>Reports trust, approval mode, execution profile, sandbox enforcement, backend, and probe evidence without network access or mutations</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.2.0" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.2.0.md" rel="noopener">Release notes →</a>
-        </div>
-      </article>
-      <article class="rel-card" id="v1.1.0">
-        <div class="rel-head">
-          <span class="ver">v1.1.0</span>
-          <span class="date">2026-12-28</span>
-        </div>
-        <h2>Forge identity: ember TUI, pixel forge emblem, and the DeepSeek workbench</h2>
-        <p>DeepAnvil's own visual language replaces the inherited cool-blue shell and mascot.</p>
-        <ul>
-        <li>Ember-on-graphite truecolor palette for the Dark and Light themes with #FF8C42 as the accent</li>
-        <li>Animated pixel forge welcome mark: twelve frames of ember sparks striking the top face</li>
-        <li>New welcome header, <code>DEEPANVIL  DeepSeek workbench</code>, with routed model, effort, mode, workspace, and branch</li>
-        <li>Theme, welcome-mark, renderer, golden-frame, and first-run tests updated</li>
-        </ul>
-        <div class="rel-links">
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.1.0" rel="noopener">GitHub release →</a>
-          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.1.0.md" rel="noopener">Release notes →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.0.1" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.0.1.md" rel="noopener">Release notes →</a>
         </div>
       </article>
       <article class="rel-card" id="v1.0.0">
