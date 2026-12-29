@@ -20,7 +20,7 @@
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
   <script type="application/ld+json">
-  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.3.1"}
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"DeepAnvil Agent","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","description":"DeepSeek-first terminal coding agent with OpenCode Console and OpenAI-compatible providers, a 1M-token DeepSeek context, prefix-cache friendly prompts, persistent goals, sandboxed tools, and resumable history.","license":"https://opensource.org/licenses/MIT","url":"https://chuanhui-zheng.github.io/DeepAnvil/","downloadUrl":"https://github.com/Chuanhui-Zheng/DeepAnvil/releases","softwareVersion":"1.3.2"}
   </script>
 </head>
 <body>
@@ -56,7 +56,7 @@
     <div class="container">
       <div class="hero-grid">
         <div class="hero-left">
-          <span class="pill"><span class="dot"></span> v1.3.1 · Rust-native · MIT</span>
+          <span class="pill"><span class="dot"></span> v1.3.2 · Rust-native · MIT</span>
           <h1>DeepAnvil Agent —<br><span class="grad">DeepSeek-first</span><br>terminal coding agent</h1>
           <p class="hero-copy">
             DeepAnvil is a local terminal coding agent built around DeepSeek, with <strong>OpenCode Console</strong>
@@ -73,13 +73,13 @@
             </a>
           </div>
           <div class="hero-meta">
-            <span><i></i> Trust the workspace, paste one API key, start coding</span>
+            <span><i></i> Trust the workspace, add API key + URL, pick models, start coding</span>
             <span><i></i> macOS · Linux · Windows · arm64 / x64</span>
           </div>
         </div>
 
         <div class="hero-right">
-          <div class="term" role="img" aria-label="DeepAnvil Agent TUI preview: first run shows the welcome trust dialog, the API key setup screen, and the main prompt">
+          <div class="term" role="img" aria-label="DeepAnvil Agent TUI preview: first run shows the welcome trust dialog, the API key and URL setup screen, provider model selection, and the main prompt">
             <div class="term-bar">
               <span class="traffic"><i></i><i></i><i></i></span>
               <span class="term-title">deepanvil — ~/src/app</span>
@@ -91,12 +91,17 @@
 <span class="t-muted">Workspace:</span> ~/src/app   <span class="t-muted">Folder trust:</span> <span class="t-green">untrusted</span>
 <span class="t-sel">▸ Trust workspace</span>    Continue untrusted    Exit
 Generated tools remain sandboxed and may request explicit access.</span>
-<span class="t-box"><span class="t-ember">Setup</span> · Step 1: API Key
-DeepAnvil needs an API key for your configured provider.
-<span class="t-teal">Stored locally in ~/.deepanvil/auth.json.</span>
-Paste below and press Enter:  <span class="t-ember">sk-************************</span>▌</span>
-<span class="t-box green"><span class="t-green">✓ API key saved successfully!</span>
-Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
+<span class="t-box"><span class="t-ember">Setup</span> · Step 1: API Key &amp; URL
+DeepAnvil needs an API key and API URL for your configured provider.
+API key → ~/.deepanvil/auth.json · API URL → ~/.deepanvil/config.toml
+<span class="t-teal">Ctrl+R fetch models · Enter save &amp; continue</span>
+API Key  <span class="t-ember">sk-************************</span>▌
+API URL  <span class="t-teal">https://api.deepseek.com</span></span>
+<span class="t-box"><span class="t-ember">Setup</span> · Step 2: Select Models
+  › [x] deepseek-chat    [ ] deepseek-reasoner
+  ↑↓ move · Space toggle · A all · R refresh · Enter save</span>
+<span class="t-box green"><span class="t-green">✓ API key and API URL saved successfully!</span>
+Saved to: ~/.deepanvil/auth.json  ·  API URL: https://api.deepseek.com</span>
 <span class="t-prompt">›</span> fix the failing auth test<span class="caret"></span>
             </div>
             <div class="term-foot">
@@ -142,7 +147,7 @@ Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
             local Ollama, vLLM, and LM Studio models.</p>
           <div class="card-metrics">
             <span>reasoning_effort = <b>low · high · max</b></span>
-            <span>models <b>deepseek-flash · deepseek-v4-pro</b></span>
+            <span>models <b>fetched from the provider /models list</b></span>
             <span>providers <b>deepseek · opencode-console · opencode-console-go · openai-compatible</b></span>
           </div>
         </article>
@@ -215,9 +220,10 @@ Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
     <div class="container">
       <div class="section-head reveal">
         <span class="eyebrow">First run</span>
-        <h2>Trust the workspace. Paste your provider key. Go.</h2>
-        <p>DeepAnvil's first launch in a folder walks through the security boundary, then asks for a
-          provider API key — DeepSeek by default, or the configured OpenCode Console provider. The whole setup takes about ten seconds — the animation below shows it.</p>
+        <h2>Trust the workspace. Add your API key + URL. Pick models. Go.</h2>
+        <p>DeepAnvil's first launch in a folder walks through the security boundary, then asks for your
+          provider API key and API URL, fetches the provider's model list on request, and lets you choose
+          which models appear in the model window. No prices are shown.</p>
       </div>
 
       <div class="demo-grid">
@@ -227,9 +233,9 @@ Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
             <span class="term-title">deepanvil — first run on macOS · recorded terminal</span>
             <span class="term-badge">docs/demo.gif</span>
           </div>
-          <img src="assets/demo.gif" width="1100" height="680" loading="lazy" alt="An animated recording of DeepAnvil's first run: the user launches deepanvil, trusts the workspace, pastes a masked DeepSeek API key, sees API key saved successfully, and lands in the main DeepAnvil prompt.">
+          <img src="assets/demo.gif" width="1100" height="680" loading="lazy" alt="An animated recording of DeepAnvil's first run: the user launches deepanvil, trusts the workspace, enters a masked provider API key, and lands in the main DeepAnvil prompt.">
           <div class="demo-caption">
-            <span>First run: trust workspace → API key (masked) → ready</span>
+            <span>Recording: trust → API key → ready · current setup adds API URL + model picker</span>
             <span>20.0s · loop</span>
           </div>
         </div>
@@ -255,18 +261,19 @@ Saved to: ~/.deepanvil/auth.json  ·  You're all set!</span>
             <li>
               <span class="n">03</span>
               <div>
-                <h3>Paste your API key</h3>
-                <p>Create a key with your configured provider, paste it into the same <strong>Step 1: API Key</strong>
-                  field for every provider, and press <code>Enter</code>. Input is masked with
-                  <code>*</code> and saved with <code>0600</code> permissions.</p>
+                <h3>Enter API key and API URL</h3>
+                <p>Paste your key into <strong>Step 1: API Key &amp; URL</strong> (masked), then use <code>Tab</code>
+                  to confirm the API URL (prefilled for the configured provider). Press <code>Ctrl+R</code> to fetch
+                  the provider's model list, or <code>Enter</code> to continue.</p>
               </div>
             </li>
             <li>
               <span class="n">04</span>
               <div>
-                <h3>Confirm and start coding</h3>
-                <p>After <strong>✓ API key saved successfully!</strong>, press <code>Enter</code> to enter the TUI.
-                  For scripts, set <code>DEEPSEEK_API_KEY</code> instead and skip the dialog.</p>
+                <h3>Choose models and start coding</h3>
+                <p>In <strong>Step 2: Select Models</strong>, use <code>Space</code> to enable the provider models
+                  you want, then press <code>Enter</code>. They appear later in the model window with no prices.
+                  For scripts, set <code>DEEPANVIL_API_KEY</code> and <code>DEEPANVIL_BASE_URL</code> instead.</p>
               </div>
             </li>
           </ol>
@@ -445,7 +452,7 @@ deepanvil doctor --online</pre>
         </details>
         <details class="reveal">
           <summary>How do I enter my API key on first run?</summary>
-          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then paste the configured provider's key into the same <strong>Step 1: API Key</strong> field and press Enter. Input is masked and saved to <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>. Every provider uses this same page and input box; keyless local OpenAI-compatible endpoints can leave the field empty. For scripts, set <code>DEEPANVIL_PROVIDER</code> and <code>DEEPANVIL_API_KEY</code> instead.</div>
+          <div class="a">Run <code>deepanvil</code> in your project, choose <strong>Trust workspace</strong> (or <strong>Continue untrusted</strong>), then fill in <strong>Step 1: API Key &amp; URL</strong> and press Enter. Every provider uses the same key and URL screen. Press <code>Ctrl+R</code> to fetch the provider's models, then pick the ones to enable in <strong>Step 2: Select Models</strong>; the model window uses that list and shows no prices. The key is saved to <code>~/.deepanvil/auth.json</code> with mode <code>0600</code>; the URL and enabled models go to <code>~/.deepanvil/config.toml</code>. Keyless local OpenAI-compatible endpoints can leave the key empty but still need the API URL.</div>
         </details>
         <details class="reveal">
           <summary>Will my session history be lost?</summary>
@@ -523,9 +530,9 @@ deepanvil">Copy</button>deepanvil --version
 deepanvil doctor
 cd ~/src/app
 deepanvil</pre>
-          <p style="margin-bottom:0">On first launch: trust the workspace, paste your provider API key
-            into the shared setup field, and press Enter. Every provider uses the same API key screen and
-            input box. See the <a class="inline-code" href="#demo">demo</a> above.</p>
+          <p style="margin-bottom:0">On first launch: trust the workspace, enter your provider API key and
+            API URL, fetch the provider's models with Ctrl+R, and pick which ones to enable. Every provider
+            uses the same setup screens. See the <a class="inline-code" href="#demo">demo</a> above.</p>
         </div>
 
         <div class="install-card reveal">
@@ -533,7 +540,7 @@ deepanvil</pre>
           <p>Every component landed with its own tagged release. Browse the notes, changelog, and
             source archives.</p>
           <div class="install-meta" style="margin-bottom:16px">
-            <span>v0.1.0 → v1.3.1</span><span>24 releases</span><span>Sep 12 – Dec 29, 2026</span>
+            <span>v0.1.0 → v1.3.2</span><span>25 releases</span><span>Sep 12 – Dec 29, 2026</span>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn btn-primary btn-small" href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases" rel="noopener">GitHub Releases</a>
@@ -549,10 +556,11 @@ deepanvil</pre>
     <div class="container">
       <div class="section-head reveal">
         <span class="eyebrow">Latest releases</span>
-        <h2>Twenty-four releases, one per milestone.</h2>
-        <p>From the first workspace scaffold in September to unified multi-provider setup in December.</p>
+        <h2>Twenty-five releases, one per milestone.</h2>
+        <p>From the first workspace scaffold in September to provider-fetched model selection in December.</p>
       </div>
       <div class="releases">
+        <a class="release reveal" href="changelog/#v1.3.2"><span class="ver">v1.3.2</span><span class="title">API key + URL setup, provider-fetched models, no prices</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.3.1"><span class="ver">v1.3.1</span><span class="title">Shared API key setup and 1M context for every provider</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.3.0"><span class="ver">v1.3.0</span><span class="title">OpenCode Console, OpenAI-compatible providers, and /provider</span><span class="date">2026-12-29</span></a>
         <a class="release reveal" href="changelog/#v1.2.0"><span class="ver">v1.2.0</span><span class="title">Blueprint: inspect the DeepSeek contract before the first token</span><span class="date">2026-12-28</span></a>
@@ -565,7 +573,7 @@ deepanvil</pre>
         <a class="release reveal" href="changelog/#v0.6.0"><span class="ver">v0.6.0</span><span class="title">TUI polish, sessions console, and theming</span><span class="date">2026-11-23</span></a>
       </div>
       <div style="margin-top:22px" class="reveal">
-        <a class="btn btn-ghost" href="changelog/">View all 24 releases <span aria-hidden="true">→</span></a>
+        <a class="btn btn-ghost" href="changelog/">View all 25 releases <span aria-hidden="true">→</span></a>
       </div>
     </div>
   </section>

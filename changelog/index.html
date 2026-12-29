@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changelog — DeepAnvil Agent</title>
-  <meta name="description" content="DeepAnvil Agent release history: 24 releases from v0.1.0 in September 2026 through v1.3.1 on December 29, 2026.">
+  <meta name="description" content="DeepAnvil Agent release history: 25 releases from v0.1.0 in September 2026 through v1.3.2 on December 29, 2026.">
   <meta name="theme-color" content="#080a10">
   <link rel="canonical" href="https://chuanhui-zheng.github.io/DeepAnvil/changelog/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
@@ -53,7 +53,7 @@
 <main>
   <div class="container page-head">
     <span class="eyebrow">Changelog</span>
-    <h1>Twenty-four releases. One per milestone.</h1>
+    <h1>Twenty-five releases. One per milestone.</h1>
     <p>DeepAnvil's history runs from the first workspace scaffold on September 12, 2026,
       through the Forge identity, Blueprint, and multi-provider releases on December 29, 2026.
       Every release below is tagged in the repository and published on GitHub Releases.</p>
@@ -61,6 +61,7 @@
   <div class="container rel-layout">
     <aside class="toc" aria-label="Release index">
       <h4>Releases</h4>
+        <a href="#v1.3.2"><span>v1.3.2</span><small>2026-12-29</small></a>
         <a href="#v1.3.1"><span>v1.3.1</span><small>2026-12-29</small></a>
         <a href="#v1.3.0"><span>v1.3.0</span><small>2026-12-29</small></a>
         <a href="#v1.2.0"><span>v1.2.0</span><small>2026-12-28</small></a>
@@ -87,6 +88,24 @@
         <a href="#v0.1.0"><span>v0.1.0</span><small>2026-09-14</small></a>
     </aside>
     <div class="rel-list">
+      <article class="rel-card" id="v1.3.2">
+        <div class="rel-head">
+          <span class="ver">v1.3.2</span>
+          <span class="date">2026-12-29</span>
+        </div>
+        <h2>API key + URL setup, provider-fetched models, no prices</h2>
+        <p>First-run setup now collects API key and API URL, fetches the provider's own model list, and lets you choose which models appear in the model window. Price labels are removed from model lists.</p>
+        <ul>
+        <li>Step 1 now has API Key and API URL fields for every provider; <code>Tab</code> switches fields and the URL is prefilled with the provider default</li>
+        <li><code>Ctrl+R</code> / <code>R</code> calls the provider's <code>/models</code> endpoint; Step 2 lists the returned models so you can toggle which ones to enable in <code>enabled_models</code></li>
+        <li>The model window uses provider-returned and enabled models instead of a hardcoded preset list; price and peak-pricing labels are gone</li>
+        <li>Arrow keys on the model field select models, not effort; the setup summary and README, site, docs, and Chinese desktop guide are updated</li>
+        </ul>
+        <div class="rel-links">
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/releases/tag/v1.3.2" rel="noopener">GitHub release →</a>
+          <a href="https://github.com/Chuanhui-Zheng/DeepAnvil/blob/main/docs/releases/v1.3.2.md" rel="noopener">Release notes →</a>
+        </div>
+      </article>
       <article class="rel-card" id="v1.3.1">
         <div class="rel-head">
           <span class="ver">v1.3.1</span>
